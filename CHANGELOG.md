@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.41 - 2026-12-02
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: adopt Oxlint and Oxfmt engineering standard v5.8 (#243) ([57ecb55](https://github.com/fitchmultz/pi-posthorse/commit/57ecb554ed773e514ea8e2bc1de7d133da92e64d))
+
+### What's Changed
+
+- Adopt Oxlint and Oxfmt engineering standard v5.8 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/243
+- fix: refresh incomplete ancestor note scope cache after parent journals are restored by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/244
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.40...v0.10.41
+
 ## 0.10.40 - 2026-12-02
 
 <!-- npm-release:unreleased:start -->
