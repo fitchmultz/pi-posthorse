@@ -13,6 +13,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -83,6 +84,8 @@ import {
 import { fixtureDisplay, fixtureResult } from "./results.ts";
 import type { HistoryParams } from "../src/history-search.ts";
 import type { NotesParams } from "../src/notes.ts";
+import { createNotesStore } from "../src/note-store.ts";
+import { touchRecords } from "../src/note-scopes.ts";
 import { renderSessionNotes } from "../src/recovery-notes.ts";
 import { retainFile, retainSession } from "./fixture-files.ts";
 
@@ -392,11 +395,29 @@ await test("fork notes snapshot the selected branch without sharing its writable
 		/parent checkpoint\nchild progress\n$/,
 	);
 	assert.match(await notesCall(parent, { op: "read", path: "task.md" }), /parent advanced$/);
-	const resumed = await resumeFixture(t, child);
+	const resumed = await resumeFixture(t, child, { fileTools: true });
 	assert.match(
 		await notesCall(resumed, { op: "read", path: "task.md" }),
 		/parent checkpoint\nchild progress\n$/,
 	);
+	renameSync(source, `${source}.saved`);
+	try {
+		symlinkSync(source, source);
+		for (const op of ["list", "search"] as const) {
+			const available = await notesCall(resumed, { op, query: "child progress" });
+			assert.match(available, /task\.md/u);
+			assert.match(available, /Ancestor note references unavailable: .*ELOOP/u);
+		}
+		const path = join(resumed.cwd, "project-file.txt");
+		const written = await nativeCall(
+			resumed,
+			fauxToolCall("write", { path, content: "ordinary file" }),
+		);
+		assert.equal(written.isError, false, textOf(written));
+		assert.equal(readFileSync(path, "utf8"), "ordinary file");
+	} finally {
+		renameSync(`${source}.saved`, source);
+	}
 });
 
 await test("fork notes keep only locations from the oversized addresses of releases 0.10.4 through 0.10.17", async (t) => {
@@ -500,13 +521,23 @@ await test("fork notes keep ownership across tree navigation, adoption, deletion
 	assert.equal(readFileSync(shared, "utf8"), "current reference");
 	assert.match(await notesCall(child, { op: "read", path: "reference.md" }), /\nprivate edit$/u);
 	child.session.setActiveToolsByName([...child.session.getActiveToolNames(), "codemode"]);
-	const appended = await nativeCall(
-		child,
-		fauxToolCall("codemode", {
-			code: 'await Promise.all(["first", "second"].map(content => tools.notes({op:"append", path:"append.md", content}))); return "appended";',
-		}),
-	);
+	const batch = fauxToolCall("codemode", {
+		code: `await tools.write({ path: ${JSON.stringify(join(childDirectory, "nested.md"))}, content: "nested write" }); await Promise.all(["first", "second"].map(content => tools.notes({op:"append", path:"append.md", content}))); return "appended";`,
+	});
+	const appended = await nativeCall(child, batch);
 	assert.equal(appended.isError, false, textOf(appended));
+	const nested = touchRecords(child.sessionManager.getBranch()).filter(
+		(touch) => touch.rootToolCallId === batch.id && touch.toolCallId !== batch.id,
+	);
+	assert.deepEqual(
+		nested.flatMap((touch) => touch.files.map((file) => [file.path, file.kind])),
+		[
+			["nested.md", "write"],
+			["append.md", "adopt"],
+			["append.md", "write"],
+			["append.md", "write"],
+		],
+	);
 	assert.match(readFileSync(join(childDirectory, "append.md"), "utf8"), /^inherited prefix\n/u);
 	assert.deepEqual(
 		readFileSync(join(childDirectory, "append.md"), "utf8").trimEnd().split("\n").sort(),
@@ -886,6 +917,23 @@ await test("notes read accepts an absolute path only inside this session's own n
 	assert.equal(parentPathInFork.isError, true);
 	assert.match(textOf(parentPathInFork), /use a relative path/u);
 	assertStoredNoteLocations(child.sessionManager, forkNotes);
+});
+
+await test("switching the notes store evicts initializing and ready sessions", async (t) => {
+	const h = await fixture(t);
+	const current = h.session.extensionRunner.createContext();
+	const other = { ...current, sessionManager: SessionManager.inMemory(h.cwd) };
+	const store = createNotesStore({
+		appendEntry: (type, data) => other.sessionManager.appendCustomEntry(type, data),
+	});
+	const pending = store.get(current);
+	await store.get(other);
+	await pending;
+	assert.equal(store.recovery(current), undefined);
+	assert.ok(store.recovery(other));
+	await store.get(current);
+	assert.ok(store.recovery(current));
+	assert.equal(store.recovery(other), undefined);
 });
 
 await test("notes keep captured file effects when shutdown precedes the final receipt", async (t) => {

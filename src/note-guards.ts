@@ -40,7 +40,13 @@ async function noteAddress(path: string, session: SessionNotes): Promise<NoteAdd
 	if (known !== undefined) {
 		return known;
 	}
-	for (const { root } of session.scopes) {
+	// An unavailable ancestor cannot identify additional notes; ordinary file tools still run.
+	const scopes = await session.ancestorScopes().catch(() => []);
+	const ancestor = scopes.length === 0 ? undefined : addressOf(path, scopes);
+	if (ancestor !== undefined) {
+		return ancestor;
+	}
+	for (const { root } of [...session.scopes, ...scopes]) {
 		const parts = relative(root, canonicalPath(path)).split(sep);
 		if (
 			parts[0] !== ".forks" ||
@@ -121,6 +127,11 @@ async function recordedFiles(
 export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 	const calls = new Map<string, CapturedCall>();
 	pi.on("tool_call", async (event, ctx) => {
+		const call = store.startCall(event.toolCallId, event.parentToolCallId);
+		const operations = noteOperations(event.toolName, event.input);
+		if (event.toolName === "notes" || operations.length === 0) {
+			return;
+		}
 		let session: SessionNotes;
 		try {
 			session = await store.get(ctx);
@@ -128,19 +139,15 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 			// Failed notes initialization skips bookkeeping; the notes tool reports the error itself.
 			return;
 		}
-		const call = session.startCall(event.toolCallId, event.parentToolCallId);
 		const captured = { session, call, cwd: ctx.cwd, tool: event.toolName };
 		calls.set(event.toolCallId, captured);
-		if (event.toolName === "notes") {
-			return;
-		}
-		for (const operation of noteOperations(event.toolName, event.input)) {
+		for (const operation of operations) {
 			await prepareOperation(operation, captured);
 		}
 	});
 	pi.on("tool_result", async (event) => {
 		const captured = calls.get(event.toolCallId);
-		if (captured === undefined || event.toolName === "notes") {
+		if (captured === undefined) {
 			return;
 		}
 		const details: unknown = event.details;
@@ -151,7 +158,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		captured.session.record(await recordedFiles(operations, captured), captured.call);
 	});
 	pi.on("tool_execution_end", (event) => {
-		calls.get(event.toolCallId)?.session.finishCall(event.toolCallId);
+		store.finishCall(event.toolCallId);
 		calls.delete(event.toolCallId);
 	});
 }

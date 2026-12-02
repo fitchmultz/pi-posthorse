@@ -12,6 +12,7 @@ import {
 	sameIdentity,
 } from "./note-snapshots.ts";
 import {
+	bindingsOf,
 	sameScope,
 	scopeDirectory,
 	type ForkBinding,
@@ -234,17 +235,33 @@ export class NoteDiscovery {
 		}
 		return selected;
 	}
-	async #references(session: SessionNotes, options: DiscoveryOptions): Promise<DiscoveredNote[]> {
+	async #references(
+		session: SessionNotes,
+		options: DiscoveryOptions,
+		notice: (message: string) => void,
+	): Promise<DiscoveredNote[]> {
 		if (session.binding.kind !== "fork" || options.scope !== undefined) {
 			return [];
 		}
 		const recovery = session.recovery;
+		let sourceEntries: readonly EntryLike[];
+		try {
+			sourceEntries = await session.ancestorEntries(options.signal);
+		} catch (error) {
+			options.signal?.throwIfAborted();
+			notice(
+				`Ancestor note references unavailable: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return [];
+		}
 		const { touches } = sessionNoteTouches({
 			branch: session.branch,
 			allEntries: recovery.entries,
 			projected: session.projection,
 			retained: new Set(),
-			directories: new Set(session.scopes.map(scopeDirectory)),
+			directories: new Set(
+				[...session.scopes, ...bindingsOf(sourceEntries)].map(scopeDirectory),
+			),
 		});
 		const paths = new Set(touches.map((touch) => touch.notePath));
 		const candidates = [...paths].filter(
@@ -256,7 +273,6 @@ export class NoteDiscovery {
 		if (candidates.length === 0) {
 			return [];
 		}
-		const sourceEntries = await session.ancestorEntries(options.signal);
 		const resolved = await mapBatch(candidates, (path) =>
 			readReference(session, path, options.signal, sourceEntries),
 		);
@@ -284,7 +300,7 @@ export class NoteDiscovery {
 							manifest: await readManifest(requestedScope),
 						},
 					])(),
-			this.#references(session, options),
+			this.#references(session, options, notice),
 		]);
 		const scoped = await mapBatch(scopes, async (scope) => {
 			const scopeNotices: string[] = [];
