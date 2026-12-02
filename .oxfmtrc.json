@@ -9,10 +9,9 @@
 	"endOfLine": "lf",
 	"insertFinalNewline": true,
 	"sortImports": false,
-	"sortPackageJson": false,
+	"sortPackageJson": true,
 	"sortTailwindcss": false,
 	"jsdoc": false,
-	"ignorePatterns": ["package-lock.json"],
 	"overrides": [
 		{
 			"files": ["**/*.md", "**/*.yml", "**/*.yaml"],

@@ -1,119 +1,56 @@
 # Code quality and acceptance
 
-[Engineering standard 5.2](engineering-standard.md) owns the requirements, source profiles,
-and evidence-based exception process. Its Appendix B records Posthorse's mappings and decisions.
+## Appendix B: Adoption record
+
+`fitchmultz/pi-posthorse` adopts the [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md). The [v5.8 upgrade pull request and checks](https://github.com/fitchmultz/pi-posthorse/pulls?q=is%3Apr+head%3Achore%2Foxlint-oxfmt-v5-8) record the verified revision, commands, and hosted results.
+
+Acceptance uses Node 24 and the npm version in `package.json` (npm 12.2.0). The lockfile pins Oxlint 1.96.0, tsrs 7.1.0-beta.tsrs8, Oxfmt 0.81.0, and TypeScript 7.0.2. Oxlint discovers `tsrs-lint` for type-aware lint. The separate `tsc --noEmit` gate uses the canonical compiler.
+
+Runtime support remains Node `^24.22.3 || >=26.13.1` and Pi `>=1.7.0`. Local acceptance and the strict quality CI job use the locked official Pi 1.7.0 development graph. Separate CI lanes qualify the latest official Pi and Fitch Pi using each host's actual SDK and companion packages.
+
+## Source coverage and profiles
+
+- `.oxlintrc.json` applies Appendix A with the native Node plugin. Test-only helpers under `test/` share the test profile. The declaration and dedicated negative-type-test overrides apply by suffix. Existing `node:test` registrations await completion without a safe-call allowlist. Normal Promise checks also apply inside test bodies.
+- `tsconfig.json` is the only compiler project. It targets ES2025 with the ES2025 library and Node types, checks the JavaScript host test, and enforces erasable syntax and explicit type imports for TypeScript Node executes directly. There are no handwritten declarations. If you add one, give it a checked `skipLibCheck: false` project and run that project in acceptance.
+- `.oxfmtrc.json` retains tabs of width four for code and two spaces for Markdown and YAML. Oxfmt sorts `package.json`, leaves import order intact, and checks maintained files. npm owns the lockfile. Illustrations retain their existing bytes, and no executable generated source is committed. The extension ships source, so the build gate is a package dry run.
+- `scripts/quality-policy.ts` compares the filesystem inventory with native Oxlint file selection and the TypeScript program. A maintained source file must be linted and checked by the canonical compiler. Compiler-resolved production imports cannot depend on test-only support. Policy guards the root lint and format scope, checks selected required lint options and commands, and uses `oxlint --print-config` to resolve JSONC. The committed native configuration owns individual lint rules.
+- `.vscode/` recommends the Oxc extension. It inherits type awareness and unused-disable reporting from Oxlint and applies lint fixes on explicit saves.
+
+## Stricter local checks and exceptions
+
+- Production keeps `max-params: 4`; tests use `6`. The tighter production limit keeps local call sites short. The fixed Pi SDK callbacks keep their existing positional contract through contextual tuple destructuring, with no lint allowance or adapter. Production uses the v5.8 limits of 800 effective lines, complexity 10, and depth 3.
+- The native `node` plugin keeps its category coverage, including `node/no-exports-assign`, which catches reassignments that do not update a CommonJS module's exports.
+- Posthorse prohibits lint and formatter suppressions in maintained source. The existing Oxc comment parser also finds checked-language suppressions in actual comments without mistaking literal examples for directives. Native checks still reject unused lint disables and enforce the negative-type-test profile. Posthorse has no authorized inline exceptions and does not need a plugin for `QX-*` directive formatting.
+- The release checks require the actual invoking npm version and Node 24. Configuration policy checks shared workflow refs, optional wildcard Pi peers, and the coherent locked Pi support floor. [Correction safeguards](corrections.md) records the failures these checks prevent.
+
+There are no repository-specific lint exceptions. Oxlint checks static import cycles, including type-only edges. It does not inspect dynamic imports or traverse packages under `node_modules`. This is the published behavior described in Section 5.4, previously tracked here as QX-011; no separate rule waiver is needed.
 
 ## Commands
 
-Acceptance uses Node 24, the npm version in `package.json`, and the committed lockfile.
-`npm ci --ignore-scripts` installs the published quality tools. The invoking npm's real manifest
-is checked before acceptance starts. [Development](development.md) describes isolated npm selection.
+Select the npm version declared by the repository as described in [Development](development.md).
+Run `npm ci --ignore-scripts`, then `npm run verify`.
 
-| Command                  | Purpose                                                                                                                  |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `npm run quality:policy` | Standard settings, full source inventory, canonical compiler membership, profile boundaries, and directive authorization |
-| `npm run quality:config` | Shared workflow references, wildcard Pi peer policy, and supported Pi dependency-floor coherence                         |
-| `npm run quality:probes` | Installed native tools, compiler scope, source coverage, and exception controls                                          |
-| `npm run lint`           | Independent policy, configuration, and complete native lint checks                                                       |
-| `npm run lint:agent`     | The same gates with native agent-format lint output                                                                      |
-| `npm run lint:fix`       | The same scope with reviewed safe native fixes                                                                           |
-| `npm run format`         | Oxfmt writes supported maintained files                                                                                  |
-| `npm run format:check`   | Non-writing formatting check                                                                                             |
-| `npm run check`          | Canonical TypeScript compiler, separate from semantic lint                                                               |
-| `npm run check:compat`   | Independent compiler and complete test commands                                                                          |
-| `npm run test:native`    | Real installed-SDK lifecycle and provider suites                                                                         |
-| `npm test`               | Unit, renderer, archive, enforcement, and real-host suites                                                               |
-| `npm run build`          | npm package dry-run for this source-distributed extension                                                                |
-| `npm run verify`         | Provenance first, then every independent required gate                                                                   |
+| Command                  | Purpose                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------- |
+| `npm run verify`         | Verify tool provenance, then run the seven independent gates                    |
+| `npm run quality:policy` | Check source scope, compiler ownership, directive policy, and required commands |
+| `npm run quality:config` | Check workflow refs, Pi peer declarations, and the support floor                |
+| `npm run quality:probes` | Run repository-owned quality control tests                                      |
+| `npm run lint`           | Run both policy gates and native type-aware lint                                |
+| `npm run lint:agent`     | Run the same gates with compact lint diagnostics                                |
+| `npm run lint:fix`       | Run the same scope with safe native fixes                                       |
+| `npm run format`         | Write maintained files with Oxfmt                                               |
+| `npm run format:check`   | Check formatting without writing files                                          |
+| `npm run check`          | Run the canonical TypeScript checker                                            |
+| `npm run check:compat`   | Run the compiler and complete tests against the installed host                  |
+| `npm run test:native`    | Exercise lifecycle and provider behavior through the installed SDK              |
+| `npm test`               | Run unit, renderer, archive, quality, and real-host tests                       |
+| `npm run build`          | Preview the contents of the npm package                                         |
 
-`scripts/verify.ts` invokes each child through the same npm and inherits its complete output.
-It continues after a failed independent gate and returns failure if any gate fails. The internal
-`lint:oxlint`, `lint:agent:oxlint`, and `lint:fix:oxlint` scripts contain the native invocations.
-The public lint commands include policy and configuration checks too.
+`scripts/verify.ts` runs each child through the same npm, preserves output, and fails if any gate fails. A failure does not stop later independent gates. `prepublishOnly` also requires acceptance. To inspect the native lint setup, run `node_modules/.bin/oxlint --print-config` and `node_modules/.bin/oxlint --debug=files .`. For an override, check the matching files directly as `--print-config` shows its declaration, not per-file results.
 
-CI's strict quality job runs `npm run verify` against the locked minimum-version SDK graph.
-The official and fork lanes separately qualify the exact latest host identities. Release
-qualification runs the same acceptance command and disposable negative controls against the
-candidate source. `prepublishOnly` also requires acceptance. Pull requests run the disposable
-controls only for quality-machinery changes: package inputs, gate configuration, the `scripts/`
-harness, or workflow wiring. `scripts/release-quality-scope.ts` decides from the merge-base
-diff and fails closed; pushes to `main`, schedules, manual dispatches, and release qualification
-run the controls unconditionally.
+## Release evidence
 
-## Coverage
+`scripts/release-quality-controls.sh` runs in a clean disposable worktree of the candidate commit. It verifies that failures in native lint, semantic lint, the compiler, formatting, assertions, and repository policy surface through `npm run verify` without hiding later gates. Safe lint fixes and formatting must converge on a second run. `scripts/release-quality-scope.ts` uses the merge-base diff to select quality-machinery changes on pull requests. Other events run the controls unconditionally.
 
-The inventory reads the filesystem, excluding only Git internals and npm dependencies. It compares
-all maintained JavaScript and TypeScript with native Oxlint traversal. Ignored or newly added
-handwritten source therefore cannot disappear from coverage. Temporary invalid probe programs
-live outside the repository and their harness checks the intended diagnostics and statuses.
-
-`tsconfig.json` is the canonical compiler project. The native TypeScript API verifies actual program
-membership, effective compiler minimums, checked JavaScript, and declaration ownership. A new project
-requires a corresponding compiler gate and explicit qualification. The application's dependency
-`skipLibCheck` setting does not cover handwritten declarations. Adding one requires a real
-`skipLibCheck: false` compiler owner. Compiler-resolved production imports cannot depend on the
-test-only profile.
-
-Appendix A supplies the root policy. The Node plugin and `test/*.ts` support mapping preserve its
-base plugins, categories, options, and all unaffected rules. Configuration checks compare the
-qualified composition directly. Introducing nested lint or format configuration, changing ignore
-ownership, broadening an override, or changing required commands needs a matching record and controls.
-The checker constrains the repository's actual composition instead of implementing a second config
-merger or type analyzer.
-
-Oxfmt retains tabs with width four, double quotes, semicolons, and LF. Markdown and YAML use two
-spaces. Sorting and JSDoc transformations remain disabled. npm owns the lockfile; illustration
-assets retain their existing byte ownership. The source package has no emitted build step.
-
-`.github/actionlint.yaml` maps the real `ubuntu-26.04` runner label because the latest
-Actionlint 1.7.12 catalog does not recognize it. Actionlint also rejects GitHub's
-`concurrency.queue` field in the existing release workflow. It is not an acceptance gate;
-these are checker limitations, not suppressed Oxlint findings.
-
-## Editor
-
-`.vscode/extensions.json` recommends `oxc.oxc-vscode`. The workspace settings select its formatter,
-explicit save-time fixes, semantic analysis, and unused-directive diagnostics. Editor feedback is
-not acceptance evidence; the required npm commands and CI check the committed dependency graph.
-
-## Exceptions and detection limits
-
-Appendix B records the published import checker's detection limits, QX-011, and the
-maintainer-directed `tsrs` backend policy. There are no
-repository-specific rule allowances, inline lint suppressions, violation budgets, or grandfathered
-findings. Policy rejects actual lint and formatting suppression comments while leaving literal
-examples alone. Native unused-disable reporting remains active.
-
-Top-level Node tests await completion. Inside a suite, `await test(...)` waits only for registration;
-Node owns child execution and completion. The asynchronous native-rule suite builder retains the
-runner's configured concurrency. Appendix B records the maintainer-directed departure from §6.4's
-blanket restriction and its full-suite qualification. The same
-floating-Promise rule applies to registrations, context subtests, local and imported calls, and test
-bodies. `test/quality-registrations.test.ts` verifies valid ownership and rejected floating work.
-
-SDK tool callbacks destructure their contextual argument tuple and retain the native positional
-contract. History fixtures pass the Node test runner's cancellation signal. Both host suites
-use the same installed SDK and companion graph as the compiler; the qualification workflow
-selects each host in isolation. Faux computes its own usage without fixture option mutation.
-
-QX-011 records published import-analysis limits. The qualified native importer detects static
-and type-only cycles, but not cycles through external packages or awaited dynamic imports.
-All baseline import rules and options remain enabled. These limits grant no source exemption.
-
-## Verification evidence
-
-`test/quality-*.test.ts` and the two rule-case modules own normal enforcement regression coverage.
-Controls assert native rule identifiers, files, lines, statuses, and valid counterparts. The real
-Node runner and strict assertions supply runtime failure propagation.
-
-`scripts/release-quality-controls.sh` uses a clean candidate and disposable worktree. Independent
-native-lint, semantic, compiler, formatter, test, and policy faults must fail the real aggregate without
-hiding later gates. Safe lint fixes and formatting run twice and their diffs must converge.
-Pull requests execute it only when `scripts/release-quality-scope.ts` finds a quality-machinery
-change; every other CI event executes it unconditionally.
-
-Required CI retains `strict-quality-fixtures` and `host-qualification-official` or
-`host-qualification-fork` artifacts. Release controls record the exact source commit and tree in
-`release-controls/source.txt`; the workflow also checks its requested candidate commit before
-running acceptance. Local results, hosted results, review findings, and publication are separate
-claims. [Section 10.2](engineering-standard.md#102-completion-criteria) defines completed adoption.
+The `strict-quality-fixtures` artifact records the candidate commit and tree in `release-controls/source.txt` when controls run. The `host-qualification-official` and `host-qualification-fork` artifacts record the exact independently qualified hosts. Local checks do not qualify the hosted lanes or release candidate.

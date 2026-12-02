@@ -3,7 +3,7 @@ import { readdirSync } from "node:fs";
 import { posix, relative, resolve } from "node:path";
 import { sourcePolicies } from "./quality-source.ts";
 import { inspectSuppressions } from "./quality-directives.ts";
-import { settingsProblems, testProfileFiles } from "./quality-settings.ts";
+import { resolvedLint, settingsProblems, testProfileFiles } from "./quality-settings.ts";
 
 /** Only Git internals and npm dependencies are outside this handwritten repository inventory. */
 function inventory(root: string, dir = ""): string[] {
@@ -17,12 +17,13 @@ function inventory(root: string, dir = ""): string[] {
 }
 
 export function checkPolicy(root: string): readonly string[] {
-	const testGlobs = testProfileFiles(root);
+	const lintConfig = resolvedLint(root);
+	const testGlobs = testProfileFiles(lintConfig);
 	const isTest = (file: string): boolean =>
 		testGlobs.some((pattern) => posix.matchesGlob(file, pattern));
 	const files = inventory(root).toSorted();
 	const maintained = files.filter((file) => /\.[cm]?[jt]sx?$/u.test(file));
-	const problems = [...settingsProblems(root, files)];
+	const problems = [...settingsProblems(root, files, lintConfig)];
 	const linted = new Set(
 		execFileSync(resolve(root, "node_modules/.bin/oxlint"), ["--debug", "files", "."], {
 			cwd: root,
@@ -35,6 +36,9 @@ export function checkPolicy(root: string): readonly string[] {
 	for (const file of maintained) {
 		if (!linted.has(file)) {
 			problems.push(`Maintained source is not linted: ${file}`);
+		}
+		if (isTest(file) !== file.startsWith("test/")) {
+			problems.push(`Oxlint test profile does not match source ownership: ${file}`);
 		}
 	}
 	for (const source of sourcePolicies(root, maintained)) {

@@ -1,6 +1,5 @@
 import type {
 	BoundaryResult,
-	ContextWithSystemEvent,
 	ExtensionAPI,
 	ExtensionContext,
 	SessionBeforeCompactEvent,
@@ -38,7 +37,6 @@ import {
 	reminderDecision,
 	reminderFilter,
 	type ReminderLookup,
-	type StaleReminderPredicate,
 } from "./reminders.ts";
 import { findRetainedTailEnd } from "./retained-tail.ts";
 
@@ -70,44 +68,6 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 		continue: true,
 	};
 }
-function chronologicalRetainedTail(
-	messages: ContextWithSystemEvent["messages"],
-	ctx: ExtensionContext,
-	stale: StaleReminderPredicate,
-): ContextWithSystemEvent["messages"] {
-	const summaryIndex = messages.findIndex((message) => message.role !== "system");
-	const first = messages[summaryIndex];
-	if (first?.role === "compactionSummary" && hasRetainedRolloverMarker(first.summary)) {
-		// Pi projects no system messages into the retained tail, but an earlier handler can
-		// present a retained message as one (pi-change-working-dir's directory snapshots) or
-		// interleave a new message. Match the projected journal tail before reordering it;
-		// count positions only on a host without a projection.
-		const end = findRetainedTailEnd(messages, summaryIndex, ctx, stale);
-		if (end !== undefined) {
-			const prefix = messages.slice(0, summaryIndex);
-			const retainedSlice = messages.slice(summaryIndex + 1, end);
-			const afterSlice = messages.slice(end);
-			if (retainedSlice.find((message) => message.role !== "system")?.role !== "assistant") {
-				return [...prefix, ...retainedSlice, first, ...afterSlice];
-			}
-			return [
-				...prefix,
-				{
-					role: "custom",
-					customType: RETAINED_TAIL_TYPE,
-					content: "[Retained pre-rollover tail]",
-					display: false,
-					timestamp: first.timestamp,
-				},
-				...retainedSlice,
-				first,
-				...afterSlice,
-			];
-		}
-	}
-	return messages;
-}
-
 function registerReminderFilter(
 	pi: ExtensionAPI,
 	policy: SnapshotReader,
@@ -126,11 +86,33 @@ function registerReminderFilter(
 		if (newlySuppressedIds.length > 0) {
 			persistSuppressedReminders(pi, newlySuppressedIds);
 		}
-		const ordered = chronologicalRetainedTail(filtered, ctx, stale);
-		if (ordered !== event.messages) {
-			return { messages: ordered };
+		const summaryIndex = filtered.findIndex((message) => message.role !== "system");
+		const summary = filtered[summaryIndex];
+		const filteredResult = filtered === event.messages ? undefined : { messages: filtered };
+		if (summary?.role !== "compactionSummary" || !hasRetainedRolloverMarker(summary.summary)) {
+			return filteredResult;
 		}
-		return;
+		// Earlier handlers can insert a system message or use one to present a retained
+		// message. Match the journal projection before reordering when the host supplies it.
+		const end = findRetainedTailEnd(filtered, summaryIndex, ctx, stale);
+		if (end === undefined) {
+			return filteredResult;
+		}
+		const prefix = filtered.slice(0, summaryIndex);
+		const retained = filtered.slice(summaryIndex + 1, end);
+		const after = filtered.slice(end);
+		const startsWithAssistant =
+			retained.find((message) => message.role !== "system")?.role === "assistant";
+		if (startsWithAssistant) {
+			prefix.push({
+				role: "custom",
+				customType: RETAINED_TAIL_TYPE,
+				content: "[Retained pre-rollover tail]",
+				display: false,
+				timestamp: summary.timestamp,
+			});
+		}
+		return { messages: [...prefix, ...retained, summary, ...after] };
 	});
 }
 /** A host without the capability ignores the field; one that has it stores why no block was made. */

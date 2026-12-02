@@ -25,7 +25,7 @@ Git-package consumers' installers.
 Oxlint owns code quality; Oxfmt owns formatting. See [Code quality](quality.md) for coverage,
 exception governance, editor setup, and the enforced acceptance workflow.
 
-`npm run check` type-checks the extension, renderers, and tests against the official npm declarations. `npm test` covers reminder policy, notes/history behavior, failed note replacement, real native card components (including width and expansion), the native lint probes, and the `test:native` suites, running files and independent lint probes in parallel. [Performance](performance.md) records measured baselines.
+`npm run check` type-checks the extension, renderers, and tests against the official npm declarations. `npm test` covers reminder policy, notes/history behavior, failed note replacement, real native card components (including width and expansion), repository quality safeguards, and the `test:native` suites. [Performance](performance.md) records measured baselines.
 
 Development dependency policy: update TypeBox alongside the Pi cohort to match the host's version, not independently. Official 1.7.0 uses TypeBox 1.3.27. The earlier 0.99.2 startup investigation and 1.0/1.1 host evidence are historical, not current support targets or claims about 1.4.0 performance. Qualify later releases against their actual packaged SDK/CLI and companion graph; resolve companions relative to coding-agent because host packages can nest dependencies. Revisit the TypeBox pin when the host changes its dependency.
 
