@@ -107,7 +107,7 @@ expect_verify_rejection() {
 }
 
 restore_controls() {
-  git restore --source="$source_sha" -- src/budget.ts test/posthorse.test.ts .oxlintrc.json
+  git restore --source="$source_sha" -- src/budget.ts test/posthorse.test.ts
 }
 
 inject() {
@@ -139,16 +139,9 @@ assertion_line=$(( $(wc -l < test/posthorse.test.ts) - 1 ))
 expect_verify_rejection assertion test 'release quality control: failed assertion' \
   'ERR_ASSERTION' "test/posthorse.test.ts:$assertion_line:"
 
-restore_controls
-node --input-type=module <<'NODE'
-import { readFileSync, writeFileSync } from "node:fs";
-const file = ".oxlintrc.json";
-const config = JSON.parse(readFileSync(file, "utf8"));
-config.categories.suspicious = "off";
-writeFileSync(file, JSON.stringify(config));
-NODE
-npm run format > "$evidence/policy-format.log" 2>&1
-expect_verify_rejection policy 'quality:policy,test' '.oxlintrc.json:categories differs'
+inject $'// prettier-ignore\nexport const releaseGateSuppression = 1;'
+expect_verify_rejection policy 'quality:policy,test' \
+  "src/budget.ts:$(( control_line - 1 )): formatting suppressions require a recorded byte or readability contract"
 
 inject $'var releaseGateValue=1;\nexport const releaseGateFix=releaseGateValue;'
 expect_success lint-fix-first lint:fix

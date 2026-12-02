@@ -34,52 +34,10 @@ await test("the real policy rejects configuration, composition and acceptance do
 	const project = completeFixture();
 	const cases = [
 		{
-			file: ".oxlintrc.json",
-			path: ["rules", "no-unreachable"],
-			value: "off",
-			problem: ".oxlintrc.json:rules differs",
-		},
-		{
-			file: ".oxlintrc.json",
-			path: ["categories", "suspicious"],
-			value: "off",
-			problem: ".oxlintrc.json:categories differs",
-		},
-		{
-			file: ".oxlintrc.json",
-			path: ["rules", "eqeqeq"],
-			value: "warn",
-			problem: ".oxlintrc.json:rules differs",
-		},
-		{
-			file: ".oxlintrc.json",
-			path: ["options", "typeAware"],
-			value: false,
-			problem: ".oxlintrc.json:options differs",
-		},
-		{
-			file: ".oxlintrc.json",
-			path: ["rules", "complexity", 1, "max"],
-			value: 11,
-			problem: ".oxlintrc.json:rules differs",
-		},
-		{
-			file: ".oxlintrc.json",
-			path: ["overrides", 0, "files", 4],
-			value: "src/**",
-			problem: ".oxlintrc.json:overrides differs",
-		},
-		{
-			file: ".oxlintrc.json",
-			path: ["rules", "typescript/no-floating-promises", 1, "allowForKnownSafeCalls"],
-			value: [{ from: "package", package: "node:test", name: ["test"] }],
-			problem: ".oxlintrc.json:rules differs",
-		},
-		{
 			file: ".oxfmtrc.json",
-			path: ["ignorePatterns", 1],
-			value: "src/**",
-			problem: ".oxfmtrc.json:ignorePatterns differs",
+			path: ["ignorePatterns"],
+			value: ["src/**"],
+			problem: ".oxfmtrc.json: qualify changed formatter ignore coverage",
 		},
 		{
 			file: "package.json",
@@ -122,6 +80,39 @@ await test("the real policy rejects configuration, composition and acceptance do
 			});
 		}
 		assert.deepEqual(checkPolicy(project.root), []);
+	} finally {
+		project.dispose();
+	}
+});
+
+await test("native JSONC lint config can add strict rules without weakening gates or source profiles", () => {
+	const project = completeFixture();
+	const config = {
+		options: {
+			typeAware: true,
+			denyWarnings: true,
+			reportUnusedDisableDirectives: "error",
+			respectEslintDisableDirectives: false,
+		},
+		categories: { correctness: "error", suspicious: "error", perf: "error" },
+		rules: { "no-alert": "error" },
+		overrides: [{ files: ["test/**"], rules: { "max-lines": "off" } }],
+	};
+	const write = (): void => {
+		writeFileSync(join(project.root, ".oxlintrc.json"), `// JSONC\n${JSON.stringify(config)}`);
+	};
+	try {
+		write();
+		assert.deepEqual(checkPolicy(project.root), []);
+		config.options.typeAware = false;
+		config.categories.suspicious = "off";
+		config.overrides = [{ files: ["test/**", "index.ts"], rules: { "max-lines": "off" } }];
+		write();
+		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:options.typeAware must be true",
+			".oxlintrc.json:categories.suspicious must be error",
+			"Oxlint test profile does not match source ownership: index.ts",
+		]);
 	} finally {
 		project.dispose();
 	}
