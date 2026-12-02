@@ -40,7 +40,8 @@ async function noteAddress(path: string, session: SessionNotes): Promise<NoteAdd
 	if (known !== undefined) {
 		return known;
 	}
-	const scopes = await session.ancestorScopes();
+	// An unavailable ancestor cannot identify additional notes; ordinary file tools still run.
+	const scopes = await session.ancestorScopes().catch(() => []);
 	const ancestor = scopes.length === 0 ? undefined : addressOf(path, scopes);
 	if (ancestor !== undefined) {
 		return ancestor;

@@ -13,6 +13,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -394,11 +395,24 @@ await test("fork notes snapshot the selected branch without sharing its writable
 		/parent checkpoint\nchild progress\n$/,
 	);
 	assert.match(await notesCall(parent, { op: "read", path: "task.md" }), /parent advanced$/);
-	const resumed = await resumeFixture(t, child);
+	const resumed = await resumeFixture(t, child, { fileTools: true });
 	assert.match(
 		await notesCall(resumed, { op: "read", path: "task.md" }),
 		/parent checkpoint\nchild progress\n$/,
 	);
+	renameSync(source, `${source}.saved`);
+	try {
+		symlinkSync(source, source);
+		const path = join(resumed.cwd, "project-file.txt");
+		const written = await nativeCall(
+			resumed,
+			fauxToolCall("write", { path, content: "ordinary file" }),
+		);
+		assert.equal(written.isError, false, textOf(written));
+		assert.equal(readFileSync(path, "utf8"), "ordinary file");
+	} finally {
+		renameSync(`${source}.saved`, source);
+	}
 });
 
 await test("fork notes keep only locations from the oversized addresses of releases 0.10.4 through 0.10.17", async (t) => {
