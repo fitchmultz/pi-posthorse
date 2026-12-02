@@ -3865,6 +3865,163 @@ await test("resuming a fork defers ancestor reads and still discovers legacy cro
 	assert.match(toolText(await notes(scoped)), /grandparent checkpoint$/u);
 });
 
+await test("resuming a fork recovers ancestor scope lookups after missing parent and grandparent journals are restored", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-restored-ancestor-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { handlers, tools, context: base } = await setup();
+	const parentFile = join(cwd, "parent.jsonl");
+	const grandFile = join(cwd, "grandparent.jsonl");
+	const manager = SessionManager.inMemory(cwd);
+	manager.newSession({ parentSession: parentFile });
+	const owner = requireValue(manager.getHeader());
+	const parent = { id: "parent", timestamp: owner.timestamp };
+	const grand = { id: "grandparent", timestamp: owner.timestamp };
+	const grandRoot = join(cwd, "legacy-store");
+	const parentScope = { root: join(cwd, "parent-store"), scope: forkScope(parent) };
+	const fork = { version: 1, kind: "fork", seeds: [], absent: [] };
+	manager.appendCustomEntry(NOTES_BINDING, {
+		...fork,
+		owner,
+		root: join(cwd, ".pi", "notes"),
+		scope: forkScope(owner),
+		source: parentScope,
+	});
+	const context = { ...base, cwd, sessionManager: manager };
+	const notes = (params: Readonly<Record<string, unknown>>) =>
+		run(tools, "notes", params, context);
+	await requireValue(handlers.get("session_start"))({}, context);
+
+	// Look up an ancestor scope while parent.jsonl is missing (ENOENT).
+	await assert.rejects(
+		() => notes({ op: "read", path: "legacy.md", scope: grandRoot }),
+		/Unknown notes scope/u,
+	);
+
+	// Restore parent.jsonl first (without grandparent.jsonl), then restore grandparent.jsonl.
+	const bindingLine = (data: unknown) =>
+		JSON.stringify({ type: "custom", customType: NOTES_BINDING, data });
+	writeFileSync(
+		parentFile,
+		[
+			JSON.stringify({ type: "session", ...parent, parentSession: grandFile }),
+			bindingLine({
+				...fork,
+				owner: parent,
+				...parentScope,
+				source: { root: grandRoot, scope: "" },
+			}),
+		].join("\n"),
+	);
+	await assert.rejects(
+		() => notes({ op: "read", path: "missing-scope", scope: join(cwd, "unlisted-store") }),
+		/Unknown notes scope/u,
+	);
+	writeFileSync(
+		grandFile,
+		bindingLine({ version: 1, kind: "project", owner: grand, root: grandRoot, scope: "" }),
+	);
+	mkdirSync(grandRoot);
+	const path = join(grandRoot, "legacy.md");
+	writeFileSync(path, "grandparent checkpoint");
+	const call = fauxToolCall("read", { path });
+	manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "read",
+		content: [{ type: "text", text: "grandparent checkpoint" }],
+		isError: false,
+		timestamp: 0,
+	});
+	const listing = toolText(await notes({ op: "list" }));
+	const selectorJson = requireValue(
+		/legacy\.md \[read-only; read (\{"scope":[^\]]+\})\]/u.exec(listing)?.[1],
+	);
+	const listedScope = stringValue(record(JSON.parse(selectorJson)).scope);
+	assert.match(
+		toolText(await notes({ op: "read", path: "legacy.md", scope: listedScope })),
+		/grandparent checkpoint$/u,
+	);
+
+	// Normal hits reuse the populated ancestor cache without re-scanning parentFile.
+	unlinkSync(parentFile);
+	symlinkSync(parentFile, parentFile);
+	assert.match(
+		toolText(await notes({ op: "read", path: "legacy.md", scope: listedScope })),
+		/grandparent checkpoint$/u,
+	);
+});
+
+await test("a newly forked session recovers grandparent scope lookups once a missing grandparent journal is restored", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-new-fork-grand-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { handlers, tools, context: base } = await setup();
+	const parentFile = join(cwd, "parent.jsonl");
+	const grandFile = join(cwd, "grandparent.jsonl");
+	const greatGrandRoot = join(cwd, "legacy-store");
+	const parent = { id: "parent", timestamp: "2026-12-01T00:00:00.000Z" };
+	const grand = { id: "grandparent", timestamp: "2026-12-01T00:00:00.000Z" };
+	const parentScope = { root: join(cwd, "parent-store"), scope: forkScope(parent) };
+	const grandScope = { root: join(cwd, "grand-store"), scope: forkScope(grand) };
+	const bindingLine = (data: unknown) =>
+		JSON.stringify({ type: "custom", customType: NOTES_BINDING, data });
+	const fork = { version: 1, kind: "fork", seeds: [], absent: [] };
+	writeFileSync(
+		parentFile,
+		[
+			JSON.stringify({ type: "session", ...parent, parentSession: grandFile }),
+			bindingLine({
+				...fork,
+				owner: parent,
+				...parentScope,
+				source: grandScope,
+			}),
+		].join("\n"),
+	);
+	const manager = SessionManager.inMemory(cwd);
+	manager.newSession({ parentSession: parentFile });
+	const context = { ...base, cwd, sessionManager: manager };
+	const notes = (params: Readonly<Record<string, unknown>>) =>
+		run(tools, "notes", params, context);
+	await requireValue(handlers.get("session_start"))({}, context);
+	await assert.rejects(
+		() => notes({ op: "read", path: "legacy.md", scope: greatGrandRoot }),
+		/Unknown notes scope/u,
+	);
+
+	writeFileSync(
+		grandFile,
+		bindingLine({
+			...fork,
+			owner: grand,
+			...grandScope,
+			source: { root: greatGrandRoot, scope: "" },
+		}),
+	);
+	mkdirSync(greatGrandRoot);
+	const path = join(greatGrandRoot, "legacy.md");
+	writeFileSync(path, "grandparent checkpoint");
+	const call = fauxToolCall("read", { path });
+	manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "read",
+		content: [{ type: "text", text: "grandparent checkpoint" }],
+		isError: false,
+		timestamp: 0,
+	});
+	const listing = toolText(await notes({ op: "list" }));
+	const selectorJson = requireValue(
+		/legacy\.md \[read-only; read (\{"scope":[^\]]+\})\]/u.exec(listing)?.[1],
+	);
+	const listedScope = stringValue(record(JSON.parse(selectorJson)).scope);
+	assert.match(
+		toolText(await notes({ op: "read", path: "legacy.md", scope: listedScope })),
+		/grandparent checkpoint$/u,
+	);
+});
+
 await test("notes list newest first with sizes, read folders as listings, and search only text notes", async () => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-notes-listing-")));
 	try {

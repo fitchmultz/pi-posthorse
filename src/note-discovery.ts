@@ -12,9 +12,9 @@ import {
 	sameIdentity,
 } from "./note-snapshots.ts";
 import {
-	bindingsOf,
 	sameScope,
 	scopeDirectory,
+	scopesOf,
 	type ForkBinding,
 	type NoteAddress,
 	type NoteIdentity,
@@ -260,7 +260,7 @@ export class NoteDiscovery {
 			projected: session.projection,
 			retained: new Set(),
 			directories: new Set(
-				[...session.scopes, ...bindingsOf(sourceEntries)].map(scopeDirectory),
+				[...session.scopes, ...scopesOf(sourceEntries)].map(scopeDirectory),
 			),
 		});
 		const paths = new Set(touches.map((touch) => touch.notePath));

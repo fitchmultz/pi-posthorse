@@ -420,6 +420,61 @@ await test("fork notes snapshot the selected branch without sharing its writable
 	}
 });
 
+await test("resumed fork recovers ancestor scope reads after an ENOENT parent journal is restored", async (t) => {
+	const grandparent = await fixture(t, { fileTools: true });
+	await notesCall(grandparent, { op: "write", path: "seed.md", content: "seed" });
+	const grandFile = requireValue(grandparent.sessionManager.getSessionFile());
+	const parent = await forkFixture(t, grandparent, {
+		cwd: join(dirname(grandparent.cwd), "parent-project"),
+		sourceFile: grandFile,
+	});
+	const parentFile = requireValue(parent.sessionManager.getSessionFile());
+	const child = await forkFixture(t, parent, {
+		cwd: join(dirname(grandparent.cwd), "child-project"),
+		sourceFile: parentFile,
+	});
+	await notesCall(grandparent, { op: "write", path: "shared.md", content: "grandparent note" });
+	const sharedNote = join(grandparent.cwd, ".pi", "notes", "shared.md");
+	const readShared = fauxToolCall("read", { path: sharedNote });
+	child.sessionManager.appendMessage(
+		fauxAssistantMessage([readShared], { stopReason: "toolUse" }),
+	);
+	child.sessionManager.appendMessage({
+		role: "toolResult",
+		toolCallId: readShared.id,
+		toolName: "read",
+		content: [{ type: "text", text: "grandparent note" }],
+		isError: false,
+		timestamp: 0,
+	});
+
+	const resumed = await resumeFixture(t, child, { fileTools: true });
+	renameSync(parentFile, `${parentFile}.saved`);
+	renameSync(grandFile, `${grandFile}.saved`);
+	try {
+		// Running an ordinary file tool while parentFile is ENOENT triggers ancestorScopes().
+		const ordinaryPath = join(resumed.cwd, "ordinary.txt");
+		const written = await nativeCall(
+			resumed,
+			fauxToolCall("write", { path: ordinaryPath, content: "ordinary" }),
+		);
+		assert.equal(written.isError, false, textOf(written));
+	} finally {
+		renameSync(`${parentFile}.saved`, parentFile);
+		renameSync(`${grandFile}.saved`, grandFile);
+	}
+
+	const listing = await notesCall(resumed, { op: "list" });
+	const selectorJson = requireValue(
+		/shared\.md \[read-only; read (\{"scope":[^\]]+\})\]/u.exec(listing)?.[1],
+	);
+	const listedScope = stringValue(record(JSON.parse(selectorJson)).scope);
+	assert.match(
+		await notesCall(resumed, { op: "read", path: "shared.md", scope: listedScope }),
+		/grandparent note$/u,
+	);
+});
+
 await test("fork notes keep only locations from the oversized addresses of releases 0.10.4 through 0.10.17", async (t) => {
 	const parent = await fixture(t);
 	await notesCall(parent, { op: "write", path: "task.md", content: "shared checkpoint" });
