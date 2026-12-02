@@ -28,6 +28,11 @@ type NotesManager = ExtensionContext["sessionManager"];
 export type NoteSource = {
 	readonly entries: readonly EntryLike[];
 	readonly file: string | undefined;
+	readonly missing: readonly string[];
+};
+export type SourceScan = {
+	readonly entries: readonly EntryLike[];
+	readonly missing: readonly string[];
 };
 type Candidate = SnapshotNote & { readonly cleared: boolean };
 function includedJournalType(type: string | undefined, legacy: boolean): boolean {
@@ -37,7 +42,7 @@ async function journalMetadata(
 	file: string,
 	legacy: boolean,
 	signal?: AbortSignal,
-): Promise<readonly EntryLike[]> {
+): Promise<{ readonly entries: readonly EntryLike[]; readonly found: boolean }> {
 	const entries: EntryLike[] = [];
 	try {
 		for await (const line of sessionLines(file, signal)) {
@@ -50,29 +55,41 @@ async function journalMetadata(
 				entries.push(entry);
 			}
 		}
+		return { entries, found: true };
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
 			throw error;
 		}
+		return { entries, found: false };
 	}
-	return entries;
+}
+/** Read only; opening a SessionManager here could migrate or create an archived source. */
+export async function scanSourceEntries(
+	file: string | undefined,
+	signal?: AbortSignal,
+): Promise<SourceScan> {
+	let current = file;
+	const seen = new Set<string>();
+	const entries: EntryLike[] = [];
+	const missing: string[] = [];
+	while (current !== undefined && !seen.has(current)) {
+		seen.add(current);
+		// Each ancestor's current ownership prevents falling through a deleted owned file.
+		const metadata = await journalMetadata(current, false, signal);
+		if (!metadata.found) {
+			missing.push(current);
+		}
+		entries.push(...metadata.entries);
+		current = metadata.entries.find((entry) => entry.type === "session")?.parentSession;
+	}
+	return { entries, missing };
 }
 /** Read only; opening a SessionManager here could migrate or create an archived source. */
 export async function sourceEntries(
 	file: string | undefined,
 	signal?: AbortSignal,
 ): Promise<readonly EntryLike[]> {
-	let current = file;
-	const seen = new Set<string>();
-	const entries: EntryLike[] = [];
-	while (current !== undefined && !seen.has(current)) {
-		seen.add(current);
-		// Each ancestor's current ownership prevents falling through a deleted owned file.
-		const metadata = await journalMetadata(current, false, signal);
-		entries.push(...metadata);
-		current = metadata.find((entry) => entry.type === "session")?.parentSession;
-	}
-	return entries;
+	return (await scanSourceEntries(file, signal)).entries;
 }
 function legacySource(entries: readonly EntryLike[]): NoteScope | undefined {
 	const { touches, defaultDir } = sessionNoteTouches({
@@ -112,7 +129,9 @@ async function sourceScope(
 		return binding;
 	}
 	const legacy =
-		source.file === undefined ? manager.getEntries() : await journalMetadata(source.file, true);
+		source.file === undefined
+			? manager.getEntries()
+			: (await journalMetadata(source.file, true)).entries;
 	return legacySource(legacy.length > 0 ? legacy : manager.getEntries());
 }
 function hasReferencedTarget(
@@ -281,13 +300,15 @@ export async function loadNotesBinding(
 	if (own !== undefined) {
 		return {
 			binding: own,
-			source: { entries: [], file: header.parentSession },
+			source: { entries: [], file: header.parentSession, missing: [] },
 			created: false,
 		};
 	}
+	const scan = await scanSourceEntries(header.parentSession);
 	const source: NoteSource = {
-		entries: await sourceEntries(header.parentSession),
+		entries: scan.entries,
 		file: header.parentSession,
+		missing: scan.missing,
 	};
 	const inherited = bindingsOf([...manager.getEntries(), ...source.entries]);
 	const fork = header.parentSession !== undefined || inherited.length > 0;

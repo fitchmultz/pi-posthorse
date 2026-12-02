@@ -7,6 +7,7 @@ import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-sn
 import {
 	loadNotesBinding,
 	resolveReference,
+	scanSourceEntries,
 	sourceEntries,
 	type NoteSource,
 } from "./note-provenance.ts";
@@ -24,6 +25,7 @@ import {
 	sameScope,
 	scopeDirectory,
 	scopeNoteRelative,
+	scopesOf,
 	type NoteAddress,
 	type NoteBinding,
 	type NoteScope,
@@ -36,6 +38,10 @@ type NotesManager = ExtensionContext["sessionManager"];
 type NotesApi = Pick<ExtensionAPI, "appendEntry">;
 export type NoteCall = { readonly id: string; readonly rootId: string };
 type Adoption = "owned" | "adopted";
+type AncestorScan = {
+	readonly scopes: readonly NoteScope[];
+	readonly missing: readonly string[];
+};
 /**
  * One note path as this session may use it: a private copy it can write (own scope, whether or not
  * the file exists yet), or an inherited file it reads in place and copies on first edit.
@@ -50,7 +56,8 @@ export class SessionNotes {
 	readonly #source: NoteSource;
 	readonly #owned: Set<string>;
 	readonly scopes: readonly NoteScope[];
-	#ancestorScopes: Promise<readonly NoteScope[]> | undefined;
+	#ancestorScan: AncestorScan | undefined;
+	#ancestorScanPending: Promise<readonly NoteScope[]> | undefined;
 	readonly #revisions = new Map<string, number>();
 	constructor(pi: NotesApi, binding: NoteBinding, manager: NotesManager, source: NoteSource) {
 		this.#pi = pi;
@@ -62,8 +69,11 @@ export class SessionNotes {
 			binding,
 			{ root: binding.root, scope: "" },
 			...(binding.kind === "fork" && binding.source !== null ? [binding.source] : []),
-			...bindingsOf([...manager.getEntries(), ...source.entries]),
+			...scopesOf([...manager.getEntries(), ...source.entries]),
 		];
+		if (source.file === undefined || source.entries.length > 0 || source.missing.length > 0) {
+			this.#ancestorScan = { scopes: [], missing: source.missing };
+		}
 	}
 	get directory(): string {
 		return scopeDirectory(this.binding);
@@ -109,17 +119,44 @@ export class SessionNotes {
 			files: normalized,
 		} satisfies NoteTouchRecord);
 	}
-	async ancestorScopes(): Promise<readonly NoteScope[]> {
-		if (this.#source.file === undefined || this.#source.entries.length > 0) {
+	async #scanAncestors(): Promise<readonly NoteScope[]> {
+		const file = this.#source.file;
+		if (file === undefined) {
 			return [];
 		}
-		this.#ancestorScopes ??= sourceEntries(this.#source.file)
-			.then(bindingsOf)
-			.catch((error: unknown) => {
-				this.#ancestorScopes = undefined;
-				throw error;
-			});
-		return this.#ancestorScopes;
+		if (this.#ancestorScanPending === undefined) {
+			const pending = scanSourceEntries(file)
+				.then(({ entries, missing }) => {
+					const scopes = scopesOf(entries);
+					this.#ancestorScan = { scopes, missing };
+					return scopes;
+				})
+				.finally(() => {
+					if (this.#ancestorScanPending === pending) {
+						this.#ancestorScanPending = undefined;
+					}
+				});
+			this.#ancestorScanPending = pending;
+		}
+		return this.#ancestorScanPending;
+	}
+	async #loadAncestorScopes(): Promise<{
+		readonly scopes: readonly NoteScope[];
+		readonly cached: boolean;
+	}> {
+		if (this.#ancestorScanPending !== undefined) {
+			return { scopes: await this.#ancestorScanPending, cached: false };
+		}
+		if (
+			this.#ancestorScan !== undefined &&
+			!this.#ancestorScan.missing.some((path) => existsSync(path))
+		) {
+			return { scopes: this.#ancestorScan.scopes, cached: true };
+		}
+		return { scopes: await this.#scanAncestors(), cached: false };
+	}
+	async ancestorScopes(): Promise<readonly NoteScope[]> {
+		return (await this.#loadAncestorScopes()).scopes;
 	}
 	async selectScope(selector: string): Promise<NoteScope> {
 		const directory = canonicalPath(selector);
@@ -136,9 +173,16 @@ export class SessionNotes {
 		) {
 			return manifest;
 		}
-		const ancestor = (await this.ancestorScopes()).find(matches);
+		const { scopes, cached } = await this.#loadAncestorScopes();
+		const ancestor = scopes.find(matches);
 		if (ancestor !== undefined) {
 			return ancestor;
+		}
+		if (cached && this.#source.file !== undefined) {
+			const refreshed = (await this.#scanAncestors()).find(matches);
+			if (refreshed !== undefined) {
+				return refreshed;
+			}
 		}
 		throw new Error(
 			`Unknown notes scope ${JSON.stringify(selector)}. Omit scope for this session's notes, or copy a scope selector from notes list/search.`,

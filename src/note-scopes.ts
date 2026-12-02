@@ -218,6 +218,11 @@ export function bindingsOf(entries: readonly EntryLike[]): NoteBinding[] {
 		return binding === undefined ? [] : [binding];
 	});
 }
+export function scopesOf(entries: readonly EntryLike[]): NoteScope[] {
+	return bindingsOf(entries).flatMap((binding) =>
+		binding.kind === "fork" && binding.source !== null ? [binding, binding.source] : [binding],
+	);
+}
 export function touchRecords(entries: readonly EntryLike[]): NoteTouchRecord[] {
 	return entries.flatMap((entry) => {
 		if (
