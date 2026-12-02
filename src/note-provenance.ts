@@ -278,13 +278,17 @@ export async function loadNotesBinding(
 	const own = bindingsOf(manager.getEntries()).findLast((binding) =>
 		sameOwner(binding.owner, owner),
 	);
+	if (own !== undefined) {
+		return {
+			binding: own,
+			source: { entries: [], file: header.parentSession },
+			created: false,
+		};
+	}
 	const source: NoteSource = {
 		entries: await sourceEntries(header.parentSession),
 		file: header.parentSession,
 	};
-	if (own !== undefined) {
-		return { binding: own, source, created: false };
-	}
 	const inherited = bindingsOf([...manager.getEntries(), ...source.entries]);
 	const fork = header.parentSession !== undefined || inherited.length > 0;
 	const binding: NoteBinding = fork

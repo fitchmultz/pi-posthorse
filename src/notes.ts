@@ -21,7 +21,7 @@ import {
 	type PolicyContext,
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
-import { isBinaryFile, notesDir, publishFile, readText } from "./files.ts";
+import { notesDir, publishFile, readNoteWindow, readText } from "./files.ts";
 import { notePath, scopeDirectory } from "./note-scopes.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import { NoteDiscovery, noteLabel } from "./note-discovery.ts";
@@ -108,17 +108,18 @@ async function readNote(
 			access,
 		);
 	}
-	if (await isBinaryFile(path)) {
+	const offset = params.offset ?? 0;
+	const page = await readNoteWindow(path, offset, MAX_PAGE_CHARS, access.signal);
+	if (page === undefined) {
 		throw new Error(
 			`${relative} is a binary file (${formatSize(info.size)}); notes read returns text only.`,
 		);
 	}
-	const text = readFileSync(path, "utf8");
-	const offset = params.offset ?? 0;
-	if (offset > 0 && offset >= text.length) {
+	const { window, total } = page;
+	if (offset > 0 && offset >= total) {
 		return pages.deliver(access.host(), {}, () =>
 			textResult(
-				`Offset ${offset} is past the end of ${relative} (${text.length} chars). Restart with offset 0.`,
+				`Offset ${offset} is past the end of ${relative} (${total} chars). Restart with offset 0.`,
 			),
 		);
 	}
@@ -127,18 +128,18 @@ async function readNote(
 			? noteReadHeader(path)
 			: `Read-only live reference: notes read ${JSON.stringify({ scope: scopeDirectory(target.address), path: target.address.path })}\n`;
 	return pages.deliver(access.host(), { headerChars: header.length }, (chars) => {
-		const end = Math.min(text.length, offset + chars);
+		const end = Math.min(total, offset + chars);
 		const more =
-			end < text.length
-				? `\n[chars ${offset}-${end} of ${text.length}; continue with offset ${end}]`
+			end < total
+				? `\n[chars ${offset}-${end} of ${total}; continue with offset ${end}]`
 				: "";
 		session.record([{ ...target.address, kind: "read" }], access.call);
-		return textResult(`${header}${text.slice(offset, end)}${more}`, [], {
+		return textResult(`${header}${window.slice(0, chars)}${more}`, [], {
 			kind: "note-read",
 			headerLength: header.length,
 			offset,
 			end,
-			total: text.length,
+			total,
 		});
 	});
 }
@@ -353,7 +354,7 @@ export function registerNotes(
 				host: () => policy(ctx),
 				pages,
 				signal,
-				call: session.call(id),
+				call: store.call(id),
 				discovery,
 			};
 			switch (params.op) {

@@ -24,6 +24,7 @@ import {
 	type FileHandle,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { errorCode } from "./contracts.ts";
 
@@ -170,19 +171,50 @@ export async function* lfLines(
 	}
 }
 /** Git's heuristic: a NUL in the first 8,000 bytes marks binary content. */
-export async function isBinaryFile(path: string): Promise<boolean> {
+const BINARY_SAMPLE_BYTES = 8_000;
+/** Count UTF-16 code units, retaining only the requested page. Binary notes have no text window. */
+export async function readNoteWindow(
+	path: string,
+	offset: number,
+	limit: number,
+	signal?: AbortSignal,
+): Promise<{ readonly window: string; readonly total: number } | undefined> {
+	signal?.throwIfAborted();
 	const file = await open(path, "r");
 	try {
-		const { buffer, bytesRead } = await file.read(Buffer.alloc(8_000), 0, 8_000, 0);
-		return buffer.subarray(0, bytesRead).includes(0);
+		const buffer = Buffer.alloc(64 * 1024);
+		const decoder = new StringDecoder("utf8");
+		let bytesSeen = 0;
+		let total = 0;
+		let window = "";
+		while (true) {
+			const { bytesRead } = await file.read(buffer);
+			signal?.throwIfAborted();
+			const bytes = buffer.subarray(0, bytesRead);
+			if (
+				bytesSeen < BINARY_SAMPLE_BYTES &&
+				bytes.subarray(0, BINARY_SAMPLE_BYTES - bytesSeen).includes(0)
+			) {
+				return;
+			}
+			bytesSeen += bytesRead;
+			const text = bytesRead === 0 ? decoder.end() : decoder.write(bytes);
+			if (total < offset + limit && total + text.length > offset) {
+				window += text.slice(Math.max(0, offset - total), offset + limit - total);
+			}
+			total += text.length;
+			if (bytesRead === 0) {
+				return { window, total };
+			}
+		}
 	} finally {
 		await file.close();
 	}
 }
-/** A whole file as UTF-8 text, or undefined when `isBinaryFile` would call it binary. */
+/** A whole file as UTF-8 text, or undefined for binary content. */
 export async function readText(path: string, signal?: AbortSignal): Promise<string | undefined> {
 	const bytes = await readFile(path, { signal });
-	return bytes.subarray(0, 8_000).includes(0) ? undefined : bytes.toString("utf8");
+	return bytes.subarray(0, BINARY_SAMPLE_BYTES).includes(0) ? undefined : bytes.toString("utf8");
 }
 function gitRoot(dir: string, marker: string): string {
 	let target = marker;

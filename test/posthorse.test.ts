@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, mock } from "node:test";
 import { promisify } from "node:util";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createEditTool, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	executeFixtureTool,
@@ -37,6 +38,7 @@ import { createPosthorse } from "../index.ts";
 import { buildAutoHandoff } from "../src/recovery.ts";
 import type { EntryLike } from "../src/contracts.ts";
 import { noteOperations } from "../src/note-tool-effects.ts";
+import { forkScope, NOTES_BINDING } from "../src/note-scopes.ts";
 import type { PosthorseDisplay } from "../ui.ts";
 import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
@@ -3781,6 +3783,88 @@ await test("notes list, folder reads and search let Pi keep running and stop whe
 	}
 });
 
+await test("bash and codemode start without consulting the notes session", async () => {
+	const { handlers, context } = await setup();
+	const header = mock.method(context.sessionManager, "getHeader");
+	const call = requireValue(handlers.get("tool_call"));
+	for (const toolName of ["bash", "codemode"]) {
+		await call({ toolName, toolCallId: toolName, input: {} }, context);
+	}
+	assert.equal(header.mock.callCount(), 0);
+});
+
+await test("resuming a fork defers ancestor reads and still discovers legacy cross-project notes", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-resumed-notes-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { handlers, tools, context: base } = await setup();
+	const parentFile = join(cwd, "parent.jsonl");
+	const grandFile = join(cwd, "grandparent.jsonl");
+	const manager = SessionManager.inMemory(cwd);
+	manager.newSession({ parentSession: parentFile });
+	const owner = requireValue(manager.getHeader());
+	const parent = { id: "parent", timestamp: owner.timestamp };
+	const grand = { id: "grandparent", timestamp: owner.timestamp };
+	const grandRoot = join(cwd, "legacy-store");
+	const parentScope = { root: join(cwd, "parent-store"), scope: forkScope(parent) };
+	const fork = { version: 1, kind: "fork", seeds: [], absent: [] };
+	manager.appendCustomEntry(NOTES_BINDING, {
+		...fork,
+		owner,
+		root: join(cwd, ".pi", "notes"),
+		scope: forkScope(owner),
+		source: parentScope,
+	});
+	const context = { ...base, cwd, sessionManager: manager };
+	const notes = (params: Readonly<Record<string, unknown>>) =>
+		run(tools, "notes", params, context);
+	// Opening this path would fail with ELOOP, even for root.
+	symlinkSync(parentFile, parentFile);
+	await requireValue(handlers.get("session_start"))({}, context);
+	unlinkSync(parentFile);
+
+	const bindingLine = (data: unknown) =>
+		JSON.stringify({ type: "custom", customType: NOTES_BINDING, data });
+	writeFileSync(
+		parentFile,
+		[
+			JSON.stringify({ type: "session", ...parent, parentSession: grandFile }),
+			bindingLine({
+				...fork,
+				owner: parent,
+				...parentScope,
+				source: { root: grandRoot, scope: "" },
+			}),
+		].join("\n"),
+	);
+	writeFileSync(
+		grandFile,
+		bindingLine({ version: 1, kind: "project", owner: grand, root: grandRoot, scope: "" }),
+	);
+	mkdirSync(grandRoot);
+	const path = join(grandRoot, "legacy.md");
+	writeFileSync(path, "grandparent checkpoint");
+	const call = fauxToolCall("read", { path });
+	manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "read",
+		content: [{ type: "text", text: "grandparent checkpoint" }],
+		isError: false,
+		timestamp: 0,
+	});
+	assert.match(toolText(await notes({ op: "list" })), /legacy\.md/u);
+	assert.match(
+		toolText(await notes({ op: "read", path: "legacy.md" })),
+		/grandparent checkpoint$/u,
+	);
+	const scoped = { op: "read", path: "legacy.md", scope: grandRoot };
+	assert.match(toolText(await notes(scoped)), /grandparent checkpoint$/u);
+	unlinkSync(parentFile);
+	symlinkSync(parentFile, parentFile);
+	assert.match(toolText(await notes(scoped)), /grandparent checkpoint$/u);
+});
+
 await test("notes list newest first with sizes, read folders as listings, and search only text notes", async () => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-notes-listing-")));
 	try {
@@ -3981,7 +4065,8 @@ await test("long notes page fully, empty writes clear, appends stay separated, a
 			run(tools, "notes", params, context);
 		const header = `File: ${join(dir, ".pi", "notes", "big.md")}\n`;
 		const pageChars = 40_000 - header.length;
-		const body = `${"a".repeat(40_000)}${"b".repeat(40_000)}${"c".repeat(5_000)}`;
+		// The emoji straddles the 64 KiB read boundary; offsets count UTF-16 code units.
+		const body = `${"é".repeat(32_767)}😀${"c".repeat(52_231)}`;
 		await notes({ op: "write", path: "big.md", content: body });
 		const first = toolText(await notes({ op: "read", path: "big.md" }));
 		assert.equal(
@@ -3999,6 +4084,16 @@ await test("long notes page fully, empty writes clear, appends stay separated, a
 			toolText(await notes({ op: "read", path: "big.md", offset: 85_000 })),
 			"Offset 85000 is past the end of big.md (85000 chars). Restart with offset 0.",
 		);
+		const controller = new AbortController();
+		const pending = run(
+			tools,
+			"notes",
+			{ op: "read", path: "big.md" },
+			context,
+			controller.signal,
+		);
+		setImmediate(() => controller.abort());
+		await assert.rejects(pending, { name: "AbortError" });
 
 		await notes({ op: "write", path: "big.md", content: "" });
 		assert.equal(readFileSync(join(dir, ".pi", "notes", "big.md"), "utf8"), "");

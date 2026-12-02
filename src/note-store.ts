@@ -50,7 +50,7 @@ export class SessionNotes {
 	readonly #source: NoteSource;
 	readonly #owned: Set<string>;
 	readonly scopes: readonly NoteScope[];
-	readonly #calls = new Map<string, string>();
+	#ancestorScopes: Promise<readonly NoteScope[]> | undefined;
 	readonly #revisions = new Map<string, number>();
 	constructor(pi: NotesApi, binding: NoteBinding, manager: NotesManager, source: NoteSource) {
 		this.#pi = pi;
@@ -79,17 +79,6 @@ export class SessionNotes {
 	}
 	get recovery(): NotesRecovery {
 		return { binding: this.binding, entries: this.#manager.getEntries() };
-	}
-	startCall(id: string, parent: string | undefined): NoteCall {
-		const rootId = parent === undefined ? id : (this.#calls.get(parent) ?? parent);
-		this.#calls.set(id, rootId);
-		return { id, rootId };
-	}
-	finishCall(id: string): void {
-		this.#calls.delete(id);
-	}
-	call(id: string): NoteCall {
-		return { id, rootId: this.#calls.get(id) ?? id };
 	}
 	/** A project session owns its whole scope; a fork owns recorded paths and files it already has. */
 	#ownsPath(path: string): boolean {
@@ -120,11 +109,22 @@ export class SessionNotes {
 			files: normalized,
 		} satisfies NoteTouchRecord);
 	}
+	async ancestorScopes(): Promise<readonly NoteScope[]> {
+		if (this.#source.file === undefined || this.#source.entries.length > 0) {
+			return [];
+		}
+		this.#ancestorScopes ??= sourceEntries(this.#source.file)
+			.then(bindingsOf)
+			.catch((error: unknown) => {
+				this.#ancestorScopes = undefined;
+				throw error;
+			});
+		return this.#ancestorScopes;
+	}
 	async selectScope(selector: string): Promise<NoteScope> {
 		const directory = canonicalPath(selector);
-		const known = this.scopes.find(
-			(scope) => canonicalPath(scopeDirectory(scope)) === directory,
-		);
+		const matches = (scope: NoteScope) => canonicalPath(scopeDirectory(scope)) === directory;
+		const known = this.scopes.find(matches);
 		if (known !== undefined) {
 			return known;
 		}
@@ -135,6 +135,10 @@ export class SessionNotes {
 			inside(join(this.binding.root, ".forks"), directory)
 		) {
 			return manifest;
+		}
+		const ancestor = (await this.ancestorScopes()).find(matches);
+		if (ancestor !== undefined) {
+			return ancestor;
 		}
 		throw new Error(
 			`Unknown notes scope ${JSON.stringify(selector)}. Omit scope for this session's notes, or copy a scope selector from notes list/search.`,
@@ -259,12 +263,16 @@ function sessionKey(ctx: ExtensionContext): string {
 export type NotesStore = {
 	readonly get: (ctx: ExtensionContext) => Promise<SessionNotes>;
 	readonly recovery: (ctx: ExtensionContext) => NotesRecovery | undefined;
+	readonly startCall: (id: string, parent: string | undefined) => NoteCall;
+	readonly finishCall: (id: string) => void;
+	readonly call: (id: string) => NoteCall;
 };
 type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
 export function createNotesStore(pi: NotesApi): NotesStore {
 	const sessions = new Map<string, SessionState>();
+	const calls = new Map<string, string>();
 
 	const get = (ctx: ExtensionContext): Promise<SessionNotes> => {
 		const key = sessionKey(ctx);
@@ -281,22 +289,36 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 				?.root ?? canonicalPath(notesDir(ctx.cwd));
 		const initialized = loadNotesBinding(ctx.sessionManager, root)
 			.then(({ binding, source, created }) => {
-				if (created) {
-					pi.appendEntry(NOTES_BINDING, binding);
-				}
 				const session = new SessionNotes(pi, binding, ctx.sessionManager, source);
-				sessions.set(key, { kind: "ready", value: session });
+				if (sessions.get(key)?.value === initialized) {
+					if (created) {
+						pi.appendEntry(NOTES_BINDING, binding);
+					}
+					sessions.set(key, { kind: "ready", value: session });
+				}
 				return session;
 			})
 			.catch((error: unknown) => {
-				sessions.delete(key);
+				if (sessions.get(key)?.value === initialized) {
+					sessions.delete(key);
+				}
 				throw error;
 			});
+		sessions.clear();
 		sessions.set(key, { kind: "initializing", value: initialized });
 		return initialized;
 	};
 	return {
 		get,
+		startCall(id, parent) {
+			const rootId = parent === undefined ? id : (calls.get(parent) ?? parent);
+			calls.set(id, rootId);
+			return { id, rootId };
+		},
+		finishCall(id) {
+			calls.delete(id);
+		},
+		call: (id) => ({ id, rootId: calls.get(id) ?? id }),
 		recovery: (ctx: ExtensionContext) => {
 			const state = sessions.get(sessionKey(ctx));
 			return state?.kind === "ready" ? state.value.recovery : undefined;
