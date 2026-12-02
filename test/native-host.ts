@@ -403,6 +403,11 @@ await test("fork notes snapshot the selected branch without sharing its writable
 	renameSync(source, `${source}.saved`);
 	try {
 		symlinkSync(source, source);
+		for (const op of ["list", "search"] as const) {
+			const available = await notesCall(resumed, { op, query: "child progress" });
+			assert.match(available, /task\.md/u);
+			assert.match(available, /Ancestor note references unavailable: .*ELOOP/u);
+		}
 		const path = join(resumed.cwd, "project-file.txt");
 		const written = await nativeCall(
 			resumed,

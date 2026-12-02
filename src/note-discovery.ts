@@ -235,12 +235,25 @@ export class NoteDiscovery {
 		}
 		return selected;
 	}
-	async #references(session: SessionNotes, options: DiscoveryOptions): Promise<DiscoveredNote[]> {
+	async #references(
+		session: SessionNotes,
+		options: DiscoveryOptions,
+		notice: (message: string) => void,
+	): Promise<DiscoveredNote[]> {
 		if (session.binding.kind !== "fork" || options.scope !== undefined) {
 			return [];
 		}
 		const recovery = session.recovery;
-		const sourceEntries = await session.ancestorEntries(options.signal);
+		let sourceEntries: readonly EntryLike[];
+		try {
+			sourceEntries = await session.ancestorEntries(options.signal);
+		} catch (error) {
+			options.signal?.throwIfAborted();
+			notice(
+				`Ancestor note references unavailable: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return [];
+		}
 		const { touches } = sessionNoteTouches({
 			branch: session.branch,
 			allEntries: recovery.entries,
@@ -287,7 +300,7 @@ export class NoteDiscovery {
 							manifest: await readManifest(requestedScope),
 						},
 					])(),
-			this.#references(session, options),
+			this.#references(session, options, notice),
 		]);
 		const scoped = await mapBatch(scopes, async (scope) => {
 			const scopeNotices: string[] = [];
