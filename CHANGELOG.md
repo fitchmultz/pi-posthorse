@@ -2,7 +2,26 @@
 
 ## Unreleased
 
+## 0.10.40 - 2026-12-02
+
+<!-- npm-release:unreleased:start -->
+
 - Require Pi 1.7.0 or later (PEA-240).
+
+<!-- npm-release:unreleased:end -->
+
+- docs(agents): remove stale live-runtime activation hold from AGENTS.md (#237) ([4acb1d7](https://github.com/fitchmultz/pi-posthorse/commit/4acb1d7dcad5028dfce1b5574df94906fa6dfae2))
+
+### What's Changed
+
+- docs(agents): remove stale live-runtime activation hold from AGENTS.md by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/237
+- chore: enforce 2-day npm min-release-age cooldown by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/238
+- chore: raise Pi floor to 1.6.1 (PEA-238) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/239
+- chore: raise Pi floor to 1.7.0 (PEA-240) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/240
+- chore: remove retired PI_TELEMETRY switches after Pi 1.7.0 bump (PEA-240) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/241
+- Defer ancestor scans and bound note reads (PPH-207) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/242
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.39...v0.10.40
 
 ## 0.10.39 - 2026-11-22
 
