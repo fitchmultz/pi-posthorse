@@ -657,3 +657,220 @@ await test("anchors promotes still-active earlier failure to fixed when later co
 		/Other current-window inputs, oldest first \(recover with history read\):\n\[visible background-command-complete coordination input \(not direct owner input\); superseded by entry status-res in retained tail \| 2026-11-16T10:02:00Z \| entry bg-stale-failure\]/,
 	);
 });
+
+function codemodePair(
+	callEntryId: string,
+	resultEntryId: string,
+	callId: string,
+	nestedCalls: {
+		readonly calls: readonly Record<string, unknown>[];
+		readonly complete: boolean;
+	},
+	options?: { readonly isError?: boolean; readonly namespace?: string },
+): EntryLike[] {
+	return [
+		{
+			type: "message",
+			id: callEntryId,
+			timestamp: "2026-11-16T10:03:00Z",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: callId,
+						name: "codemode",
+						namespace: options?.namespace,
+						arguments: { code: "// orchestrated coordination" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: resultEntryId,
+			timestamp: "2026-11-16T10:03:01Z",
+			message: {
+				role: "toolResult",
+				toolName: "codemode",
+				namespace: options?.namespace,
+				toolCallId: callId,
+				isError: options?.isError === true,
+				content: "ok",
+				nestedCalls,
+			},
+		},
+	];
+}
+
+await test("codemode nestedCalls supersede handled agent_runs and targeted background_command events while rejecting errored, unfinished, list, and earlier calls", () => {
+	const entries: EntryLike[] = [
+		ownerEntry("u1", "Orchestrate background jobs and subagents from codemode."),
+		// Earlier nested status while j-later is still running must NOT supersede a later completion notice.
+		...codemodePair("cm-early-call", "cm-early-res", "c-early", {
+			complete: true,
+			calls: [
+				{
+					id: "c-early/1",
+					name: "background_command",
+					arguments: { action: "status", id: "j-later" },
+					status: "ok",
+				},
+			],
+		}),
+		bgCompleteEntry("bg-later", [{ id: "j-later", status: "failed", tail: "ACTIVE_LATER_J" }]),
+		bgCompleteEntry("bg-cm-status", [
+			{ id: "j-cm-1", status: "failed", tail: "STALE_CM_STATUS_BODY" },
+		]),
+		bgCompleteEntry("bg-cm-batch", [
+			{ id: "j-cm-2a", status: "failed", tail: "STALE_CM_BATCH_A" },
+			{ id: "j-cm-2b", status: "timed_out", tail: "STALE_CM_BATCH_B" },
+		]),
+		bgCompleteEntry("bg-cm-unguarded", [
+			{ id: "j-cm-err", status: "failed", tail: "ACTIVE_CM_ERR_BODY" },
+		]),
+		customEntry("esc-cm-cont", "agent-escalation", "STALE_ESC_CONT", { id: "run-cm-1" }),
+		customEntry("esc-cm-stop", "agent-escalation", "STALE_ESC_STOP", { id: "run-cm-2" }),
+		customEntry("comp-cm-cont", "agent-completion", "STALE_COMP_CONT", { id: "run-cm-1" }),
+		customEntry("comp-cm-stop", "agent-completion", "ACTIVE_COMP_STOP", { id: "run-cm-3" }),
+		customEntry("esc-cm-err", "agent-escalation", "ACTIVE_ESC_ERR", { id: "run-cm-err" }),
+		// Non-errored codemode result with mixed ok, error, unfinished, omitted-args, and list-form nested calls.
+		...codemodePair("cm-main-call", "cm-main-res", "c-main", {
+			complete: false,
+			calls: [
+				{
+					id: "c-main/1",
+					name: "background_command",
+					arguments: { action: "status", id: "j-cm-1" },
+					status: "ok",
+				},
+				{
+					id: "c-main/2",
+					name: "background_command",
+					arguments: { action: "status", id: "j-cm-2a" },
+					status: "ok",
+				},
+				{
+					id: "c-main/3",
+					name: "background_command",
+					arguments: { action: "cancel", id: "j-cm-2b" },
+					status: "ok",
+				},
+				{
+					id: "c-main/4",
+					name: "agent_runs",
+					arguments: { action: "continue", id: "run-cm-1", prompt: "Ship fix" },
+					status: "ok",
+				},
+				{
+					id: "c-main/5",
+					name: "agent_runs",
+					arguments: { action: "stop", id: "run-cm-2" },
+					status: "ok",
+				},
+				{
+					id: "c-main/6",
+					name: "agent_runs",
+					arguments: { action: "stop", id: "run-cm-3" },
+					status: "ok",
+				},
+				// Rejected nested calls: list status, id:"null" placeholder, error, unfinished, omitted >8KB args.
+				{
+					id: "c-main/7",
+					name: "background_command",
+					arguments: { action: "status" },
+					status: "ok",
+				},
+				{
+					id: "c-main/8",
+					name: "background_command",
+					arguments: { action: "status", id: "null" },
+					status: "ok",
+				},
+				{
+					id: "c-main/9",
+					name: "background_command",
+					arguments: { action: "status", id: "j-cm-err" },
+					status: "error",
+					error: "Unknown job",
+				},
+				{
+					id: "c-main/10",
+					name: "background_command",
+					arguments: { action: "cancel", id: "j-cm-err" },
+					status: "unfinished",
+				},
+				{
+					id: "c-main/11",
+					name: "agent_runs",
+					arguments: { action: "continue", id: "run-cm-err", prompt: "Retry" },
+					status: "error",
+					error: "Run not found",
+				},
+				{
+					id: "c-main/12",
+					name: "agent_runs",
+					argumentsBytes: 9_216,
+					status: "ok",
+				},
+			],
+		}),
+		// Errored outer codemode call and omitted assistant codemode call must NOT supersede.
+		...codemodePair(
+			"cm-outer-err-call",
+			"cm-outer-err-res",
+			"c-outer-err",
+			{
+				complete: true,
+				calls: [
+					{
+						id: "c-outer-err/1",
+						name: "background_command",
+						arguments: { action: "status", id: "j-cm-err" },
+						status: "ok",
+					},
+				],
+			},
+			{ isError: true },
+		),
+		...codemodePair("cm-omitted-call", "cm-omitted-res", "c-omitted", {
+			complete: true,
+			calls: [
+				{
+					id: "c-omitted/1",
+					name: "agent_runs",
+					arguments: { action: "continue", id: "run-cm-err", prompt: "Continue" },
+					status: "ok",
+				},
+			],
+		}),
+	];
+
+	const retained = new Set(["cm-main-call", "cm-main-res"]);
+	const projected = projectEntries(entries, new Set(["cm-omitted-call"]));
+	const map = supersededCoordinationMap(entries, projected, { retained });
+
+	assert.equal(map.get("bg-later"), undefined);
+	assert.deepEqual(map.get("bg-cm-status"), { byEntryId: "cm-main-res", inRetainedTail: true });
+	assert.deepEqual(map.get("bg-cm-batch"), { byEntryId: "cm-main-res", inRetainedTail: true });
+	assert.equal(map.get("bg-cm-unguarded"), undefined);
+	assert.deepEqual(map.get("esc-cm-cont"), { byEntryId: "cm-main-res", inRetainedTail: true });
+	assert.deepEqual(map.get("esc-cm-stop"), { byEntryId: "cm-main-res", inRetainedTail: true });
+	assert.deepEqual(map.get("comp-cm-cont"), { byEntryId: "cm-main-res", inRetainedTail: true });
+	assert.equal(map.get("comp-cm-stop"), undefined);
+	assert.equal(map.get("esc-cm-err"), undefined);
+
+	const handoff = buildAutoHandoff(entries, projected, 20_000, {
+		ownerQuestionRegistered: false,
+		retainedEntryIds: retained,
+	});
+	assert.doesNotMatch(
+		handoff,
+		/STALE_CM_STATUS_BODY|STALE_CM_BATCH_A|STALE_CM_BATCH_B|STALE_ESC_CONT|STALE_ESC_STOP|STALE_COMP_CONT/u,
+	);
+	assert.match(handoff, /ACTIVE_CM_ERR_BODY|ACTIVE_COMP_STOP|ACTIVE_ESC_ERR/u);
+	assert.match(
+		handoff,
+		/\[visible agent-completion coordination input \(not direct owner input\); superseded by entry cm-main-res in retained tail \| 2026-11-16T10:02:00Z \| entry comp-cm-cont\]/u,
+	);
+});

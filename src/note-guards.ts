@@ -1,7 +1,12 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { withFileMutationQueue, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	withFileMutationQueue,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./contracts.ts";
 import {
 	addressOf,
 	canonicalPath,
@@ -13,11 +18,38 @@ import { mapBatch } from "./note-snapshots.ts";
 import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 
-/** Native core tools expand @/~ paths; pi-apply-edits deliberately treats them literally. */
-function toolPath(tool: string, path: string, cwd: string): string {
-	if (tool !== "read" && tool !== "write" && tool !== "edit") {
-		return isAbsolute(path) ? path : `${cwd}/${path}`;
+const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
+const INVALID_EXECUTION_CWD =
+	"pi-change-working-dir returned an invalid execution directory. Update the extension and restart Pi.";
+
+function parseExecutionCwdReply(result: unknown): string {
+	if (!isRecord(result)) {
+		throw new Error(INVALID_EXECUTION_CWD);
 	}
+	if (result.error !== undefined) {
+		throw new Error(
+			typeof result.error === "string" && result.error !== ""
+				? result.error
+				: INVALID_EXECUTION_CWD,
+		);
+	}
+	if (typeof result.cwd !== "string" || !isAbsolute(result.cwd) || result.cwd.includes("\0")) {
+		throw new Error(INVALID_EXECUTION_CWD);
+	}
+	return result.cwd;
+}
+function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
+	const request: { sessionManager: unknown; result?: unknown } = {
+		sessionManager: ctx.sessionManager,
+	};
+	pi.events.emit(RESOLVE_EXECUTION_CWD, request);
+	const { result } = request;
+	return () => (result === undefined ? ctx.cwd : parseExecutionCwdReply(result));
+}
+function isCoreFileTool(tool: string): boolean {
+	return tool === "read" || tool === "write" || tool === "edit";
+}
+function normalizeCoreToolPath(path: string): string {
 	let normalized = path
 		.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu, " ")
 		.replace(/^@/u, "");
@@ -27,12 +59,23 @@ function toolPath(tool: string, path: string, cwd: string): string {
 	if (normalized.startsWith("file://")) {
 		normalized = fileURLToPath(normalized);
 	}
-	return resolve(cwd, normalized);
+	return normalized;
+}
+function isAbsoluteToolPath(tool: string, path: string): boolean {
+	return isAbsolute(isCoreFileTool(tool) ? normalizeCoreToolPath(path) : path);
+}
+/** Native core tools expand @/~ paths; pi-apply-edits deliberately treats them literally. */
+function toolPath(tool: string, path: string, resolveCwd: () => string): string {
+	if (!isCoreFileTool(tool)) {
+		return isAbsolute(path) ? path : `${resolveCwd()}/${path}`;
+	}
+	const normalized = normalizeCoreToolPath(path);
+	return isAbsolute(normalized) ? resolve(normalized) : resolve(resolveCwd(), normalized);
 }
 type CapturedCall = {
 	readonly session: SessionNotes;
 	readonly call: NoteCall;
-	readonly cwd: string;
+	readonly resolveCwd: () => string;
 	readonly tool: string;
 };
 async function noteAddress(path: string, session: SessionNotes): Promise<NoteAddress | undefined> {
@@ -73,8 +116,8 @@ async function prepareOperation(operation: NoteOperation, captured: CapturedCall
 	if (operation.action === "read") {
 		return;
 	}
-	const { session, call, tool, cwd } = captured;
-	const path = toolPath(tool, operation.path, cwd);
+	const { session, call, tool, resolveCwd } = captured;
+	const path = toolPath(tool, operation.path, resolveCwd);
 	const address = await noteAddress(path, session);
 	if (address === undefined || !sameScope(address, session.binding)) {
 		return;
@@ -95,7 +138,7 @@ async function recordedFiles(
 	const addressed = await mapBatch(operations, async (operation) => ({
 		operation,
 		address: await noteAddress(
-			toolPath(captured.tool, operation.path, captured.cwd),
+			toolPath(captured.tool, operation.path, captured.resolveCwd),
 			captured.session,
 		),
 	}));
@@ -132,6 +175,12 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		if (event.toolName === "notes" || operations.length === 0) {
 			return;
 		}
+		const executionCwd = captureExecutionCwd(pi, ctx);
+		const cwd = operations.some(
+			(operation) => !isAbsoluteToolPath(event.toolName, operation.path),
+		)
+			? executionCwd()
+			: undefined;
 		let session: SessionNotes;
 		try {
 			session = await store.get(ctx);
@@ -139,7 +188,8 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 			// Failed notes initialization skips bookkeeping; the notes tool reports the error itself.
 			return;
 		}
-		const captured = { session, call, cwd: ctx.cwd, tool: event.toolName };
+		const resolveCwd = cwd === undefined ? executionCwd : () => cwd;
+		const captured: CapturedCall = { session, call, resolveCwd, tool: event.toolName };
 		calls.set(event.toolCallId, captured);
 		for (const operation of operations) {
 			await prepareOperation(operation, captured);
