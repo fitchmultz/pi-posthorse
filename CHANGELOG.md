@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.44 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+
 - Find parent-project and sibling history when a saved child session is reopened with `pi --session`.
+
+<!-- npm-release:unreleased:end -->
+
+- chore: bump Pi floor to 1.8.0 (PEA-241) (#247) ([7992997](https://github.com/fitchmultz/pi-posthorse/commit/799299751dfe9548be1de9631ebd5fab5b94a4b7))
+
+### What's Changed
+
+- chore: bump Pi floor to 1.8.0 (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/247
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.43...v0.10.44
 
 ## 0.10.43 - 2026-12-03
 
