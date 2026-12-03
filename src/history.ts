@@ -1,4 +1,4 @@
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { toolCards } from "../ui.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
@@ -40,10 +40,12 @@ async function findEntry(
 	if (current !== undefined) {
 		return { item: current, source: "" };
 	}
-	for await (const file of scopedSessionFiles({
+	for await (const { file, source: entrySource } of scopedSessionFiles({
 		dir: source.dir,
 		cwd: source.cwd,
 		currentFile: source.currentFile,
+		currentSessionId: source.currentSessionId,
+		parentSession: source.parentSession,
 		signal,
 		fileKey,
 		needles:
@@ -54,7 +56,7 @@ async function findEntry(
 			signal,
 			(entry) => entry.id === entryId,
 		)) {
-			return { item, source: relative(source.dir, file) };
+			return { item, source: entrySource };
 		}
 	}
 	throw new Error(
@@ -63,10 +65,14 @@ async function findEntry(
 }
 function historySource(ctx: ExtensionContext): HistorySource {
 	const manager = ctx.sessionManager;
+	const header = manager.getHeader();
+	const headerCwd = header?.cwd;
 	return {
 		dir: manager.getSessionDir(),
-		cwd: resolve(ctx.cwd),
+		cwd: resolve(headerCwd !== undefined && headerCwd !== "" ? headerCwd : ctx.cwd),
 		currentFile: manager.getSessionFile(),
+		currentSessionId: header?.id,
+		parentSession: header?.parentSession,
 		branch: () => manager.getBranch(),
 		projection: () => manager.buildSessionProjection().entries,
 	};

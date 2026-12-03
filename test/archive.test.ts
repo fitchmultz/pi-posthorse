@@ -23,6 +23,7 @@ async function historyAt(dir: string) {
 	const context = {
 		cwd: dir,
 		sessionManager: {
+			getHeader: () => null,
 			getSessionDir: () => dir,
 			getSessionFile: () => join(dir, "synthetic.jsonl"),
 			getBranch: () => [],
