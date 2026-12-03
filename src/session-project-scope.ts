@@ -470,7 +470,8 @@ export async function resolveProjectLayout(
 ): Promise<ProjectLayout> {
 	const dir = resolve(scope.dir);
 	const cwd = resolve(scope.cwd);
-	const runCtx = agentRunContext(dir);
+	const currentFile = nonEmpty(scope.currentFile);
+	const runCtx = agentRunContext(currentFile === undefined ? dir : dirname(currentFile));
 	if (runCtx === undefined) {
 		const sessionsRoot = dirname(dir);
 		const candidate = join(sessionsRoot, "agent-runs");

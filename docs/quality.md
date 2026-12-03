@@ -6,7 +6,7 @@
 
 Acceptance uses Node 24 and the npm version in `package.json` (npm 12.2.0). The lockfile pins Oxlint 1.96.0, tsrs 7.1.0-beta.tsrs8, Oxfmt 0.81.0, and TypeScript 7.0.2. Oxlint discovers `tsrs-lint` for type-aware lint. The separate `tsc --noEmit` gate uses the canonical compiler.
 
-Runtime support remains Node `^24.22.3 || >=26.13.1` and Pi `>=1.7.0`. Local acceptance and the strict quality CI job use the locked official Pi 1.7.0 development graph. Separate CI lanes qualify the latest official Pi and Fitch Pi using each host's actual SDK and companion packages.
+Runtime support remains Node `^24.22.3 || >=26.13.1` and Pi `>=1.8.0`. Local acceptance and the strict quality CI job use the locked official Pi 1.8.0 development graph. Separate CI lanes qualify the latest official Pi and Fitch Pi using each host's actual SDK and companion packages.
 
 ## Source coverage and profiles
 

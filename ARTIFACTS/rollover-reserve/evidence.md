@@ -150,7 +150,7 @@ focused suite has seven tests because the arithmetic-only test is gone.
 cd "$side_worktree"
 git diff --quiet b3d621451553eddfbdbdc1ad6ce76eda0e49a7a9 -- src index.ts ui.ts package.json package-lock.json
 env -i PATH="$PATH" HOME=/workspace/evidence/issue-98/alternating/home TMPDIR=/tmp/ph98a \
-  PI_OFFLINE=1 PI_TELEMETRY=0 PI_SKIP_VERSION_CHECK=1 CI=true \
+  PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 CI=true \
   PI_COMPAT_EVIDENCE_DIR="/workspace/evidence/issue-98/alternating/$sample" \
   node --import ./test/pi-loader.ts --test \
   --test-name-pattern='reserve investigation|reserve scenario|reserve frequency|synthetic prices' \
