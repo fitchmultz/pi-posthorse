@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.42 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(history): use native SessionHeader lineage, launch cwd, and project agent-runs (PPH-208) (#245) ([9611388](https://github.com/fitchmultz/pi-posthorse/commit/961138836dafa97e2697640eb3edc2f0b0e9da5c))
+
+### What's Changed
+
+- fix(history): use native SessionHeader lineage, launch cwd, and project agent-runs (PPH-208) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/245
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.41...v0.10.42
+
 ## 0.10.41 - 2026-12-02
 
 <!-- npm-release:unreleased:start -->
