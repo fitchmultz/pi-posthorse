@@ -325,15 +325,6 @@ type ProjectLayout = {
 };
 type HeaderReader = (file: string) => Promise<SessionHeaderInfo | undefined>;
 
-/** Pi writes `<ISO-timestamp-with-hyphens>_<sessionId>.jsonl`. */
-const TIMESTAMPED_SESSION = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)$/u;
-
-/** Mirrors Pi's getDefaultSessionDirPath encoding (`--<safe-cwd>--`). */
-function encodedSessionDirName(cwd: string): string {
-	return `--${resolve(cwd)
-		.replace(/^[/\\]/u, "")
-		.replace(/[/\\:]/gu, "-")}--`;
-}
 function nonEmpty(value: string | undefined): string | undefined {
 	return value === undefined || value === "" ? undefined : value;
 }
@@ -433,6 +424,71 @@ async function rootAncestor(
 	}
 	return last;
 }
+type DiscoveredLayout = { readonly projectDir?: string | undefined; readonly projectCwd: string };
+
+async function scanSiblingSessionDir(
+	siblingDir: string,
+	cwd: string,
+	ownerId: string,
+	readHeader: HeaderReader,
+): Promise<{ readonly owner?: DiscoveredLayout | undefined; readonly matchesCwd: boolean }> {
+	let matchesCwd = false;
+	for (const file of await sessionFiles(siblingDir)) {
+		const header = await readHeader(file);
+		if (header === undefined) {
+			continue;
+		}
+		if (header.id === ownerId) {
+			const ownerCwd = nonEmpty(header.cwd);
+			return {
+				owner: {
+					projectDir: siblingDir,
+					projectCwd: ownerCwd === undefined ? cwd : resolve(ownerCwd),
+				},
+				matchesCwd: false,
+			};
+		}
+		const headerCwd = nonEmpty(header.cwd);
+		if (!matchesCwd && headerCwd !== undefined && resolve(headerCwd) === cwd) {
+			matchesCwd = true;
+		}
+	}
+	return { matchesCwd };
+}
+
+async function discoverSiblingProjectLayout(
+	cwd: string,
+	runCtx: AgentRunContext,
+	readHeader: HeaderReader,
+): Promise<DiscoveredLayout> {
+	let cwdMatchDir: string | undefined;
+	try {
+		const entries = await readdir(runCtx.sessionsRoot, { withFileTypes: true });
+		for (const entry of entries) {
+			if (!entry.isDirectory() || entry.name === "agent-runs") {
+				continue;
+			}
+			const siblingDir = join(runCtx.sessionsRoot, entry.name);
+			const scanned = await scanSiblingSessionDir(
+				siblingDir,
+				cwd,
+				runCtx.ownerId,
+				readHeader,
+			);
+			if (scanned.owner !== undefined) {
+				return scanned.owner;
+			}
+			if (cwdMatchDir === undefined && scanned.matchesCwd) {
+				cwdMatchDir = siblingDir;
+			}
+		}
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT") {
+			throw error;
+		}
+	}
+	return { projectDir: cwdMatchDir, projectCwd: cwd };
+}
 async function resolveAgentRunLayout(
 	scope: SessionScope,
 	cwd: string,
@@ -454,10 +510,10 @@ async function resolveAgentRunLayout(
 			currentRunOwnerId: runCtx.ownerId,
 		};
 	}
-	const inferredProjectDir = join(runCtx.sessionsRoot, encodedSessionDirName(cwd));
+	const discovered = await discoverSiblingProjectLayout(cwd, runCtx, readHeader);
 	return {
-		projectDir: existsSync(inferredProjectDir) ? inferredProjectDir : undefined,
-		projectCwd: cwd,
+		projectDir: discovered.projectDir,
+		projectCwd: discovered.projectCwd,
 		sessionsRoot: runCtx.sessionsRoot,
 		agentRunsDir: runCtx.agentRunsDir,
 		currentRunOwnerId: runCtx.ownerId,
@@ -501,13 +557,6 @@ async function agentRunOwnerDirs(agentRunsDir: string): Promise<Set<string>> {
 		throw error;
 	}
 }
-async function sessionIdOf(file: string, readHeader: HeaderReader): Promise<string | undefined> {
-	const match = TIMESTAMPED_SESSION.exec(basename(file, ".jsonl"));
-	if (match !== null) {
-		return match[1];
-	}
-	return (await readHeader(file))?.id;
-}
 async function matchingProjectOwners(
 	projectFiles: readonly string[],
 	ownerDirs: ReadonlySet<string>,
@@ -515,7 +564,7 @@ async function matchingProjectOwners(
 ): Promise<Map<string, string>> {
 	const owners = new Map<string, string>();
 	for (const file of projectFiles) {
-		const id = await sessionIdOf(file, readHeader);
+		const id = (await readHeader(file))?.id;
 		if (id !== undefined && ownerDirs.has(id) && !owners.has(id)) {
 			owners.set(id, resolve(file));
 		}
