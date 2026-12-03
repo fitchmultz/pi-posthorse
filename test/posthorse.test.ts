@@ -5926,6 +5926,8 @@ await test("notes, history, and new_context tool schemas disallow unknown extra 
 
 await test("all-session history discovers project agent-runs children, excludes other projects, and works from child sessions", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-agent-runs-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = root;
 	try {
 		const sessionsRoot = join(root, "sessions");
 		const projectCwd = join(root, "work", "proj");
@@ -6187,13 +6189,15 @@ await test("all-session history discovers project agent-runs children, excludes 
 			/No history entry/,
 		);
 
-		// A forked child session inside agent-runs resolves the same project scope via parentSession.
-		const forkedChildContext = contextFor({
-			cwd: worktreeCwd,
-			sessionDir: join(agentRunsDir, "main-a", "run-fork"),
-			sessionFile: forkedChildFile,
-			header: { id: "child-fork", cwd: worktreeCwd, parentSession: mainAFile },
-		});
+		// `pi --session <file>` defaults to the worktree sessions directory even for a child journal.
+		const sessionManager = SessionManager.open(forkedChildFile);
+		assert.equal(
+			sessionManager.getSessionDir(),
+			SessionManager.create(worktreeCwd).getSessionDir(),
+		);
+		assert.notEqual(sessionManager.getSessionDir(), join(agentRunsDir, "main-a", "run-fork"));
+		assert.equal(sessionManager.getSessionFile(), forkedChildFile);
+		const forkedChildContext = { ...base, cwd: worktreeCwd, sessionManager };
 		const childSearch = toolText(
 			await run(
 				tools,
@@ -6252,6 +6256,11 @@ await test("all-session history discovers project agent-runs children, excludes 
 		assert.ok(freshChildSearch.includes(`[${expectedForkChild}]`), freshChildSearch);
 		assert.doesNotMatch(freshChildSearch, /foreign (main|child)|other (project|child)/);
 	} finally {
+		if (previousAgentDir === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		}
 		rmSync(root, { recursive: true, force: true });
 	}
 });

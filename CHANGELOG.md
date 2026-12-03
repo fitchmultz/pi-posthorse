@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Find parent-project and sibling history when a saved child session is reopened with `pi --session`.
+
 ## 0.10.43 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
