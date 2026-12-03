@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.43 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor(history): drop private session filename and dir-encoding helpers (PPH-208) (#246) ([0e8aabd](https://github.com/fitchmultz/pi-posthorse/commit/0e8aabd3df495da3cef82782194ffef468967385))
+
+### What's Changed
+
+- refactor(history): drop private session filename and dir-encoding helpers (PPH-208) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/246
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.42...v0.10.43
+
 ## 0.10.42 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
