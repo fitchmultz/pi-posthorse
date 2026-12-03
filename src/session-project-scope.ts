@@ -77,9 +77,7 @@ export async function newestFirst(files: readonly string[]): Promise<SessionFile
 			return { file, size: info.size, mtime: info.mtimeMs };
 		}),
 	);
-	return stats.sort((a, b) =>
-		b.mtime !== a.mtime ? b.mtime - a.mtime : a.file.localeCompare(b.file),
-	);
+	return stats.sort((a, b) => b.mtime - a.mtime);
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
