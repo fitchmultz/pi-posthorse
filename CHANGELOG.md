@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.45 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: honor change_dir note guards, codemode coordination supersession, and cross-worktree history (PPH-209, PPH-210) (#248) ([18852bd](https://github.com/fitchmultz/pi-posthorse/commit/18852bd4eec58d39a049f7b90059a77bb98cb4de))
+
+### What's Changed
+
+- fix: honor change_dir note guards, codemode coordination supersession, and cross-worktree history (PPH-209, PPH-210) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/248
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.44...v0.10.45
+
 ## 0.10.44 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
