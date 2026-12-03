@@ -1,4 +1,4 @@
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import type { LineMatcher } from "./session-lines.ts";
 import {
@@ -72,6 +72,8 @@ export type HistorySource = {
 	readonly dir: string;
 	readonly cwd: string;
 	readonly currentFile?: string | undefined;
+	readonly currentSessionId?: string | undefined;
+	readonly parentSession?: string | undefined;
 	/** Pi's parent-before-child branch order, not message timestamp order. */
 	readonly branch: () => readonly EntryLike[];
 	readonly projection: () => readonly ProjectedEntry[];
@@ -269,10 +271,12 @@ async function archivedMatches(
 			? undefined
 			: resolve(source.currentFile);
 	let skipped = 0;
-	for await (const file of scopedSessionFiles({
+	for await (const { file, source: entrySource } of scopedSessionFiles({
 		dir: source.dir,
 		cwd: source.cwd,
 		currentFile: source.currentFile,
+		currentSessionId: source.currentSessionId,
+		parentSession: source.parentSession,
 		signal: search.signal,
 		needles,
 	})) {
@@ -280,7 +284,7 @@ async function archivedMatches(
 		const recent = await scanArchive(
 			file,
 			{
-				source: relative(source.dir, file),
+				source: entrySource,
 				query: search.query,
 				signal: search.signal,
 				wanted,

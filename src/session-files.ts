@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
+	errorCode,
 	isRecord,
 	optionalString,
 	type EntryLike,
@@ -310,96 +311,415 @@ function searchPhases(files: readonly SessionFile[]): readonly (readonly string[
 	const paths = files.map(({ file }) => file);
 	return [paths.slice(0, count), paths.slice(count)];
 }
-async function sessionHeader(
+type SessionHeaderInfo = {
+	readonly id: string;
+	readonly cwd?: string | undefined;
+	readonly parentSession?: string | undefined;
+};
+type ProjectLayout = {
+	readonly projectDir?: string | undefined;
+	readonly projectCwd: string;
+	readonly sessionsRoot: string;
+	readonly agentRunsDir?: string | undefined;
+	readonly currentRunOwnerId?: string | undefined;
+};
+type HeaderReader = (file: string) => Promise<SessionHeaderInfo | undefined>;
+
+/** Pi writes `<ISO-timestamp-with-hyphens>_<sessionId>.jsonl`. */
+const TIMESTAMPED_SESSION = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)$/u;
+
+/** Mirrors Pi's getDefaultSessionDirPath encoding (`--<safe-cwd>--`). */
+function encodedSessionDirName(cwd: string): string {
+	return `--${resolve(cwd)
+		.replace(/^[/\\]/u, "")
+		.replace(/[/\\:]/gu, "-")}--`;
+}
+function nonEmpty(value: string | undefined): string | undefined {
+	return value === undefined || value === "" ? undefined : value;
+}
+function insideDir(dir: string, file: string): boolean {
+	const rel = relative(dir, file);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
+	try {
+		const value: unknown = JSON.parse(line.toString("utf8"));
+		if (value === null) {
+			return null;
+		}
+		return isRecord(value) && value.type === "session" && typeof value.id === "string"
+			? {
+					id: value.id,
+					cwd: optionalString(value.cwd),
+					parentSession: optionalString(value.parentSession),
+				}
+			: undefined;
+	} catch {
+		/* Pi skips malformed lines before the first parsed entry. */
+		return null;
+	}
+}
+async function readSessionHeader(
 	file: string,
 	signal?: AbortSignal,
-): Promise<{ readonly cwd?: string | undefined } | undefined> {
-	for await (const line of lfLines(file, signal)) {
-		try {
-			const value: unknown = JSON.parse(line.toString("utf8"));
-			if (value === null) {
-				continue;
+): Promise<SessionHeaderInfo | undefined> {
+	try {
+		for await (const line of lfLines(file, signal)) {
+			const header = parseHeaderLine(line);
+			if (header !== null) {
+				return header;
 			}
-			return isRecord(value) && value.type === "session" && typeof value.id === "string"
-				? { cwd: optionalString(value.cwd) }
-				: undefined;
-		} catch {
-			/* Pi skips malformed lines before the first parsed entry. */
 		}
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") {
+			return undefined;
+		}
+		throw error;
 	}
-	return;
+	return undefined;
 }
-function parentSession(
-	file: string,
-	dir: string,
-	hasFile: (file: string) => boolean,
-): string | undefined {
-	const parts = relative(dir, file).split(sep);
-	for (let i = parts.length - 1; i > 0; i--) {
-		const candidate = `${join(dir, ...parts.slice(0, i))}.jsonl`;
-		if (hasFile(candidate)) {
-			return candidate;
+function headerReader(signal?: AbortSignal): HeaderReader {
+	const cache = new Map<string, Promise<SessionHeaderInfo | undefined>>();
+	return (file) => {
+		const key = resolve(file);
+		let pending = cache.get(key);
+		if (pending === undefined) {
+			pending = readSessionHeader(key, signal);
+			cache.set(key, pending);
+		}
+		return pending;
+	};
+}
+/** Recognizes `<sessionsRoot>/agent-runs/<ownerId>/<runId>` (or deeper under `<ownerId>`). */
+type AgentRunContext = {
+	readonly sessionsRoot: string;
+	readonly agentRunsDir: string;
+	readonly ownerId: string;
+};
+function agentRunContext(dir: string): AgentRunContext | undefined {
+	let current = resolve(dir);
+	while (true) {
+		const parent = dirname(current);
+		if (parent === current) {
+			return undefined;
+		}
+		if (basename(parent) === "agent-runs") {
+			return {
+				sessionsRoot: dirname(parent),
+				agentRunsDir: parent,
+				ownerId: basename(current),
+			};
+		}
+		current = parent;
+	}
+}
+async function rootAncestor(
+	start: string | undefined,
+	readHeader: HeaderReader,
+): Promise<{ readonly file: string; readonly header: SessionHeaderInfo } | undefined> {
+	const seen = new Set<string>();
+	const first = nonEmpty(start);
+	let current = first === undefined ? undefined : resolve(first);
+	let last: { readonly file: string; readonly header: SessionHeaderInfo } | undefined;
+	while (current !== undefined && !seen.has(current)) {
+		seen.add(current);
+		const header = await readHeader(current);
+		if (header === undefined) {
+			break;
+		}
+		last = { file: current, header };
+		const next = nonEmpty(header.parentSession);
+		current = next === undefined ? undefined : resolve(next);
+	}
+	return last;
+}
+async function resolveAgentRunLayout(
+	scope: SessionScope,
+	cwd: string,
+	runCtx: AgentRunContext,
+	readHeader: HeaderReader,
+): Promise<ProjectLayout> {
+	const currentFile = nonEmpty(scope.currentFile);
+	const parent =
+		nonEmpty(scope.parentSession) ??
+		(currentFile === undefined ? undefined : (await readHeader(currentFile))?.parentSession);
+	const ancestor = await rootAncestor(parent, readHeader);
+	if (ancestor !== undefined && agentRunContext(dirname(ancestor.file)) === undefined) {
+		const ancestorCwd = nonEmpty(ancestor.header.cwd);
+		return {
+			projectDir: dirname(ancestor.file),
+			projectCwd: ancestorCwd === undefined ? cwd : resolve(ancestorCwd),
+			sessionsRoot: runCtx.sessionsRoot,
+			agentRunsDir: runCtx.agentRunsDir,
+			currentRunOwnerId: runCtx.ownerId,
+		};
+	}
+	const inferredProjectDir = join(runCtx.sessionsRoot, encodedSessionDirName(cwd));
+	return {
+		projectDir: existsSync(inferredProjectDir) ? inferredProjectDir : undefined,
+		projectCwd: cwd,
+		sessionsRoot: runCtx.sessionsRoot,
+		agentRunsDir: runCtx.agentRunsDir,
+		currentRunOwnerId: runCtx.ownerId,
+	};
+}
+async function resolveProjectLayout(
+	scope: SessionScope,
+	readHeader: HeaderReader,
+): Promise<ProjectLayout> {
+	const dir = resolve(scope.dir);
+	const cwd = resolve(scope.cwd);
+	const runCtx = agentRunContext(dir);
+	if (runCtx === undefined) {
+		const sessionsRoot = dirname(dir);
+		const candidate = join(sessionsRoot, "agent-runs");
+		return {
+			projectDir: dir,
+			projectCwd: cwd,
+			sessionsRoot,
+			agentRunsDir:
+				resolve(candidate) !== dir && existsSync(candidate) ? candidate : undefined,
+		};
+	}
+	return resolveAgentRunLayout(scope, cwd, runCtx, readHeader);
+}
+function fileSource(file: string, layout: ProjectLayout): string {
+	const resolved = resolve(file);
+	if (layout.projectDir !== undefined && insideDir(layout.projectDir, resolved)) {
+		return relative(layout.projectDir, resolved);
+	}
+	return relative(layout.sessionsRoot, resolved);
+}
+async function agentRunOwnerDirs(agentRunsDir: string): Promise<Set<string>> {
+	try {
+		const entries = await readdir(agentRunsDir, { withFileTypes: true });
+		return new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") {
+			return new Set();
+		}
+		throw error;
+	}
+}
+async function sessionIdOf(file: string, readHeader: HeaderReader): Promise<string | undefined> {
+	const match = TIMESTAMPED_SESSION.exec(basename(file, ".jsonl"));
+	if (match !== null) {
+		return match[1];
+	}
+	return (await readHeader(file))?.id;
+}
+async function matchingProjectOwners(
+	projectFiles: readonly string[],
+	ownerDirs: ReadonlySet<string>,
+	readHeader: HeaderReader,
+): Promise<Map<string, string>> {
+	const owners = new Map<string, string>();
+	for (const file of projectFiles) {
+		const id = await sessionIdOf(file, readHeader);
+		if (id !== undefined && ownerDirs.has(id) && !owners.has(id)) {
+			owners.set(id, resolve(file));
 		}
 	}
-	return;
+	return owners;
+}
+type AgentRunDiscovery = {
+	readonly layout: ProjectLayout;
+	readonly projectFiles: readonly string[];
+	readonly currentSessionId?: string | undefined;
+	readonly readHeader: HeaderReader;
+	readonly belongs: (file: string) => Promise<boolean>;
+	readonly ownerByFile: Map<string, string>;
+	readonly directOwnerFiles: Set<string>;
+};
+type AgentRunTarget = { readonly id: string; readonly ownerFile?: string | undefined };
+async function eligibleOwnerTargets(
+	input: AgentRunDiscovery,
+	ownerDirs: ReadonlySet<string>,
+): Promise<AgentRunTarget[]> {
+	const projectOwners = await matchingProjectOwners(
+		input.projectFiles,
+		ownerDirs,
+		input.readHeader,
+	);
+	const targets: AgentRunTarget[] = [];
+	const seen = new Set<string>();
+	for (const [id, ownerFile] of projectOwners) {
+		if (await input.belongs(ownerFile)) {
+			targets.push({ id, ownerFile });
+			seen.add(id);
+		}
+	}
+	for (const id of [input.layout.currentRunOwnerId, input.currentSessionId]) {
+		const ownerId = nonEmpty(id);
+		if (
+			ownerId !== undefined &&
+			ownerDirs.has(ownerId) &&
+			!projectOwners.has(ownerId) &&
+			!seen.has(ownerId)
+		) {
+			targets.push({ id: ownerId });
+			seen.add(ownerId);
+		}
+	}
+	return targets;
+}
+async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]> {
+	const { agentRunsDir } = input.layout;
+	if (agentRunsDir === undefined) {
+		return [];
+	}
+	const ownerDirs = await agentRunOwnerDirs(agentRunsDir);
+	if (ownerDirs.size === 0) {
+		return [];
+	}
+	const targets = await eligibleOwnerTargets(input, ownerDirs);
+	const groups = await Promise.all(
+		targets.map(async (target) => ({
+			target,
+			files: await sessionFiles(join(agentRunsDir, target.id)),
+		})),
+	);
+	const discovered: string[] = [];
+	for (const { target, files } of groups) {
+		for (const file of files) {
+			const resolved = resolve(file);
+			discovered.push(resolved);
+			if (target.ownerFile !== undefined) {
+				input.ownerByFile.set(resolved, target.ownerFile);
+			} else {
+				input.directOwnerFiles.add(resolved);
+			}
+		}
+	}
+	return discovered;
+}
+function searchRootFor(layout: ProjectLayout, hasAgentRuns: boolean): string {
+	if (!hasAgentRuns) {
+		return layout.projectDir ?? layout.sessionsRoot;
+	}
+	if (layout.projectDir === undefined || dirname(layout.projectDir) === layout.sessionsRoot) {
+		return layout.sessionsRoot;
+	}
+	return resolve("/");
 }
 export type SessionScope = {
 	readonly dir: string;
 	readonly cwd: string;
 	readonly currentFile?: string | undefined;
+	readonly currentSessionId?: string | undefined;
+	readonly parentSession?: string | undefined;
 	readonly signal?: AbortSignal | undefined;
 	readonly fileKey?: string | undefined;
 	/** Raw-text needles; files without any of them are skipped. */
 	readonly needles?: readonly string[] | undefined;
 };
-/** Scope memoization is owned by one enumeration; nested runs inherit their parent's project. */
-function membership(
-	scope: SessionScope,
-	hasFile: (file: string) => boolean,
-): (file: string) => Promise<boolean> {
+export type ScopedSessionFile = {
+	readonly file: string;
+	/** Stable relative source used for @fileKey hashes and [subagent] tagging. */
+	readonly source: string;
+};
+type RunOwner =
+	| { readonly kind: "file"; readonly file: string }
+	| { readonly kind: "current" }
+	| undefined;
+type MembershipConfig = {
+	readonly cwd: string;
+	readonly currentFile?: string | undefined;
+	readonly readHeader: HeaderReader;
+	readonly ownerOf: (file: string) => RunOwner;
+};
+/** Scope memoization is owned by one enumeration; forked and subagent runs inherit their parent's project. */
+function membership(config: MembershipConfig): (file: string) => Promise<boolean> {
 	const visible = new Map<string, boolean>();
+	const rawCurrent = nonEmpty(config.currentFile);
+	const currentFile = rawCurrent === undefined ? undefined : resolve(rawCurrent);
+	const fileBelongs = async (key: string, header: SessionHeaderInfo): Promise<boolean> => {
+		if (key === currentFile) {
+			return true;
+		}
+		const parent = nonEmpty(header.parentSession);
+		if (parent !== undefined) {
+			const resolvedParent = resolve(parent);
+			if ((await config.readHeader(resolvedParent)) !== undefined) {
+				return belongs(resolvedParent);
+			}
+		}
+		const owner = config.ownerOf(key);
+		if (owner?.kind === "current") {
+			return true;
+		}
+		if (owner !== undefined) {
+			return belongs(owner.file);
+		}
+		const headerCwd = nonEmpty(header.cwd);
+		return headerCwd !== undefined && resolve(headerCwd) === config.cwd;
+	};
 	const belongs = async (file: string): Promise<boolean> => {
-		const known = visible.get(file);
+		const key = resolve(file);
+		const known = visible.get(key);
 		if (known !== undefined) {
 			return known;
 		}
-		const header = await sessionHeader(file, scope.signal);
+		visible.set(key, false);
+		const header = await config.readHeader(key);
 		if (header === undefined) {
-			visible.set(file, false);
 			return false;
 		}
-		const parent = parentSession(file, scope.dir, hasFile);
-		const project =
-			header.cwd !== undefined && header.cwd !== "" && resolve(header.cwd) === scope.cwd;
-		const allowed =
-			file === scope.currentFile || (parent === undefined ? project : await belongs(parent));
-		visible.set(file, allowed);
+		const allowed = await fileBelongs(key, header);
+		visible.set(key, allowed);
 		return allowed;
 	};
 	return belongs;
 }
 /** Newest modified project session files, optionally limited by file key or needles. */
-export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<string> {
-	const files = await sessionFiles(scope.dir);
-	const fileSet = new Set(files);
-	const belongs = membership(scope, (file) => fileSet.has(file));
+export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<ScopedSessionFile> {
+	scope.signal?.throwIfAborted();
+	const readHeader = headerReader(scope.signal);
+	const layout = await resolveProjectLayout(scope, readHeader);
+	const ownerByFile = new Map<string, string>();
+	const directOwnerFiles = new Set<string>();
+	const belongs = membership({
+		cwd: layout.projectCwd,
+		currentFile: scope.currentFile,
+		readHeader,
+		ownerOf: (file) => {
+			const ownerFile = ownerByFile.get(file);
+			if (ownerFile !== undefined) {
+				return { kind: "file", file: ownerFile };
+			}
+			return directOwnerFiles.has(file) ? { kind: "current" } : undefined;
+		},
+	});
+	const projectFiles =
+		layout.projectDir === undefined ? [] : await sessionFiles(layout.projectDir);
+	const agentRunFiles = await discoverAgentRunFiles({
+		layout,
+		projectFiles,
+		currentSessionId: scope.currentSessionId,
+		readHeader,
+		belongs,
+		ownerByFile,
+		directOwnerFiles,
+	});
+	const files = [...new Set([...projectFiles, ...agentRunFiles].map((file) => resolve(file)))];
 	const selected = await newestFirst(
 		files.filter(
 			(file) =>
 				scope.fileKey === undefined ||
-				scope.fileKey.startsWith(shortKey(relative(scope.dir, file))),
+				scope.fileKey.startsWith(shortKey(fileSource(file, layout))),
 		),
 	);
+	const searchRoot = searchRootFor(layout, agentRunFiles.length > 0);
 	const prefilter =
 		scope.needles === undefined
 			? undefined
-			: ripgrepFilter(scope.dir, scope.needles, scope.signal);
+			: ripgrepFilter(searchRoot, scope.needles, scope.signal);
 	for (const phase of searchPhases(selected)) {
 		// Older files are searched only when the newest ones did not satisfy the caller.
 		for (const file of prefilter === undefined ? phase : await prefilter(phase)) {
 			// Preserve newest-first traversal while closing each header stream before opening another.
 			if (await belongs(file)) {
-				yield file;
+				yield { file, source: fileSource(file, layout) };
 			}
 		}
 	}

@@ -121,9 +121,10 @@ instructions are not an enforcement mechanism for every downstream action.
 - History searches normalized entry text, not arbitrary files or the visual contents of images.
   Use `history read` to retrieve an entry's stored images and remaining text.
 - By default, history searches the active branch and skips entries whose full text is already in
-  active context. `all: true` adds eligible session files in the active Pi session directory whose
-  saved working directory matches, plus their nested subagent sessions. It is not a search of every
-  project, every worktree or every session directory on the machine.
+  active context. `all: true` adds eligible session files in the project's Pi session directory whose
+  saved working directory matches the session's launch working directory, plus their project subagent
+  runs under sibling `agent-runs/<session-id>/` directories (and nested subdirectories). It is not a
+  search of every project, every worktree or every session directory on the machine.
 - Follow the returned search cursor, text offset and image offset. A page or excerpt is not the
   complete result. Pages share the remaining context budget; near the rollover line they shrink to a
   1,000-character minimum body and Pi's rollover handles the overshoot, so keep paging with the

@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { basename, dirname, join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -1770,36 +1770,59 @@ await test("all-session history scopes project sessions and their nested subagen
 	let foreignId: string | undefined,
 		ownId: string | undefined,
 		foreignChildId: string | undefined,
-		ownChildId: string | undefined;
+		ownChildId: string | undefined,
+		ownFreshChildId: string | undefined;
 	const { session, faux, sessionManager } = await fixture(t, {
 		seed(manager) {
-			const archive = (cwd: string, content: string, dir = manager.getSessionDir()) => {
+			const sessionsRoot = dirname(manager.getSessionDir());
+			const archive = (
+				cwd: string,
+				content: string,
+				options: {
+					readonly dir?: string;
+					readonly parentSession?: string;
+					readonly sourceBase?: string;
+				} = {},
+			) => {
+				const dir = options.dir ?? manager.getSessionDir();
 				mkdirSync(cwd, { recursive: true });
 				mkdirSync(dir, { recursive: true });
 				const other = SessionManager.create(cwd, dir);
+				if (options.parentSession !== undefined) {
+					other.newSession({ parentSession: options.parentSession });
+				}
 				const id = other.appendMessage({ role: "user", content, timestamp: Date.now() });
 				other.appendMessage(fauxAssistantMessage("Archive saved."));
 				retainSession(dirname(manager.getCwd()), other, "archive");
 				const file = requireValue(other.getSessionFile());
-				const source = relative(manager.getSessionDir(), file);
+				const source = relative(options.sourceBase ?? manager.getSessionDir(), file);
 				return {
 					id: `${id}@${hash("sha256", source, "base64url")}`,
 					file,
+					sessionId: other.getSessionId(),
 				};
 			};
 			const foreignCwd = join(manager.getCwd(), "..", "foreign-project");
 			const foreign = archive(foreignCwd, "SCOPE_NEEDLE foreign");
 			const own = archive(manager.getCwd(), "SCOPE_NEEDLE own");
-			const childDir = (file: string) =>
-				join(dirname(file), basename(file, ".jsonl"), "run-1", "run-0");
+			const agentRunDir = (ownerId: string, runId: string) =>
+				join(sessionsRoot, "agent-runs", ownerId, runId);
 			foreignId = foreign.id;
 			ownId = own.id;
-			foreignChildId = archive(
-				manager.getCwd(),
-				"SCOPE_NEEDLE foreign child",
-				childDir(foreign.file),
-			).id;
-			ownChildId = archive(foreignCwd, "SCOPE_NEEDLE own child", childDir(own.file)).id;
+			foreignChildId = archive(manager.getCwd(), "SCOPE_NEEDLE foreign child", {
+				dir: agentRunDir(foreign.sessionId, "run-1"),
+				parentSession: foreign.file,
+				sourceBase: sessionsRoot,
+			}).id;
+			ownChildId = archive(foreignCwd, "SCOPE_NEEDLE own child", {
+				dir: agentRunDir(own.sessionId, "run-1"),
+				parentSession: own.file,
+				sourceBase: sessionsRoot,
+			}).id;
+			ownFreshChildId = archive(foreignCwd, "SCOPE_NEEDLE own fresh child", {
+				dir: agentRunDir(own.sessionId, "run-2"),
+				sourceBase: sessionsRoot,
+			}).id;
 		},
 	});
 	const search = fauxToolCall("history", { op: "search", query: "SCOPE_NEEDLE", all: true });
@@ -1810,19 +1833,25 @@ await test("all-session history scopes project sessions and their nested subagen
 	});
 	const ownRead = fauxToolCall("history", { op: "read", id: requireValue(ownId) });
 	const ownChildRead = fauxToolCall("history", { op: "read", id: requireValue(ownChildId) });
+	const ownFreshChildRead = fauxToolCall("history", {
+		op: "read",
+		id: requireValue(ownFreshChildId),
+	});
 	faux.setResponses([
-		toolTurn(search, foreignRead, foreignChildRead, ownRead, ownChildRead),
+		toolTurn(search, foreignRead, foreignChildRead, ownRead, ownChildRead, ownFreshChildRead),
 		fauxAssistantMessage("done"),
 	]);
 	await session.prompt("Check archived history.");
 	const result = (call: ToolCall) => lastToolResult(sessionManager, { toolCallId: call.id });
 	assert.match(textOf(result(search)), /\[user\] SCOPE_NEEDLE own/);
 	assert.match(textOf(result(search)), /\[user\] SCOPE_NEEDLE own child/);
+	assert.match(textOf(result(search)), /\[user\] SCOPE_NEEDLE own fresh child/);
 	assert.doesNotMatch(textOf(result(search)), /\[user\] SCOPE_NEEDLE foreign/);
 	assert.equal(result(foreignRead).isError, true);
 	assert.equal(result(foreignChildRead).isError, true);
 	assert.match(textOf(result(ownRead)), /\[user\] SCOPE_NEEDLE own/);
 	assert.match(textOf(result(ownChildRead)), /\[user\] SCOPE_NEEDLE own child/);
+	assert.match(textOf(result(ownFreshChildRead)), /\[user\] SCOPE_NEEDLE own fresh child/);
 });
 
 await test("history recovers every image across pages and fresh contexts", async (t) => {
