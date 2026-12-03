@@ -3518,3 +3518,182 @@ for (const all of [false, true]) {
 		);
 	});
 }
+
+function noteTouchEntries(manager: SessionManager): Array<Record<string, unknown>> {
+	return manager.getBranch().flatMap((entry) => {
+		if (
+			entry.type !== "custom" ||
+			entry.customType !== "posthorse-note-touch" ||
+			!("data" in entry)
+		) {
+			return [];
+		}
+		const files = record(entry.data).files;
+		return Array.isArray(files) ? files.map(record) : [];
+	});
+}
+
+await test("note guards resolve relative paths against active change_dir execution cwd, fall back to ctx.cwd, and surface removed-cwd errors", async (t) => {
+	const repo = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-cwd-notes-")));
+	t.after(() => rmSync(repo, { recursive: true, force: true }));
+	execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
+	const startupCwd = join(repo, "packages", "app");
+	mkdirSync(startupCwd, { recursive: true });
+
+	const parent = await fixture(t, { cwd: startupCwd });
+	await notesCall(parent, { op: "write", path: "initial.md", content: "parent initial" });
+
+	let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
+	const childSessionManagers = new Set<unknown>();
+	let observedRequests = 0;
+	const child = await forkFixture(t, parent, {
+		afterExtension(pi) {
+			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+				if (!isRecord(value) || !("sessionManager" in value)) {
+					return;
+				}
+				assert.equal("sessionFile" in value, false);
+				assert.equal("cwd" in value, false);
+				if (!childSessionManagers.has(value.sessionManager)) {
+					return;
+				}
+				observedRequests++;
+				if (activeReply !== undefined) {
+					Reflect.set(value, "result", activeReply);
+				}
+			});
+			pi.registerTool({
+				name: "replace_text",
+				label: "Replace text",
+				description: "Test editor resolving relative paths against active execution cwd.",
+				parameters: {
+					type: "object",
+					properties: {
+						files: {
+							type: "array",
+							items: {
+								type: "object",
+								properties: {
+									path: { type: "string" },
+									oldText: { type: "string" },
+									newText: { type: "string" },
+								},
+								required: ["path", "oldText", "newText"],
+							},
+						},
+					},
+					required: ["files"],
+				},
+				async execute(_id, rawParams, _signal, _onUpdate, ctx) {
+					const baseCwd = activeReply?.cwd ?? ctx.cwd;
+					const params = record(rawParams);
+					const items = Array.isArray(params.files) ? params.files.map(record) : [];
+					const modifiedFiles: string[] = [];
+					for (const item of items) {
+						const inputPath = stringValue(item.path);
+						const target = inputPath.startsWith("/")
+							? inputPath
+							: join(baseCwd, inputPath);
+						const before = readFileSync(target, "utf8");
+						const next = before.replace(
+							stringValue(item.oldText),
+							stringValue(item.newText),
+						);
+						writeFileSync(target, next);
+						modifiedFiles.push(target);
+					}
+					return {
+						content: [{ type: "text", text: "Replaced text." }],
+						details: { modifiedFiles, files: [] },
+					};
+				},
+			});
+		},
+	});
+	childSessionManagers.add(child.sessionManager);
+	child.session.setActiveToolsByName([...child.session.getActiveToolNames(), "replace_text"]);
+
+	await notesCall(child, { op: "write", path: "seed.md", content: "initial seed" });
+	const forkListing = await notesCall(child, { op: "list" });
+	const forkNotes = requireValue(/^Notes directory: ([^\n]+)/u.exec(forkListing)?.[1]);
+	// Parent writes a new note after child's fork snapshot so it is unmaterialized ("inherited") in child.
+	await notesCall(parent, { op: "write", path: "plan.md", content: "parent plan" });
+	assert.equal(existsSync(join(forkNotes, "plan.md")), false);
+
+	// 1. Without a directory-owner reply, relative paths fall back to startup ctx.cwd.
+	const fallbackResult = await nativeCall(
+		child,
+		fauxToolCall("replace_text", {
+			files: [
+				{
+					path: relative(startupCwd, join(forkNotes, "seed.md")),
+					oldText: "initial seed",
+					newText: "fallback seed",
+				},
+			],
+		}),
+	);
+	assert.equal(fallbackResult.isError, false, textOf(fallbackResult));
+	assert.equal(readFileSync(join(forkNotes, "seed.md"), "utf8"), "fallback seed");
+	assert.ok(observedRequests >= 1);
+
+	// 2. With active change_dir set to repo root, relative paths adopt & record against repo root, not stale startupCwd.
+	activeReply = { cwd: repo };
+	const adoptAndEdit = await nativeCall(
+		child,
+		fauxToolCall("replace_text", {
+			files: [
+				{
+					path: relative(repo, join(forkNotes, "plan.md")),
+					oldText: "parent plan",
+					newText: "fork plan",
+				},
+			],
+		}),
+	);
+	assert.equal(adoptAndEdit.isError, false, textOf(adoptAndEdit));
+	assert.equal(readFileSync(join(forkNotes, "plan.md"), "utf8"), "fork plan");
+	assert.equal(readFileSync(join(repo, ".pi", "notes", "plan.md"), "utf8"), "parent plan");
+	const planTouches = noteTouchEntries(child.sessionManager)
+		.filter((file) => file.path === "plan.md")
+		.map((file) => file.kind);
+	assert.deepEqual(planTouches, ["adopt", "write"]);
+
+	// 3. When the active change_dir directory was removed, resolving relative paths surfaces result.error.
+	const removedCwd = join(repo, "deleted-worktree");
+	const removedError = `Working directory is no longer available: ${removedCwd}`;
+	activeReply = { cwd: removedCwd, error: removedError };
+	const touchCountBeforeError = noteTouchEntries(child.sessionManager).length;
+	const failedRelative = await nativeCall(
+		child,
+		fauxToolCall("replace_text", {
+			files: [
+				{
+					path: relative(repo, join(forkNotes, "plan.md")),
+					oldText: "fork plan",
+					newText: "should not write",
+				},
+			],
+		}),
+	);
+	assert.equal(failedRelative.isError, true);
+	assert.match(textOf(failedRelative), /Working directory is no longer available:/u);
+	assert.equal(readFileSync(join(forkNotes, "plan.md"), "utf8"), "fork plan");
+	assert.equal(noteTouchEntries(child.sessionManager).length, touchCountBeforeError);
+
+	// Already-absolute note paths do not depend on resolving relative paths against the removed cwd.
+	const absoluteEdit = await nativeCall(
+		child,
+		fauxToolCall("replace_text", {
+			files: [
+				{
+					path: join(forkNotes, "plan.md"),
+					oldText: "fork plan",
+					newText: "absolute fork plan",
+				},
+			],
+		}),
+	);
+	assert.equal(absoluteEdit.isError, false, textOf(absoluteEdit));
+	assert.equal(readFileSync(join(forkNotes, "plan.md"), "utf8"), "absolute fork plan");
+});

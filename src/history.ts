@@ -8,7 +8,11 @@ import { historyMatches, historyParameters, type HistorySource } from "./history
 import type { PageAccess } from "./paging.ts";
 import { scopedSessionFiles, sessionWindowEntries } from "./session-files.ts";
 
-type LocatedEntry = { readonly item: WindowedEntry; readonly source: string };
+type LocatedEntry = {
+	readonly item: WindowedEntry;
+	readonly source: string;
+	readonly subagent: boolean;
+};
 function entryReference(id: string): {
 	readonly entryId: string;
 	readonly fileKey?: string | undefined;
@@ -38,9 +42,9 @@ async function findEntry(
 	const { entryId, fileKey } = entryReference(id);
 	const current = fileKey === undefined ? branchEntry(source, entryId) : undefined;
 	if (current !== undefined) {
-		return { item: current, source: "" };
+		return { item: current, source: "", subagent: false };
 	}
-	for await (const { file, source: entrySource } of scopedSessionFiles({
+	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
 		dir: source.dir,
 		cwd: source.cwd,
 		currentFile: source.currentFile,
@@ -56,7 +60,7 @@ async function findEntry(
 			signal,
 			(entry) => entry.id === entryId,
 		)) {
-			return { item, source: entrySource };
+			return { item, source: entrySource, subagent };
 		}
 	}
 	throw new Error(
@@ -106,7 +110,7 @@ export function registerHistory(
 				located.item,
 				params,
 				{ host: policy(ctx), pages },
-				located.source,
+				{ source: located.source, subagent: located.subagent },
 			);
 		},
 	});

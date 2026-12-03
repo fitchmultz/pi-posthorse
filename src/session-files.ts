@@ -1,28 +1,37 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { readdir } from "node:fs/promises";
+import { basename, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
+	errorCode,
 	isRecord,
 	optionalString,
+	presentText,
 	type EntryLike,
 	type MessageLike,
 	type WindowedEntry,
 } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
+import { mapBatch } from "./note-snapshots.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
 import {
-	discoverAgentRunFiles,
 	fileSource,
 	headerReader,
+	isEncodedSessionDir,
+	isSubagentFile,
+	isSubagentRunsDir,
 	membership,
 	newestFirst,
 	resolveProjectLayout,
 	searchRootFor,
 	sessionFiles,
+	type HeaderReader,
+	type PrefilterRunner,
+	type ProjectLayout,
 	type SessionFile,
 	type SessionScope,
 } from "./session-project-scope.ts";
@@ -291,9 +300,352 @@ function searchPhases(files: readonly SessionFile[]): readonly (readonly string[
 
 export type ScopedSessionFile = {
 	readonly file: string;
-	/** Stable relative source used for @fileKey hashes and [subagent] tagging. */
+	/** Stable relative source used for @fileKey hashes. */
 	readonly source: string;
+	/** True only for genuine agent-runs or nested subagent session files. */
+	readonly subagent: boolean;
 };
+
+type AgentRunDiscovery = {
+	readonly layout: ProjectLayout;
+	readonly projectFiles: readonly string[];
+	readonly currentSessionId?: string | undefined;
+	readonly signal?: AbortSignal | undefined;
+	readonly readHeader: HeaderReader;
+	readonly prefilter: PrefilterRunner;
+	readonly belongs: (file: string) => Promise<boolean>;
+	readonly ownerByFile: Map<string, string>;
+	readonly directOwnerFiles: Set<string>;
+};
+
+async function agentRunOwnerDirs(agentRunsDir: string): Promise<Set<string>> {
+	try {
+		const entries = await readdir(agentRunsDir, { withFileTypes: true });
+		return new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") {
+			return new Set();
+		}
+		throw error;
+	}
+}
+
+async function collectOwnersFromFiles(
+	files: readonly string[],
+	ownerDirs: ReadonlySet<string>,
+	readHeader: HeaderReader,
+	owners: Map<string, string>,
+): Promise<void> {
+	for (const file of files) {
+		const id = (await readHeader(file))?.id;
+		if (id !== undefined && ownerDirs.has(id) && !owners.has(id)) {
+			owners.set(id, resolve(file));
+		}
+	}
+}
+
+function partitionHintedOwnerFiles(
+	projectFiles: readonly string[],
+	ownerDirs: ReadonlySet<string>,
+): { readonly hinted: string[]; readonly remaining: string[] } {
+	const ids = [...ownerDirs];
+	const hinted: string[] = [];
+	const remaining: string[] = [];
+	for (const file of projectFiles) {
+		const name = basename(file);
+		if (ids.some((id) => name.includes(id))) {
+			hinted.push(file);
+		} else {
+			remaining.push(file);
+		}
+	}
+	return { hinted, remaining };
+}
+
+async function matchingProjectOwners(
+	input: AgentRunDiscovery,
+	ownerDirs: ReadonlySet<string>,
+): Promise<Map<string, string>> {
+	const owners = new Map<string, string>();
+	if (input.projectFiles.length === 0 || ownerDirs.size === 0) {
+		return owners;
+	}
+	const { hinted, remaining } = partitionHintedOwnerFiles(input.projectFiles, ownerDirs);
+	await collectOwnersFromFiles(hinted, ownerDirs, input.readHeader, owners);
+	const unmatchedIds = [...ownerDirs].filter((id) => !owners.has(id));
+	if (unmatchedIds.length === 0 || remaining.length === 0) {
+		return owners;
+	}
+	const needles = unmatchedIds.map((id) => `"id":${JSON.stringify(id)}`);
+	const root = searchRootFor(input.layout, remaining);
+	const candidates = await input.prefilter(root, needles, input.signal)(remaining);
+	await collectOwnersFromFiles(candidates, ownerDirs, input.readHeader, owners);
+	return owners;
+}
+
+type AgentRunTarget = { readonly id: string; readonly ownerFile?: string | undefined };
+
+async function eligibleOwnerTargets(
+	input: AgentRunDiscovery,
+	ownerDirs: ReadonlySet<string>,
+): Promise<AgentRunTarget[]> {
+	const projectOwners = await matchingProjectOwners(input, ownerDirs);
+	const targets: AgentRunTarget[] = [];
+	const seen = new Set<string>();
+	for (const [id, ownerFile] of projectOwners) {
+		if (await input.belongs(ownerFile)) {
+			targets.push({ id, ownerFile });
+			seen.add(id);
+		}
+	}
+	for (const id of [input.layout.currentRunOwnerId, input.currentSessionId]) {
+		const ownerId = presentText(id);
+		if (
+			ownerId !== undefined &&
+			ownerDirs.has(ownerId) &&
+			!projectOwners.has(ownerId) &&
+			!seen.has(ownerId)
+		) {
+			targets.push({ id: ownerId });
+			seen.add(ownerId);
+		}
+	}
+	return targets;
+}
+
+async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]> {
+	const { agentRunsDir } = input.layout;
+	if (agentRunsDir === undefined) {
+		return [];
+	}
+	const ownerDirs = await agentRunOwnerDirs(agentRunsDir);
+	if (ownerDirs.size === 0) {
+		return [];
+	}
+	const targets = await eligibleOwnerTargets(input, ownerDirs);
+	const groups = await Promise.all(
+		targets.map(async (target) => ({
+			target,
+			files: await sessionFiles(join(agentRunsDir, target.id)),
+		})),
+	);
+	const discovered: string[] = [];
+	for (const { target, files } of groups) {
+		for (const file of files) {
+			const resolved = resolve(file);
+			discovered.push(resolved);
+			if (target.ownerFile !== undefined) {
+				input.ownerByFile.set(resolved, target.ownerFile);
+			} else {
+				input.directOwnerFiles.add(resolved);
+			}
+		}
+	}
+	return discovered;
+}
+
+function hasSiblingSessionContainer(layout: ProjectLayout): boolean {
+	return (
+		basename(layout.sessionsRoot) === "sessions" ||
+		layout.agentRunsDir !== undefined ||
+		[layout.projectDir, layout.localDir].some(
+			(dir) => dir !== undefined && isEncodedSessionDir(basename(dir)),
+		)
+	);
+}
+
+async function siblingSessionDirs(layout: ProjectLayout): Promise<string[]> {
+	if (!hasSiblingSessionContainer(layout)) {
+		return [];
+	}
+	const requireEncoded =
+		basename(layout.sessionsRoot) !== "sessions" && layout.agentRunsDir === undefined;
+	const excluded = new Set(
+		[layout.projectDir, layout.localDir]
+			.filter((dir): dir is string => dir !== undefined)
+			.map((dir) => resolve(dir)),
+	);
+	try {
+		const entries = await readdir(layout.sessionsRoot, { withFileTypes: true });
+		return entries
+			.filter(
+				(entry) =>
+					entry.isDirectory() &&
+					!isSubagentRunsDir(entry.name) &&
+					(!requireEncoded || isEncodedSessionDir(entry.name)),
+			)
+			.map((entry) => resolve(join(layout.sessionsRoot, entry.name)))
+			.filter((dir) => !excluded.has(dir));
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") {
+			return [];
+		}
+		throw error;
+	}
+}
+
+type ProjectFileDiscovery = {
+	readonly layout: ProjectLayout;
+	readonly currentFile?: string | undefined;
+	readonly currentSessionId?: string | undefined;
+	readonly fileKeyMatch?: ((file: string) => boolean) | undefined;
+	readonly signal?: AbortSignal | undefined;
+	readonly readHeader: HeaderReader;
+	readonly prefilter: PrefilterRunner;
+	readonly belongs: (file: string) => Promise<boolean>;
+	readonly ownerByFile: Map<string, string>;
+	readonly directOwnerFiles: Set<string>;
+};
+
+async function collectBaseProjectFiles(
+	layout: ProjectLayout,
+	currentFile: string | undefined,
+): Promise<string[]> {
+	const [primary, local] = await Promise.all([
+		layout.projectDir === undefined ? Promise.resolve([]) : sessionFiles(layout.projectDir),
+		layout.localDir === undefined ? Promise.resolve([]) : sessionFiles(layout.localDir),
+	]);
+	const resolvedCurrent = presentText(currentFile);
+	const currentDisk =
+		resolvedCurrent !== undefined && existsSync(resolvedCurrent)
+			? [resolve(resolvedCurrent)]
+			: [];
+	return [
+		...new Set(
+			[...primary, ...local, ...layout.ancestorFiles, ...currentDisk].map((file) =>
+				resolve(file),
+			),
+		),
+	];
+}
+
+async function indexSiblingParents(
+	siblingFiles: readonly string[],
+	readHeader: HeaderReader,
+): Promise<Map<string, string[]>> {
+	const headers = await mapBatch(siblingFiles, async (file) => ({
+		file,
+		header: await readHeader(file),
+	}));
+	const childrenByParent = new Map<string, string[]>();
+	for (const { file, header } of headers) {
+		const parent = presentText(header?.parentSession);
+		if (parent === undefined) {
+			continue;
+		}
+		const parentKey = resolve(parent);
+		const resolvedFile = resolve(file);
+		const list = childrenByParent.get(parentKey) ?? [];
+		list.push(resolvedFile);
+		childrenByParent.set(parentKey, list);
+	}
+	return childrenByParent;
+}
+
+async function eligibleSeedFiles(
+	baseFiles: readonly string[],
+	currentFile: string | undefined,
+	belongs: (file: string) => Promise<boolean>,
+): Promise<string[]> {
+	const seeds: string[] = [];
+	const current = presentText(currentFile);
+	if (current !== undefined) {
+		seeds.push(resolve(current));
+	}
+	for (const file of baseFiles) {
+		if (await belongs(file)) {
+			seeds.push(resolve(file));
+		}
+	}
+	return seeds;
+}
+
+function collectDescendants(
+	seeds: readonly string[],
+	childrenByParent: ReadonlyMap<string, readonly string[]>,
+	visited: Set<string>,
+): string[] {
+	const queue: string[] = [];
+	for (const seed of seeds) {
+		const resolved = resolve(seed);
+		if (!visited.has(resolved)) {
+			visited.add(resolved);
+			queue.push(resolved);
+		}
+	}
+	const discovered: string[] = [];
+	for (let index = 0; index < queue.length; index++) {
+		const current = queue[index];
+		if (current === undefined) {
+			continue;
+		}
+		for (const child of childrenByParent.get(current) ?? []) {
+			if (!visited.has(child)) {
+				visited.add(child);
+				discovered.push(child);
+				queue.push(child);
+			}
+		}
+	}
+	return discovered;
+}
+
+async function hasEligibleCandidate(
+	candidates: readonly string[],
+	belongs: (file: string) => Promise<boolean>,
+): Promise<boolean> {
+	for (const candidate of candidates) {
+		if (await belongs(candidate)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise<string[]> {
+	const baseFiles = await collectBaseProjectFiles(input.layout, input.currentFile);
+	const siblingDirs = await siblingSessionDirs(input.layout);
+	const siblingFiles = (await mapBatch(siblingDirs, sessionFiles)).flat();
+	if (input.fileKeyMatch !== undefined) {
+		const direct = [...baseFiles, ...siblingFiles].filter(input.fileKeyMatch);
+		if (await hasEligibleCandidate(direct, input.belongs)) {
+			return [...new Set(direct.map((file) => resolve(file)))];
+		}
+	}
+	const childrenByParent =
+		siblingFiles.length === 0
+			? new Map<string, string[]>()
+			: await indexSiblingParents(
+					await input.prefilter(
+						searchRootFor(input.layout, siblingFiles),
+						['"parentSession"'],
+						input.signal,
+					)(siblingFiles),
+					input.readHeader,
+				);
+	const seeds = await eligibleSeedFiles(baseFiles, input.currentFile, input.belongs);
+	const visited = new Set<string>();
+	const forkFiles = collectDescendants(seeds, childrenByParent, visited);
+	const agentRunFiles = await discoverAgentRunFiles({
+		layout: input.layout,
+		projectFiles: [...baseFiles, ...forkFiles],
+		currentSessionId: input.currentSessionId,
+		signal: input.signal,
+		readHeader: input.readHeader,
+		prefilter: input.prefilter,
+		belongs: input.belongs,
+		ownerByFile: input.ownerByFile,
+		directOwnerFiles: input.directOwnerFiles,
+	});
+	const agentForks = collectDescendants(agentRunFiles, childrenByParent, visited);
+	return [
+		...new Set(
+			[...baseFiles, ...forkFiles, ...agentRunFiles, ...agentForks].map((file) =>
+				resolve(file),
+			),
+		),
+	];
+}
 
 /** Newest modified project session files, optionally limited by file key or needles. */
 export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<ScopedSessionFile> {
@@ -304,7 +656,9 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 	const directOwnerFiles = new Set<string>();
 	const belongs = membership({
 		cwd: layout.projectCwd,
+		localCwd: layout.localCwd,
 		currentFile: scope.currentFile,
+		ancestorFiles: layout.ancestorFiles,
 		readHeader,
 		ownerOf: (file) => {
 			const ownerFile = ownerByFile.get(file);
@@ -314,12 +668,16 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 			return directOwnerFiles.has(file) ? { kind: "current" } : undefined;
 		},
 	});
-	const projectFiles =
-		layout.projectDir === undefined ? [] : await sessionFiles(layout.projectDir);
-	const agentRunFiles = await discoverAgentRunFiles({
+	const fileKeyMatch =
+		scope.fileKey === undefined
+			? undefined
+			: (file: string) =>
+					scope.fileKey?.startsWith(shortKey(fileSource(file, layout))) === true;
+	const files = await discoverProjectSessionFiles({
 		layout,
-		projectFiles,
+		currentFile: scope.currentFile,
 		currentSessionId: scope.currentSessionId,
+		fileKeyMatch,
 		signal: scope.signal,
 		readHeader,
 		prefilter: ripgrepFilter,
@@ -327,15 +685,11 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 		ownerByFile,
 		directOwnerFiles,
 	});
-	const files = [...new Set([...projectFiles, ...agentRunFiles].map((file) => resolve(file)))];
 	const selected = await newestFirst(
-		files.filter(
-			(file) =>
-				scope.fileKey === undefined ||
-				scope.fileKey.startsWith(shortKey(fileSource(file, layout))),
-		),
+		fileKeyMatch === undefined ? files : files.filter(fileKeyMatch),
 	);
-	const searchRoot = searchRootFor(layout, agentRunFiles.length > 0);
+	const selectedPaths = selected.map(({ file }) => file);
+	const searchRoot = searchRootFor(layout, selectedPaths);
 	const prefilter =
 		scope.needles === undefined
 			? undefined
@@ -345,7 +699,11 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 		for (const file of prefilter === undefined ? phase : await prefilter(phase)) {
 			// Preserve newest-first traversal while closing each header stream before opening another.
 			if (await belongs(file)) {
-				yield { file, source: fileSource(file, layout) };
+				yield {
+					file,
+					source: fileSource(file, layout),
+					subagent: isSubagentFile(file, layout),
+				};
 			}
 		}
 	}

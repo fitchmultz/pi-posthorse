@@ -228,6 +228,7 @@ async function scanArchive(
 	file: string,
 	options: {
 		readonly source: string;
+		readonly subagent: boolean;
 		readonly query: string;
 		readonly signal?: AbortSignal | undefined;
 		readonly wanted?: LineMatcher | undefined;
@@ -243,7 +244,10 @@ async function scanArchive(
 		undefined,
 		options.wanted,
 	)) {
-		const hit = historyHit(item, options.query, options.source);
+		const hit = historyHit(item, options.query, {
+			source: options.source,
+			subagent: options.subagent,
+		});
 		if (hit === undefined) {
 			continue;
 		}
@@ -271,7 +275,7 @@ async function archivedMatches(
 			? undefined
 			: resolve(source.currentFile);
 	let skipped = 0;
-	for await (const { file, source: entrySource } of scopedSessionFiles({
+	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
 		dir: source.dir,
 		cwd: source.cwd,
 		currentFile: source.currentFile,
@@ -285,6 +289,7 @@ async function archivedMatches(
 			file,
 			{
 				source: entrySource,
+				subagent,
 				query: search.query,
 				signal: search.signal,
 				wanted,

@@ -135,24 +135,31 @@ function originalMatch(
 	}
 	return { mixed: true, text: original === originals[0] ? original : `[assistant] ${original}` };
 }
+function hitPriority(
+	entry: EntryLike,
+	original: { readonly text?: string; readonly mixed: boolean },
+): 0 | 1 {
+	if (original.mixed) {
+		return original.text === undefined ? 1 : 0;
+	}
+	return echoPriority(entry);
+}
 export function historyHit(
 	item: WindowedEntry,
 	query: string,
-	source = "",
+	origin: { readonly source?: string | undefined; readonly subagent?: boolean | undefined } = {},
 ): HistoryHit | undefined {
 	const { entry } = item;
 	const id = entry.id;
 	if (id === undefined || id === "" || !item.text.toLowerCase().includes(query)) {
 		return undefined;
 	}
+	const source = origin.source ?? "";
 	const original = originalMatch(item, query);
 	const text = original.text ?? item.text;
-	let priority = echoPriority(entry);
-	if (original.mixed) {
-		priority = original.text === undefined ? 1 : 0;
-	}
+	const priority = hitPriority(entry, original);
 	const qualifiedId = source === "" ? id : `${id}@${shortKey(source)}`;
-	const header = `${entry.timestamp ?? ""}${sourceTag(source)} [window ${item.windowId}] [${qualifiedId}] `;
+	const header = `${entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${qualifiedId}] `;
 	return {
 		id: qualifiedId,
 		priority,

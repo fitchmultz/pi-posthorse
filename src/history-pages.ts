@@ -140,8 +140,9 @@ export function historyReadPage(
 	item: WindowedEntry,
 	params: HistoryParams,
 	access: { readonly host: PolicyContext; readonly pages: PageAccess },
-	source = "",
+	origin: { readonly source?: string | undefined; readonly subagent?: boolean | undefined } = {},
 ): TextResult {
+	const source = origin.source ?? "";
 	const shownId = shownEntryId(item, params.id, source);
 	const offsets = readOffsets(item, params, shownId);
 	if (typeof offsets === "string") {
@@ -174,7 +175,7 @@ export function historyReadPage(
 			(params.limit ?? 0) > MAX_SEARCH_LIMIT
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
-		const header = `${item.entry.timestamp ?? ""}${sourceTag(source)} [window ${item.windowId}] [${shownId}] [chars ${offset}-${end} of ${item.text.length}] `;
+		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${shownId}] [chars ${offset}-${end} of ${item.text.length}] `;
 		return textResult(`${header}${item.text.slice(offset, end)}${more}${limitHint}`, images, {
 			kind: "history-read",
 			headerLength: header.length,

@@ -1,9 +1,14 @@
-import { existsSync } from "node:fs";
+import { existsSync, type Stats } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { errorCode, isRecord, optionalString } from "./contracts.ts";
 import { lfLines } from "./files.ts";
+import { mapBatch } from "./note-snapshots.ts";
+
+const HEADER_CHUNK_BYTES = 4 * 1024;
+const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
+const MAX_CACHED_HEADERS = 16_384;
 
 export type SessionFile = {
 	readonly file: string;
@@ -19,10 +24,13 @@ export type SessionHeaderInfo = {
 
 export type ProjectLayout = {
 	readonly projectDir?: string | undefined;
+	readonly localDir?: string | undefined;
 	readonly projectCwd: string;
+	readonly localCwd?: string | undefined;
 	readonly sessionsRoot: string;
 	readonly agentRunsDir?: string | undefined;
 	readonly currentRunOwnerId?: string | undefined;
+	readonly ancestorFiles: readonly string[];
 };
 
 export type HeaderReader = (file: string) => Promise<SessionHeaderInfo | undefined>;
@@ -71,13 +79,20 @@ export async function sessionFiles(dir: string): Promise<string[]> {
 }
 
 export async function newestFirst(files: readonly string[]): Promise<SessionFile[]> {
-	const stats = await Promise.all(
-		files.map(async (file) => {
+	const stats = await mapBatch(files, async (file): Promise<SessionFile | undefined> => {
+		try {
 			const info = await stat(file);
 			return { file, size: info.size, mtime: info.mtimeMs };
-		}),
-	);
-	return stats.sort((a, b) => b.mtime - a.mtime);
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") {
+				return undefined;
+			}
+			throw error;
+		}
+	});
+	return stats
+		.filter((item): item is SessionFile => item !== undefined)
+		.sort((a, b) => b.mtime - a.mtime);
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -87,6 +102,14 @@ function nonEmpty(value: string | undefined): string | undefined {
 function insideDir(dir: string, file: string): boolean {
 	const rel = relative(dir, file);
 	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+export function isEncodedSessionDir(name: string): boolean {
+	return name.length > 4 && name.startsWith("--") && name.endsWith("--");
+}
+
+export function isSubagentRunsDir(name: string): boolean {
+	return name === "agent-runs" || name === "subagent-runs";
 }
 
 function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
@@ -108,24 +131,91 @@ function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
 	}
 }
 
+type CachedHeader = {
+	readonly dev: number;
+	readonly ino: number;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly ctimeMs: number;
+	readonly header: SessionHeaderInfo;
+};
+const cachedHeaders = new Map<string, CachedHeader>();
+
+function matchingCachedHeader(file: string, info: Stats): SessionHeaderInfo | undefined {
+	const cached = cachedHeaders.get(file);
+	if (
+		cached !== undefined &&
+		cached.dev === info.dev &&
+		cached.ino === info.ino &&
+		cached.size === info.size &&
+		cached.mtimeMs === info.mtimeMs &&
+		cached.ctimeMs === info.ctimeMs
+	) {
+		return cached.header;
+	}
+	return undefined;
+}
+
+function rememberHeader(file: string, info: Stats, header: SessionHeaderInfo): void {
+	if (cachedHeaders.size >= MAX_CACHED_HEADERS && !cachedHeaders.has(file)) {
+		const oldest = cachedHeaders.keys().next().value;
+		if (oldest !== undefined) {
+			cachedHeaders.delete(oldest);
+		}
+	}
+	cachedHeaders.set(file, {
+		dev: info.dev,
+		ino: info.ino,
+		size: info.size,
+		mtimeMs: info.mtimeMs,
+		ctimeMs: info.ctimeMs,
+		header,
+	});
+}
+
+async function scanSessionHeader(
+	file: string,
+	signal?: AbortSignal,
+): Promise<SessionHeaderInfo | undefined> {
+	let scanned = 0;
+	for await (const line of lfLines(file, signal, HEADER_CHUNK_BYTES)) {
+		scanned += line.length + 1;
+		if (scanned > MAX_HEADER_SCAN_BYTES) {
+			return undefined;
+		}
+		const header = parseHeaderLine(line);
+		if (header !== null) {
+			return header;
+		}
+	}
+	return undefined;
+}
+
 async function readSessionHeader(
 	file: string,
 	signal?: AbortSignal,
 ): Promise<SessionHeaderInfo | undefined> {
+	signal?.throwIfAborted();
 	try {
-		for await (const line of lfLines(file, signal)) {
-			const header = parseHeaderLine(line);
-			if (header !== null) {
-				return header;
-			}
+		const info = await stat(file);
+		if (!info.isFile()) {
+			return undefined;
 		}
+		const cached = matchingCachedHeader(file, info);
+		if (cached !== undefined) {
+			return cached;
+		}
+		const header = await scanSessionHeader(file, signal);
+		if (header !== undefined) {
+			rememberHeader(file, info, header);
+		}
+		return header;
 	} catch (error) {
 		if (errorCode(error) === "ENOENT") {
 			return undefined;
 		}
 		throw error;
 	}
-	return undefined;
 }
 
 export function headerReader(signal?: AbortSignal): HeaderReader {
@@ -166,28 +256,57 @@ function agentRunContext(dir: string): AgentRunContext | undefined {
 	}
 }
 
-async function rootAncestor(
+function isInsideSubagentTree(file: string): boolean {
+	let current = dirname(resolve(file));
+	while (true) {
+		const parent = dirname(current);
+		if (parent === current) {
+			return false;
+		}
+		if (isSubagentRunsDir(basename(parent))) {
+			return true;
+		}
+		current = parent;
+	}
+}
+
+type SessionAncestor = { readonly file: string; readonly header: SessionHeaderInfo };
+
+async function ancestorChain(
 	start: string | undefined,
 	readHeader: HeaderReader,
-): Promise<{ readonly file: string; readonly header: SessionHeaderInfo } | undefined> {
+	originFile?: string,
+): Promise<SessionAncestor[]> {
 	const seen = new Set<string>();
+	if (originFile !== undefined) {
+		seen.add(resolve(originFile));
+	}
+	const chain: SessionAncestor[] = [];
 	const first = nonEmpty(start);
 	let current = first === undefined ? undefined : resolve(first);
-	let last: { readonly file: string; readonly header: SessionHeaderInfo } | undefined;
-	while (current !== undefined && !seen.has(current)) {
+	while (current !== undefined) {
+		if (seen.has(current)) {
+			break;
+		}
 		seen.add(current);
 		const header = await readHeader(current);
 		if (header === undefined) {
 			break;
 		}
-		last = { file: current, header };
+		chain.push({ file: current, header });
 		const next = nonEmpty(header.parentSession);
 		current = next === undefined ? undefined : resolve(next);
 	}
-	return last;
+	return chain;
 }
 
-type DiscoveredLayout = { readonly projectDir?: string | undefined; readonly projectCwd: string };
+type DiscoveredLayout = {
+	readonly projectDir?: string | undefined;
+	readonly localDir?: string | undefined;
+	readonly projectCwd: string;
+	readonly localCwd?: string | undefined;
+	readonly ancestorFiles: readonly string[];
+};
 type CachedSiblingLayout = {
 	readonly anchorFile?: string | undefined;
 	readonly layout: DiscoveredLayout;
@@ -198,24 +317,44 @@ function isValidCachedLayout(cached: CachedSiblingLayout): boolean {
 	if (cached.anchorFile !== undefined && !existsSync(cached.anchorFile)) {
 		return false;
 	}
-	return cached.layout.projectDir === undefined || existsSync(cached.layout.projectDir);
+	return (
+		(cached.layout.projectDir === undefined || existsSync(cached.layout.projectDir)) &&
+		(cached.layout.localDir === undefined || existsSync(cached.layout.localDir))
+	);
 }
 
 function siblingProjectDirOf(file: string, sessionsRoot: string): string | undefined {
 	const rel = relative(sessionsRoot, resolve(file));
+	if (isAbsolute(rel)) {
+		return undefined;
+	}
 	const [first] = rel.split(sep);
-	return first === undefined || first === "" || first === ".." || first === "agent-runs"
+	return first === undefined || first === "" || first === ".." || isSubagentRunsDir(first)
 		? undefined
 		: join(sessionsRoot, first);
+}
+
+export function isSubagentFile(file: string, layout: ProjectLayout): boolean {
+	const resolved = resolve(file);
+	if (isInsideSubagentTree(resolved)) {
+		return true;
+	}
+	for (const dir of [layout.projectDir, layout.localDir]) {
+		if (dir !== undefined && insideDir(dir, resolved)) {
+			return dirname(resolved) !== dir;
+		}
+	}
+	const siblingDir = siblingProjectDirOf(resolved, layout.sessionsRoot);
+	return siblingDir !== undefined && dirname(resolved) !== siblingDir;
 }
 
 async function listSiblingSessionFiles(sessionsRoot: string): Promise<string[]> {
 	try {
 		const entries = await readdir(sessionsRoot, { withFileTypes: true });
 		const siblingDirs = entries
-			.filter((entry) => entry.isDirectory() && entry.name !== "agent-runs")
+			.filter((entry) => entry.isDirectory() && !isSubagentRunsDir(entry.name))
 			.map((entry) => join(sessionsRoot, entry.name));
-		return (await Promise.all(siblingDirs.map((dir) => sessionFiles(dir)))).flat();
+		return (await mapBatch(siblingDirs, sessionFiles)).flat();
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
 			throw error;
@@ -233,17 +372,37 @@ type SiblingLookup = {
 	readonly signal?: AbortSignal | undefined;
 };
 
-function toCachedOwnerLayout(
+async function toCachedOwnerLayout(
 	file: string,
 	header: SessionHeaderInfo,
 	lookup: SiblingLookup,
-): CachedSiblingLayout {
+): Promise<CachedSiblingLayout> {
+	const resolvedFile = resolve(file);
+	const localDir = siblingProjectDirOf(resolvedFile, lookup.runCtx.sessionsRoot);
 	const ownerCwd = nonEmpty(header.cwd);
+	const resolvedOwnerCwd = ownerCwd === undefined ? lookup.cwd : resolve(ownerCwd);
+	const chain = await ancestorChain(header.parentSession, lookup.readHeader, resolvedFile);
+	const root = chain.at(-1);
+	if (root !== undefined && agentRunContext(dirname(root.file)) === undefined) {
+		const rootDir = dirname(root.file);
+		const rootCwd = nonEmpty(root.header.cwd);
+		return {
+			anchorFile: resolvedFile,
+			layout: {
+				projectDir: rootDir,
+				localDir: localDir === rootDir ? undefined : localDir,
+				projectCwd: rootCwd === undefined ? resolvedOwnerCwd : resolve(rootCwd),
+				localCwd: resolvedOwnerCwd,
+				ancestorFiles: [resolvedFile, ...chain.map((item) => item.file)],
+			},
+		};
+	}
 	return {
-		anchorFile: resolve(file),
+		anchorFile: resolvedFile,
 		layout: {
-			projectDir: siblingProjectDirOf(file, lookup.runCtx.sessionsRoot),
-			projectCwd: ownerCwd === undefined ? lookup.cwd : resolve(ownerCwd),
+			projectDir: localDir,
+			projectCwd: resolvedOwnerCwd,
+			ancestorFiles: [resolvedFile],
 		},
 	};
 }
@@ -255,7 +414,7 @@ async function findOwnerInFiles(
 	for (const file of files) {
 		const header = await lookup.readHeader(file);
 		if (header?.id === lookup.runCtx.ownerId) {
-			return toCachedOwnerLayout(file, header, lookup);
+			return await toCachedOwnerLayout(file, header, lookup);
 		}
 	}
 	return undefined;
@@ -361,7 +520,7 @@ async function sampleSiblingDirsForCwd(
 	}
 	return {
 		anchorFile: resolve(best.file),
-		layout: { projectDir: best.dir, projectCwd: lookup.cwd },
+		layout: { projectDir: best.dir, projectCwd: lookup.cwd, ancestorFiles: [] },
 	};
 }
 
@@ -387,6 +546,7 @@ async function matchFallbackCwdLayout(
 				layout: {
 					projectDir: siblingProjectDirOf(file, lookup.runCtx.sessionsRoot),
 					projectCwd: lookup.cwd,
+					ancestorFiles: [],
 				},
 			};
 		}
@@ -412,7 +572,7 @@ async function discoverSiblingProjectLayout(
 	}
 	const siblingFiles = await listSiblingSessionFiles(runCtx.sessionsRoot);
 	if (siblingFiles.length === 0) {
-		return { projectDir: undefined, projectCwd: cwd };
+		return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };
 	}
 	const lookup: SiblingLookup = {
 		cwd,
@@ -427,7 +587,30 @@ async function discoverSiblingProjectLayout(
 		resolvedSiblingLayouts.set(cacheKey, match);
 		return match.layout;
 	}
-	return { projectDir: undefined, projectCwd: cwd };
+	return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };
+}
+
+function ancestorAgentRunLayout(
+	chain: readonly SessionAncestor[],
+	ancestor: SessionAncestor,
+	cwd: string,
+	runCtx: AgentRunContext,
+): ProjectLayout {
+	const rootDir = dirname(ancestor.file);
+	const nearestMain = chain.find((item) => agentRunContext(dirname(item.file)) === undefined);
+	const localDir = nearestMain === undefined ? undefined : dirname(nearestMain.file);
+	const ancestorCwd = nonEmpty(ancestor.header.cwd);
+	const localMainCwd = nonEmpty(nearestMain?.header.cwd);
+	return {
+		projectDir: rootDir,
+		localDir: localDir === rootDir ? undefined : localDir,
+		projectCwd: ancestorCwd === undefined ? cwd : resolve(ancestorCwd),
+		localCwd: localMainCwd === undefined ? cwd : resolve(localMainCwd),
+		sessionsRoot: runCtx.sessionsRoot,
+		agentRunsDir: runCtx.agentRunsDir,
+		currentRunOwnerId: runCtx.ownerId,
+		ancestorFiles: chain.map((item) => item.file),
+	};
 }
 
 async function resolveAgentRunLayout(
@@ -442,24 +625,108 @@ async function resolveAgentRunLayout(
 		(currentFile === undefined
 			? undefined
 			: (await deps.readHeader(currentFile))?.parentSession);
-	const ancestor = await rootAncestor(parent, deps.readHeader);
+	const chain = await ancestorChain(parent, deps.readHeader, currentFile);
+	const ancestor = chain.at(-1);
 	if (ancestor !== undefined && agentRunContext(dirname(ancestor.file)) === undefined) {
-		const ancestorCwd = nonEmpty(ancestor.header.cwd);
-		return {
-			projectDir: dirname(ancestor.file),
-			projectCwd: ancestorCwd === undefined ? cwd : resolve(ancestorCwd),
-			sessionsRoot: runCtx.sessionsRoot,
-			agentRunsDir: runCtx.agentRunsDir,
-			currentRunOwnerId: runCtx.ownerId,
-		};
+		return ancestorAgentRunLayout(chain, ancestor, cwd, runCtx);
 	}
 	const discovered = await discoverSiblingProjectLayout(cwd, runCtx, deps, scope.signal);
 	return {
 		projectDir: discovered.projectDir,
+		localDir: discovered.localDir,
 		projectCwd: discovered.projectCwd,
+		localCwd: discovered.localCwd,
 		sessionsRoot: runCtx.sessionsRoot,
 		agentRunsDir: runCtx.agentRunsDir,
 		currentRunOwnerId: runCtx.ownerId,
+		ancestorFiles: [...chain.map((item) => item.file), ...discovered.ancestorFiles],
+	};
+}
+
+function existingAgentRunsDir(sessionsRoot: string, projectDir: string): string | undefined {
+	const candidate = join(sessionsRoot, "agent-runs");
+	return resolve(candidate) !== projectDir && existsSync(candidate) ? candidate : undefined;
+}
+
+function chooseSessionsRoot(localDir: string, rootDir: string): string {
+	const rootParent = dirname(rootDir);
+	if (basename(rootParent) === "sessions" || isEncodedSessionDir(basename(rootDir))) {
+		return rootParent;
+	}
+	return dirname(localDir);
+}
+
+async function resolveRootAgentRunMainLayout(
+	rootRunCtx: AgentRunContext,
+	local: {
+		readonly dir: string;
+		readonly cwd: string;
+		readonly ancestorFiles: readonly string[];
+	},
+	deps: LayoutDeps,
+	signal?: AbortSignal,
+): Promise<ProjectLayout> {
+	const discovered = await discoverSiblingProjectLayout(local.cwd, rootRunCtx, deps, signal);
+	const localDir =
+		discovered.projectDir === undefined || discovered.projectDir === local.dir
+			? undefined
+			: local.dir;
+	return {
+		projectDir: discovered.projectDir ?? local.dir,
+		localDir,
+		projectCwd: discovered.projectCwd,
+		localCwd: local.cwd,
+		sessionsRoot: rootRunCtx.sessionsRoot,
+		agentRunsDir: rootRunCtx.agentRunsDir,
+		ancestorFiles: [...local.ancestorFiles, ...discovered.ancestorFiles],
+	};
+}
+
+async function resolveMainSessionLayout(
+	scope: SessionScope,
+	dir: string,
+	cwd: string,
+	deps: LayoutDeps,
+): Promise<ProjectLayout> {
+	const currentFile = nonEmpty(scope.currentFile);
+	const parent =
+		nonEmpty(scope.parentSession) ??
+		(currentFile === undefined
+			? undefined
+			: (await deps.readHeader(currentFile))?.parentSession);
+	const chain = await ancestorChain(parent, deps.readHeader, currentFile);
+	const ancestorFiles = chain.map((item) => item.file);
+	const root = chain.at(-1);
+	if (root === undefined) {
+		const sessionsRoot = dirname(dir);
+		return {
+			projectDir: dir,
+			projectCwd: cwd,
+			sessionsRoot,
+			agentRunsDir: existingAgentRunsDir(sessionsRoot, dir),
+			ancestorFiles,
+		};
+	}
+	const rootRunCtx = agentRunContext(dirname(root.file));
+	if (rootRunCtx !== undefined) {
+		return resolveRootAgentRunMainLayout(
+			rootRunCtx,
+			{ dir, cwd, ancestorFiles },
+			deps,
+			scope.signal,
+		);
+	}
+	const rootDir = dirname(root.file);
+	const rootCwd = nonEmpty(root.header.cwd);
+	const sessionsRoot = chooseSessionsRoot(dir, rootDir);
+	return {
+		projectDir: rootDir,
+		localDir: rootDir === dir ? undefined : dir,
+		projectCwd: rootCwd === undefined ? cwd : resolve(rootCwd),
+		localCwd: cwd,
+		sessionsRoot,
+		agentRunsDir: existingAgentRunsDir(sessionsRoot, rootDir),
+		ancestorFiles,
 	};
 }
 
@@ -473,15 +740,7 @@ export async function resolveProjectLayout(
 	const currentFile = nonEmpty(scope.currentFile);
 	const runCtx = agentRunContext(currentFile === undefined ? dir : dirname(currentFile));
 	if (runCtx === undefined) {
-		const sessionsRoot = dirname(dir);
-		const candidate = join(sessionsRoot, "agent-runs");
-		return {
-			projectDir: dir,
-			projectCwd: cwd,
-			sessionsRoot,
-			agentRunsDir:
-				resolve(candidate) !== dir && existsSync(candidate) ? candidate : undefined,
-		};
+		return resolveMainSessionLayout(scope, dir, cwd, { readHeader, prefilter });
 	}
 	return resolveAgentRunLayout(scope, cwd, runCtx, { readHeader, prefilter });
 }
@@ -494,152 +753,15 @@ export function fileSource(file: string, layout: ProjectLayout): string {
 	return relative(layout.sessionsRoot, resolved);
 }
 
-export function searchRootFor(layout: ProjectLayout, hasAgentRuns: boolean): string {
-	if (!hasAgentRuns) {
-		return layout.projectDir ?? layout.sessionsRoot;
+export function searchRootFor(layout: ProjectLayout, files: readonly string[]): string {
+	const { projectDir, sessionsRoot } = layout;
+	if (files.length === 0) {
+		return projectDir ?? sessionsRoot;
 	}
-	if (layout.projectDir === undefined || dirname(layout.projectDir) === layout.sessionsRoot) {
-		return layout.sessionsRoot;
+	if (projectDir !== undefined && files.every((file) => insideDir(projectDir, file))) {
+		return projectDir;
 	}
-	return resolve("/");
-}
-
-async function agentRunOwnerDirs(agentRunsDir: string): Promise<Set<string>> {
-	try {
-		const entries = await readdir(agentRunsDir, { withFileTypes: true });
-		return new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
-	} catch (error) {
-		if (errorCode(error) === "ENOENT") {
-			return new Set();
-		}
-		throw error;
-	}
-}
-
-export type AgentRunDiscovery = {
-	readonly layout: ProjectLayout;
-	readonly projectFiles: readonly string[];
-	readonly currentSessionId?: string | undefined;
-	readonly signal?: AbortSignal | undefined;
-	readonly readHeader: HeaderReader;
-	readonly prefilter: PrefilterRunner;
-	readonly belongs: (file: string) => Promise<boolean>;
-	readonly ownerByFile: Map<string, string>;
-	readonly directOwnerFiles: Set<string>;
-};
-
-async function collectOwnersFromFiles(
-	files: readonly string[],
-	ownerDirs: ReadonlySet<string>,
-	readHeader: HeaderReader,
-	owners: Map<string, string>,
-): Promise<void> {
-	for (const file of files) {
-		const id = (await readHeader(file))?.id;
-		if (id !== undefined && ownerDirs.has(id) && !owners.has(id)) {
-			owners.set(id, resolve(file));
-		}
-	}
-}
-
-function partitionHintedOwnerFiles(
-	projectFiles: readonly string[],
-	ownerDirs: ReadonlySet<string>,
-): { readonly hinted: string[]; readonly remaining: string[] } {
-	const ids = [...ownerDirs];
-	const hinted: string[] = [];
-	const remaining: string[] = [];
-	for (const file of projectFiles) {
-		const name = basename(file);
-		if (ids.some((id) => name.includes(id))) {
-			hinted.push(file);
-		} else {
-			remaining.push(file);
-		}
-	}
-	return { hinted, remaining };
-}
-
-async function matchingProjectOwners(
-	input: AgentRunDiscovery,
-	ownerDirs: ReadonlySet<string>,
-): Promise<Map<string, string>> {
-	const owners = new Map<string, string>();
-	const { projectDir } = input.layout;
-	if (projectDir === undefined || input.projectFiles.length === 0 || ownerDirs.size === 0) {
-		return owners;
-	}
-	const { hinted, remaining } = partitionHintedOwnerFiles(input.projectFiles, ownerDirs);
-	await collectOwnersFromFiles(hinted, ownerDirs, input.readHeader, owners);
-	const unmatchedIds = [...ownerDirs].filter((id) => !owners.has(id));
-	if (unmatchedIds.length === 0 || remaining.length === 0) {
-		return owners;
-	}
-	const needles = unmatchedIds.map((id) => `"id":${JSON.stringify(id)}`);
-	const candidates = await input.prefilter(projectDir, needles, input.signal)(remaining);
-	await collectOwnersFromFiles(candidates, ownerDirs, input.readHeader, owners);
-	return owners;
-}
-
-type AgentRunTarget = { readonly id: string; readonly ownerFile?: string | undefined };
-
-async function eligibleOwnerTargets(
-	input: AgentRunDiscovery,
-	ownerDirs: ReadonlySet<string>,
-): Promise<AgentRunTarget[]> {
-	const projectOwners = await matchingProjectOwners(input, ownerDirs);
-	const targets: AgentRunTarget[] = [];
-	const seen = new Set<string>();
-	for (const [id, ownerFile] of projectOwners) {
-		if (await input.belongs(ownerFile)) {
-			targets.push({ id, ownerFile });
-			seen.add(id);
-		}
-	}
-	for (const id of [input.layout.currentRunOwnerId, input.currentSessionId]) {
-		const ownerId = nonEmpty(id);
-		if (
-			ownerId !== undefined &&
-			ownerDirs.has(ownerId) &&
-			!projectOwners.has(ownerId) &&
-			!seen.has(ownerId)
-		) {
-			targets.push({ id: ownerId });
-			seen.add(ownerId);
-		}
-	}
-	return targets;
-}
-
-export async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]> {
-	const { agentRunsDir } = input.layout;
-	if (agentRunsDir === undefined) {
-		return [];
-	}
-	const ownerDirs = await agentRunOwnerDirs(agentRunsDir);
-	if (ownerDirs.size === 0) {
-		return [];
-	}
-	const targets = await eligibleOwnerTargets(input, ownerDirs);
-	const groups = await Promise.all(
-		targets.map(async (target) => ({
-			target,
-			files: await sessionFiles(join(agentRunsDir, target.id)),
-		})),
-	);
-	const discovered: string[] = [];
-	for (const { target, files } of groups) {
-		for (const file of files) {
-			const resolved = resolve(file);
-			discovered.push(resolved);
-			if (target.ownerFile !== undefined) {
-				input.ownerByFile.set(resolved, target.ownerFile);
-			} else {
-				input.directOwnerFiles.add(resolved);
-			}
-		}
-	}
-	return discovered;
+	return files.every((file) => insideDir(sessionsRoot, file)) ? sessionsRoot : resolve("/");
 }
 
 type RunOwner =
@@ -649,18 +771,33 @@ type RunOwner =
 
 export type MembershipConfig = {
 	readonly cwd: string;
+	readonly localCwd?: string | undefined;
 	readonly currentFile?: string | undefined;
+	readonly ancestorFiles?: readonly string[] | undefined;
 	readonly readHeader: HeaderReader;
 	readonly ownerOf: (file: string) => RunOwner;
 };
+
+function matchesProjectCwd(headerCwd: string | undefined, config: MembershipConfig): boolean {
+	const cwd = nonEmpty(headerCwd);
+	if (cwd === undefined) {
+		return false;
+	}
+	const resolvedCwd = resolve(cwd);
+	return (
+		resolvedCwd === config.cwd ||
+		(config.localCwd !== undefined && resolvedCwd === config.localCwd)
+	);
+}
 
 /** Scope memoization is owned by one enumeration; forked and subagent runs inherit their parent's project. */
 export function membership(config: MembershipConfig): (file: string) => Promise<boolean> {
 	const visible = new Map<string, boolean>();
 	const rawCurrent = nonEmpty(config.currentFile);
 	const currentFile = rawCurrent === undefined ? undefined : resolve(rawCurrent);
+	const ancestors = new Set((config.ancestorFiles ?? []).map((file) => resolve(file)));
 	const fileBelongs = async (key: string, header: SessionHeaderInfo): Promise<boolean> => {
-		if (key === currentFile) {
+		if (key === currentFile || ancestors.has(key)) {
 			return true;
 		}
 		const parent = nonEmpty(header.parentSession);
@@ -677,8 +814,7 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 		if (owner !== undefined) {
 			return belongs(owner.file);
 		}
-		const headerCwd = nonEmpty(header.cwd);
-		return headerCwd !== undefined && resolve(headerCwd) === config.cwd;
+		return matchesProjectCwd(header.cwd, config);
 	};
 	const belongs = async (file: string): Promise<boolean> => {
 		const key = resolve(file);

@@ -1,5 +1,4 @@
 import { hash } from "node:crypto";
-import { sep } from "node:path";
 import {
 	isRecord,
 	optionalString,
@@ -116,9 +115,9 @@ export function isRecoveryCall(part: unknown): boolean {
 export function shortKey(text: string): string {
 	return hash("sha256", text, "base64url").slice(0, 10);
 }
-/** Nested session files are subagent runs, whose input came from a parent agent. */
-export function sourceTag(source: string): string {
-	return source.includes(sep) ? " [subagent]" : "";
+/** Genuine subagent runs carry a provenance tag because their input came from a parent agent. */
+export function sourceTag(subagent: boolean): string {
+	return subagent ? " [subagent]" : "";
 }
 export function excerptAround(text: string, index: number, before: number, length: number): string {
 	const start = Math.max(0, index - before);
