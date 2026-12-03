@@ -6432,3 +6432,94 @@ await test("all-session history anchors project scope on immutable session heade
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+await test("agent-runs fallback cwd discovery selects the newest matching sibling project directory", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-sibling-fallback-"));
+	try {
+		const sessionsRoot = join(root, "sessions");
+		const projectCwd = join(root, "work", "shared-proj");
+		const staleDir = join(sessionsRoot, "00-stale-copy");
+		const activeDir = join(sessionsRoot, "zz-active-project");
+		const childDir = join(sessionsRoot, "agent-runs", "deleted-owner-uuid", "run-1");
+		mkdirSync(staleDir, { recursive: true });
+		mkdirSync(activeDir, { recursive: true });
+		mkdirSync(childDir, { recursive: true });
+
+		const staleFile = join(staleDir, "2026-01-01T00-00-00-000Z_stale.jsonl");
+		const activeFile = join(activeDir, "2026-01-02T00-00-00-000Z_active.jsonl");
+		const childFile = join(childDir, "2026-01-03T00-00-00-000Z_child.jsonl");
+		writeFileSync(
+			staleFile,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "stale-1", cwd: projectCwd }),
+				JSON.stringify({
+					type: "message",
+					id: "st-1",
+					parentId: null,
+					message: { role: "user", content: "FALLBACK_DIR_NEEDLE stale copy" },
+				}),
+			].join("\n") + "\n",
+		);
+		writeFileSync(
+			activeFile,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "active-1", cwd: projectCwd }),
+				JSON.stringify({
+					type: "message",
+					id: "ac-1",
+					parentId: null,
+					message: { role: "user", content: "FALLBACK_DIR_NEEDLE newest active" },
+				}),
+			].join("\n") + "\n",
+		);
+		writeFileSync(
+			childFile,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "child-1", cwd: projectCwd }),
+				JSON.stringify({
+					type: "message",
+					id: "ch-1",
+					parentId: null,
+					message: { role: "user", content: "FALLBACK_DIR_NEEDLE child entry" },
+				}),
+			].join("\n") + "\n",
+		);
+		utimesSync(staleFile, 1_700_000_000, 1_700_000_000);
+		utimesSync(activeFile, 1_700_000_100, 1_700_000_100);
+		utimesSync(childFile, 1_700_000_200, 1_700_000_200);
+
+		const { tools, context: base } = await setup();
+		const childCtx: TestContext = {
+			...base,
+			cwd: projectCwd,
+			sessionManager: {
+				...base.sessionManager,
+				getHeader: () => ({
+					type: "session",
+					version: 3,
+					id: "child-1",
+					timestamp: "2026-01-03T00:00:00Z",
+					cwd: projectCwd,
+				}),
+				getSessionDir: () => childDir,
+				getSessionFile: () => childFile,
+				getSessionId: () => "child-1",
+				getBranch: () => [],
+				buildSessionProjection: emptyProjection,
+			},
+		};
+		const hits = toolText(
+			await run(
+				tools,
+				"history",
+				{ op: "search", query: "FALLBACK_DIR_NEEDLE", all: true, limit: 20 },
+				childCtx,
+			),
+		);
+		assert.match(hits, /FALLBACK_DIR_NEEDLE newest active/);
+		assert.match(hits, /FALLBACK_DIR_NEEDLE child entry/);
+		assert.doesNotMatch(hits, /FALLBACK_DIR_NEEDLE stale copy/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

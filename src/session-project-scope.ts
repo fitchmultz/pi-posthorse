@@ -77,7 +77,9 @@ export async function newestFirst(files: readonly string[]): Promise<SessionFile
 			return { file, size: info.size, mtime: info.mtimeMs };
 		}),
 	);
-	return stats.sort((a, b) => b.mtime - a.mtime);
+	return stats.sort((a, b) =>
+		b.mtime !== a.mtime ? b.mtime - a.mtime : a.file.localeCompare(b.file),
+	);
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -300,25 +302,69 @@ function groupFilesBySiblingDir(
 	return byDir;
 }
 
+type SampledDirResult = {
+	readonly match?:
+		| { readonly dir: string; readonly file: string; readonly mtime: number }
+		| undefined;
+	readonly uncheckedCeilingMtime: number;
+};
+
+async function sampleSingleSiblingDir(
+	dir: string,
+	files: readonly string[],
+	lookup: SiblingLookup,
+): Promise<SampledDirResult> {
+	const sorted = await newestFirst(files);
+	const samples = sorted.slice(0, 3);
+	const lastSample = samples.at(-1);
+	const uncheckedCeilingMtime =
+		sorted.length > samples.length && lastSample !== undefined
+			? lastSample.mtime
+			: Number.NEGATIVE_INFINITY;
+	for (const sample of samples) {
+		const sampleCwd = nonEmpty((await lookup.readHeader(sample.file))?.cwd);
+		if (sampleCwd !== undefined && resolve(sampleCwd) === lookup.cwd) {
+			return {
+				match: { dir, file: sample.file, mtime: sample.mtime },
+				uncheckedCeilingMtime,
+			};
+		}
+	}
+	return { uncheckedCeilingMtime };
+}
+
+function isBetterSampleMatch(
+	candidate: NonNullable<SampledDirResult["match"]>,
+	best: NonNullable<SampledDirResult["match"]> | undefined,
+): boolean {
+	if (best === undefined || candidate.mtime !== best.mtime) {
+		return best === undefined || candidate.mtime > best.mtime;
+	}
+	return candidate.file.localeCompare(best.file) < 0;
+}
+
 async function sampleSiblingDirsForCwd(
 	lookup: SiblingLookup,
 ): Promise<CachedSiblingLayout | undefined> {
+	let best: NonNullable<SampledDirResult["match"]> | undefined;
+	let maxUncheckedCeiling = Number.NEGATIVE_INFINITY;
 	for (const [dir, files] of groupFilesBySiblingDir(
 		lookup.siblingFiles,
 		lookup.runCtx.sessionsRoot,
 	)) {
-		const samples = (await newestFirst(files)).slice(0, 3);
-		for (const sample of samples) {
-			const sampleCwd = nonEmpty((await lookup.readHeader(sample.file))?.cwd);
-			if (sampleCwd !== undefined && resolve(sampleCwd) === lookup.cwd) {
-				return {
-					anchorFile: resolve(sample.file),
-					layout: { projectDir: dir, projectCwd: lookup.cwd },
-				};
-			}
+		const result = await sampleSingleSiblingDir(dir, files, lookup);
+		maxUncheckedCeiling = Math.max(maxUncheckedCeiling, result.uncheckedCeilingMtime);
+		if (result.match !== undefined && isBetterSampleMatch(result.match, best)) {
+			best = result.match;
 		}
 	}
-	return undefined;
+	if (best === undefined || maxUncheckedCeiling > best.mtime) {
+		return undefined;
+	}
+	return {
+		anchorFile: resolve(best.file),
+		layout: { projectDir: best.dir, projectCwd: lookup.cwd },
+	};
 }
 
 async function matchFallbackCwdLayout(
