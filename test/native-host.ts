@@ -4041,12 +4041,14 @@ await test("notes and history honor active change_dir execution cwd, fail closed
 	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
 	t.after(() => rmSync(workspace, { recursive: true, force: true }));
 	const launchDir = join(workspace, "ecosystem");
+	const docsDir = join(launchDir, "docs");
 	const repoB = join(workspace, "repo-b");
-	mkdirSync(launchDir, { recursive: true });
-	mkdirSync(repoB, { recursive: true });
+	const repoBSub = join(repoB, "sub");
+	mkdirSync(docsDir, { recursive: true });
+	mkdirSync(repoBSub, { recursive: true });
+	execFileSync("git", ["init", "-q"], { cwd: launchDir, stdio: "ignore" });
 	execFileSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
 
-	// Seed a separate session in repoB so history(all: true) can discover it after change_dir -> repoB.
 	const repoBSession = await fixture(t, {
 		cwd: repoB,
 		fileExtension: true,
@@ -4054,6 +4056,13 @@ await test("notes and history honor active change_dir execution cwd, fail closed
 	});
 	repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
 	await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE: destination session content");
+
+	const repoASession = await fixture(t, {
+		cwd: launchDir,
+		manager: (cwd) => SessionManager.create(cwd),
+	});
+	repoASession.faux.setResponses([fauxAssistantMessage("Repo A historical answer.")]);
+	await repoASession.session.prompt("REPO_A_HISTORICAL_NEEDLE: launch session content");
 
 	let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
 	const targetManagers = new Set<unknown>();
@@ -4090,20 +4099,29 @@ await test("notes and history honor active change_dir execution cwd, fail closed
 	const listOutput = await notesCall(main, { op: "list" });
 	assert.match(listOutput, /slice\.md/u);
 
-	const historySearch = await nativeCall(
-		main,
-		fauxToolCall("history", {
-			op: "search",
-			query: "REPO_B_HISTORICAL_NEEDLE",
-			all: true,
-		}),
-	);
-	assert.equal(historySearch.isError, false, textOf(historySearch));
 	assert.notEqual(
 		main.sessionManager.getSessionDir(),
 		repoBSession.sessionManager.getSessionDir(),
 	);
-	assert.match(textOf(historySearch), /REPO_B_HISTORICAL_NEEDLE: destination session content/u);
+	for (const [cwd, expected, other] of [
+		[docsDir, "REPO_A_HISTORICAL_NEEDLE: launch session content", "REPO_B"],
+		[repoB, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
+		[repoBSub, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
+	] as const) {
+		activeReply = { cwd };
+		const search = await nativeCall(
+			main,
+			fauxToolCall("history", { op: "search", query: "HISTORICAL_NEEDLE", all: true }),
+		);
+		const output = textOf(search);
+		assert.equal(search.isError, false, output);
+		assert.ok(output.includes(expected), `${cwd}: ${output}`);
+		assert.ok(!output.includes(other), `${cwd}: ${output}`);
+		const id = requireValue(output.match(/\b[\w-]+@[\w-]+/u)?.[0]);
+		const read = await nativeCall(main, fauxToolCall("history", { op: "read", id }));
+		assert.equal(read.isError, false, textOf(read));
+		assert.ok(textOf(read).includes(expected), `${cwd}: ${textOf(read)}`);
+	}
 
 	// Fail closed when active change_dir directory was removed.
 	const deletedDir = join(workspace, "deleted-worktree");

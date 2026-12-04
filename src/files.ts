@@ -232,21 +232,27 @@ function gitRoot(dir: string, marker: string): string {
 	);
 	return basename(common) === ".git" ? dirname(common) : common;
 }
-/** Conventional repos share the primary checkout; separate Git directories own their shared root. */
-function notesRoot(cwd: string): string {
+export function gitWorktreeRoot(cwd: string): string | undefined {
 	for (let dir = cwd; ; dir = dirname(dir)) {
-		const marker = join(dir, ".git");
-		if (existsSync(marker)) {
-			try {
-				return gitRoot(dir, marker);
-			} catch {
-				return dir;
-			} // Orphaned worktrees retain local notes.
+		if (existsSync(join(dir, ".git"))) {
+			return dir;
 		}
 		if (dirname(dir) === dir) {
-			return cwd;
+			return undefined;
 		}
 	}
+}
+/** Conventional repos share the primary checkout; separate Git directories own their shared root. */
+function notesRoot(cwd: string): string {
+	const root = gitWorktreeRoot(cwd);
+	if (root === undefined) {
+		return cwd;
+	}
+	try {
+		return gitRoot(root, join(root, ".git"));
+	} catch {
+		return root;
+	} // Orphaned worktrees retain local notes.
 }
 function packageRelativePath(installs: string, root: string): string | undefined {
 	const path = relative(installs, root);

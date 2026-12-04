@@ -8,6 +8,7 @@ import { historyMatches, historyParameters, type HistorySource } from "./history
 import { queryExecutionCwd, sessionBranchMetadata, type EventHost } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
 import { scopedSessionFiles, sessionWindowEntries } from "./session-files.ts";
+import { historyProjectCwd } from "./session-project-scope.ts";
 
 type LocatedEntry = {
 	readonly item: WindowedEntry;
@@ -83,15 +84,15 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 	const header = manager.getHeader();
 	const getEntry = (manager as { readonly getEntry?: (id: string) => unknown }).getEntry;
 	const queried = queryExecutionCwd(events, ctx);
-	const launchCwd = fallbackHistoryCwd(header?.cwd, ctx.cwd);
-	const activeCwd = queried.active ? queried.resolve() : launchCwd;
+	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
+	const cwd = queried.active ? historyProjectCwd(launchCwd, queried.resolve()) : launchCwd;
 	const dir = manager.getSessionDir();
 	return {
 		dir:
-			activeCwd !== launchCwd && basename(dir) === encodedCwd(launchCwd)
-				? join(dirname(dir), encodedCwd(activeCwd))
+			cwd !== launchCwd && basename(dir) === encodedCwd(launchCwd)
+				? join(dirname(dir), encodedCwd(cwd))
 				: dir,
-		cwd: resolve(activeCwd),
+		cwd,
 		currentFile: manager.getSessionFile(),
 		currentSessionId: header?.id,
 		parentSession: header?.parentSession,
