@@ -33,9 +33,10 @@ function verifyToolchain(root: string): void {
 			`Toolchain policy: package.json packageManager requires ${expected}, but the invoking CLI is ${actual}. Select the declared npm before npm run verify; do not change global npm for this check.`,
 		);
 	}
-	if (process.versions.node.split(".")[0] !== "24") {
+	const nodeMajor = process.versions.node.split(".")[0];
+	if (nodeMajor !== "24" && nodeMajor !== "26") {
 		throw new Error(
-			`Toolchain policy: repository verification requires Node 24, got ${process.versions.node}. Runtime support in package.json engines is unchanged.`,
+			`Toolchain policy: repository verification requires Node 24 or 26, got ${process.versions.node}. Runtime support in package.json engines is unchanged.`,
 		);
 	}
 	console.log(

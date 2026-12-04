@@ -47,27 +47,27 @@ Evidence:
   found Renovate's `>=1.0.0` range left behind after the peers moved to `>=1.3.0`. Head
   `53083d4e8d63adfe358674fdddde2d0611cfb31a` contains the mismatch; `70550f6` repairs it.
 
-**Level: parsed configuration check.** `scripts/config-policy.ts` treats CI's
-`env.PI_AUTOMATION_REF` as the canonical immutable revision. Shared reusable-workflow references,
-their `automation-ref` inputs, and the automation checkout must follow it. The locked
+**Level: parsed configuration check.** `scripts/config-policy.ts` enforces the dynamic `@main`
+contract for shared `fitchmultz/.github` reusable workflows: every shared `uses` tracks `@main`
+without a hardcoded `with.automation-ref` input, `PI_AUTOMATION_REF` overrides are rejected, and
+direct `fitchmultz/.github` checkouts resolve `${{ needs.resolve.outputs.automation-ref }}` in CI
+and `${{ needs.plan.outputs.automation-ref }}` in release qualification (each reusable workflow
+freezes its own commit SHA via `job.workflow_sha`). The locked
 `devDependencies.@earendil-works/pi-coding-agent` baseline owns the support floor: every
 `@earendil-works/*` `devDependency` must match that exact `x.y.z` version and the local Renovate
 Pi development-cohort `allowedVersions` (`>=x.y.z`) must agree. All `@earendil-works/*`
 `peerDependencies` must stay optional wildcard `"*"` entries matching the Pi extension fleet
 convention.
-Diagnostics identify the file/property and the authority to use. Consistent future revision and
-floor changes remain valid; the current values are not frozen in a test.
+Diagnostics identify the file/property and the authority to use. Consistent future support-floor
+updates remain valid; the current floor version is not frozen in a test.
 
 The local floor has one applicable npm/devDependencies/Pi-cohort rule. Extra applicability
 selectors or competing broad, regex or Pi-specific range rules are rejected rather than partially
 interpreted. Other range rules may target literal non-Pi package names or explicitly non-npm
 managers. This is a narrow local authority contract, not a general Renovate evaluator.
 
-One literal cannot replace all seven workflow values:
-[GitHub forbids contexts and expressions in reusable-workflow `jobs.<job_id>.uses`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iduses).
-Generating whole workflows would add a second workflow format and synchronization step.
-The parser checks the actual runnable files instead. Types alone cannot enforce relationships
-between YAML and JSON files.
+The parser checks the actual runnable YAML and JSON files directly rather than introducing a
+generated workflow format. Types alone cannot enforce relationships between YAML and JSON files.
 
 The inherited Renovate preset was disabled when this safeguard was added. Checking the local
 range preserves declared policy; it does not claim active dependency-update automation.
@@ -77,8 +77,9 @@ TypeBox, native checker or runtime dependency was upgraded.
 
 Historical CLI proof:
 
-- Restoring both workflow files from `3f15d89^` makes the checker exit 1 with four release-ref
-  mismatches. Restoring `3f15d89` makes the same command exit 0.
+- Under the original SHA-pinning policy, restoring both workflow files from `3f15d89^` exited 1
+  with four release-ref mismatches while restoring `3f15d89` exited 0; under the current `@main`
+  contract, any hardcoded SHA, `env.PI_AUTOMATION_REF`, or `with.automation-ref` exits 1.
 - Under the original peer-range policy, the actual package/renovate files from `53083d4` exited 1
   for `allowedVersions` and substituting the fixed `70550f6` Renovate file exited 0. After
   standardizing `@earendil-works/*` peers to optional `"*"`, the same stale-floor check runs
@@ -92,10 +93,10 @@ npm run quality:config
 npm run verify
 ```
 
-`test/quality-config.test.ts` exercises the real CLI, independent reference drift, a coherent
-future update, environment shadowing, Pi `devDependencies` cohort drift, non-wildcard or
-non-optional Pi peers, stale or overriding floor rules, duplicate YAML authority keys and missing
-policy.
+`test/quality-config.test.ts` exercises the real CLI, independent reference drift (hardcoded SHAs,
+`with.automation-ref`, and `PI_AUTOMATION_REF` overrides), a coherent future support-floor update,
+Pi `devDependencies` cohort drift, non-wildcard or non-optional Pi peers, stale or overriding floor
+rules, duplicate YAML authority keys and missing policy.
 It uses disposable semantic fixtures, not snapshots or source-text matching.
 
 ## Declared tools are not necessarily the tools that ran
@@ -112,7 +113,7 @@ Evidence:
 
 **Level: verification-entrypoint check.** `scripts/toolchain-policy.ts` resolves the invoking
 npm's own manifest from `npm_execpath`, compares its identity to `packageManager`, and checks
-Node 24 before any acceptance child runs. Missing provenance fails rather than guessing from
+Node 24 or 26 before any acceptance child runs. Missing provenance fails rather than guessing from
 PATH or trusting an advisory user-agent. The declared npm version remains the single authority.
 
 The native `packageManager` field is advisory. Native `devEngines` checks also run before install

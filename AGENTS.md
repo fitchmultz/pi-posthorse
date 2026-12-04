@@ -7,7 +7,7 @@ Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/s
 source profiles, and quality decisions. Preserve contracts, assertions, lifecycle ownership,
 and source coverage when changing the implementation.
 
-Use Node 24, the npm version declared in `package.json`, and the committed lockfile.
+Use Node 24 or 26, the npm version declared in `package.json`, and the committed lockfile.
 Run `npm ci --ignore-scripts`, then `npm run verify`. The workflow requires independent
 policy, configuration, native lint, formatting, compiler, test, and package gates.
 [Quality acceptance](docs/quality.md) lists focused commands and verification evidence.
@@ -18,7 +18,7 @@ policy, configuration, native lint, formatting, compiler, test, and package gate
 | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Resolve receipt retention against its source before substituting an edited history reference.                | `projectedToolEntries` owns the decision; `recoverableToolResults` receives a required boolean, never the retention set or source ID. The retained/discarded edited-receipt regression runs in `npm run verify`. |
 | Keep shared qualification/release refs, wildcard Pi peer policy, and declared support-floor policy coherent. | `scripts/config-policy.ts` parses the YAML/JSON authority fields in `npm run quality:config`, including normal lint and `npm run verify` in CI. It names the mismatched path and canonical source.               |
-| Run acceptance with Node 24 and the npm version declared by `package.json`.                                  | `npm run verify` first runs `scripts/toolchain-policy.ts`, which checks the invoking npm's actual manifest through `npm_execpath`, not a PATH guess or advisory user-agent.                                      |
+| Run acceptance with Node 24 or 26 and the npm version declared by `package.json`.                            | `npm run verify` first runs `scripts/toolchain-policy.ts`, which checks the invoking npm's actual manifest through `npm_execpath`, not a PATH guess or advisory user-agent.                                      |
 
 Evidence and historical failure reproduction: [Correction safeguards](docs/corrections.md).
 Keep this table paired with executable enforcement when a correction repeats. Remove obsolete

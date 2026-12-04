@@ -40,12 +40,10 @@ function mismatch(path: string, actual: unknown, expected: string | boolean): st
 				`${path}: expected ${JSON.stringify(expected)}, got ${actual === undefined ? "missing" : JSON.stringify(actual)}`,
 			];
 }
-function sharedJobs(config: Configuration, file: string, ref: string): string[] {
+function sharedJobs(config: Configuration, file: string): string[] {
 	const jobs = field(config, "jobs");
 	if (!objectValue(jobs)) {
-		return [
-			`${file}: expected jobs using ${SHARED_WORKFLOWS} pinned to ${CI} env.PI_AUTOMATION_REF`,
-		];
+		return [`${file}: expected jobs using ${SHARED_WORKFLOWS} at @main`];
 	}
 	let shared = 0;
 	const problems: string[] = [];
@@ -57,34 +55,33 @@ function sharedJobs(config: Configuration, file: string, ref: string): string[] 
 		shared++;
 		const path = `${file}:jobs.${name}`;
 		const workflowName = uses.slice(0, uses.indexOf("@"));
-		problems.push(
-			...mismatch(
-				`${path}.uses (use ${CI} env.PI_AUTOMATION_REF)`,
-				uses,
-				`${workflowName}@${ref}`,
-			),
-			...mismatch(
-				`${path}.with.automation-ref (use ${CI} env.PI_AUTOMATION_REF)`,
-				field(job, "with", "automation-ref"),
-				ref,
-			),
-		);
+		problems.push(...mismatch(`${path}.uses (track @main)`, uses, `${workflowName}@main`));
+		if (field(job, "with", "automation-ref") !== undefined) {
+			problems.push(
+				`${path}.with.automation-ref: remove hardcoded automation-ref; shared workflows resolve their own SHA`,
+			);
+		}
 	}
 	if (shared === 0) {
 		problems.push(
-			`${file}: no shared automation workflow found; use ${SHARED_WORKFLOWS} at ${CI} env.PI_AUTOMATION_REF`,
+			`${file}: no shared automation workflow found; use ${SHARED_WORKFLOWS} at @main`,
 		);
 	}
 	return problems;
 }
-function automationCheckout(config: Configuration, file: string, ref: string): string[] {
+function automationCheckout(config: Configuration, file: string, expectedRef: string): string[] {
 	const jobs = field(config, "jobs");
 	const problems: string[] = [];
+	if (field(config, "env", "PI_AUTOMATION_REF") !== undefined) {
+		problems.push(
+			`${file}:env.PI_AUTOMATION_REF: remove hardcoded PI_AUTOMATION_REF; use ${expectedRef}`,
+		);
+	}
 	let checkouts = 0;
 	for (const [name, job] of Object.entries(objectValue(jobs) ? jobs : {})) {
 		if (field(job, "env", "PI_AUTOMATION_REF") !== undefined) {
 			problems.push(
-				`${file}:jobs.${name}.env.PI_AUTOMATION_REF: remove the override; use the workflow-level authority`,
+				`${file}:jobs.${name}.env.PI_AUTOMATION_REF: remove hardcoded PI_AUTOMATION_REF; use ${expectedRef}`,
 			);
 		}
 		const steps = field(job, "steps");
@@ -95,23 +92,23 @@ function automationCheckout(config: Configuration, file: string, ref: string): s
 		for (const [index, step] of entries.entries()) {
 			if (field(step, "env", "PI_AUTOMATION_REF") !== undefined) {
 				problems.push(
-					`${file}:jobs.${name}.steps[${index}].env.PI_AUTOMATION_REF: remove the override; use the workflow-level authority`,
+					`${file}:jobs.${name}.steps[${index}].env.PI_AUTOMATION_REF: remove hardcoded PI_AUTOMATION_REF; use ${expectedRef}`,
 				);
 			}
 			if (field(step, "with", "repository") === "fitchmultz/.github") {
 				checkouts++;
 				problems.push(
 					...mismatch(
-						`${file}:jobs.${name}.steps[${index}].with.ref (use ${CI} env.PI_AUTOMATION_REF)`,
+						`${file}:jobs.${name}.steps[${index}].with.ref (use ${expectedRef})`,
 						field(step, "with", "ref"),
-						ref,
+						expectedRef,
 					),
 				);
 			}
 		}
 	}
 	return checkouts === 0
-		? [...problems, `${file}: shared automation checkout must use ${CI} env.PI_AUTOMATION_REF`]
+		? [...problems, `${file}: shared automation checkout must use ${expectedRef}`]
 		: problems;
 }
 function includes(value: unknown, item: string): boolean {
@@ -263,24 +260,17 @@ function floorProblems(manifest: Configuration, renovate: Configuration): string
 		...renovateFloorProblems(renovate, `>=${baseline}`),
 	];
 }
-/** GitHub requires literal reusable-workflow refs; validate their relationship, not their current SHA. */
+/** Validate shared @main reusable-workflow refs, dynamic automation checkouts, and Pi support floors. */
 export function checkConfiguration(root: string): readonly string[] {
 	const ci = workflow(root, CI);
 	const release = workflow(root, RELEASE);
 	const version = workflow(root, VERSION);
-	const ref = field(ci, "env", "PI_AUTOMATION_REF");
-	const problems =
-		typeof ref === "string" && /^[a-f0-9]{40}$/u.test(ref)
-			? [
-					...sharedJobs(ci, CI, ref),
-					...sharedJobs(release, RELEASE, ref),
-					...sharedJobs(version, VERSION, ref),
-					...automationCheckout(release, RELEASE, ref),
-				]
-			: [`${CI}:env.PI_AUTOMATION_REF must be an immutable 40-character commit SHA`];
 	return [
-		...problems,
-		...automationCheckout(ci, CI, "${{ env.PI_AUTOMATION_REF }}"),
+		...sharedJobs(ci, CI),
+		...sharedJobs(release, RELEASE),
+		...sharedJobs(version, VERSION),
+		...automationCheckout(ci, CI, "${{ needs.resolve.outputs.automation-ref }}"),
+		...automationCheckout(release, RELEASE, "${{ needs.plan.outputs.automation-ref }}"),
 		...floorProblems(
 			readObject(resolve(root, "package.json")),
 			readObject(resolve(root, "renovate.json")),
