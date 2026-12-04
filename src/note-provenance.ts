@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorCode, type EntryLike } from "./contracts.ts";
+import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
 import { sessionLines } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
@@ -116,7 +117,7 @@ async function sourceScope(
 	source: NoteSource,
 ): Promise<NoteScope | undefined> {
 	const header = source.entries.find((entry) => entry.type === "session");
-	const bindings = bindingsOf([...manager.getEntries(), ...source.entries]);
+	const bindings = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]);
 	const binding =
 		header?.id === undefined || header.timestamp === undefined
 			? bindings.at(-1)
@@ -130,9 +131,9 @@ async function sourceScope(
 	}
 	const legacy =
 		source.file === undefined
-			? manager.getEntries()
+			? sessionEntriesMetadata(manager)
 			: (await journalMetadata(source.file, true)).entries;
-	return legacySource(legacy.length > 0 ? legacy : manager.getEntries());
+	return legacySource(legacy.length > 0 ? legacy : sessionEntriesMetadata(manager));
 }
 function hasReferencedTarget(
 	current: NoteScope,
@@ -217,11 +218,11 @@ function seedCandidates(
 	source: NoteSource,
 	scope: NoteScope | undefined,
 ): Candidate[] {
-	const allEntries = [...manager.getEntries(), ...source.entries];
+	const allEntries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const bindings = bindingsOf(allEntries);
 	const scopes = scope === undefined ? bindings : [...bindings, scope];
 	const evidence = sessionNoteTouches({
-		branch: manager.getBranch(),
+		branch: sessionBranchMetadata(manager),
 		allEntries,
 		projected: manager.buildSessionProjection().entries,
 		retained: new Set(),
@@ -251,7 +252,7 @@ async function forkBinding(
 ): Promise<ForkBinding> {
 	const scope = await sourceScope(manager, source);
 	const candidates = seedCandidates(manager, source, scope);
-	const entries = [...manager.getEntries(), ...source.entries];
+	const entries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const files: SnapshotNote[] = [];
 	const absent: string[] = [];
 	const addressed = await mapBatch(candidates, async (candidate) => ({
@@ -294,7 +295,7 @@ export async function loadNotesBinding(
 		throw new Error("Pi did not supply the session header for notes ownership.");
 	}
 	const owner = { id: header.id, timestamp: header.timestamp };
-	const own = bindingsOf(manager.getEntries()).findLast((binding) =>
+	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast((binding) =>
 		sameOwner(binding.owner, owner),
 	);
 	if (own !== undefined) {
@@ -310,7 +311,7 @@ export async function loadNotesBinding(
 		file: header.parentSession,
 		missing: scan.missing,
 	};
-	const inherited = bindingsOf([...manager.getEntries(), ...source.entries]);
+	const inherited = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]);
 	const fork = header.parentSession !== undefined || inherited.length > 0;
 	const binding: NoteBinding = fork
 		? await forkBinding(

@@ -19,7 +19,7 @@ import {
 } from "./contracts.ts";
 import { registerContextTools } from "./context-tools.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
-import { ownerQuestionRegistered as ownerQuestionTool } from "./host.ts";
+import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
 import { hostMakesProviderSummary, type ProviderSummaryRequest } from "./provider-summary.ts";
 import { hasRetainedRolloverMarker } from "./recovery.ts";
@@ -224,7 +224,7 @@ function thresholdFallback(
 	const projected = event.context.contextEntries;
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
 	const recovery = automaticRecovery(
-		ctx.sessionManager.getBranch(),
+		sessionBranchMetadata(ctx.sessionManager),
 		projected,
 		{
 			host,

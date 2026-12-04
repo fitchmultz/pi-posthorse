@@ -1,12 +1,15 @@
 import { OWNER_QUESTION_TOOL, type EntryLike, type ProjectedEntry } from "./contracts.ts";
 
+// Fitch Pi leaves journal images on disk. Official Pi ignores the extra argument.
+const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
+
 /** Only the session-manager members Posthorse reads; a host may omit any of them. */
 export type SessionHost = {
 	readonly getEntry?: (id: string) => EntryLike | undefined;
 	readonly getSessionId?: () => string;
 	readonly getSessionFile?: () => string | undefined;
 	readonly getLeafId?: () => string | null;
-	readonly getBranch?: (fromId?: string) => readonly EntryLike[];
+	readonly getBranch?: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly EntryLike[];
 	readonly buildSessionProjection?: () => { readonly entries: readonly ProjectedEntry[] };
 };
 /** Only the registry members Posthorse reads. */
@@ -40,8 +43,13 @@ export function sessionIdentity(manager: SessionHost): SessionIdentity {
 		leaf: sessionEntry(manager, manager.getLeafId?.() ?? null),
 	};
 }
-export function sessionBranch(manager: SessionHost): readonly EntryLike[] | undefined {
-	return manager.getBranch?.();
+export function sessionEntriesMetadata(manager: {
+	readonly getEntries: (options?: typeof DEFER_IMAGES) => readonly EntryLike[];
+}): readonly EntryLike[] {
+	return manager.getEntries(DEFER_IMAGES);
+}
+export function sessionBranchMetadata(manager: SessionHost): readonly EntryLike[] {
+	return manager.getBranch?.(undefined, DEFER_IMAGES) ?? [];
 }
 export function sessionProjection(manager: SessionHost): readonly ProjectedEntry[] | undefined {
 	return manager.buildSessionProjection?.().entries;

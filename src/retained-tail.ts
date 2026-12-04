@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { EntryLike, MessageLike, ProjectedEntry } from "./contracts.ts";
 import { contextEdits } from "./history-entries.ts";
-import { sessionBranch, sessionProjection } from "./host.ts";
+import { sessionBranchMetadata, sessionProjection } from "./host.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
@@ -141,7 +141,7 @@ export function findRetainedTailEnd(
 	ctx: ExtensionContext,
 	stale: StaleReminderPredicate,
 ): number | undefined {
-	const branch = sessionBranch(ctx.sessionManager) ?? [];
+	const branch = sessionBranchMetadata(ctx.sessionManager);
 	const retainedIds = journalRetainedIds(branch);
 	if (retainedIds === undefined || retainedIds.size === 0) {
 		return undefined;
