@@ -22,6 +22,7 @@ import {
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
 import { notesDir, publishFile, readNoteWindow, readText } from "./files.ts";
+import { queryExecutionCwd } from "./host.ts";
 import { notePath, scopeDirectory } from "./note-scopes.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import { NoteDiscovery, noteLabel } from "./note-discovery.ts";
@@ -342,8 +343,8 @@ export function registerNotes(
 		parameters: notesParameters,
 		async execute(...[id, received, signal, , ctx]) {
 			const params = withoutEmptyScope(received);
-			// Migrate newly returned legacy package notes without changing this session’s binding.
-			notesDir(ctx.cwd);
+			// Migrate newly returned legacy package notes without changing an unchanged session’s binding.
+			notesDir(queryExecutionCwd(pi.events, ctx).resolve());
 			const session = await store.get(ctx);
 			if (params.scope !== undefined && (params.op === "write" || params.op === "append")) {
 				throw new Error(

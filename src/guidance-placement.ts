@@ -27,8 +27,16 @@ export type GuidancePlacement = {
 
 type ContextMessage = MessageLike & { readonly role: string };
 
+const GUIDANCE_PREFIX = "<posthorse>\n";
+const GUIDANCE_SUFFIX = "\n</posthorse>";
+
 export function wrapGuidanceSection(text: string): string {
-	return `<posthorse>\n${text}\n</posthorse>`;
+	return `${GUIDANCE_PREFIX}${text}${GUIDANCE_SUFFIX}`;
+}
+export function unwrapGuidanceSection(section: string): string {
+	return section.startsWith(GUIDANCE_PREFIX) && section.endsWith(GUIDANCE_SUFFIX)
+		? section.slice(GUIDANCE_PREFIX.length, -GUIDANCE_SUFFIX.length)
+		: section;
 }
 export function guidanceUpdateMessage(text: string): {
 	readonly role: "system";

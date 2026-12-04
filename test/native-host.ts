@@ -28,6 +28,7 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 	createCodemodeExtension,
+	createToolSearchExtension,
 	discoverAndLoadExtensions,
 	ExtensionRunner,
 	ModelRegistry,
@@ -3696,4 +3697,340 @@ await test("note guards resolve relative paths against active change_dir executi
 	);
 	assert.equal(absoluteEdit.isError, false, textOf(absoluteEdit));
 	assert.equal(readFileSync(join(forkNotes, "plan.md"), "utf8"), "absolute fork plan");
+});
+
+await test("retained pre-rollover tail stays ordered before compactionSummary after context media and notice rewrites", async (t) => {
+	const h = await fixture(t, {
+		models: [
+			{
+				id: "official-posthorse",
+				contextWindow: 100_000,
+				maxTokens: 1000,
+				input: ["text", "image"],
+			},
+		],
+		reserveTokens: 16_384,
+		keepRecentTokens: 20_000,
+		extension(pi) {
+			registerDump(pi, { size: 320_000 });
+			pi.registerTool({
+				name: "watch_video",
+				label: "Watch video",
+				description: "Simulated native video attachment tool",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Attached video demo.mp4 (video/mp4, 42,000 bytes) for native video inspection.",
+							},
+						],
+						details: { mode: "native", path: "/tmp/demo.mp4", format: "mp4" },
+					};
+				},
+			});
+		},
+		afterExtension(pi) {
+			pi.on("context", (event) => {
+				const rewritten = event.messages.map((message) => {
+					if (
+						message.role === "user" &&
+						Array.isArray(message.content) &&
+						message.content.some((part) => part.type === "image")
+					) {
+						const keptText = message.content.filter((part) => part.type === "text");
+						return {
+							...message,
+							content: [
+								...keptText,
+								{ ...FIXTURE_PNG, mimeType: "image/jpeg" },
+								{
+									type: "text" as const,
+									text: "[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
+								},
+							],
+						};
+					}
+					if (message.role === "toolResult" && message.toolName === "watch_video") {
+						return {
+							...message,
+							content: [
+								{
+									type: "text" as const,
+									text: "[Video /tmp/demo.mp4 is not attached to this request (route changed). Call watch_video again or switch routes; do not guess video contents.]",
+								},
+							],
+						};
+					}
+					return message;
+				});
+				return { messages: rewritten };
+			});
+		},
+	});
+	h.settingsManager.applyOverrides({ images: { autoResize: false } });
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("dump", {})),
+		fauxAssistantMessage("Ready for media inspection."),
+	]);
+	await h.session.prompt("OLDER_DISCARDED_PROMPT");
+
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("watch_video", {})),
+		fauxAssistantMessage("Inspected retained media turn."),
+	]);
+	await h.session.prompt(`RETAINED_MEDIA_PROMPT ${"m".repeat(16_000)}`, {
+		images: [FIXTURE_PNG],
+	});
+	assert.equal(posthorseBoundaries(h.sessionManager).length, 1);
+
+	let postRolloverMessages: TranscriptMessages | undefined;
+	h.faux.setResponses([
+		(ctx) => {
+			postRolloverMessages = structuredClone(ctx.messages);
+			return fauxAssistantMessage("Continued after rollover.");
+		},
+	]);
+	await h.session.prompt("POST_ROLLOVER_PROMPT");
+
+	const delivered = requireValue(postRolloverMessages);
+	const retainedUserIndex = delivered.findIndex((msg) =>
+		textOf(msg).includes("RETAINED_MEDIA_PROMPT"),
+	);
+	const retainedVideoIndex = delivered.findIndex(
+		(msg) =>
+			msg.role === "toolResult" &&
+			textOf(msg).includes("[Video /tmp/demo.mp4 is not attached to this request"),
+	);
+	const summaryIndex = delivered.findIndex((msg) => textOf(msg).includes(RECOVERY_RECORD));
+	const followUpIndex = delivered.findIndex((msg) =>
+		textOf(msg).includes("POST_ROLLOVER_PROMPT"),
+	);
+
+	assert.ok(retainedUserIndex > 0, "retained user media message is present");
+	assert.match(
+		textOf(delivered[retainedUserIndex]),
+		/\[Image: original 3024x1964, displayed at 1568x1018/u,
+	);
+	assert.ok(
+		retainedVideoIndex > retainedUserIndex,
+		"retained video toolResult follows its user turn",
+	);
+	assert.ok(
+		summaryIndex > retainedVideoIndex,
+		`compactionSummary (${summaryIndex}) must follow retained tail (${retainedVideoIndex})`,
+	);
+	assert.ok(followUpIndex > summaryIndex, "post-rollover prompt follows compactionSummary");
+});
+
+await test("posthorse guidance is visible to earlier extensions in before_agent_start and context_with_system and names deferred rollover tools", async (t) => {
+	const earlyContextSections: Array<string | undefined> = [];
+	const beforeAgentStartSections: Array<string | undefined> = [];
+	const beforeAgentStartPrompts: string[] = [];
+	const h = await fixture(t, {
+		extension(pi) {
+			pi.on("context_with_system", (event) => {
+				const lead = event.messages.find((msg) => msg.role === "system");
+				earlyContextSections.push(
+					lead?.role === "system" ? (lead.sections?.posthorse ?? undefined) : undefined,
+				);
+			});
+			return createToolSearchExtension()(pi);
+		},
+		afterExtension(pi) {
+			pi.on("before_agent_start", (event) => {
+				beforeAgentStartSections.push(event.systemPromptOptions.sections.posthorse);
+				beforeAgentStartPrompts.push(event.systemPrompt);
+			});
+		},
+	});
+	for (const ext of h.resourceLoader.getExtensions().extensions) {
+		for (const item of ext.tools.values()) {
+			if (
+				item.definition.name === "new_context" ||
+				item.definition.name === "get_context_remaining"
+			) {
+				item.definition.exposure = "deferred";
+			}
+		}
+	}
+	h.resourceLoader.getExtensions().runtime.refreshTools();
+	h.session.setActiveToolsByName(["notes", "history", "tool_search"]);
+	assert.equal(h.session.getActiveToolNames().includes("new_context"), false);
+	assert.equal(h.session.getActiveToolNames().includes("get_context_remaining"), false);
+
+	const coldDryRun = await h.session.extensionRunner.emitBeforeAgentStart(
+		{ messageType: "user", prompt: "" },
+		h.session.extensionRunner.createCommandContext().getSystemPromptOptions(),
+	);
+	assert.match(
+		coldDryRun.systemPromptOptions.sections.posthorse ?? "",
+		/new_context \(deferred\) is an optional clean reset\./u,
+	);
+	assert.match(
+		coldDryRun.systemPromptOptions.sections.posthorse ?? "",
+		/call get_context_remaining \(deferred\)\./u,
+	);
+	beforeAgentStartSections.length = 0;
+	beforeAgentStartPrompts.length = 0;
+
+	const deliveredHeads: Array<string | undefined> = [];
+	h.faux.setResponses([
+		(ctx) => {
+			const head = requireValue(ctx.messages[0]);
+			assert.equal(head.role, "system");
+			deliveredHeads.push(head.sections?.posthorse ?? undefined);
+			// Mid-window activation via tool_search must not mutate the locked leading section.
+			h.session.setActiveToolsByName(["notes", "history", "tool_search", "new_context"]);
+			return fauxAssistantMessage("Turn 1 complete.");
+		},
+		(ctx) => {
+			const head = requireValue(ctx.messages[0]);
+			assert.equal(head.role, "system");
+			deliveredHeads.push(head.sections?.posthorse ?? undefined);
+			return fauxAssistantMessage("Turn 2 complete.");
+		},
+	]);
+	await h.session.prompt("First turn with deferred rollover tools.");
+	await h.session.prompt("Second turn after new_context became active.");
+
+	assert.equal(beforeAgentStartSections.length, 2);
+	assert.equal(earlyContextSections.length, 2);
+	for (const section of beforeAgentStartSections) {
+		assert.match(section ?? "", /new_context \(deferred\) is an optional clean reset\./u);
+		assert.match(section ?? "", /call get_context_remaining \(deferred\)\./u);
+	}
+	for (const prompt of beforeAgentStartPrompts) {
+		assert.match(prompt, /<posthorse>\n## Automatic context management \(Posthorse\)/u);
+	}
+	for (const section of earlyContextSections) {
+		assert.match(section ?? "", /^<posthorse>\n## Automatic context management \(Posthorse\)/u);
+		assert.match(section ?? "", /new_context \(deferred\)/u);
+		assert.match(section ?? "", /get_context_remaining \(deferred\)/u);
+	}
+	assert.equal(
+		deliveredHeads[1],
+		deliveredHeads[0],
+		"mid-window activation of a deferred tool preserves the leading <posthorse> prompt cache prefix",
+	);
+});
+
+await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
+	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
+	t.after(() => rmSync(workspace, { recursive: true, force: true }));
+	const launchDir = join(workspace, "ecosystem");
+	const repoB = join(workspace, "repo-b");
+	mkdirSync(launchDir, { recursive: true });
+	mkdirSync(repoB, { recursive: true });
+	execFileSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
+
+	// Seed a separate session in repoB so history(all: true) can discover it after change_dir -> repoB.
+	const repoBSession = await fixture(t, { cwd: repoB });
+	repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
+	await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE");
+
+	let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
+	const targetManagers = new Set<unknown>();
+	const main = await fixture(t, {
+		cwd: launchDir,
+		manager: (cwd) =>
+			SessionManager.create(
+				cwd,
+				dirname(requireValue(repoBSession.sessionManager.getSessionFile())),
+			),
+		afterExtension(pi) {
+			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+				if (!isRecord(value) || !targetManagers.has(value.sessionManager)) {
+					return;
+				}
+				if (activeReply !== undefined) {
+					Reflect.set(value, "result", activeReply);
+				}
+			});
+		},
+	});
+	targetManagers.add(main.sessionManager);
+
+	activeReply = { cwd: repoB };
+	const writeReceipt = await notesCall(main, {
+		op: "write",
+		path: "slice.md",
+		content: "scoped to repoB",
+	});
+	const expectedNotePath = join(repoB, ".pi", "notes", "slice.md");
+	assert.match(
+		writeReceipt,
+		new RegExp(expectedNotePath.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"),
+	);
+	assert.equal(readFileSync(expectedNotePath, "utf8"), "scoped to repoB");
+	assert.equal(existsSync(join(launchDir, ".pi", "notes", "slice.md")), false);
+
+	const listOutput = await notesCall(main, { op: "list" });
+	assert.match(listOutput, /slice\.md/u);
+
+	const historySearch = await nativeCall(
+		main,
+		fauxToolCall("history", {
+			op: "search",
+			query: "REPO_B_HISTORICAL_NEEDLE",
+			all: true,
+		}),
+	);
+	assert.equal(historySearch.isError, false, textOf(historySearch));
+	assert.match(textOf(historySearch), /REPO_B_HISTORICAL_NEEDLE/u);
+
+	// Fail closed when active change_dir directory was removed.
+	const deletedDir = join(workspace, "deleted-worktree");
+	activeReply = {
+		cwd: deletedDir,
+		error: `Working directory is no longer available: ${deletedDir}`,
+	};
+	const failedNotes = await nativeCall(main, fauxToolCall("notes", { op: "list" }));
+	assert.equal(failedNotes.isError, true);
+	assert.match(textOf(failedNotes), /Working directory is no longer available:/u);
+
+	const failedHistory = await nativeCall(
+		main,
+		fauxToolCall("history", { op: "search", query: "REPO_B", all: true }),
+	);
+	assert.equal(failedHistory.isError, true);
+	assert.match(textOf(failedHistory), /Working directory is no longer available:/u);
+
+	// A readOnly forked subagent (launch.json with readOnly: true beside its sessionFile) reads parent notes without creating .pi/notes/.forks/*.
+	const repoBParent = await fixture(t, { cwd: repoB });
+	await notesCall(repoBParent, { op: "write", path: "shared.md", content: "parent note body" });
+	const readOnlyChild = await hostFixture(t, {
+		cwd: repoB,
+		manager: (cwd, directory) => {
+			const childDir = join(directory, "agent-runs", "owner-1", "run-1");
+			mkdirSync(childDir, { recursive: true });
+			const manager = SessionManager.forkFrom(
+				requireValue(repoBParent.sessionManager.getSessionFile()),
+				cwd,
+				childDir,
+			);
+			writeFileSync(
+				join(childDir, "launch.json"),
+				JSON.stringify({
+					version: 1,
+					id: "run-1",
+					sessionFile: manager.getSessionFile(),
+					sessionId: manager.getSessionId(),
+					context: "fork",
+					readOnly: true,
+				}),
+			);
+			return manager;
+		},
+	});
+	const childListing = await notesCall(readOnlyChild, { op: "list" });
+	assert.match(childListing, /shared\.md/u);
+	const childRead = await notesCall(readOnlyChild, { op: "read", path: "shared.md" });
+	assert.match(childRead, /parent note body/u);
+	assert.equal(
+		existsSync(join(repoB, ".pi", "notes", ".forks")),
+		false,
+		"readOnly fork child must not materialize a .pi/notes/.forks copy on disk",
+	);
 });

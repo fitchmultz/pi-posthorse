@@ -375,6 +375,7 @@ export function registerRollover(
 		resources.guidance.reset();
 	});
 	pi.on("session_tree", () => {
+		resetTurn();
 		reminders.reset();
 		resources.guidance.reset();
 	});

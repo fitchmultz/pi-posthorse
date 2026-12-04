@@ -1,7 +1,8 @@
 import { statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { errorCode, type EntryLike } from "./contracts.ts";
+import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
 import { sessionLines } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
@@ -112,22 +113,29 @@ function legacySource(entries: readonly EntryLike[]): NoteScope | undefined {
 	const [root] = canonical;
 	return canonical.size === 1 && root !== undefined ? { root, scope: "" } : undefined;
 }
+function parentBinding(
+	bindings: readonly NoteBinding[],
+	binding: ForkBinding,
+	parentHeader: EntryLike | undefined,
+): NoteBinding | undefined {
+	const foreign = bindings.filter((candidate) => !sameOwner(candidate.owner, binding.owner));
+	if (parentHeader?.id === undefined || parentHeader.timestamp === undefined) {
+		return foreign.findLast((candidate) => candidate.root === binding.root) ?? foreign.at(-1);
+	}
+	const parentOwner = { id: parentHeader.id, timestamp: parentHeader.timestamp };
+	const owned = foreign.filter((candidate) => sameOwner(candidate.owner, parentOwner));
+	return owned.findLast((candidate) => candidate.root === binding.root) ?? owned.at(-1);
+}
 async function sourceScope(
 	manager: NotesManager,
 	source: NoteSource,
+	binding: ForkBinding,
 ): Promise<NoteScope | undefined> {
 	const header = source.entries.find((entry) => entry.type === "session");
 	const bindings = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]);
-	const binding =
-		header?.id === undefined || header.timestamp === undefined
-			? bindings.at(-1)
-			: bindings.findLast(
-					(candidate) =>
-						candidate.owner.id === header.id &&
-						candidate.owner.timestamp === header.timestamp,
-				);
-	if (binding !== undefined) {
-		return binding;
+	const parent = parentBinding(bindings, binding, header);
+	if (parent !== undefined) {
+		return parent;
 	}
 	const legacy =
 		source.file === undefined
@@ -245,12 +253,35 @@ function seedCandidates(
 	}
 	return [...selected.values()];
 }
+async function isReadOnlySubagent(manager: NotesManager, ownerId: string): Promise<boolean> {
+	const sessionFile = manager.getSessionFile();
+	if (sessionFile === undefined || sessionFile === "") {
+		return false;
+	}
+	try {
+		const raw: unknown = JSON.parse(
+			await readFile(join(dirname(sessionFile), "launch.json"), "utf8"),
+		);
+		return (
+			isRecord(raw) &&
+			raw.readOnly === true &&
+			(raw.sessionFile === sessionFile || raw.sessionId === ownerId)
+		);
+	} catch (error) {
+		const code = errorCode(error);
+		if (error instanceof SyntaxError || code === "ENOENT" || code === "ENOTDIR") {
+			return false;
+		}
+		throw error;
+	}
+}
 async function forkBinding(
 	manager: NotesManager,
 	binding: ForkBinding,
 	source: NoteSource,
+	readOnly: boolean,
 ): Promise<ForkBinding> {
-	const scope = await sourceScope(manager, source);
+	const scope = await sourceScope(manager, source, binding);
 	const candidates = seedCandidates(manager, source, scope);
 	const entries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const files: SnapshotNote[] = [];
@@ -273,14 +304,12 @@ async function forkBinding(
 			absent.push(candidate.path);
 		}
 	}
-	return snapshot(
-		{
-			...binding,
-			source: scope === undefined ? null : { root: scope.root, scope: scope.scope },
-			absent,
-		},
-		files,
-	);
+	const resolved: ForkBinding = {
+		...binding,
+		source: scope === undefined ? null : { root: scope.root, scope: scope.scope },
+		absent,
+	};
+	return readOnly ? resolved : snapshot(resolved, files);
 }
 export async function loadNotesBinding(
 	manager: NotesManager,
@@ -295,8 +324,8 @@ export async function loadNotesBinding(
 		throw new Error("Pi did not supply the session header for notes ownership.");
 	}
 	const owner = { id: header.id, timestamp: header.timestamp };
-	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast((binding) =>
-		sameOwner(binding.owner, owner),
+	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast(
+		(binding) => sameOwner(binding.owner, owner) && binding.root === root,
 	);
 	if (own !== undefined) {
 		return {
@@ -305,13 +334,18 @@ export async function loadNotesBinding(
 			created: false,
 		};
 	}
-	const scan = await scanSourceEntries(header.parentSession);
+	const [scan, readOnly] = await Promise.all([
+		scanSourceEntries(header.parentSession),
+		isReadOnlySubagent(manager, owner.id),
+	]);
 	const source: NoteSource = {
 		entries: scan.entries,
 		file: header.parentSession,
 		missing: scan.missing,
 	};
-	const inherited = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]);
+	const inherited = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]).filter(
+		(binding) => !sameOwner(binding.owner, owner),
+	);
 	const fork = header.parentSession !== undefined || inherited.length > 0;
 	const binding: NoteBinding = fork
 		? await forkBinding(
@@ -327,6 +361,7 @@ export async function loadNotesBinding(
 					absent: [],
 				},
 				source,
+				readOnly,
 			)
 		: { version: 1, kind: "project", owner, root, scope: "" };
 	return { binding, source, created: true };

@@ -53,5 +53,43 @@ await test("tool facts intersect active names with unnamespaced registrations", 
 	assert.deepEqual([...facts.active], ["notes", "history", "ask_question"]);
 	assert.deepEqual([...facts.unnamespaced], ["notes", "history", "new_context"]);
 	assert.deepEqual([...facts.activeUnnamespaced], ["notes", "history"]);
+	assert.deepEqual([...facts.deferredUnnamespaced], []);
 	assert.equal(ownerQuestionRegistered(pi), false);
+});
+
+await test("tool facts report deferred and codemode tools only when a discovery caller is active", () => {
+	const tools = [
+		{ name: "tool_search", exposure: "model-only" },
+		{ name: "codemode", exposure: "model-only" },
+		{ name: "new_context", exposure: "deferred" },
+		{ name: "get_context_remaining", exposure: "codemode" },
+		{ name: "model_only_deferred", exposure: "deferred", callers: ["model"] },
+		{ name: "tools_only_deferred", exposure: "deferred", callers: ["tools"] },
+		{ name: "inactive_direct", exposure: "direct" },
+		{ name: "hidden_tool", exposure: "hidden" },
+		{ name: "namespaced_deferred", exposure: "deferred", namespace: "mcp" },
+	];
+	const withoutDiscovery = toolFacts({
+		getActiveTools: () => ["notes"],
+		getAllTools: () => tools,
+	});
+	assert.deepEqual([...withoutDiscovery.deferredUnnamespaced], []);
+
+	const withToolSearch = toolFacts({
+		getActiveTools: () => ["tool_search"],
+		getAllTools: () => tools,
+	});
+	assert.deepEqual(
+		[...withToolSearch.deferredUnnamespaced],
+		["new_context", "get_context_remaining", "model_only_deferred"],
+	);
+
+	const withCodemode = toolFacts({
+		getActiveTools: () => ["codemode"],
+		getAllTools: () => tools,
+	});
+	assert.deepEqual(
+		[...withCodemode.deferredUnnamespaced],
+		["new_context", "get_context_remaining", "tools_only_deferred"],
+	);
 });

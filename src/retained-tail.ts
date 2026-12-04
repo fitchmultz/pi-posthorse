@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { EntryLike, MessageLike, ProjectedEntry } from "./contracts.ts";
+import { isRecord, type EntryLike, type MessageLike, type ProjectedEntry } from "./contracts.ts";
 import { contextEdits } from "./history-entries.ts";
 import { sessionBranchMetadata, sessionProjection } from "./host.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
@@ -186,23 +186,48 @@ export function matchesProjectedMessage(journal: MessageLike, event: MessageLike
 }
 
 /**
- * Identity of a retained message as the provider context carries it: same payload and receipt
- * linkage, and a role an earlier handler may only present as `system`. Journal and
- * provider messages are clones of each other, so identity is structural, never object equality.
+ * Identity of a retained message as the provider context carries it: same envelope and receipt
+ * linkage, tolerating in-place media resizing or notice rewrites from earlier `context` handlers,
+ * and a role an earlier handler may only present as `system`. Journal and provider messages are
+ * clones of each other, so identity is structural, never object equality.
  */
 export function sameRetainedMessage(journal: MessageLike, event: MessageLike): boolean {
+	if (event.role !== "system" && journal.role !== event.role) {
+		return false;
+	}
+	if (hasToolResultIdentity(journal)) {
+		return toolResultIdentity(journal) === toolResultIdentity(event);
+	}
 	return (
-		(event.role === "system" || journal.role === event.role) &&
-		messageIdentity(journal) === messageIdentity(event)
+		envelopeIdentity(journal) === envelopeIdentity(event) &&
+		sameMessageContent(journal.content, event.content)
 	);
 }
 
-function messageIdentity(message: MessageLike): string {
+function hasToolResultIdentity(message: MessageLike): boolean {
+	return (
+		message.role === "toolResult" &&
+		typeof message.toolCallId === "string" &&
+		message.toolCallId !== ""
+	);
+}
+
+function toolResultIdentity(message: MessageLike): string {
+	return JSON.stringify([
+		message.timestamp,
+		message.toolCallId,
+		message.toolName,
+		message.namespace,
+		message.isError,
+		message.excludeFromContext,
+	]);
+}
+
+function envelopeIdentity(message: MessageLike): string {
 	// Array serialization normalizes absent optional fields to null on both clones.
 	return JSON.stringify([
 		message.timestamp,
 		message.customType,
-		message.content,
 		message.details,
 		message.toolCallId,
 		message.toolName,
@@ -216,4 +241,84 @@ function messageIdentity(message: MessageLike): string {
 		message.nestedCalls,
 		message.excludeFromContext,
 	]);
+}
+
+function isMediaPart(part: unknown): boolean {
+	if (!isRecord(part) || typeof part.type !== "string") {
+		return false;
+	}
+	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
+}
+
+function isBracketedNoticeText(text: string): boolean {
+	const trimmed = text.trim();
+	return trimmed.startsWith("[") && trimmed.endsWith("]");
+}
+
+function isMediaOrNoticePart(part: unknown): boolean {
+	if (isMediaPart(part)) {
+		return true;
+	}
+	return (
+		isRecord(part) &&
+		part.type === "text" &&
+		typeof part.text === "string" &&
+		isBracketedNoticeText(part.text)
+	);
+}
+
+function matchesNonMediaPart(expected: unknown, candidate: unknown): boolean {
+	if (JSON.stringify(expected) === JSON.stringify(candidate)) {
+		return true;
+	}
+	if (
+		!isRecord(expected) ||
+		!isRecord(candidate) ||
+		expected.type !== "text" ||
+		candidate.type !== "text" ||
+		typeof expected.text !== "string" ||
+		typeof candidate.text !== "string"
+	) {
+		return false;
+	}
+	if (!candidate.text.startsWith(`${expected.text}\n`)) {
+		return false;
+	}
+	return isBracketedNoticeText(candidate.text.slice(expected.text.length + 1));
+}
+
+function matchesMediaRewriteArray(
+	nonMedia: readonly unknown[],
+	eventParts: readonly unknown[],
+): boolean {
+	if (eventParts.length === 0) {
+		return false;
+	}
+	let expectedIndex = 0;
+	for (const part of eventParts) {
+		if (expectedIndex < nonMedia.length && matchesNonMediaPart(nonMedia[expectedIndex], part)) {
+			expectedIndex += 1;
+		} else if (!isMediaOrNoticePart(part)) {
+			return false;
+		}
+	}
+	return expectedIndex === nonMedia.length;
+}
+
+function sameMessageContent(journalContent: unknown, eventContent: unknown): boolean {
+	if (journalContent === eventContent) {
+		return true;
+	}
+	if (Array.isArray(journalContent) && journalContent.some(isMediaPart)) {
+		const nonMedia = journalContent.filter((part) => !isMediaPart(part));
+		if (Array.isArray(eventContent)) {
+			return matchesMediaRewriteArray(nonMedia, eventContent);
+		}
+		return (
+			nonMedia.length === 0 &&
+			typeof eventContent === "string" &&
+			isBracketedNoticeText(eventContent)
+		);
+	}
+	return JSON.stringify(journalContent) === JSON.stringify(eventContent);
 }

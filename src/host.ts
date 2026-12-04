@@ -1,4 +1,15 @@
-import { OWNER_QUESTION_TOOL, type EntryLike, type ProjectedEntry } from "./contracts.ts";
+import { isAbsolute } from "node:path";
+import {
+	OWNER_QUESTION_TOOL,
+	isRecord,
+	type EntryLike,
+	type MessageLike,
+	type ProjectedEntry,
+} from "./contracts.ts";
+
+const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
+const INVALID_EXECUTION_CWD =
+	"pi-change-working-dir returned an invalid execution directory. Update the extension and restart Pi.";
 
 // Fitch Pi leaves journal images on disk. Official Pi ignores the extra argument.
 const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
@@ -10,16 +21,32 @@ export type SessionHost = {
 	readonly getSessionFile?: () => string | undefined;
 	readonly getLeafId?: () => string | null;
 	readonly getBranch?: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly EntryLike[];
-	readonly buildSessionProjection?: () => { readonly entries: readonly ProjectedEntry[] };
+	readonly buildSessionProjection?: () => {
+		readonly entries: readonly ProjectedEntry[];
+		readonly messages?: readonly MessageLike[];
+	};
 };
 /** Only the registry members Posthorse reads. */
 export type ToolInfo = {
 	readonly name: string;
 	readonly namespace?: unknown;
+	readonly exposure?: unknown;
+	readonly callers?: unknown;
 };
 export type ToolRegistry = {
 	readonly getActiveTools: () => readonly string[];
 	readonly getAllTools: () => readonly ToolInfo[];
+};
+export type EventHost = {
+	readonly emit: (event: string, data: unknown) => void;
+};
+export type ExecutionCwdQuery = {
+	readonly active: boolean;
+	readonly resolve: () => string;
+};
+export type SystemPromptOptionsLike = {
+	forceSystemPrompt?: string | undefined;
+	sections?: Record<string, string> | undefined;
 };
 export type SessionIdentity = {
 	readonly sessionId: string;
@@ -54,24 +81,87 @@ export function sessionBranchMetadata(manager: SessionHost): readonly EntryLike[
 export function sessionProjection(manager: SessionHost): readonly ProjectedEntry[] | undefined {
 	return manager.buildSessionProjection?.().entries;
 }
+export function sessionMessages(manager: SessionHost): readonly MessageLike[] | undefined {
+	return manager.buildSessionProjection?.().messages;
+}
+
+function parseExecutionCwdReply(result: unknown): string {
+	if (!isRecord(result)) {
+		throw new Error(INVALID_EXECUTION_CWD);
+	}
+	if (result.error !== undefined) {
+		throw new Error(
+			typeof result.error === "string" && result.error !== ""
+				? result.error
+				: INVALID_EXECUTION_CWD,
+		);
+	}
+	if (typeof result.cwd !== "string" || !isAbsolute(result.cwd) || result.cwd.includes("\0")) {
+		throw new Error(INVALID_EXECUTION_CWD);
+	}
+	return result.cwd;
+}
+export function queryExecutionCwd(
+	events: EventHost | undefined,
+	ctx: { readonly cwd: string; readonly sessionManager: unknown },
+): ExecutionCwdQuery {
+	if (events === undefined) {
+		return { active: false, resolve: () => ctx.cwd };
+	}
+	const request: { sessionManager: unknown; result?: unknown } = {
+		sessionManager: ctx.sessionManager,
+	};
+	events.emit(RESOLVE_EXECUTION_CWD, request);
+	const { result } = request;
+	return result === undefined
+		? { active: false, resolve: () => ctx.cwd }
+		: { active: true, resolve: () => parseExecutionCwdReply(result) };
+}
 
 export type ToolFacts = {
 	readonly active: ReadonlySet<string>;
 	/** Registered names an active tool can carry without a namespace. */
 	readonly unnamespaced: ReadonlySet<string>;
 	readonly activeUnnamespaced: ReadonlySet<string>;
+	readonly deferredUnnamespaced: ReadonlySet<string>;
 };
+function allowsCaller(callers: unknown, kind: "model" | "tools"): boolean {
+	return !Array.isArray(callers) || callers.includes(kind);
+}
+function isDeferredExposure(exposure: unknown): boolean {
+	return exposure === "deferred" || exposure === "codemode";
+}
+function isReachableDeferredTool(tool: ToolInfo, activeUnnamespaced: ReadonlySet<string>): boolean {
+	if (activeUnnamespaced.has(tool.name) || !isDeferredExposure(tool.exposure)) {
+		return false;
+	}
+	const viaSearch = activeUnnamespaced.has("tool_search") && allowsCaller(tool.callers, "model");
+	const viaCodemode = activeUnnamespaced.has("codemode") && allowsCaller(tool.callers, "tools");
+	return viaSearch || viaCodemode;
+}
 /** Active tools share names with namespaced registrations, so capabilities read the intersected set. */
 export function toolFacts(pi: ToolRegistry): ToolFacts {
 	const tools = pi.getAllTools();
 	const active = new Set(pi.getActiveTools());
-	const unnamespaced = new Set(
-		tools.filter((tool) => tool.namespace === undefined).map((tool) => tool.name),
+	const unnamespacedTools = tools.filter((tool) => tool.namespace === undefined);
+	const unnamespaced = new Set(unnamespacedTools.map((tool) => tool.name));
+	const visibleUnnamespaced = new Set(
+		unnamespacedTools.filter((tool) => tool.exposure !== "hidden").map((tool) => tool.name),
+	);
+	const activeUnnamespaced = active.intersection(visibleUnnamespaced);
+	const deferredUnnamespaced = new Set(
+		unnamespacedTools
+			.filter(
+				(tool) =>
+					tool.exposure !== "hidden" && isReachableDeferredTool(tool, activeUnnamespaced),
+			)
+			.map((tool) => tool.name),
 	);
 	return {
 		active,
 		unnamespaced,
-		activeUnnamespaced: active.intersection(unnamespaced),
+		activeUnnamespaced,
+		deferredUnnamespaced,
 	};
 }
 export function ownerQuestionRegistered(pi: ToolRegistry): boolean {

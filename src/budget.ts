@@ -6,20 +6,25 @@ import {
 	formatCount,
 	type CompactionPolicy,
 	type ContextUsage,
+	type GuidanceToolAvailability,
+	type GuidanceTools,
 	type MessageLike,
 	type PolicyContext,
 	type PolicyReader,
 } from "./contracts.ts";
 import { imagesOf, textOf } from "./message-text.ts";
 
+export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
+
 const MIN_USABLE_TOKENS = Math.ceil(MAX_HANDOFF_CHARS / 4) * 2;
-export type GuidanceTools = {
-	readonly newContext: boolean;
-	readonly getContextRemaining: boolean;
-};
+const EMBEDDED_GUIDANCE_SECTION = /(?:\n\n)?<posthorse>\n[\s\S]*?\n<\/posthorse>/u;
 export const ALL_GUIDANCE_TOOLS: GuidanceTools = {
 	newContext: true,
 	getContextRemaining: true,
+};
+export type PolicySnapshotResolvers = {
+	readonly guidance?: ((ctx: ExtensionContext, host: PolicyContext) => string) | undefined;
+	readonly guidanceTools?: (() => GuidanceTools) | undefined;
 };
 export type Budget = {
 	readonly contextWindow: number;
@@ -41,12 +46,16 @@ export function policySnapshot(
 	ctx: ExtensionContext,
 	getPolicy: PolicyReader,
 	livePolicy?: CompactionPolicy,
-	resolveGuidance?: (ctx: ExtensionContext, host: PolicyContext) => string,
+	resolvers?: ((ctx: ExtensionContext, host: PolicyContext) => string) | PolicySnapshotResolvers,
 ): PolicyContext {
+	const resolveGuidance = typeof resolvers === "function" ? resolvers : resolvers?.guidance;
+	const resolveGuidanceTools =
+		typeof resolvers === "function" ? undefined : resolvers?.guidanceTools;
 	let usageRead = false;
 	let usage: ContextUsage | undefined;
 	let settings: CompactionPolicy | undefined;
 	let guidance: string | undefined;
+	let tools: GuidanceTools | undefined;
 	const host: PolicyContext = {
 		getCompactionSettings: () => {
 			settings ??= { ...(livePolicy ?? getPolicy(ctx)) };
@@ -65,6 +74,14 @@ export function policySnapshot(
 				resolveGuidance !== undefined ? resolveGuidance(ctx, host) : buildGuidance(host);
 			return guidance;
 		},
+		...(resolveGuidanceTools === undefined
+			? {}
+			: {
+					getGuidanceTools: () => {
+						tools ??= resolveGuidanceTools();
+						return tools;
+					},
+				}),
 	};
 	return host;
 }
@@ -94,10 +111,21 @@ export function budgetGuidanceKey(ctx: PolicyContext): string {
 		? `0:${budget.contextWindow}`
 		: `1:${budget.contextWindow}:${budget.reserveTokens}`;
 }
-export function unsupportedMessage(budget: Budget, newContextAvailable = true): string {
-	const reset = newContextAvailable
-		? " new_context remains available with a model-aware handoff limit."
-		: "";
+function guidanceToolRef(name: string, availability: GuidanceToolAvailability): string | undefined {
+	if (availability === false) {
+		return undefined;
+	}
+	return availability === "deferred" ? `${name} (deferred)` : name;
+}
+export function unsupportedMessage(
+	budget: Budget,
+	newContextAvailable: GuidanceToolAvailability = true,
+): string {
+	const newContextRef = guidanceToolRef("new_context", newContextAvailable);
+	const reset =
+		newContextRef === undefined
+			? ""
+			: ` ${newContextRef} remains available with a model-aware handoff limit.`;
 	return `Posthorse: unsupported configuration. The model's context window (${formatCount(budget.contextWindow)} tokens) minus Pi's compaction.reserveTokens (${formatCount(budget.reserveTokens)}) leaves ${formatCount(budget.usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. Automatic Posthorse rollover and checkpoint reminders are off for this model, so Pi's own compaction applies. Lower compaction.reserveTokens in Pi settings or use a larger-context model.${reset}`;
 }
 function automaticGuidance(
@@ -105,8 +133,9 @@ function automaticGuidance(
 	enabled: boolean,
 	tools: GuidanceTools,
 ): string {
+	const newContextRef = guidanceToolRef("new_context", tools.newContext);
 	if (!enabled) {
-		const reset = tools.newContext ? " new_context remains available." : "";
+		const reset = newContextRef === undefined ? "" : ` ${newContextRef} remains available.`;
 		return `Pi compaction is disabled in the available settings, so Posthorse sends no checkpoint reminder.${reset}`;
 	}
 	if (budget?.state === "unsupported") {
@@ -116,7 +145,8 @@ function automaticGuidance(
 		budget === undefined
 			? ""
 			: `The rollover line is ${formatCount(budget.rolloverAt)} tokens used. `;
-	const reset = tools.newContext ? " new_context is an optional clean reset." : "";
+	const reset =
+		newContextRef === undefined ? "" : ` ${newContextRef} is an optional clean reset.`;
 	return `Pi rolls context over automatically, so the context window is not a deadline. Do not reduce scope, skip steps or verification, or write a final summary because rollover is near, and do not wait for the user to say "continue". Finish when the requested work and its verification are complete, or report a genuine blocker.
 ${line}Rollover keeps a recent-message tail without summarizing. One task-note reminder may arrive at the end of a working turn near the line: update the note only if it is stale, or write one if the task has none, then continue with the next step in the same run.${reset}`;
 }
@@ -131,9 +161,11 @@ export function buildGuidance(
 		budget === undefined
 			? "Configured context capacity is unknown."
 			: `Configured context capacity: ${formatCount(budget.contextWindow)} tokens (not remaining space).`;
-	const checkRemaining = tools.getContextRemaining
-		? " Before reporting a remaining-token count or changing your work plan because of context limits, call get_context_remaining."
-		: "";
+	const remainingRef = guidanceToolRef("get_context_remaining", tools.getContextRemaining);
+	const checkRemaining =
+		remainingRef === undefined
+			? ""
+			: ` Before reporting a remaining-token count or changing your work plan because of context limits, call ${remainingRef}.`;
 	return `## Automatic context management (Posthorse)
 ${automaticGuidance(budget, enabled, tools)}
 ${capacity} Do not guess capacity or remaining space from response-token or reasoning limits.${checkRemaining} If usage is unknown, report it as unknown. No routine budget checks are needed.
@@ -141,7 +173,9 @@ After a rollover, earlier conversation stays in history. Restore notes and todos
 Keep one concise current-state note per task: goal, progress, decisions, and next steps. Preserve decisions and safety constraints, link fuller evidence instead of copying it, and edit only changed sections.`;
 }
 export function guidanceFor(ctx: PolicyContext): string {
-	return ctx.getGuidance !== undefined ? ctx.getGuidance() : buildGuidance(ctx);
+	return ctx.getGuidance !== undefined
+		? ctx.getGuidance()
+		: buildGuidance(ctx, ctx.getGuidanceTools?.() ?? ALL_GUIDANCE_TOOLS);
 }
 function guidanceTokenCount(guidance: string): number {
 	return estimateTokens({
@@ -149,6 +183,9 @@ function guidanceTokenCount(guidance: string): number {
 		content: `<posthorse>\n${guidance}\n</posthorse>`,
 		timestamp: 0,
 	});
+}
+function promptWithoutGuidanceSection(systemPrompt: string): string {
+	return systemPrompt.replace(EMBEDDED_GUIDANCE_SECTION, "");
 }
 /** ponytail: native estimates omit request-local guidance; reserve it until post-transform usage is exposed. */
 export function guidanceTokens(ctx: PolicyContext): number {
@@ -159,6 +196,17 @@ export function guidanceTokens(ctx: PolicyContext): number {
  * effective text that is already in the prompt.
  */
 export type GuidanceReservation = "rebuild" | "effective";
+function reservedGuidanceTokens(
+	ctx: PolicyContext,
+	guidance: GuidanceReservation,
+	guidanceTools: GuidanceTools | undefined,
+): number {
+	if (guidance !== "rebuild") {
+		return guidanceTokens(ctx);
+	}
+	const tools = guidanceTools ?? ctx.getGuidanceTools?.() ?? ALL_GUIDANCE_TOOLS;
+	return guidanceTokenCount(buildGuidance(ctx, tools));
+}
 /** Half the fresh capacity after prompt/tool/input overhead remains for continued work. */
 export function freshPayloadChars(
 	ctx: PolicyContext,
@@ -167,19 +215,27 @@ export function freshPayloadChars(
 		readonly pendingMessages?: readonly MessageLike[] | undefined;
 		readonly cap?: number | undefined;
 		readonly guidance?: GuidanceReservation | undefined;
+		readonly guidanceTools?: GuidanceTools | undefined;
 	} = {},
 ): number {
-	const { pendingMessages = [], cap = MAX_HANDOFF_CHARS, guidance = "rebuild" } = options;
+	const {
+		pendingMessages = [],
+		cap = MAX_HANDOFF_CHARS,
+		guidance = "rebuild",
+		guidanceTools,
+	} = options;
 	const budget = budgetFor(ctx);
 	if (budget === undefined) {
 		return cap;
 	}
 	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
-	const reservedGuidance =
-		guidance === "rebuild" ? guidanceTokenCount(buildGuidance(ctx)) : guidanceTokens(ctx);
+	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
 	const promptTokens =
-		estimateTokens({ role: "system", content: ctx.getSystemPrompt(), timestamp: 0 }) +
-		reservedGuidance;
+		estimateTokens({
+			role: "system",
+			content: promptWithoutGuidanceSection(ctx.getSystemPrompt()),
+			timestamp: 0,
+		}) + reservedGuidance;
 	const pendingTokens = pendingMessages.reduce(
 		(total, message) =>
 			total +
