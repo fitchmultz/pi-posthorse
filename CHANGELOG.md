@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.46 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf(history): bound cross-directory fork discovery to stat-cached 4 KiB header reads (#249) ([43d76fa](https://github.com/fitchmultz/pi-posthorse/commit/43d76faa23a1253074d63cf931cfd32f4a15b635))
+
+### What's Changed
+
+- perf(history): bound cross-directory fork discovery to stat-cached 4 KiB header reads by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/249
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.45...v0.10.46
+
 ## 0.10.45 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
