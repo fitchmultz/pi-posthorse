@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.48 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: avoid hydrating archived session images during startup and history search (#251) ([74ee8a4](https://github.com/fitchmultz/pi-posthorse/commit/74ee8a4eb7945adc0be2abbeff6196001751a47b))
+
+### What's Changed
+
+- perf: avoid hydrating archived session images during startup and history search by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/251
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.47...v0.10.48
+
 ## 0.10.47 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->

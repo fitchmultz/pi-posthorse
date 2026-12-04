@@ -1,6 +1,6 @@
 {
 	"name": "pi-posthorse",
-	"version": "0.10.47",
+	"version": "0.10.48",
 	"description": "Posthorse: fresh context, same journey. No-summary context rollover for Pi, with sparse budget reminders, handoffs, notes, and history.",
 	"keywords": [
 		"context",
