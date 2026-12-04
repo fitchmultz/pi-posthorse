@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.47 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- ci: standardize fleet automation refs and Node 24/26 tooling (#250) ([23f80ce](https://github.com/fitchmultz/pi-posthorse/commit/23f80cecf22a7175bfd4ce28c307816e1c9dad74))
+
+### What's Changed
+
+- ci: standardize fleet automation refs and Node 24/26 tooling by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/250
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.46...v0.10.47
+
 ## 0.10.46 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
