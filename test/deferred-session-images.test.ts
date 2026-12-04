@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -78,41 +78,4 @@ await test("fork startup and history search leave archived images on disk; histo
 	for (const call of getBranch.mock.calls) {
 		assert.deepEqual(call.arguments, [undefined, { images: "defer" }]);
 	}
-});
-
-await test("legacy provenance scan handles deeply nested toolResult details with base64 images", async (t) => {
-	const cwd = mkdtempSync(join(tmpdir(), "posthorse-deep-legacy-"));
-	t.after(() => rmSync(cwd, { recursive: true, force: true }));
-	mkdirSync(join(cwd, ".git"));
-	const parentFile = join(cwd, "legacy-parent.jsonl");
-	const nestedJson = `${"[".repeat(5000)}"leaf"${"]".repeat(5000)}`;
-	const imageData = "QUJD".repeat(100);
-	const parentHeader = JSON.stringify({
-		type: "session",
-		version: 3,
-		id: "legacy-parent",
-		timestamp: "2026-01-01T00:00:00.000Z",
-		cwd,
-	});
-	const deepTool = `{"type":"message","id":"deep-tool","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"toolResult","toolCallId":"call-1","toolName":"read","isError":false,"timestamp":1,"details":${nestedJson},"content":[{"type":"image","mimeType":"image/png","data":"${imageData}"}]}}`;
-	writeFileSync(parentFile, `${parentHeader}\n${deepTool}\n`);
-
-	const child = SessionManager.create(cwd, cwd, { parentSession: parentFile });
-	child.appendMessage({ role: "user", content: "hi", timestamp: 2 });
-	const ctx = {
-		cwd,
-		sessionManager: child,
-		getContextUsage: () => ({ tokens: 100, contextWindow: 100_000, percent: 0.1 }),
-	};
-	const { extension, runtime } = await loadFixture(
-		createPosthorse(() => ({ enabled: true, reserveTokens: 16_384 })),
-	);
-	const appended: string[] = [];
-	runtime.appendEntry = (customType) => {
-		appended.push(customType);
-	};
-	for (const start of requireValue(extension.handlers.get("session_start"))) {
-		await start({ type: "session_start" }, ctx);
-	}
-	assert.ok(appended.includes(NOTES_BINDING));
 });

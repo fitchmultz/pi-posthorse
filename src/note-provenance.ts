@@ -1,9 +1,9 @@
 import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
+import { errorCode, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
-import { sessionLines, type SessionLine } from "./session-lines.ts";
+import { sessionLines } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
@@ -39,53 +39,6 @@ type Candidate = SnapshotNote & { readonly cleared: boolean };
 function includedJournalType(type: string | undefined, legacy: boolean): boolean {
 	return legacy || type === undefined || type === "session" || type === "custom";
 }
-function pushRecordValues(record: Record<string, unknown>, marker: string, stack: unknown[]): void {
-	const isImage =
-		record.type === "image" && record.data === marker && typeof record.mimeType === "string";
-	if (isImage) {
-		Object.assign(record, { data: "" });
-	}
-	for (const [k, v] of Object.entries(record)) {
-		if (!isImage || k !== "data") {
-			stack.push(v);
-		}
-	}
-}
-function clearVerifiedImageMarkers(value: unknown, marker: string): boolean {
-	const stack: unknown[] = [value];
-	while (stack.length > 0) {
-		const current = stack.pop();
-		if (typeof current === "string" && current.includes(marker)) {
-			return false;
-		}
-		if (Array.isArray(current)) {
-			for (let i = current.length - 1; i >= 0; i--) {
-				stack.push(current[i]);
-			}
-		} else if (isRecord(current)) {
-			pushRecordValues(current, marker, stack);
-		}
-	}
-	return true;
-}
-async function parseProvenanceLine(
-	line: SessionLine,
-	legacy: boolean,
-): Promise<EntryLike | undefined> {
-	if (!legacy) {
-		return parseSessionLine(await line.text());
-	}
-	const stripped = await line.textWithoutImages();
-	const parsed = parseSessionLine(stripped.text);
-	if (
-		parsed !== undefined &&
-		stripped.marker !== undefined &&
-		!clearVerifiedImageMarkers(parsed, stripped.marker)
-	) {
-		return parseSessionLine(await line.text());
-	}
-	return parsed;
-}
 async function journalMetadata(
 	file: string,
 	legacy: boolean,
@@ -98,7 +51,7 @@ async function journalMetadata(
 			if (!includedJournalType(type, legacy)) {
 				continue;
 			}
-			const entry = await parseProvenanceLine(line, legacy);
+			const entry = parseSessionLine(await line.text());
 			if (entry !== undefined && includedJournalType(entry.type, legacy)) {
 				entries.push(entry);
 			}
