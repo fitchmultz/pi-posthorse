@@ -47,6 +47,7 @@ jobs:
       fork-artifact: npm-fork-host-${{ needs.plan.outputs.source }}
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
+      release-qualification: true
 
   qualification:
     name: Release qualification

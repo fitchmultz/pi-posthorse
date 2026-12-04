@@ -32,6 +32,10 @@ on:
         description: Maintained fork commit resolved for this run; blank resolves main
         type: string
         default: ""
+      release-qualification:
+        description: True when called from npm-release.yml to qualify a release commit
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -43,14 +47,14 @@ concurrency:
 
 jobs:
   quality:
-    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
+    if: "${{ inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     name: Strict code quality
     uses: ./.github/workflows/release-qualification.yml
     with:
       source-ref: ${{ inputs.source-ref || github.sha }}
 
   resolve:
-    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
+    if: "${{ inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
     with:
       official-version: ${{ inputs.official-version }}
@@ -58,7 +62,7 @@ jobs:
 
   qualify:
     needs: resolve
-    if: "${{ !cancelled() && (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ')) }}"
+    if: "${{ !cancelled() && (inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ')) }}"
     name: Pi ${{ matrix.host }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
