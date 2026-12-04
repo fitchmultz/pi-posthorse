@@ -1,8 +1,9 @@
 import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { errorCode, type EntryLike } from "./contracts.ts";
-import { sessionLines } from "./session-lines.ts";
+import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
+import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
+import { sessionLines, type SessionLine } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
@@ -38,6 +39,53 @@ type Candidate = SnapshotNote & { readonly cleared: boolean };
 function includedJournalType(type: string | undefined, legacy: boolean): boolean {
 	return legacy || type === undefined || type === "session" || type === "custom";
 }
+function pushRecordValues(record: Record<string, unknown>, marker: string, stack: unknown[]): void {
+	const isImage =
+		record.type === "image" && record.data === marker && typeof record.mimeType === "string";
+	if (isImage) {
+		Object.assign(record, { data: "" });
+	}
+	for (const [k, v] of Object.entries(record)) {
+		if (!isImage || k !== "data") {
+			stack.push(v);
+		}
+	}
+}
+function clearVerifiedImageMarkers(value: unknown, marker: string): boolean {
+	const stack: unknown[] = [value];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (typeof current === "string" && current.includes(marker)) {
+			return false;
+		}
+		if (Array.isArray(current)) {
+			for (let i = current.length - 1; i >= 0; i--) {
+				stack.push(current[i]);
+			}
+		} else if (isRecord(current)) {
+			pushRecordValues(current, marker, stack);
+		}
+	}
+	return true;
+}
+async function parseProvenanceLine(
+	line: SessionLine,
+	legacy: boolean,
+): Promise<EntryLike | undefined> {
+	if (!legacy) {
+		return parseSessionLine(await line.text());
+	}
+	const stripped = await line.textWithoutImages();
+	const parsed = parseSessionLine(stripped.text);
+	if (
+		parsed !== undefined &&
+		stripped.marker !== undefined &&
+		!clearVerifiedImageMarkers(parsed, stripped.marker)
+	) {
+		return parseSessionLine(await line.text());
+	}
+	return parsed;
+}
 async function journalMetadata(
 	file: string,
 	legacy: boolean,
@@ -50,7 +98,7 @@ async function journalMetadata(
 			if (!includedJournalType(type, legacy)) {
 				continue;
 			}
-			const entry = parseSessionLine(await line.text());
+			const entry = await parseProvenanceLine(line, legacy);
 			if (entry !== undefined && includedJournalType(entry.type, legacy)) {
 				entries.push(entry);
 			}
@@ -116,7 +164,7 @@ async function sourceScope(
 	source: NoteSource,
 ): Promise<NoteScope | undefined> {
 	const header = source.entries.find((entry) => entry.type === "session");
-	const bindings = bindingsOf([...manager.getEntries(), ...source.entries]);
+	const bindings = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]);
 	const binding =
 		header?.id === undefined || header.timestamp === undefined
 			? bindings.at(-1)
@@ -130,9 +178,9 @@ async function sourceScope(
 	}
 	const legacy =
 		source.file === undefined
-			? manager.getEntries()
+			? sessionEntriesMetadata(manager)
 			: (await journalMetadata(source.file, true)).entries;
-	return legacySource(legacy.length > 0 ? legacy : manager.getEntries());
+	return legacySource(legacy.length > 0 ? legacy : sessionEntriesMetadata(manager));
 }
 function hasReferencedTarget(
 	current: NoteScope,
@@ -217,11 +265,11 @@ function seedCandidates(
 	source: NoteSource,
 	scope: NoteScope | undefined,
 ): Candidate[] {
-	const allEntries = [...manager.getEntries(), ...source.entries];
+	const allEntries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const bindings = bindingsOf(allEntries);
 	const scopes = scope === undefined ? bindings : [...bindings, scope];
 	const evidence = sessionNoteTouches({
-		branch: manager.getBranch(),
+		branch: sessionBranchMetadata(manager),
 		allEntries,
 		projected: manager.buildSessionProjection().entries,
 		retained: new Set(),
@@ -251,7 +299,7 @@ async function forkBinding(
 ): Promise<ForkBinding> {
 	const scope = await sourceScope(manager, source);
 	const candidates = seedCandidates(manager, source, scope);
-	const entries = [...manager.getEntries(), ...source.entries];
+	const entries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const files: SnapshotNote[] = [];
 	const absent: string[] = [];
 	const addressed = await mapBatch(candidates, async (candidate) => ({
@@ -294,7 +342,7 @@ export async function loadNotesBinding(
 		throw new Error("Pi did not supply the session header for notes ownership.");
 	}
 	const owner = { id: header.id, timestamp: header.timestamp };
-	const own = bindingsOf(manager.getEntries()).findLast((binding) =>
+	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast((binding) =>
 		sameOwner(binding.owner, owner),
 	);
 	if (own !== undefined) {
@@ -310,7 +358,7 @@ export async function loadNotesBinding(
 		file: header.parentSession,
 		missing: scan.missing,
 	};
-	const inherited = bindingsOf([...manager.getEntries(), ...source.entries]);
+	const inherited = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]);
 	const fork = header.parentSession !== undefined || inherited.length > 0;
 	const binding: NoteBinding = fork
 		? await forkBinding(

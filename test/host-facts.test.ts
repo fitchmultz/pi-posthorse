@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	ownerQuestionRegistered,
-	sessionBranch,
+	sessionBranchMetadata,
 	sessionEntry,
 	sessionIdentity,
 	sessionProjection,
@@ -13,7 +13,7 @@ await test("a host that omits session members reports no data instead of throwin
 	const partial = {};
 	assert.equal(sessionEntry(partial, "entry-1"), undefined);
 	assert.deepEqual(sessionIdentity(partial), { sessionId: "", file: undefined, leaf: undefined });
-	assert.equal(sessionBranch(partial), undefined);
+	assert.deepEqual(sessionBranchMetadata(partial), []);
 	assert.equal(sessionProjection(partial), undefined);
 });
 
@@ -34,7 +34,7 @@ await test("session capabilities read the members the host does provide", () => 
 		file: "/tmp/session.jsonl",
 		leaf: entry,
 	});
-	assert.deepEqual(sessionBranch(manager), [entry]);
+	assert.deepEqual(sessionBranchMetadata(manager), [entry]);
 	assert.deepEqual(sessionProjection(manager), [{ sourceEntry: entry, messages: [] }]);
 });
 

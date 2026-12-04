@@ -4,7 +4,13 @@ import { toolCards } from "../ui.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
-import { historyMatches, historyParameters, type HistorySource } from "./history-search.ts";
+import {
+	historyMatches,
+	historyParameters,
+	type HistoryParams,
+	type HistorySource,
+} from "./history-search.ts";
+import { sessionBranchMetadata } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
 import { scopedSessionFiles, sessionWindowEntries } from "./session-files.ts";
 
@@ -27,7 +33,8 @@ function branchEntry(source: HistorySource, id: string): WindowedEntry | undefin
 	const project = windowProjection();
 	for (const entry of source.branch()) {
 		const windowId = project(entry);
-		const item = entry.id === id ? toWindowedEntry(entry, windowId) : undefined;
+		const item =
+			entry.id === id ? toWindowedEntry(source.entry?.(id) ?? entry, windowId) : undefined;
 		if (item !== undefined) {
 			return item;
 		}
@@ -67,17 +74,22 @@ async function findEntry(
 		`No history entry "${id}" in this session or this project's other sessions. Pass an id exactly as history search prints it, such as 1a2f07de, or 1a2f07de@Ab3dE5fG7h from another session; search first when you only have text or a timestamp.`,
 	);
 }
-function historySource(ctx: ExtensionContext): HistorySource {
+function historySource(ctx: ExtensionContext, _op: HistoryParams["op"]): HistorySource {
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
 	const headerCwd = header?.cwd;
+	const getEntry = (manager as { readonly getEntry?: (id: string) => unknown }).getEntry;
 	return {
 		dir: manager.getSessionDir(),
 		cwd: resolve(headerCwd !== undefined && headerCwd !== "" ? headerCwd : ctx.cwd),
 		currentFile: manager.getSessionFile(),
 		currentSessionId: header?.id,
 		parentSession: header?.parentSession,
-		branch: () => manager.getBranch(),
+		branch: () => sessionBranchMetadata(manager),
+		entry:
+			typeof getEntry === "function"
+				? (id) => manager.getEntry(id)
+				: (id) => manager.getBranch().find((candidate) => candidate.id === id),
 		projection: () => manager.buildSessionProjection().entries,
 	};
 }
@@ -98,7 +110,7 @@ export function registerHistory(
 		],
 		parameters: historyParameters,
 		async execute(...[, params, signal, , ctx]) {
-			const source = historySource(ctx);
+			const source = historySource(ctx, params.op);
 			if (params.op === "search") {
 				const fail = (message: string): never => pages.error(policy(ctx), message);
 				const matches = await historyMatches(source, params, signal, fail);

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { notesDir } from "./files.ts";
+import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
 	loadNotesBinding,
@@ -64,12 +65,13 @@ export class SessionNotes {
 		this.binding = binding;
 		this.#manager = manager;
 		this.#source = source;
-		this.#owned = ownedPaths(binding, manager.getEntries());
+		const entries = sessionEntriesMetadata(manager);
+		this.#owned = ownedPaths(binding, entries);
 		this.scopes = [
 			binding,
 			{ root: binding.root, scope: "" },
 			...(binding.kind === "fork" && binding.source !== null ? [binding.source] : []),
-			...scopesOf([...manager.getEntries(), ...source.entries]),
+			...scopesOf([...entries, ...source.entries]),
 		];
 		if (source.file === undefined || source.entries.length > 0 || source.missing.length > 0) {
 			this.#ancestorScan = { scopes: [], missing: source.missing };
@@ -79,7 +81,7 @@ export class SessionNotes {
 		return scopeDirectory(this.binding);
 	}
 	get branch(): readonly EntryLike[] {
-		return this.#manager.getBranch();
+		return sessionBranchMetadata(this.#manager);
 	}
 	get projection(): readonly ProjectedEntry[] {
 		return this.#manager.buildSessionProjection().entries;
@@ -88,7 +90,7 @@ export class SessionNotes {
 		return this.#revisions.get(canonicalPath(path)) ?? 0;
 	}
 	get recovery(): NotesRecovery {
-		return { binding: this.binding, entries: this.#manager.getEntries() };
+		return { binding: this.binding, entries: sessionEntriesMetadata(this.#manager) };
 	}
 	/** A project session owns its whole scope; a fork owns recorded paths and files it already has. */
 	#ownsPath(path: string): boolean {
@@ -202,7 +204,7 @@ export class SessionNotes {
 		const live =
 			options.sourceEntries ?? (await sourceEntries(this.#source.file, options.signal));
 		const entries = [
-			...this.#manager.getEntries(),
+			...sessionEntriesMetadata(this.#manager),
 			...(live.length > 0 ? live : this.#source.entries),
 		];
 		return resolveReference(this.binding.source, path, entries, {
@@ -326,7 +328,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 				? existing.value
 				: Promise.resolve(existing.value);
 		}
-		const bindings = bindingsOf(ctx.sessionManager.getEntries());
+		const bindings = bindingsOf(sessionEntriesMetadata(ctx.sessionManager));
 		const header = ctx.sessionManager.getHeader();
 		const root =
 			bindings.findLast((binding) => header !== null && sameOwner(binding.owner, header))
