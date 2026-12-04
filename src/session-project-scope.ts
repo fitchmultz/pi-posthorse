@@ -1,5 +1,5 @@
-import { close, type Dirent, existsSync, open, read, type Stats } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { type Dirent, existsSync, type Stats } from "node:fs";
+import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { errorCode, isRecord, optionalString } from "./contracts.ts";
@@ -7,6 +7,7 @@ import { mapBatch } from "./note-snapshots.ts";
 
 const HEADER_CHUNK_BYTES = 4 * 1024;
 const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
+const MAX_CACHED_HEADERS = 65_536;
 
 export type SessionFile = {
 	readonly file: string;
@@ -155,20 +156,32 @@ const cachedHeaders = new Map<string, CachedHeader>();
 
 function matchingCachedHeader(file: string, info: Stats): CachedHeader | undefined {
 	const cached = cachedHeaders.get(file);
+	if (cached === undefined) {
+		return undefined;
+	}
 	if (
-		cached !== undefined &&
 		cached.dev === info.dev &&
 		cached.ino === info.ino &&
 		cached.size === info.size &&
 		cached.mtimeMs === info.mtimeMs &&
 		cached.ctimeMs === info.ctimeMs
 	) {
+		cachedHeaders.delete(file);
+		cachedHeaders.set(file, cached);
 		return cached;
 	}
+	cachedHeaders.delete(file);
 	return undefined;
 }
 
 function rememberHeader(file: string, info: Stats, header: SessionHeaderInfo | undefined): void {
+	cachedHeaders.delete(file);
+	if (cachedHeaders.size >= MAX_CACHED_HEADERS) {
+		const oldest = cachedHeaders.keys().next().value;
+		if (oldest !== undefined) {
+			cachedHeaders.delete(oldest);
+		}
+	}
 	cachedHeaders.set(file, {
 		dev: info.dev,
 		ino: info.ino,
@@ -176,47 +189,6 @@ function rememberHeader(file: string, info: Stats, header: SessionHeaderInfo | u
 		mtimeMs: info.mtimeMs,
 		ctimeMs: info.ctimeMs,
 		header,
-	});
-}
-
-function openReadFd(file: string): Promise<number> {
-	return new Promise((resolveFd, rejectFd) => {
-		open(file, "r", (error, fd) => {
-			if (error !== null) {
-				rejectFd(error);
-				return;
-			}
-			resolveFd(fd);
-		});
-	});
-}
-
-function readChunkAt(
-	fd: number,
-	buffer: Buffer,
-	length: number,
-	position: number,
-): Promise<number> {
-	return new Promise((resolveBytes, rejectBytes) => {
-		read(fd, buffer, 0, length, position, (error, bytesRead) => {
-			if (error !== null) {
-				rejectBytes(error);
-				return;
-			}
-			resolveBytes(bytesRead);
-		});
-	});
-}
-
-function closeFd(fd: number): Promise<void> {
-	return new Promise((resolveClose, rejectClose) => {
-		close(fd, (error) => {
-			if (error !== null) {
-				rejectClose(error);
-				return;
-			}
-			resolveClose();
-		});
 	});
 }
 
@@ -247,8 +219,8 @@ function parseFinalHeaderCarry(carry: readonly Buffer[]): SessionHeaderInfo | un
 	return carry.length === 0 ? undefined : (parseHeaderLine(Buffer.concat(carry)) ?? undefined);
 }
 
-async function scanHeaderFd(
-	fd: number,
+async function scanHeaderHandle(
+	handle: FileHandle,
 	signal?: AbortSignal,
 ): Promise<SessionHeaderInfo | undefined> {
 	const buffer = Buffer.allocUnsafe(HEADER_CHUNK_BYTES);
@@ -257,7 +229,7 @@ async function scanHeaderFd(
 	while (scanned < MAX_HEADER_SCAN_BYTES) {
 		signal?.throwIfAborted();
 		const length = Math.min(buffer.length, MAX_HEADER_SCAN_BYTES - scanned);
-		const bytesRead = await readChunkAt(fd, buffer, length, scanned);
+		const { bytesRead } = await handle.read(buffer, 0, length, scanned);
 		if (bytesRead === 0) {
 			return parseFinalHeaderCarry(carry);
 		}
@@ -272,7 +244,7 @@ async function scanHeaderFd(
 		return undefined;
 	}
 	const probe = Buffer.allocUnsafe(1);
-	const extra = await readChunkAt(fd, probe, 1, scanned);
+	const { bytesRead: extra } = await handle.read(probe, 0, 1, scanned);
 	return extra === 0 ? parseFinalHeaderCarry(carry) : undefined;
 }
 
@@ -280,11 +252,11 @@ async function scanSessionHeader(
 	file: string,
 	signal?: AbortSignal,
 ): Promise<SessionHeaderInfo | undefined> {
-	const fd = await openReadFd(file);
+	const handle = await open(file, "r");
 	try {
-		return await scanHeaderFd(fd, signal);
+		return await scanHeaderHandle(handle, signal);
 	} finally {
-		await closeFd(fd);
+		await handle.close();
 	}
 }
 
@@ -308,6 +280,7 @@ async function readSessionHeader(
 	} catch (error) {
 		signal?.throwIfAborted();
 		if (isIgnorableDiscoveryError(error)) {
+			cachedHeaders.delete(file);
 			return undefined;
 		}
 		throw error;

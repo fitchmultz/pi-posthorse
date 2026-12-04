@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { execFile, execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import fs, {
+import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -7216,30 +7216,35 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 			},
 		};
 
-		const fsOpenSpy = mock.method(fs, "open");
-		const fsReadSpy = mock.method(fs, "read");
 		const fspOpenPaths: string[] = [];
+		const readRequests: Array<{ readonly path: string; readonly length: number }> = [];
 		const realFspOpen = fsPromises.open.bind(fsPromises);
 		const fspOpenSpy = mock.method(
 			fsPromises,
 			"open",
 			async (...args: Parameters<typeof fsPromises.open>) => {
-				fspOpenPaths.push(resolve(String(args[0])));
-				return realFspOpen(...args);
+				const openedPath = resolve(String(args[0]));
+				fspOpenPaths.push(openedPath);
+				const handle = await realFspOpen(...args);
+				const realRead = handle.read.bind(handle);
+				mock.method(handle, "read", (...readArgs: Parameters<typeof handle.read>) => {
+					const length = readArgs.at(2);
+					if (typeof length === "number") {
+						readRequests.push({ path: openedPath, length });
+					}
+					return realRead(...readArgs);
+				});
+				return handle;
 			},
 		);
 		syncBuiltinESMExports();
 		try {
 			const giantOpenCount = () =>
-				fsOpenSpy.mock.calls.filter(
-					(call) =>
-						resolve(String(call.arguments[0])) === fixtureData.giantUnforkedSibling,
-				).length;
-			const headerReadSizes = () =>
-				fsReadSpy.mock.calls.flatMap((call) => {
-					const length = call.arguments.at(3);
-					return typeof length === "number" ? [length] : [];
-				});
+				fspOpenPaths.filter((path) => path === fixtureData.giantUnforkedSibling).length;
+			const giantReadSizes = () =>
+				readRequests
+					.filter((entry) => entry.path === fixtureData.giantUnforkedSibling)
+					.map((entry) => entry.length);
 
 			process.env.PI_CODING_AGENT_DIR = agentWithRg;
 			process.env.POSTHORSE_RG_LOG = rgLog;
@@ -7275,22 +7280,15 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 				"rg must never scan unrelated unforked sibling session files",
 			);
 			assert.equal(
-				fspOpenPaths.includes(fixtureData.giantUnforkedSibling),
-				false,
-				"sessionLines must never open unrelated unforked sibling session files",
+				giantOpenCount(),
+				1,
+				"cold header read opens unforked sibling once and sessionLines never reopens it",
 			);
-			assert.equal(giantOpenCount(), 1, "cold header read opens unforked sibling once");
-			const coldHeaderSizes = headerReadSizes();
-			assert.ok(coldHeaderSizes.length >= 4);
-			assert.equal(
-				coldHeaderSizes.every((bytes) => bytes > 0 && bytes <= 4096),
-				true,
-				`expected every header read to request 1..4096 bytes, got ${coldHeaderSizes.join(",")}`,
-			);
+			assert.deepEqual(giantReadSizes(), [4096]);
 
 			// Warm scan with unchanged (mtimeMs, size): 0 opens and 0 header reads.
-			fsOpenSpy.mock.resetCalls();
-			fsReadSpy.mock.resetCalls();
+			fspOpenPaths.length = 0;
+			readRequests.length = 0;
 			const warmHits = toolText(
 				await run(
 					tools,
@@ -7305,15 +7303,15 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 				0,
 				"stat-cached header read performs 0 opens on repeat calls",
 			);
-			assert.deepEqual(headerReadSizes(), []);
+			assert.deepEqual(giantReadSizes(), []);
 
 			// Without rg at all (and with invalidated mtime), discovery still finds all forks and reads <= 4 KiB.
 			utimesSync(fixtureData.giantUnforkedSibling, new Date(9_000), new Date(9_000));
 			process.env.PATH = "";
 			process.env.PI_CODING_AGENT_DIR = agentWithoutRg;
 			delete process.env.POSTHORSE_RG_LOG;
-			fsOpenSpy.mock.resetCalls();
-			fsReadSpy.mock.resetCalls();
+			fspOpenPaths.length = 0;
+			readRequests.length = 0;
 			const noRgHits = toolText(
 				await run(
 					tools,
@@ -7324,10 +7322,8 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 			);
 			assert.equal(noRgHits, coldHits);
 			assert.equal(giantOpenCount(), 1);
-			assert.deepEqual(headerReadSizes(), [4096]);
+			assert.deepEqual(giantReadSizes(), [4096]);
 		} finally {
-			fsOpenSpy.mock.restore();
-			fsReadSpy.mock.restore();
 			fspOpenSpy.mock.restore();
 			syncBuiltinESMExports();
 		}
