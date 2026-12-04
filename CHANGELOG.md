@@ -2,9 +2,23 @@
 
 ## Unreleased
 
+## 0.10.49 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+
 - Keep retained pre-rollover messages ordered before the rollover recovery record when `context` handlers resize images or rewrite media notices.
 - Mention `new_context` and `get_context_remaining` as `(deferred)` in `<posthorse>` guidance when reachable through `tool_search` or `codemode`, and populate `sections.posthorse` in `before_agent_start` regardless of extension load order.
 - Scope `notes` and `history` to the active `change_dir` working directory and skip `.pi/notes/.forks/` disk snapshots for read-only forked child runs.
+
+<!-- npm-release:unreleased:end -->
+
+- fix: preserve retained-tail order across media rewrites, surface deferred guidance, and honor change_dir cwd (PPH-211, PPH-212, PCI-203) (#252) ([f510f92](https://github.com/fitchmultz/pi-posthorse/commit/f510f928aec3132977e5f756c1a45de0fc41cdf4))
+
+### What's Changed
+
+- fix: preserve retained-tail order across media rewrites, surface deferred guidance, and honor change_dir cwd (PPH-211, PPH-212, PCI-203) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/252
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.48...v0.10.49
 
 ## 0.10.48 - 2026-12-04
 
