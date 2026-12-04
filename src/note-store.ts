@@ -3,7 +3,12 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { notesDir } from "./files.ts";
-import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
+import {
+	queryExecutionCwd,
+	sessionBranchMetadata,
+	sessionEntriesMetadata,
+	type EventHost,
+} from "./host.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
 	loadNotesBinding,
@@ -35,8 +40,10 @@ import {
 import type { NotesRecovery } from "./note-evidence.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
-/** The journal member the notes store borrows; the host's full API satisfies this. */
-type NotesApi = Pick<ExtensionAPI, "appendEntry">;
+/** The journal and event members the notes store borrows; the host's full API satisfies these. */
+type NotesApi = Pick<ExtensionAPI, "appendEntry"> & {
+	readonly events?: EventHost | undefined;
+};
 export type NoteCall = { readonly id: string; readonly rootId: string };
 type Adoption = "owned" | "adopted";
 type AncestorScan = {
@@ -316,23 +323,59 @@ export type NotesStore = {
 type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
+function targetNotesRoot(pi: NotesApi, ctx: ExtensionContext): string {
+	const queried = queryExecutionCwd(pi.events, ctx);
+	if (queried.active) {
+		return canonicalPath(notesDir(queried.resolve()));
+	}
+	const bindings = bindingsOf(sessionEntriesMetadata(ctx.sessionManager));
+	const header = ctx.sessionManager.getHeader();
+	return (
+		bindings.findLast((binding) => header !== null && sameOwner(binding.owner, header))?.root ??
+		canonicalPath(notesDir(ctx.cwd))
+	);
+}
+function pruneForeignSessionEntries(
+	sessions: Map<string, SessionState>,
+	ownerPrefix: string,
+): void {
+	for (const key of sessions.keys()) {
+		if (!key.startsWith(ownerPrefix)) {
+			sessions.delete(key);
+		}
+	}
+}
+function latestReadyRecovery(
+	sessions: ReadonlyMap<string, SessionState>,
+	ownerPrefix: string,
+): NotesRecovery | undefined {
+	let latest: SessionNotes | undefined;
+	for (const [key, state] of sessions) {
+		if (key.startsWith(ownerPrefix) && state.kind === "ready") {
+			latest = state.value;
+		}
+	}
+	return latest?.recovery;
+}
 export function createNotesStore(pi: NotesApi): NotesStore {
 	const sessions = new Map<string, SessionState>();
 	const calls = new Map<string, string>();
 
 	const get = (ctx: ExtensionContext): Promise<SessionNotes> => {
-		const key = sessionKey(ctx);
+		const ownerKey = sessionKey(ctx);
+		let root: string;
+		try {
+			root = targetNotesRoot(pi, ctx);
+		} catch (error) {
+			return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+		}
+		const key = `${ownerKey}\0${root}`;
 		const existing = sessions.get(key);
 		if (existing !== undefined) {
 			return existing.kind === "initializing"
 				? existing.value
 				: Promise.resolve(existing.value);
 		}
-		const bindings = bindingsOf(sessionEntriesMetadata(ctx.sessionManager));
-		const header = ctx.sessionManager.getHeader();
-		const root =
-			bindings.findLast((binding) => header !== null && sameOwner(binding.owner, header))
-				?.root ?? canonicalPath(notesDir(ctx.cwd));
 		const initialized = loadNotesBinding(ctx.sessionManager, root)
 			.then(({ binding, source, created }) => {
 				const session = new SessionNotes(pi, binding, ctx.sessionManager, source);
@@ -350,7 +393,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 				}
 				throw error;
 			});
-		sessions.clear();
+		pruneForeignSessionEntries(sessions, `${ownerKey}\0`);
 		sessions.set(key, { kind: "initializing", value: initialized });
 		return initialized;
 	};
@@ -366,8 +409,17 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		},
 		call: (id) => ({ id, rootId: calls.get(id) ?? id }),
 		recovery: (ctx: ExtensionContext) => {
-			const state = sessions.get(sessionKey(ctx));
-			return state?.kind === "ready" ? state.value.recovery : undefined;
+			const ownerKey = sessionKey(ctx);
+			try {
+				const root = targetNotesRoot(pi, ctx);
+				const state = sessions.get(`${ownerKey}\0${root}`);
+				if (state?.kind === "ready") {
+					return state.value.recovery;
+				}
+			} catch {
+				return latestReadyRecovery(sessions, `${ownerKey}\0`);
+			}
+			return latestReadyRecovery(sessions, `${ownerKey}\0`);
 		},
 	};
 }

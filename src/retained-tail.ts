@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { EntryLike, MessageLike, ProjectedEntry } from "./contracts.ts";
+import { isRecord, type EntryLike, type MessageLike, type ProjectedEntry } from "./contracts.ts";
 import { contextEdits } from "./history-entries.ts";
 import { sessionBranchMetadata, sessionProjection } from "./host.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
@@ -69,12 +69,14 @@ export function retainedTailEnd(
 	messages: readonly MessageLike[],
 	summaryIndex: number,
 	retained: readonly MessageLike[],
+	projected: () => readonly MessageLike[] = () => retained,
 ): number | undefined {
 	if (retained.length === 0) {
 		return summaryIndex + 1;
 	}
 	let expected = 0;
 	let end: number | undefined;
+	const matches = projectedMessageMatcher(projected);
 	for (
 		let index = summaryIndex + 1;
 		index < messages.length && expected < retained.length;
@@ -85,7 +87,7 @@ export function retainedTailEnd(
 		if (message === undefined || journal === undefined) {
 			break;
 		}
-		if (matchesProjectedMessage(journal, message)) {
+		if (matches(journal, message)) {
 			expected += 1;
 			end = index + 1;
 		}
@@ -151,7 +153,9 @@ export function findRetainedTailEnd(
 		const retained = retainedProjectedMessages(projection, retainedIds, stale);
 		return retained.length === 0
 			? undefined
-			: retainedTailEnd(messages, summaryIndex, retained);
+			: retainedTailEnd(messages, summaryIndex, retained, () =>
+					projection.flatMap((item) => item.messages),
+				);
 	}
 	const edits = contextEdits(branch);
 	const count = branch.filter(
@@ -180,29 +184,74 @@ function isOpaquePresentation(journal: MessageLike, event: MessageLike): boolean
 	);
 }
 
-/** Whether `event` is the provider-context presentation of projected journal message `journal`. */
-export function matchesProjectedMessage(journal: MessageLike, event: MessageLike): boolean {
-	return sameRetainedMessage(journal, event) || isOpaquePresentation(journal, event);
+export type ProjectedMessageMatcher = (journal: MessageLike, event: MessageLike) => boolean;
+type EnvelopeCollision = (journal: MessageLike, envelope: string) => boolean;
+
+/** Queued messages can share a timestamp. Do not infer a rewrite when the journal is ambiguous. */
+export function projectedMessageMatcher(
+	projected: () => readonly MessageLike[],
+): ProjectedMessageMatcher {
+	let byTimestamp: ReadonlyMap<number | undefined, readonly MessageLike[]> | undefined;
+	const hasCollision: EnvelopeCollision = (journal, envelope) => {
+		byTimestamp ??= Map.groupBy(projected(), (message) => message.timestamp);
+		return (
+			(byTimestamp.get(journal.timestamp) ?? []).filter(
+				(other) => other.role === journal.role && envelopeIdentity(other) === envelope,
+			).length > 1
+		);
+	};
+	return (journal, event) =>
+		sameRetainedMessage(journal, event, hasCollision) || isOpaquePresentation(journal, event);
 }
 
 /**
- * Identity of a retained message as the provider context carries it: same payload and receipt
- * linkage, and a role an earlier handler may only present as `system`. Journal and
- * provider messages are clones of each other, so identity is structural, never object equality.
+ * Identity of a retained message as the provider context carries it: same envelope and receipt
+ * linkage, tolerating in-place media resizing or notice rewrites from earlier `context` handlers,
+ * and a role an earlier handler may only present as `system`. Journal and provider messages are
+ * clones of each other, so identity is structural, never object equality.
  */
-export function sameRetainedMessage(journal: MessageLike, event: MessageLike): boolean {
+export function sameRetainedMessage(
+	journal: MessageLike,
+	event: MessageLike,
+	hasCollision?: EnvelopeCollision,
+): boolean {
+	if (event.role !== "system" && journal.role !== event.role) {
+		return false;
+	}
+	if (hasToolResultIdentity(journal)) {
+		return toolResultIdentity(journal) === toolResultIdentity(event);
+	}
+	const envelope = envelopeIdentity(journal);
 	return (
-		(event.role === "system" || journal.role === event.role) &&
-		messageIdentity(journal) === messageIdentity(event)
+		envelope === envelopeIdentity(event) &&
+		sameMessageContent(journal, event, () => hasCollision?.(journal, envelope) === true)
 	);
 }
 
-function messageIdentity(message: MessageLike): string {
+function hasToolResultIdentity(message: MessageLike): boolean {
+	return (
+		message.role === "toolResult" &&
+		typeof message.toolCallId === "string" &&
+		message.toolCallId !== ""
+	);
+}
+
+function toolResultIdentity(message: MessageLike): string {
+	return JSON.stringify([
+		message.timestamp,
+		message.toolCallId,
+		message.toolName,
+		message.namespace,
+		message.isError,
+		message.excludeFromContext,
+	]);
+}
+
+function envelopeIdentity(message: MessageLike): string {
 	// Array serialization normalizes absent optional fields to null on both clones.
 	return JSON.stringify([
 		message.timestamp,
 		message.customType,
-		message.content,
 		message.details,
 		message.toolCallId,
 		message.toolName,
@@ -216,4 +265,33 @@ function messageIdentity(message: MessageLike): string {
 		message.nestedCalls,
 		message.excludeFromContext,
 	]);
+}
+
+function isMediaPart(part: unknown): boolean {
+	if (!isRecord(part) || typeof part.type !== "string") {
+		return false;
+	}
+	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
+}
+
+function hasMedia(content: unknown): boolean {
+	return Array.isArray(content) && content.some(isMediaPart);
+}
+
+function sameMessageContent(
+	journal: MessageLike,
+	event: MessageLike,
+	hasCollision: () => boolean,
+): boolean {
+	if (
+		journal.timestamp !== undefined &&
+		(hasMedia(journal.content) || hasMedia(event.content)) &&
+		!hasCollision()
+	) {
+		return true;
+	}
+	return (
+		journal.content === event.content ||
+		JSON.stringify(journal.content) === JSON.stringify(event.content)
+	);
 }

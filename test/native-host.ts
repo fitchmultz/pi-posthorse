@@ -28,7 +28,9 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 	createCodemodeExtension,
+	createToolSearchExtension,
 	discoverAndLoadExtensions,
+	estimateTokens,
 	ExtensionRunner,
 	ModelRegistry,
 	ModelRuntime,
@@ -47,9 +49,12 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	getCurrentSystemMessage,
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	InMemoryCredentialStore,
+	renderSystemMessageUpdate,
+	resolveTranscript,
 	type AssistantMessage,
 	type FauxResponseFactory,
 	type FauxResponseStep,
@@ -60,6 +65,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { createPosthorse } from "../index.ts";
 import { ISOLATED_LOADER_FLAGS, record, requireValue, stringValue } from "./harness.ts";
+import { freshPayloadChars, policySnapshot } from "../src/budget.ts";
 import { isRecord } from "../src/contracts.ts";
 import {
 	enableBackgroundCodemode,
@@ -2503,14 +2509,82 @@ for (const mode of ["structured", "custom", "forced-before", "forced-after"]) {
 			["extra", "new_context"],
 		);
 		if (mode.startsWith("forced-")) {
+			const savedPrompt = getCurrentSystemPrompt(reopened);
 			assert.doesNotMatch(
-				getCurrentSystemPrompt(reopened),
+				savedPrompt,
 				/OTHER_EXTENSION_POLICY/,
 				"run-only forced policy must not replace the saved structured prompt",
+			);
+			assert.equal(
+				savedPrompt.includes("<posthorse>"),
+				mode === "forced-after",
+				"only a run that seeds guidance before forcing a prompt persists that guidance",
 			);
 		}
 	});
 }
+
+await test("forcing a prompt before Posthorse preserves guidance for the reopened session", async (t) => {
+	let forcePrompt = false;
+	const forcedPrompt = "OPAQUE_FORCED_POLICY";
+	const h = await fixture(t, {
+		extension(pi) {
+			pi.on("before_agent_start", () =>
+				forcePrompt ? { systemPrompt: forcedPrompt } : undefined,
+			);
+		},
+	});
+	h.faux.setResponses([fauxAssistantMessage("Guidance seeded.")]);
+	await h.session.prompt("Start without a forced prompt.");
+	const seeded = requireValue(
+		getCurrentSystemMessage(reopenedMessages(h.sessionManager))?.sections?.posthorse,
+	);
+	assert.match(seeded, /^<posthorse>\n/u);
+
+	forcePrompt = true;
+	let forcedRequest = "";
+	h.faux.setResponses([
+		(ctx) => {
+			forcedRequest = getCurrentSystemPrompt(ctx.messages);
+			return fauxAssistantMessage("Forced turn complete.");
+		},
+	]);
+	await h.session.prompt("Override the prompt for this turn.");
+	assert.equal(forcedRequest, forcedPrompt);
+
+	const resumed = await resumeFixture(t, h);
+	const saved = reopenedMessages(resumed.sessionManager);
+	let request: TranscriptContext | undefined;
+	resumed.faux.setResponses([
+		(ctx) => {
+			request = structuredClone(ctx);
+			return fauxAssistantMessage("Unforced turn complete.");
+		},
+	]);
+	await resumed.session.prompt("Continue with the normal prompt.");
+	const context = requireValue(request);
+	assert.ok(
+		!saved.some((message) => message.role === "system" && message.sections?.posthorse === null),
+		"forcing a prompt must not persist a Posthorse removal",
+	);
+	assert.equal(getCurrentSystemMessage(saved)?.sections?.posthorse, seeded);
+
+	const [collapsed] = resolveTranscript(context, false).messages;
+	assert.ok(collapsed?.role === "system");
+	assert.equal(collapsed.sections?.posthorse, seeded);
+
+	const [leading, ...tail] = resolveTranscript(context, true).messages;
+	assert.ok(leading?.role === "system");
+	assert.equal(leading.sections?.posthorse, seeded);
+	for (const message of tail) {
+		if (message.role === "system") {
+			assert.doesNotMatch(
+				renderSystemMessageUpdate(message),
+				/Removed system prompt section "posthorse"/u,
+			);
+		}
+	}
+});
 
 for (const mode of ["unforced", "forced", "forced-user-to-custom"]) {
 	await test(`idle custom wakeup gets current request-local guidance (${mode})`, async (t) => {
@@ -3696,4 +3770,481 @@ await test("note guards resolve relative paths against active change_dir executi
 	);
 	assert.equal(absoluteEdit.isError, false, textOf(absoluteEdit));
 	assert.equal(readFileSync(join(forkNotes, "plan.md"), "utf8"), "absolute fork plan");
+});
+
+await test("retained pre-rollover tail stays ordered before compactionSummary after context media and notice rewrites", async (t) => {
+	const h = await fixture(t, {
+		models: [
+			{
+				id: "official-posthorse",
+				contextWindow: 100_000,
+				maxTokens: 1000,
+				input: ["text", "image"],
+			},
+		],
+		reserveTokens: 16_384,
+		keepRecentTokens: 20_000,
+		extension(pi) {
+			registerDump(pi, { size: 320_000 });
+			pi.registerTool({
+				name: "watch_video",
+				label: "Watch video",
+				description: "Simulated native video attachment tool",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Attached video demo.mp4 (video/mp4, 42,000 bytes) for native video inspection.",
+							},
+						],
+						details: { mode: "native", path: "/tmp/demo.mp4", format: "mp4" },
+					};
+				},
+			});
+		},
+		afterExtension(pi) {
+			pi.on("context", (event) => {
+				const rewritten = event.messages.map((message) => {
+					if (
+						message.role === "user" &&
+						Array.isArray(message.content) &&
+						message.content.some((part) => part.type === "image")
+					) {
+						const keptText = message.content.filter((part) => part.type === "text");
+						return {
+							...message,
+							content: [
+								...keptText,
+								{ ...FIXTURE_PNG, mimeType: "image/jpeg" },
+								{
+									type: "text" as const,
+									text: "[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
+								},
+							],
+						};
+					}
+					if (message.role === "toolResult" && message.toolName === "watch_video") {
+						return {
+							...message,
+							content: [
+								{
+									type: "text" as const,
+									text: "[Video /tmp/demo.mp4 is not attached to this request (route changed). Call watch_video again or switch routes; do not guess video contents.]",
+								},
+							],
+						};
+					}
+					return message;
+				});
+				return { messages: rewritten };
+			});
+		},
+	});
+	h.settingsManager.applyOverrides({ images: { autoResize: false } });
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("dump", {})),
+		fauxAssistantMessage("Ready for media inspection."),
+	]);
+	await h.session.prompt("OLDER_DISCARDED_PROMPT");
+
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("watch_video", {})),
+		fauxAssistantMessage("Inspected retained media turn."),
+	]);
+	await h.session.prompt(`RETAINED_MEDIA_PROMPT ${"m".repeat(16_000)}`, {
+		images: [FIXTURE_PNG],
+	});
+	assert.equal(posthorseBoundaries(h.sessionManager).length, 1);
+
+	let postRolloverMessages: TranscriptMessages | undefined;
+	h.faux.setResponses([
+		(ctx) => {
+			postRolloverMessages = structuredClone(ctx.messages);
+			return fauxAssistantMessage("Continued after rollover.");
+		},
+	]);
+	await h.session.prompt("POST_ROLLOVER_PROMPT");
+
+	const delivered = requireValue(postRolloverMessages);
+	const retainedUserIndex = delivered.findIndex((msg) =>
+		textOf(msg).includes("RETAINED_MEDIA_PROMPT"),
+	);
+	const retainedVideoIndex = delivered.findIndex(
+		(msg) =>
+			msg.role === "toolResult" &&
+			textOf(msg).includes("[Video /tmp/demo.mp4 is not attached to this request"),
+	);
+	const summaryIndex = delivered.findIndex((msg) => textOf(msg).includes(RECOVERY_RECORD));
+	const followUpIndex = delivered.findIndex((msg) =>
+		textOf(msg).includes("POST_ROLLOVER_PROMPT"),
+	);
+
+	assert.ok(retainedUserIndex > 0, "retained user media message is present");
+	assert.match(
+		textOf(delivered[retainedUserIndex]),
+		/\[Image: original 3024x1964, displayed at 1568x1018/u,
+	);
+	assert.ok(
+		retainedVideoIndex > retainedUserIndex,
+		"retained video toolResult follows its user turn",
+	);
+	assert.ok(
+		summaryIndex > retainedVideoIndex,
+		`compactionSummary (${summaryIndex}) must follow retained tail (${retainedVideoIndex})`,
+	);
+	assert.ok(followUpIndex > summaryIndex, "post-rollover prompt follows compactionSummary");
+});
+
+await test("cold prompt preview matches turn one and names deferred rollover tools", async (t) => {
+	const earlyContextSections: Array<string | undefined> = [];
+	const beforeAgentStartSections: Array<string | undefined> = [];
+	const beforeAgentStartPrompts: string[] = [];
+	let eventBus: ExtensionAPI["events"] | undefined;
+	const h = await fixture(t, {
+		extension(pi) {
+			pi.on("context_with_system", (event) => {
+				const lead = event.messages.find((msg) => msg.role === "system");
+				earlyContextSections.push(
+					lead?.role === "system" ? (lead.sections?.posthorse ?? undefined) : undefined,
+				);
+			});
+			return createToolSearchExtension()(pi);
+		},
+		afterExtension(pi) {
+			eventBus = pi.events;
+			pi.on("before_agent_start", (event) => {
+				beforeAgentStartSections.push(event.systemPromptOptions.sections.posthorse);
+				beforeAgentStartPrompts.push(event.systemPrompt);
+			});
+		},
+	});
+	for (const ext of h.resourceLoader.getExtensions().extensions) {
+		for (const item of ext.tools.values()) {
+			if (
+				item.definition.name === "new_context" ||
+				item.definition.name === "get_context_remaining"
+			) {
+				item.definition.exposure = "deferred";
+			}
+		}
+	}
+	h.resourceLoader.getExtensions().runtime.refreshTools();
+	h.session.setActiveToolsByName(["notes", "history", "tool_search"]);
+	assert.equal(h.session.getActiveToolNames().includes("new_context"), false);
+	assert.equal(h.session.getActiveToolNames().includes("get_context_remaining"), false);
+
+	const previewCtx = h.session.extensionRunner.createCommandContext();
+	const events = requireValue(eventBus);
+	const sections: Record<string, string> = {};
+	const journalBeforePreview = structuredClone(h.sessionManager.getEntries());
+	events.emit("system-prompt:preview-sections", { ctx: previewCtx, sections });
+	assert.deepEqual(h.sessionManager.getEntries(), journalBeforePreview);
+	assert.equal(beforeAgentStartSections.length, 0);
+	const preview = requireValue(sections.posthorse);
+	assert.match(preview, /new_context \(deferred\) is an optional clean reset\./u);
+	assert.match(preview, /call get_context_remaining \(deferred\)\./u);
+	const preset = { posthorse: "supplied already" };
+	events.emit("system-prompt:preview-sections", {
+		ctx: previewCtx,
+		sections: preset,
+	});
+	assert.equal(preset.posthorse, "supplied already");
+
+	const deliveredHeads: Array<string | undefined> = [];
+	h.faux.setResponses([
+		(ctx) => {
+			const head = requireValue(ctx.messages[0]);
+			assert.equal(head.role, "system");
+			deliveredHeads.push(head.sections?.posthorse ?? undefined);
+			// Mid-window activation via tool_search must not mutate the locked leading section.
+			h.session.setActiveToolsByName(["notes", "history", "tool_search", "new_context"]);
+			return fauxAssistantMessage("Turn 1 complete.");
+		},
+		(ctx) => {
+			const head = requireValue(ctx.messages[0]);
+			assert.equal(head.role, "system");
+			deliveredHeads.push(head.sections?.posthorse ?? undefined);
+			return fauxAssistantMessage("Turn 2 complete.");
+		},
+	]);
+	await h.session.prompt("First turn with deferred rollover tools.");
+	await h.session.prompt("Second turn after new_context became active.");
+
+	assert.equal(beforeAgentStartSections.length, 2);
+	assert.equal(earlyContextSections.length, 2);
+	assert.equal(beforeAgentStartSections[0], preview);
+	assert.equal(deliveredHeads[0], `<posthorse>\n${preview}\n</posthorse>`);
+	for (const section of beforeAgentStartSections) {
+		assert.match(section ?? "", /new_context \(deferred\) is an optional clean reset\./u);
+		assert.match(section ?? "", /call get_context_remaining \(deferred\)\./u);
+	}
+	for (const prompt of beforeAgentStartPrompts) {
+		assert.match(prompt, /<posthorse>\n## Automatic context management \(Posthorse\)/u);
+	}
+	for (const section of earlyContextSections) {
+		assert.match(section ?? "", /^<posthorse>\n## Automatic context management \(Posthorse\)/u);
+		assert.match(section ?? "", /new_context \(deferred\)/u);
+		assert.match(section ?? "", /get_context_remaining \(deferred\)/u);
+	}
+	assert.equal(
+		deliveredHeads[1],
+		deliveredHeads[0],
+		"mid-window activation of a deferred tool preserves the leading <posthorse> prompt cache prefix",
+	);
+});
+
+await test("unrelated workspace patches preserve rollover guidance in preview and requests", async (t) => {
+	let workspace = "initial";
+	let eventBus: ExtensionAPI["events"] | undefined;
+	const h = await fixture(t, {
+		afterExtension(pi) {
+			eventBus = pi.events;
+			pi.on("before_agent_start", (event) => {
+				Reflect.set(event.systemPromptOptions.sections, "workspace", workspace);
+			});
+		},
+	});
+	for (const turn of [1, 2, 3]) {
+		const ctx = h.session.extensionRunner.createCommandContext();
+		const sections: Record<string, string> = {};
+		requireValue(eventBus).emit("system-prompt:preview-sections", { ctx, sections });
+		assert.match(sections.posthorse ?? "", /Automatic context management/u);
+		h.faux.setResponses([
+			(request) => {
+				const prompt = getCurrentSystemPrompt(request.messages);
+				assert.match(prompt, /Automatic context management/u);
+				assert.ok(prompt.includes(workspace));
+				return fauxAssistantMessage("Done.");
+			},
+		]);
+		await h.session.prompt(`Turn ${turn}`);
+		workspace = "changed workspace";
+	}
+});
+
+await test("codemode only reserves the declarations present in the provider request", async (t) => {
+	const h = await fixture(t, {
+		contextWindow: 27_500,
+		extension: createCodemodeExtension({ mode: "only" }),
+	});
+	h.session.setActiveToolsByName([
+		"codemode",
+		"new_context",
+		"get_context_remaining",
+		"notes",
+		"history",
+	]);
+	let limit = 0;
+	h.faux.setResponses([
+		(request) => {
+			const toolsAdded = getCurrentTools(request.messages);
+			assert.deepEqual(
+				toolsAdded.map((tool) => tool.name),
+				["codemode"],
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			limit = freshPayloadChars(
+				policySnapshot(ctx, () => h.settingsManager.getCompactionSettings(ctx.model)),
+				estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 }),
+			);
+			return toolTurn(
+				fauxToolCall("codemode", {
+					code: `return await tools.new_context({handoff: "x".repeat(${limit + 1})})`,
+				}),
+			);
+		},
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Check the handoff limit.");
+	const receipt = textOf(lastToolResult(h.sessionManager, "codemode"));
+	assert.ok(receipt.includes(`limit ${limit.toLocaleString("en-US")}`), receipt);
+});
+
+await test("new_context reserves the prepared codemode declarations sent to the model", async (t) => {
+	const h = await fixture(t, { contextWindow: 27_500, extension: createCodemodeExtension() });
+	const names = ["codemode", "new_context", "get_context_remaining", "notes", "history"];
+	h.session.setActiveToolsByName(names);
+	h.faux.setResponses([
+		(request) => {
+			const toolsAdded = getCurrentTools(request.messages);
+			assert.match(
+				toolsAdded.find((tool) => tool.name === "new_context")?.description ?? "",
+				/Codemode: `tools\.new_context\(args\)` resolves to/u,
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			const budget = policySnapshot(ctx, () =>
+				h.settingsManager.getCompactionSettings(ctx.model),
+			);
+			const prepared = estimateTokens({
+				role: "system",
+				content: "",
+				toolsAdded,
+				timestamp: 0,
+			});
+			const raw = h.session
+				.getAllTools()
+				.filter((tool) => names.includes(tool.name))
+				.map(({ name, description, parameters }) => ({ name, description, parameters }));
+			const unprepared = estimateTokens({
+				role: "system",
+				content: "",
+				toolsAdded: raw,
+				timestamp: 0,
+			});
+			const length = freshPayloadChars(budget, prepared) + 4;
+			assert.ok(length <= freshPayloadChars(budget, unprepared));
+			return toolTurn(fauxToolCall("new_context", { handoff: "x".repeat(length) }));
+		},
+		fauxAssistantMessage("Finished."),
+	]);
+	await h.session.prompt("Try to reset with a handoff at the fresh-context limit.");
+	assert.equal(lastToolResult(h.sessionManager, "new_context").isError, true);
+	assert.match(
+		textOf(lastToolResult(h.sessionManager, "new_context")),
+		/Handoff is too large for the active model/u,
+	);
+	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
+});
+
+await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
+	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
+	t.after(() => rmSync(workspace, { recursive: true, force: true }));
+	const launchDir = join(workspace, "ecosystem");
+	const docsDir = join(launchDir, "docs");
+	const repoB = join(workspace, "repo-b");
+	const repoBSub = join(repoB, "sub");
+	mkdirSync(docsDir, { recursive: true });
+	mkdirSync(repoBSub, { recursive: true });
+	execFileSync("git", ["init", "-q"], { cwd: launchDir, stdio: "ignore" });
+	execFileSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
+
+	const repoBSession = await fixture(t, {
+		cwd: repoB,
+		fileExtension: true,
+		manager: (cwd) => SessionManager.create(cwd),
+	});
+	repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
+	await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE: destination session content");
+
+	const repoASession = await fixture(t, {
+		cwd: launchDir,
+		manager: (cwd) => SessionManager.create(cwd),
+	});
+	repoASession.faux.setResponses([fauxAssistantMessage("Repo A historical answer.")]);
+	await repoASession.session.prompt("REPO_A_HISTORICAL_NEEDLE: launch session content");
+
+	let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
+	const targetManagers = new Set<unknown>();
+	const main = await fixture(t, {
+		cwd: launchDir,
+		manager: (cwd) => SessionManager.create(cwd),
+		afterExtension(pi) {
+			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+				if (!isRecord(value) || !targetManagers.has(value.sessionManager)) {
+					return;
+				}
+				if (activeReply !== undefined) {
+					Reflect.set(value, "result", activeReply);
+				}
+			});
+		},
+	});
+	targetManagers.add(main.sessionManager);
+
+	activeReply = { cwd: repoB };
+	const writeReceipt = await notesCall(main, {
+		op: "write",
+		path: "slice.md",
+		content: "scoped to repoB",
+	});
+	const expectedNotePath = join(repoB, ".pi", "notes", "slice.md");
+	assert.match(
+		writeReceipt,
+		new RegExp(expectedNotePath.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"),
+	);
+	assert.equal(readFileSync(expectedNotePath, "utf8"), "scoped to repoB");
+	assert.equal(existsSync(join(launchDir, ".pi", "notes", "slice.md")), false);
+
+	const listOutput = await notesCall(main, { op: "list" });
+	assert.match(listOutput, /slice\.md/u);
+
+	assert.notEqual(
+		main.sessionManager.getSessionDir(),
+		repoBSession.sessionManager.getSessionDir(),
+	);
+	for (const [cwd, expected, other] of [
+		[docsDir, "REPO_A_HISTORICAL_NEEDLE: launch session content", "REPO_B"],
+		[repoB, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
+		[repoBSub, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
+	] as const) {
+		activeReply = { cwd };
+		const search = await nativeCall(
+			main,
+			fauxToolCall("history", { op: "search", query: "HISTORICAL_NEEDLE", all: true }),
+		);
+		const output = textOf(search);
+		assert.equal(search.isError, false, output);
+		assert.ok(output.includes(expected), `${cwd}: ${output}`);
+		assert.ok(!output.includes(other), `${cwd}: ${output}`);
+		const id = requireValue(output.match(/\b[\w-]+@[\w-]+/u)?.[0]);
+		const read = await nativeCall(main, fauxToolCall("history", { op: "read", id }));
+		assert.equal(read.isError, false, textOf(read));
+		assert.ok(textOf(read).includes(expected), `${cwd}: ${textOf(read)}`);
+	}
+
+	// Fail closed when active change_dir directory was removed.
+	const deletedDir = join(workspace, "deleted-worktree");
+	activeReply = {
+		cwd: deletedDir,
+		error: `Working directory is no longer available: ${deletedDir}`,
+	};
+	const failedNotes = await nativeCall(main, fauxToolCall("notes", { op: "list" }));
+	assert.equal(failedNotes.isError, true);
+	assert.match(textOf(failedNotes), /Working directory is no longer available:/u);
+
+	const failedHistory = await nativeCall(
+		main,
+		fauxToolCall("history", { op: "search", query: "REPO_B", all: true }),
+	);
+	assert.equal(failedHistory.isError, true);
+	assert.match(textOf(failedHistory), /Working directory is no longer available:/u);
+
+	// A readOnly forked subagent (launch.json with readOnly: true beside its sessionFile) reads parent notes without creating .pi/notes/.forks/*.
+	const repoBParent = await fixture(t, { cwd: repoB });
+	await notesCall(repoBParent, { op: "write", path: "shared.md", content: "parent note body" });
+	const readOnlyChild = await hostFixture(t, {
+		cwd: repoB,
+		manager: (cwd, directory) => {
+			const childDir = join(directory, "agent-runs", "owner-1", "run-1");
+			mkdirSync(childDir, { recursive: true });
+			const manager = SessionManager.forkFrom(
+				requireValue(repoBParent.sessionManager.getSessionFile()),
+				cwd,
+				childDir,
+			);
+			writeFileSync(
+				join(childDir, "launch.json"),
+				JSON.stringify({
+					version: 1,
+					id: "run-1",
+					sessionFile: manager.getSessionFile(),
+					sessionId: manager.getSessionId(),
+					context: "fork",
+					readOnly: true,
+				}),
+			);
+			return manager;
+		},
+	});
+	const childListing = await notesCall(readOnlyChild, { op: "list" });
+	assert.match(childListing, /shared\.md/u);
+	const childRead = await notesCall(readOnlyChild, { op: "read", path: "shared.md" });
+	assert.match(childRead, /parent note body/u);
+	assert.equal(
+		existsSync(join(repoB, ".pi", "notes", ".forks")),
+		false,
+		"readOnly fork child must not materialize a .pi/notes/.forks copy on disk",
+	);
 });

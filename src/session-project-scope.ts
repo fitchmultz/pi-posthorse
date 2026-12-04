@@ -3,6 +3,7 @@ import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { errorCode, isRecord, optionalString } from "./contracts.ts";
+import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
 
 const HEADER_CHUNK_BYTES = 4 * 1024;
@@ -115,6 +116,18 @@ function nonEmpty(value: string | undefined): string | undefined {
 function insideDir(dir: string, file: string): boolean {
 	const rel = relative(dir, file);
 	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+export function historyProjectCwd(launchCwd: string, activeCwd: string): string {
+	const active = resolve(activeCwd);
+	if (active === launchCwd) {
+		return launchCwd;
+	}
+	const activeRoot = gitWorktreeRoot(active);
+	if (activeRoot !== undefined) {
+		return activeRoot === gitWorktreeRoot(launchCwd) ? launchCwd : activeRoot;
+	}
+	return insideDir(launchCwd, active) ? launchCwd : active;
 }
 
 export function isEncodedSessionDir(name: string): boolean {

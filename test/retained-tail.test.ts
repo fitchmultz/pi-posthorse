@@ -186,3 +186,122 @@ await test("a tail that cannot be certified by identity reports no end", () => {
 	);
 	assert.equal(retainedTailEnd([record], 0, [first]), undefined);
 });
+
+await test("retained-tail correlation survives context image resizing, omission notices, and video notice rewrites", () => {
+	const record = { role: "compactionSummary", summary: "record" };
+	const rawScreenshot = {
+		role: "user",
+		timestamp: 1_700_000_000_001,
+		content: [
+			{ type: "text", text: "Inspect this layout regression." },
+			{ type: "image", data: "RAW_PNG_BASE64", mimeType: "image/png" },
+		],
+	};
+	const resizedScreenshot = {
+		...rawScreenshot,
+		content: [
+			{ type: "text", text: "Inspect this layout regression." },
+			{ type: "image", data: "RESIZED_JPEG_BASE64", mimeType: "image/jpeg" },
+			{
+				type: "text",
+				text: "[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
+			},
+		],
+	};
+	const omittedImageOnly = {
+		role: "user",
+		timestamp: 1_700_000_000_002,
+		content: [{ type: "image", data: "HUGE_BASE64", mimeType: "image/png" }],
+	};
+	const omittedNotice = {
+		...omittedImageOnly,
+		content: [
+			{
+				type: "text",
+				text: "[Image omitted: encoded source exceeds the Anthropic resize safety limit.]",
+			},
+		],
+	};
+	const watchCallReply = {
+		role: "assistant",
+		timestamp: 1_700_000_000_003,
+		content: [{ type: "toolCall", id: "call_video_1", name: "watch_video", arguments: {} }],
+	};
+	const watchReceipt = {
+		role: "toolResult",
+		toolCallId: "call_video_1",
+		toolName: "watch_video",
+		isError: false,
+		timestamp: 1_700_000_000_004,
+		details: { mode: "native", path: "/tmp/demo.mp4", format: "mp4" },
+		content: [
+			{
+				type: "text",
+				text: "Attached video demo.mp4 (video/mp4, 12,345 bytes) for native video inspection.",
+			},
+		],
+	};
+	const rewrittenWatchReceipt = {
+		...watchReceipt,
+		content: [
+			{
+				type: "text",
+				text: "[Video /tmp/demo.mp4 is not attached to this request (the active model does not support native inline video). Call watch_video again or switch routes; do not guess video contents.]",
+			},
+		],
+	};
+
+	assert.ok(sameRetainedMessage(rawScreenshot, resizedScreenshot));
+	assert.ok(sameRetainedMessage(omittedImageOnly, omittedNotice));
+	assert.ok(sameRetainedMessage(watchReceipt, rewrittenWatchReceipt));
+	assert.equal(
+		sameRetainedMessage(omittedImageOnly, {
+			...omittedImageOnly,
+			timestamp: 1_700_000_000_005,
+			content: [{ type: "text", text: "Unrelated post-rollover prompt." }],
+		}),
+		false,
+	);
+
+	const messages = [
+		{ role: "system", content: "guidance" },
+		record,
+		resizedScreenshot,
+		omittedNotice,
+		watchCallReply,
+		rewrittenWatchReceipt,
+		{ role: "user", timestamp: 1_700_000_000_005, content: "Post-rollover follow-up." },
+	];
+	assert.equal(
+		retainedTailEnd(messages, 1, [
+			rawScreenshot,
+			omittedImageOnly,
+			watchCallReply,
+			watchReceipt,
+		]),
+		6,
+	);
+});
+
+await test("a same-timestamp [done] message cannot stand in for a dropped image", () => {
+	const summary = { role: "compactionSummary", summary: "record" };
+	const image = {
+		role: "user",
+		timestamp: 123,
+		content: [{ type: "image", data: "PNG_BASE64", mimeType: "image/png" }],
+	};
+	const done = {
+		role: "user",
+		timestamp: 123,
+		content: [{ type: "text", text: "[done]" }],
+	};
+	const projected = [image, done];
+	assert.equal(
+		retainedTailEnd([summary, done], 0, [image], () => projected),
+		undefined,
+	);
+	assert.equal(
+		retainedTailEnd([summary, structuredClone(image), done], 0, [image], () => projected),
+		2,
+	);
+});

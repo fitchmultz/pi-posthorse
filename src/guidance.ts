@@ -1,40 +1,47 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import {
 	ALL_GUIDANCE_TOOLS,
 	budgetGuidanceKey,
 	buildGuidance,
+	type GuidanceToolAvailability,
 	type GuidanceTools,
 } from "./budget.ts";
-import type { EntryLike, PolicyContext, SnapshotReader } from "./contracts.ts";
+import { isRecord, type EntryLike, type PolicyContext, type SnapshotReader } from "./contracts.ts";
 import { startsFreshGuidanceEpoch } from "./boundary.ts";
 import { createEpochCache, type EpochValue, type SessionContext } from "./epoch-cache.ts";
 import {
 	guidanceUpdateMessage,
 	resolveGuidancePlacement,
+	unwrapGuidanceSection,
 	wrapGuidanceSection,
 	type GuidancePlan,
 	type GuidanceUpdate,
 } from "./guidance-placement.ts";
 import {
 	sessionEntry,
+	sessionIdentity,
+	sessionMessages,
 	toolFacts,
 	type SessionHost,
 	type SessionIdentity,
+	type SystemPromptOptionsLike,
 	type ToolRegistry,
 } from "./host.ts";
 
 export type { GuidancePlan, GuidanceUpdate } from "./guidance-placement.ts";
 
 export const WINDOW_GUIDANCE_TYPE = "posthorse-window-guidance";
+const guidanceToolAvailabilitySchema = Type.Union([Type.Boolean(), Type.Literal("deferred")]);
 const guidanceRecordSchema = Type.Object({
-	version: Type.Literal(1),
+	version: Type.Union([Type.Literal(1), Type.Literal(2)]),
 	budgetKey: Type.String(),
 	text: Type.String(),
 	tools: Type.Object({
-		newContext: Type.Boolean(),
-		getContextRemaining: Type.Boolean(),
+		newContext: guidanceToolAvailabilitySchema,
+		getContextRemaining: guidanceToolAvailabilitySchema,
 	}),
 });
 type WindowGuidanceRecord = Static<typeof guidanceRecordSchema>;
@@ -61,17 +68,37 @@ type GuidanceEpoch = GuidanceTimeline & {
 export type WindowGuidance = {
 	/** Only the session manager is read; the same context the epoch cache accepts. */
 	readonly resolve: (ctx: SessionContext, host: PolicyContext) => string;
+	readonly preview: (ctx: SessionContext, host: PolicyContext) => string;
 	readonly deliver: (ctx: SessionContext, host: PolicyContext) => string;
 	readonly plan: (ctx: SessionContext, host: PolicyContext) => GuidancePlan;
 	readonly reset: () => void;
 };
 
+function toolAvailability(
+	name: string,
+	activeUnnamespaced: ReadonlySet<string>,
+	deferredUnnamespaced: ReadonlySet<string>,
+): GuidanceToolAvailability {
+	if (activeUnnamespaced.has(name)) {
+		return true;
+	}
+	return deferredUnnamespaced.has(name) ? "deferred" : false;
+}
 export function activeGuidanceTools(pi: ToolRegistry): GuidanceTools {
-	const { activeUnnamespaced } = toolFacts(pi);
+	const { activeUnnamespaced, deferredUnnamespaced } = toolFacts(pi);
 	return {
-		newContext: activeUnnamespaced.has("new_context"),
-		getContextRemaining: activeUnnamespaced.has("get_context_remaining"),
+		newContext: toolAvailability("new_context", activeUnnamespaced, deferredUnnamespaced),
+		getContextRemaining: toolAvailability(
+			"get_context_remaining",
+			activeUnnamespaced,
+			deferredUnnamespaced,
+		),
 	};
+}
+function recordVersion(tools: GuidanceTools): 1 | 2 {
+	return typeof tools.newContext === "boolean" && typeof tools.getContextRemaining === "boolean"
+		? 1
+		: 2;
 }
 function isCompletedAssistantEntry(entry: EntryLike): boolean {
 	return (
@@ -300,6 +327,7 @@ export type GuidanceRegistry = ToolRegistry & Pick<ExtensionAPI, "appendEntry">;
 
 export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 	let memoryByManager = new WeakMap<object, Map<string, MemoryEpoch>>();
+	let cachedTools: GuidanceTools | undefined;
 	const epochs = createEpochCache<GuidanceEpoch>((ctx, identity, previous) =>
 		scanGuidanceEpoch(
 			ctx.sessionManager,
@@ -322,10 +350,10 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 		let epoch = epochs.read(ctx);
 		pruneRetiredEpochs(memoryByManager, ctx.sessionManager, epoch.anchorKey);
 		const key = budgetGuidanceKey(host);
-		const desired =
-			epoch.byBudget.get(key) ?? buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi));
+		const tools = epoch.tools ?? activeGuidanceTools(pi);
+		cachedTools = tools;
+		const desired = epoch.byBudget.get(key) ?? buildGuidance(host, tools);
 		if (epoch.activeText !== desired) {
-			const tools = epoch.tools ?? activeGuidanceTools(pi);
 			recordMemoryEpoch(memoryByManager, ctx.sessionManager, epoch.anchorKey, {
 				key,
 				text: desired,
@@ -333,7 +361,7 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			});
 			epochs.reset();
 			pi.appendEntry(WINDOW_GUIDANCE_TYPE, {
-				version: 1,
+				version: recordVersion(tools),
 				budgetKey: key,
 				text: desired,
 				tools,
@@ -353,7 +381,22 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			const epoch = epochs.read(ctx);
 			const key = budgetGuidanceKey(host);
 			return (
-				epoch.byBudget.get(key) ?? buildGuidance(host, epoch.tools ?? ALL_GUIDANCE_TOOLS)
+				epoch.byBudget.get(key) ??
+				buildGuidance(host, epoch.tools ?? cachedTools ?? ALL_GUIDANCE_TOOLS)
+			);
+		},
+		preview(ctx, host) {
+			const manager = ctx.sessionManager;
+			const epoch = scanGuidanceEpoch(
+				manager,
+				sessionIdentity(manager),
+				undefined,
+				memoryByManager.get(manager),
+			);
+			const key = budgetGuidanceKey(host);
+			return (
+				epoch.byBudget.get(key) ??
+				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi))
 			);
 		},
 		deliver(ctx, host) {
@@ -363,22 +406,107 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 		reset() {
 			epochs.reset();
 			memoryByManager = new WeakMap();
+			cachedTools = undefined;
 		},
 	};
 }
+function writePosthorseSection(target: SystemPromptOptionsLike, text: string | undefined): void {
+	if (text === undefined) {
+		if (target.sections !== undefined) {
+			Reflect.deleteProperty(target.sections, "posthorse");
+		}
+		return;
+	}
+	if (target.sections === undefined) {
+		Reflect.set(target, "sections", { posthorse: text });
+		return;
+	}
+	Reflect.set(target.sections, "posthorse", text);
+}
+function stripSeededSection(forced: string, seeded: string): string {
+	if (forced.includes(`\n\n${seeded}`)) {
+		return forced.replace(`\n\n${seeded}`, "");
+	}
+	if (forced.includes(`${seeded}\n\n`)) {
+		return forced.replace(`${seeded}\n\n`, "");
+	}
+	return forced.replace(seeded, "");
+}
+function runStartGuidanceBody(
+	ctx: ExtensionContext,
+	policy: SnapshotReader,
+	windowGuidance: WindowGuidance,
+	{ replayOnly = false }: { readonly replayOnly?: boolean } = {},
+): string | undefined {
+	const messages = sessionMessages(ctx.sessionManager);
+	const existing = getCurrentSystemMessage(messages)?.sections?.posthorse;
+	if (typeof existing === "string") {
+		return unwrapGuidanceSection(existing);
+	}
+	if (replayOnly) {
+		return undefined;
+	}
+	const hasSystem = messages.some(
+		(message) =>
+			message.role === "system" && "sections" in message && isRecord(message.sections),
+	);
+	const hasAssistant = messages.some((message) => message.role === "assistant");
+	if (hasSystem && hasAssistant) {
+		return undefined;
+	}
+	return windowGuidance.preview(ctx, policy(ctx));
+}
+function isPreviewContext(value: unknown): value is Readonly<ExtensionContext> {
+	return (
+		isRecord(value) &&
+		isRecord(value.sessionManager) &&
+		typeof value.getContextUsage === "function" &&
+		typeof value.getSystemPrompt === "function"
+	);
+}
+function unsetPreviewSections(value: unknown): Readonly<Record<string, unknown>> | undefined {
+	if (!isRecord(value) || Object.hasOwn(value, "posthorse")) {
+		return undefined;
+	}
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null ? value : undefined;
+}
 export function registerGuidance(
-	pi: Pick<ExtensionAPI, "on">,
+	pi: Pick<ExtensionAPI, "on" | "events">,
 	policy: SnapshotReader,
 	windowGuidance: WindowGuidance,
 ): void {
-	let promptOptions: { readonly forceSystemPrompt?: string } | undefined;
-	pi.on("before_agent_start", (event) => {
-		promptOptions = event.systemPromptOptions;
+	let promptOptions: SystemPromptOptionsLike | undefined;
+	let seededWrapped: string | undefined;
+	pi.events.on("system-prompt:preview-sections", (payload) => {
+		if (!isRecord(payload) || !isPreviewContext(payload.ctx)) {
+			return;
+		}
+		const sections = unsetPreviewSections(payload.sections);
+		if (sections === undefined) {
+			return;
+		}
+		const body = runStartGuidanceBody(payload.ctx, policy, windowGuidance);
+		if (body !== undefined && body !== "") {
+			Reflect.set(sections, "posthorse", body);
+		}
+	});
+	pi.on("before_agent_start", (event, ctx) => {
+		const options: SystemPromptOptionsLike = event.systemPromptOptions;
+		promptOptions = options;
+		const forced = options.forceSystemPrompt !== undefined;
+		// Pi still diffs structured sections when the request uses forced text.
+		const body = runStartGuidanceBody(ctx, policy, windowGuidance, { replayOnly: forced });
+		if (!forced || body !== undefined) {
+			writePosthorseSection(options, body);
+		}
+		seededWrapped = forced || body === undefined ? undefined : wrapGuidanceSection(body);
 	});
 
 	pi.on("agent_settled", () => {
 		// Prompt options belong to one run, never to later idle context evaluation.
 		promptOptions = undefined;
+		seededWrapped = undefined;
 	});
 	pi.on("context_with_system", (event, ctx) => {
 		const plan = windowGuidance.plan(ctx, policy(ctx));
@@ -387,6 +515,16 @@ export function registerGuidance(
 			return;
 		}
 		if (promptOptions?.forceSystemPrompt !== undefined) {
+			if (
+				seededWrapped !== undefined &&
+				promptOptions.forceSystemPrompt.includes(seededWrapped)
+			) {
+				Reflect.set(
+					promptOptions,
+					"forceSystemPrompt",
+					stripSeededSection(promptOptions.forceSystemPrompt, seededWrapped),
+				);
+			}
 			// ponytail: Pi applies forced prompts after this hook; keep request-local guidance
 			// until the host projects forced text before context_with_system.
 			// After a compaction a second system message (the tool update) can follow the first.
@@ -401,6 +539,9 @@ export function registerGuidance(
 			return;
 		}
 		const placement = resolveGuidancePlacement(event.messages, ctx, plan);
+		if (promptOptions !== undefined) {
+			writePosthorseSection(promptOptions, placement.leading);
+		}
 		system.sections = {
 			...system.sections,
 			posthorse: wrapGuidanceSection(placement.leading),

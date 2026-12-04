@@ -1138,7 +1138,10 @@ await test("guidance uses request-local sections and preserves custom or forced 
 	const sections: Record<string, string> = { other: "Keep this policy" };
 	const options = { sections, customPrompt: "Custom instructions" };
 	assert.equal(
-		handler({ systemPrompt: "Custom instructions", systemPromptOptions: options }, context),
+		await handler(
+			{ systemPrompt: "Custom instructions", systemPromptOptions: options },
+			context,
+		),
 		undefined,
 	);
 	assert.equal(sections.other, "Keep this policy");
@@ -1155,7 +1158,7 @@ await test("guidance uses request-local sections and preserves custom or forced 
 	assert.match(guidance, /If usage is unknown, report it as unknown/);
 
 	const forcedOptions = { sections: {}, forceSystemPrompt: "Forced instructions" };
-	handler({ systemPromptOptions: forcedOptions }, context);
+	await handler({ systemPromptOptions: forcedOptions }, context);
 	const event = {
 		messages: [{ role: "system", content: "Forced instructions", timestamp: 0 }],
 	};
@@ -3344,10 +3347,10 @@ await test("note replacement keeps the existing checkpoint on a real file-size f
 		writeFileSync(path, "original checkpoint");
 		const code = `import assert from "node:assert/strict";
 import posthorse from ${JSON.stringify(new URL("../index.ts", import.meta.url).href)};
-import { SessionManager } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))};
+import { createEventBus, SessionManager } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))};
 const sessionManager = SessionManager.inMemory(process.cwd());
 let notes;
-posthorse({ on() {}, appendEntry: (type, data) => sessionManager.appendCustomEntry(type, data), registerMessageRenderer() {}, registerTool(tool) { if (tool.name === "notes") notes = tool; } });
+posthorse({ on() {}, events: createEventBus(), appendEntry: (type, data) => sessionManager.appendCustomEntry(type, data), registerMessageRenderer() {}, registerTool(tool) { if (tool.name === "notes") notes = tool; } });
 process.on("SIGXFSZ", () => { /* Publication surfaces EFBIG through the awaited rejection. */ });
 await assert.rejects(notes.execute("fault", { op: "write", path: "durable.md", content: "N".repeat(8192) }, new AbortController().signal, undefined, { cwd: process.cwd(), sessionManager }), { code: "EFBIG" });`;
 		execFileSync(
@@ -4860,10 +4863,10 @@ await test("appends from concurrent Pi processes never merge records", async () 
 		const script = `
 			await import(${JSON.stringify(new URL("./pi-loader.ts", import.meta.url).href)});
 			const { default: posthorse } = await import(${JSON.stringify(new URL("../index.ts", import.meta.url).href)});
-			const { SessionManager } = await import(${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))});
+			const { createEventBus, SessionManager } = await import(${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))});
 			const sessionManager = SessionManager.inMemory(process.argv[1]);
 			const tools = new Map();
-			posthorse({ on() {}, appendEntry: (type, data) => sessionManager.appendCustomEntry(type, data), registerTool: (tool) => tools.set(tool.name, tool), registerMessageRenderer() {}, sendMessage() {} });
+			posthorse({ on() {}, events: createEventBus(), appendEntry: (type, data) => sessionManager.appendCustomEntry(type, data), registerTool: (tool) => tools.set(tool.name, tool), registerMessageRenderer() {}, sendMessage() {} });
 			const [cwd, letter] = process.argv.slice(1);
 			const context = { cwd, sessionManager, getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }), getContextUsage: () => undefined };
 			for (let i = 0; i < 200; i++) {

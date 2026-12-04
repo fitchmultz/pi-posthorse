@@ -3,6 +3,7 @@ import {
 	isRecord,
 	optionalString,
 	unknownArray,
+	type EntryLike,
 	type ImageLike,
 	type MessageLike,
 	type ToolCallLike,
@@ -65,6 +66,16 @@ export function toolCalls(content: unknown): ToolCallLike[] {
 		const call = toolCallOf(part);
 		return call === undefined ? [] : [call];
 	});
+}
+export function nestedToolCalls(value: unknown): readonly unknown[] | undefined {
+	return isRecord(value) ? unknownArray(value.calls) : undefined;
+}
+export function backgroundCodemodeCalls(entry: EntryLike): readonly unknown[] | undefined {
+	if (entry.type !== "custom_message" || entry.customType !== "codemode-background") {
+		return undefined;
+	}
+	const { details } = entry;
+	return isRecord(details) ? nestedToolCalls(details.nestedCalls) : undefined;
 }
 function blockText(part: unknown): string {
 	if (!isRecord(part)) {

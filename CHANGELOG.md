@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep retained pre-rollover messages ordered before the rollover recovery record when `context` handlers resize images or rewrite media notices.
+- Mention `new_context` and `get_context_remaining` as `(deferred)` in `<posthorse>` guidance when reachable through `tool_search` or `codemode`, and populate `sections.posthorse` in `before_agent_start` regardless of extension load order.
+- Scope `notes` and `history` to the active `change_dir` working directory and skip `.pi/notes/.forks/` disk snapshots for read-only forked child runs.
+
 ## 0.10.48 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->

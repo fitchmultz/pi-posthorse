@@ -703,6 +703,46 @@ function codemodePair(
 	];
 }
 
+await test("background codemode coordination calls supersede earlier notices when the completion is visible", () => {
+	const entries: EntryLike[] = [
+		bgCompleteEntry("job", [{ id: "j1", status: "failed", tail: "STALE_JOB" }]),
+		customEntry("agent", "agent-escalation", "STALE_ESCALATION", { id: "r1" }),
+		customEntry("failed-agent", "agent-escalation", "ACTIVE_ESCALATION", { id: "r2" }),
+		customEntry("script", "codemode-background", "Script threw after handling the notice.", {
+			runId: "background-script",
+			isError: true,
+			nestedCalls: {
+				complete: true,
+				calls: [
+					{
+						name: "background_command",
+						arguments: { action: "status", id: "j1" },
+						status: "ok",
+					},
+					{
+						name: "agent_runs",
+						arguments: { action: "continue", id: "r1" },
+						status: "ok",
+					},
+					{
+						name: "agent_runs",
+						arguments: { action: "continue", id: "r2" },
+						status: "error",
+					},
+				],
+			},
+		}),
+	];
+	const retained = new Set(["script"]);
+	const result = supersededCoordinationMap(entries, projectEntries(entries), { retained });
+	const superseder = { byEntryId: "script", inRetainedTail: true };
+	assert.deepEqual(result.get("job"), superseder);
+	assert.deepEqual(result.get("agent"), superseder);
+	assert.equal(result.has("failed-agent"), false);
+	const omitted = projectEntries(entries, new Set(["script"]));
+	assert.equal(supersededCoordinationMap(entries, omitted, { retained }).size, 0);
+});
+
 await test("codemode nestedCalls supersede handled agent_runs and targeted background_command events while rejecting errored, unfinished, list, and earlier calls", () => {
 	const entries: EntryLike[] = [
 		ownerEntry("u1", "Orchestrate background jobs and subagents from codemode."),

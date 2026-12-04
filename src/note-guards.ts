@@ -6,7 +6,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "./contracts.ts";
+import { queryExecutionCwd } from "./host.ts";
 import {
 	addressOf,
 	canonicalPath,
@@ -18,33 +18,8 @@ import { mapBatch } from "./note-snapshots.ts";
 import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 
-const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
-const INVALID_EXECUTION_CWD =
-	"pi-change-working-dir returned an invalid execution directory. Update the extension and restart Pi.";
-
-function parseExecutionCwdReply(result: unknown): string {
-	if (!isRecord(result)) {
-		throw new Error(INVALID_EXECUTION_CWD);
-	}
-	if (result.error !== undefined) {
-		throw new Error(
-			typeof result.error === "string" && result.error !== ""
-				? result.error
-				: INVALID_EXECUTION_CWD,
-		);
-	}
-	if (typeof result.cwd !== "string" || !isAbsolute(result.cwd) || result.cwd.includes("\0")) {
-		throw new Error(INVALID_EXECUTION_CWD);
-	}
-	return result.cwd;
-}
 function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
-	const request: { sessionManager: unknown; result?: unknown } = {
-		sessionManager: ctx.sessionManager,
-	};
-	pi.events.emit(RESOLVE_EXECUTION_CWD, request);
-	const { result } = request;
-	return () => (result === undefined ? ctx.cwd : parseExecutionCwdReply(result));
+	return queryExecutionCwd(pi.events, ctx).resolve;
 }
 function isCoreFileTool(tool: string): boolean {
 	return tool === "read" || tool === "write" || tool === "edit";

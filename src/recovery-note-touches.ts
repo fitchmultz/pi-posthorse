@@ -5,11 +5,12 @@ import {
 	isRecord,
 	optionalString,
 	presentText,
+	unknownArray,
 	type EntryLike,
 	type MessageLike,
 	type ToolCallLike,
 } from "./contracts.ts";
-import { textOf, toolCalls } from "./message-text.ts";
+import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
 
@@ -320,20 +321,13 @@ function notesToolTouches(
 		: [{ ...merged, kind, entryId: context.entryId, inRetained: context.inRetained }];
 }
 
-function extractNestedCalls(message: MessageLike): readonly unknown[] {
-	const nested = isRecord(message.nestedCalls) ? message.nestedCalls.calls : undefined;
-	if (Array.isArray(nested)) {
-		return nested;
-	}
+function extractNestedCalls(message: MessageLike): readonly unknown[] | undefined {
 	const details = isRecord(message.details) ? message.details : undefined;
-	if (details !== undefined && Array.isArray(details.calls)) {
-		return details.calls;
-	}
-	const detailNested =
-		details !== undefined && isRecord(details.nestedCalls)
-			? details.nestedCalls.calls
-			: undefined;
-	return Array.isArray(detailNested) ? detailNested : [];
+	return (
+		nestedToolCalls(message.nestedCalls) ??
+		unknownArray(details?.calls) ??
+		nestedToolCalls(details?.nestedCalls)
+	);
 }
 
 function nestedArgs(raw: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
@@ -346,8 +340,11 @@ function nestedArgs(raw: Readonly<Record<string, unknown>>): Readonly<Record<str
 	return isRecord(raw.input) ? raw.input : {};
 }
 
-function touchesFromNested(message: MessageLike, context: TouchContext): NoteTouch[] {
-	return extractNestedCalls(message).flatMap((raw) => {
+function touchesFromNested(
+	calls: readonly unknown[] | undefined,
+	context: TouchContext,
+): NoteTouch[] {
+	return (calls ?? []).flatMap((raw) => {
 		if (
 			!isRecord(raw) ||
 			raw.isError === true ||
@@ -415,7 +412,7 @@ function touchesFromToolResult(
 			: [];
 	return [
 		...direct.map((touch) => Object.assign({}, touch, { toolCallId: callId })),
-		...touchesFromNested(msg, context),
+		...touchesFromNested(extractNestedCalls(msg), context),
 	];
 }
 
@@ -447,6 +444,8 @@ export function collectTouches(
 		}
 		if (item.entry.type === "message" && msg !== undefined) {
 			touches.push(...touchesFromToolResult(msg, handledResultIds, context));
+		} else if (item.entry.type === "custom_message") {
+			touches.push(...touchesFromNested(backgroundCodemodeCalls(item.entry), context));
 		}
 	}
 	const defaultDir = knownDirs.size === 1 ? [...knownDirs][0] : undefined;

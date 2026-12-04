@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { buildGuidance, freshPayloadChars, ALL_GUIDANCE_TOOLS } from "../src/budget.ts";
 import type { EntryLike, PolicyContext } from "../src/contracts.ts";
 import type { ToolInfo } from "../src/host.ts";
 import {
 	WINDOW_GUIDANCE_TYPE,
+	activeGuidanceTools,
 	createWindowGuidance,
 	type GuidanceRegistry,
 } from "../src/guidance.ts";
-import { resolveGuidancePlacement } from "../src/guidance-placement.ts";
+import { resolveGuidancePlacement, wrapGuidanceSection } from "../src/guidance-placement.ts";
 
 type Recorded = { readonly type: string; readonly data: unknown };
 
@@ -258,4 +261,76 @@ await test("carried guidance under a provider summary block lands after the last
 	);
 	assert.equal(placement.leading, "guidance A");
 	assert.deepEqual(placement.insertions, [{ at: 4, text: "guidance B" }]);
+});
+
+await test("deferred rollover tools remain visible in guidance and match freshPayloadChars accounting", () => {
+	const journal = session();
+	const recorded: Recorded[] = [];
+	const deferredRegistry: GuidanceRegistry = {
+		...piStub(recorded, journal),
+		getActiveTools: () => ["notes", "history", "tool_search", "codemode"],
+		getAllTools: () => [
+			{ name: "notes", exposure: "direct" },
+			{ name: "history", exposure: "direct" },
+			{ name: "tool_search", exposure: "model-only" },
+			{ name: "codemode", exposure: "model-only" },
+			{ name: "new_context", exposure: "deferred" },
+			{ name: "get_context_remaining", exposure: "deferred" },
+		],
+	};
+	const detected = activeGuidanceTools(deferredRegistry);
+	assert.deepEqual(detected, {
+		newContext: "deferred",
+		getContextRemaining: "deferred",
+	});
+
+	const guidance = createWindowGuidance(deferredRegistry);
+	const budget = host(335_000);
+	const delivered = guidance.deliver(journal.ctx, budget);
+	assert.match(delivered, /new_context \(deferred\) is an optional clean reset\./u);
+	assert.match(delivered, /call get_context_remaining \(deferred\)\./u);
+	assert.equal(recorded.length, 1);
+
+	const resumed = createWindowGuidance(deferredRegistry);
+	assert.equal(
+		resumed.resolve(journal.ctx, budget),
+		delivered,
+		"v2 deferred-tool guidance records reload byte-identically",
+	);
+
+	// Use a tight window where freshPayloadChars is uncapped by MAX_HANDOFF_CHARS so 1-token shifts show up.
+	const tightWindow = 16_384 + 10_500;
+	for (const tools of [
+		ALL_GUIDANCE_TOOLS,
+		detected,
+		{ newContext: false, getContextRemaining: false } as const,
+	]) {
+		const rendered = buildGuidance(host(tightWindow), tools);
+		const basePrompt = "Base system prompt without posthorse";
+		const withoutEmbedded: PolicyContext = {
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+			getContextUsage: () => ({ tokens: 1_000, contextWindow: tightWindow, percent: 4 }),
+			getSystemPrompt: () => basePrompt,
+			getGuidance: () => rendered,
+			getGuidanceTools: () => tools,
+		};
+		const withEmbedded: PolicyContext = {
+			...withoutEmbedded,
+			getSystemPrompt: () => `${basePrompt}\n\n${wrapGuidanceSection(rendered)}`,
+		};
+		const expectedPromptTokens =
+			estimateTokens({ role: "system", content: basePrompt, timestamp: 0 }) +
+			estimateTokens({
+				role: "system",
+				content: wrapGuidanceSection(rendered),
+				timestamp: 0,
+			});
+		const expectedChars = Math.floor((10_501 - 1_000 - expectedPromptTokens) / 2) * 4;
+		assert.equal(freshPayloadChars(withoutEmbedded, 0), expectedChars);
+		assert.equal(
+			freshPayloadChars(withEmbedded, 0),
+			expectedChars,
+			"an already-populated <posthorse> section in getSystemPrompt() is never double-counted",
+		);
+	}
 });

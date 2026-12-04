@@ -9,7 +9,7 @@ import {
 	type ToolCallLike,
 } from "./contracts.ts";
 import { contextEdits } from "./history-entries.ts";
-import { toolCalls } from "./message-text.ts";
+import { backgroundCodemodeCalls, nestedToolCalls, toolCalls } from "./message-text.ts";
 
 export type Supersession = { readonly byEntryId: string; readonly inRetainedTail: boolean };
 
@@ -158,10 +158,12 @@ function eligibleNestedCall(
 	return { name: raw.name, arguments: raw.arguments };
 }
 
-function recordNestedSuperseders(item: ActiveEntry, index: SupersederIndex): void {
-	const nested = item.entry.message?.nestedCalls;
-	const calls = isRecord(nested) ? (unknownArray(nested.calls) ?? []) : [];
-	for (const raw of calls) {
+function recordNestedSuperseders(
+	item: ActiveEntry,
+	index: SupersederIndex,
+	calls: readonly unknown[] | undefined,
+): void {
+	for (const raw of calls ?? []) {
 		const call = eligibleNestedCall(raw);
 		if (call === undefined) {
 			continue;
@@ -261,7 +263,7 @@ function recordToolResultSuperseder(
 	} else if (toolName === "agent_runs") {
 		recordAgentRunsArgs(item, callArgs(item.entry, catalog.active), index);
 	}
-	recordNestedSuperseders(item, index);
+	recordNestedSuperseders(item, index, nestedToolCalls(item.entry.message?.nestedCalls));
 }
 
 function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): SupersederIndex {
@@ -274,6 +276,7 @@ function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): Supe
 	for (const item of active) {
 		if (item.entry.type === "custom_message") {
 			recordCustomSuperseder(item, index);
+			recordNestedSuperseders(item, index, backgroundCodemodeCalls(item.entry));
 		} else if (isPlainToolResultEntry(item.entry, catalog.disallowed)) {
 			recordToolResultSuperseder(item, catalog, index);
 		}

@@ -1,7 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { toolCards, type PosthorseDisplay } from "../ui.ts";
-import { budgetFor, freshPayloadChars, unsupportedMessage, type Budget } from "./budget.ts";
+import {
+	budgetFor,
+	freshPayloadChars,
+	unsupportedMessage,
+	type Budget,
+	type GuidanceToolAvailability,
+} from "./budget.ts";
 import { activeGuidanceTools } from "./guidance.ts";
 import { EMPTY_HANDOFF, MAX_HANDOFF_CHARS, formatCount, type PolicyContext } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
@@ -9,7 +15,10 @@ import { textResult, type TextResult } from "./ui/display.ts";
 function rolloverStatus(budget: Budget | undefined): "disabled" | "enabled" | "unsupported" {
 	return budget?.state ?? "disabled";
 }
-function contextReport(host: PolicyContext, newContextAvailable: boolean): TextResult {
+function contextReport(
+	host: PolicyContext,
+	newContextAvailable: GuidanceToolAvailability,
+): TextResult {
 	const usage = host.getContextUsage();
 	if (usage === undefined || usage.tokens === null) {
 		return textResult("Context usage is not known until the next model response.", [], {

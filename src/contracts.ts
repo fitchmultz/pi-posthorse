@@ -30,11 +30,17 @@ export type ContextUsage = {
 	readonly contextWindow: number;
 	readonly percent: number | null;
 };
+export type GuidanceToolAvailability = boolean | "deferred";
+export type GuidanceTools = {
+	readonly newContext: GuidanceToolAvailability;
+	readonly getContextRemaining: GuidanceToolAvailability;
+};
 export type PolicyContext = {
 	readonly getCompactionSettings: () => CompactionPolicy;
 	readonly getContextUsage: () => ContextUsage | undefined;
 	readonly getSystemPrompt: () => string;
 	readonly getGuidance?: () => string;
+	readonly getGuidanceTools?: () => GuidanceTools;
 };
 export type PolicyReader = (ctx: ExtensionContext) => CompactionPolicy;
 export type SnapshotReader = (
