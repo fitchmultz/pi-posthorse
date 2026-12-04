@@ -49,9 +49,12 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	getCurrentSystemMessage,
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	InMemoryCredentialStore,
+	renderSystemMessageUpdate,
+	resolveTranscript,
 	type AssistantMessage,
 	type FauxResponseFactory,
 	type FauxResponseStep,
@@ -2506,14 +2509,82 @@ for (const mode of ["structured", "custom", "forced-before", "forced-after"]) {
 			["extra", "new_context"],
 		);
 		if (mode.startsWith("forced-")) {
+			const savedPrompt = getCurrentSystemPrompt(reopened);
 			assert.doesNotMatch(
-				getCurrentSystemPrompt(reopened),
+				savedPrompt,
 				/OTHER_EXTENSION_POLICY/,
 				"run-only forced policy must not replace the saved structured prompt",
+			);
+			assert.equal(
+				savedPrompt.includes("<posthorse>"),
+				mode === "forced-after",
+				"only a run that seeds guidance before forcing a prompt persists that guidance",
 			);
 		}
 	});
 }
+
+await test("forcing a prompt before Posthorse preserves guidance for the reopened session", async (t) => {
+	let forcePrompt = false;
+	const forcedPrompt = "OPAQUE_FORCED_POLICY";
+	const h = await fixture(t, {
+		extension(pi) {
+			pi.on("before_agent_start", () =>
+				forcePrompt ? { systemPrompt: forcedPrompt } : undefined,
+			);
+		},
+	});
+	h.faux.setResponses([fauxAssistantMessage("Guidance seeded.")]);
+	await h.session.prompt("Start without a forced prompt.");
+	const seeded = requireValue(
+		getCurrentSystemMessage(reopenedMessages(h.sessionManager))?.sections?.posthorse,
+	);
+	assert.match(seeded, /^<posthorse>\n/u);
+
+	forcePrompt = true;
+	let forcedRequest = "";
+	h.faux.setResponses([
+		(ctx) => {
+			forcedRequest = getCurrentSystemPrompt(ctx.messages);
+			return fauxAssistantMessage("Forced turn complete.");
+		},
+	]);
+	await h.session.prompt("Override the prompt for this turn.");
+	assert.equal(forcedRequest, forcedPrompt);
+
+	const resumed = await resumeFixture(t, h);
+	const saved = reopenedMessages(resumed.sessionManager);
+	let request: TranscriptContext | undefined;
+	resumed.faux.setResponses([
+		(ctx) => {
+			request = structuredClone(ctx);
+			return fauxAssistantMessage("Unforced turn complete.");
+		},
+	]);
+	await resumed.session.prompt("Continue with the normal prompt.");
+	const context = requireValue(request);
+	assert.ok(
+		!saved.some((message) => message.role === "system" && message.sections?.posthorse === null),
+		"forcing a prompt must not persist a Posthorse removal",
+	);
+	assert.equal(getCurrentSystemMessage(saved)?.sections?.posthorse, seeded);
+
+	const [collapsed] = resolveTranscript(context, false).messages;
+	assert.ok(collapsed?.role === "system");
+	assert.equal(collapsed.sections?.posthorse, seeded);
+
+	const [leading, ...tail] = resolveTranscript(context, true).messages;
+	assert.ok(leading?.role === "system");
+	assert.equal(leading.sections?.posthorse, seeded);
+	for (const message of tail) {
+		if (message.role === "system") {
+			assert.doesNotMatch(
+				renderSystemMessageUpdate(message),
+				/Removed system prompt section "posthorse"/u,
+			);
+		}
+	}
+});
 
 for (const mode of ["unforced", "forced", "forced-user-to-custom"]) {
 	await test(`idle custom wakeup gets current request-local guidance (${mode})`, async (t) => {

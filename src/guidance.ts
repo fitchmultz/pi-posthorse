@@ -436,11 +436,15 @@ function runStartGuidanceBody(
 	ctx: ExtensionContext,
 	policy: SnapshotReader,
 	windowGuidance: WindowGuidance,
+	{ replayOnly = false }: { readonly replayOnly?: boolean } = {},
 ): string | undefined {
 	const messages = sessionMessages(ctx.sessionManager);
 	const existing = getCurrentSystemMessage(messages)?.sections?.posthorse;
 	if (typeof existing === "string") {
 		return unwrapGuidanceSection(existing);
+	}
+	if (replayOnly) {
+		return undefined;
 	}
 	const hasSystem = messages.some(
 		(message) =>
@@ -490,13 +494,13 @@ export function registerGuidance(
 	pi.on("before_agent_start", (event, ctx) => {
 		const options: SystemPromptOptionsLike = event.systemPromptOptions;
 		promptOptions = options;
-		if (options.forceSystemPrompt !== undefined) {
-			seededWrapped = undefined;
-			return;
+		const forced = options.forceSystemPrompt !== undefined;
+		// Pi still diffs structured sections when the request uses forced text.
+		const body = runStartGuidanceBody(ctx, policy, windowGuidance, { replayOnly: forced });
+		if (!forced || body !== undefined) {
+			writePosthorseSection(options, body);
 		}
-		const body = runStartGuidanceBody(ctx, policy, windowGuidance);
-		writePosthorseSection(options, body);
-		seededWrapped = body === undefined ? undefined : wrapGuidanceSection(body);
+		seededWrapped = forced || body === undefined ? undefined : wrapGuidanceSection(body);
 	});
 
 	pi.on("agent_settled", () => {
