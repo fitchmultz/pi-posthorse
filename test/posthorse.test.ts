@@ -20,7 +20,7 @@ import {
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test, mock } from "node:test";
 import { promisify } from "node:util";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -6711,15 +6711,26 @@ await test("all-session history walks parentSession chains across canonical chec
 			},
 		});
 
-		// Spy on open() to prove unrelated project transcripts are never read by sessionLines.
+		// Spy on FileHandle.createReadStream() to prove unrelated project transcripts are never streamed by sessionLines
+		// (readSessionHeader only performs bounded 4 KiB positioned handle.read() probes on fork candidates).
 		const openedBySessionLines: string[] = [];
 		const realOpen = fsPromises.open.bind(fsPromises);
 		const openSpy = mock.method(
 			fsPromises,
 			"open",
 			async (...args: Parameters<typeof fsPromises.open>) => {
-				openedBySessionLines.push(String(args[0]));
-				return realOpen(...args);
+				const openedPath = String(args[0]);
+				const handle = await realOpen(...args);
+				const realCreateReadStream = handle.createReadStream.bind(handle);
+				mock.method(
+					handle,
+					"createReadStream",
+					(...streamArgs: Parameters<typeof handle.createReadStream>) => {
+						openedBySessionLines.push(openedPath);
+						return realCreateReadStream(...streamArgs);
+					},
+				);
+				return handle;
 			},
 		);
 		syncBuiltinESMExports();
@@ -6995,6 +7006,346 @@ await test("all-session history tags [subagent] only for genuine agent-runs and 
 			/\[subagent\] \[window initial\]/u,
 		);
 	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+type LoggedRgRun = { readonly cwd: string; readonly args: readonly string[] };
+
+function writeRgRecorder(binDir: string): void {
+	mkdirSync(binDir, { recursive: true });
+	const rgPath = join(binDir, "rg");
+	const script = [
+		`#!${process.execPath}`,
+		'const fs = require("node:fs");',
+		'const path = require("node:path");',
+		"const argv = process.argv.slice(2);",
+		"if (process.env.POSTHORSE_RG_LOG) {",
+		'  fs.appendFileSync(process.env.POSTHORSE_RG_LOG, JSON.stringify({ cwd: process.cwd(), args: argv }) + "\\n");',
+		"}",
+		"const needles = [];",
+		'const sep = argv.indexOf("--");',
+		"for (let i = 0; i < sep; i++) {",
+		'  if (argv[i] === "--regexp" && typeof argv[i + 1] === "string") {',
+		"    needles.push(argv[i + 1].toLowerCase());",
+		"    i++;",
+		"  }",
+		"}",
+		"const files = sep >= 0 ? argv.slice(sep + 1) : [];",
+		"const matched = files.filter((rel) => {",
+		"  try {",
+		'    const text = fs.readFileSync(path.resolve(process.cwd(), rel), "utf8").toLowerCase();',
+		"    return needles.some((needle) => text.includes(needle));",
+		"  } catch {",
+		"    return false;",
+		"  }",
+		"});",
+		"if (matched.length === 0) process.exit(1);",
+		'process.stdout.write(matched.join("\\0"));',
+	].join("\n");
+	writeFileSync(rgPath, `${script}\n`);
+	chmodSync(rgPath, 0o755);
+}
+
+function parseLoggedRgRuns(logFile: string): LoggedRgRun[] {
+	if (!existsSync(logFile)) {
+		return [];
+	}
+	return readFileSync(logFile, "utf8")
+		.trim()
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => {
+			const parsed = record(JSON.parse(line));
+			const rawArgs = Array.isArray(parsed.args) ? parsed.args : [];
+			return {
+				cwd: stringValue(parsed.cwd),
+				args: rawArgs.filter((item): item is string => typeof item === "string"),
+			};
+		});
+}
+
+function writeSmallBoundedJournal(
+	file: string,
+	header: { readonly id: string; readonly cwd: string; readonly parentSession?: string },
+	entryId: string,
+	text: string,
+	mtime: number,
+): void {
+	mkdirSync(join(file, ".."), { recursive: true });
+	writeFileSync(
+		file,
+		[
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				timestamp: "2026-03-01T00:00:00Z",
+				...header,
+			}),
+			JSON.stringify({
+				type: "message",
+				id: entryId,
+				parentId: null,
+				timestamp: "2026-03-01T00:00:00Z",
+				message: { role: "user", content: text },
+			}),
+		].join("\n") + "\n",
+	);
+	utimesSync(file, new Date(mtime), new Date(mtime));
+}
+
+function writeBoundedHeaderFixture(root: string): {
+	readonly canonicalCwd: string;
+	readonly canonicalDir: string;
+	readonly mainFile: string;
+	readonly giantUnforkedSibling: string;
+} {
+	const sessionsRoot = join(root, "sessions");
+	const encodeDir = (cwd: string) =>
+		join(sessionsRoot, `--${cwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`);
+	const canonicalCwd = join(root, "Users", "dev", "Projects", "proj");
+	const wtACwd = join(root, "Users", "dev", "Projects", "worktrees", "proj", "wt-a");
+	const wtBCwd = join(root, "Users", "dev", "Projects", "worktrees", "proj", "wt-b");
+	const unrelatedCwd = join(root, "Users", "dev", "Projects", "unrelated-giant");
+	const canonicalDir = encodeDir(canonicalCwd);
+	const wtADir = encodeDir(wtACwd);
+	const wtBDir = encodeDir(wtBCwd);
+	const unrelatedDir = encodeDir(unrelatedCwd);
+	const agentRunsDir = join(sessionsRoot, "agent-runs");
+
+	const mainFile = join(canonicalDir, "2026-03-01T00-00-00-000Z_main.jsonl");
+	const forkAFile = join(wtADir, "2026-03-01T01-00-00-000Z_fork-a.jsonl");
+	const grandchildBFile = join(wtBDir, "2026-03-01T02-00-00-000Z_grand-b.jsonl");
+	const forkSubagentFile = join(
+		agentRunsDir,
+		"fork-a",
+		"run-1",
+		"2026-03-01T03-00-00-000Z_fork-sub.jsonl",
+	);
+	const giantUnforkedSibling = join(
+		unrelatedDir,
+		"2026-03-01T04-00-00-000Z_giant-unforked.jsonl",
+	);
+
+	writeSmallBoundedJournal(
+		mainFile,
+		{ id: "main", cwd: canonicalCwd },
+		"e-main",
+		"BOUNDED_HEADER_NEEDLE canonical main",
+		1_000,
+	);
+	writeSmallBoundedJournal(
+		forkAFile,
+		{ id: "fork-a", cwd: wtACwd, parentSession: mainFile },
+		"e-fork-a",
+		"BOUNDED_HEADER_NEEDLE worktree fork a",
+		2_000,
+	);
+	writeSmallBoundedJournal(
+		grandchildBFile,
+		{ id: "grand-b", cwd: wtBCwd, parentSession: forkAFile },
+		"e-grand-b",
+		"BOUNDED_HEADER_NEEDLE grandchild fork b",
+		3_000,
+	);
+	writeSmallBoundedJournal(
+		forkSubagentFile,
+		{ id: "fork-sub", cwd: wtACwd },
+		"e-fork-sub",
+		"BOUNDED_HEADER_NEEDLE subagent of fork a",
+		4_000,
+	);
+
+	// 6 MiB unforked sibling journal with no parentSession in its header ( only unforked body prose).
+	mkdirSync(unrelatedDir, { recursive: true });
+	const chunkLine =
+		JSON.stringify({
+			type: "message",
+			id: "pad",
+			parentId: null,
+			message: {
+				role: "assistant",
+				content: `${"p".repeat(64 * 1024)} BOUNDED_HEADER_NEEDLE unforked sibling body`,
+			},
+		}) + "\n";
+	writeFileSync(
+		giantUnforkedSibling,
+		JSON.stringify({
+			type: "session",
+			version: 3,
+			id: "giant-unforked",
+			timestamp: "2026-03-01T04:00:00Z",
+			cwd: unrelatedCwd,
+		}) +
+			"\n" +
+			chunkLine.repeat(96),
+	);
+	utimesSync(giantUnforkedSibling, new Date(5_000), new Date(5_000));
+	assert.ok(statSync(giantUnforkedSibling).size > 6 * 1024 * 1024);
+
+	return {
+		canonicalCwd,
+		canonicalDir,
+		mainFile,
+		giantUnforkedSibling: resolve(giantUnforkedSibling),
+	};
+}
+
+await test("all-session history discovers cross-directory forks via stat-cached 4 KiB header reads without rg or full-scanning unforked multi-MB sibling journals", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-bounded-header-"));
+	const savedEnv = {
+		PATH: process.env.PATH,
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+		POSTHORSE_RG_LOG: process.env.POSTHORSE_RG_LOG,
+	};
+	try {
+		const agentWithRg = join(root, "agent-with-rg");
+		const agentWithoutRg = join(root, "agent-no-rg");
+		const rgLog = join(root, "rg-calls.jsonl");
+		mkdirSync(agentWithoutRg, { recursive: true });
+		writeRgRecorder(join(agentWithRg, "bin"));
+		const fixtureData = writeBoundedHeaderFixture(root);
+
+		const { tools, context: base } = await setup();
+		const mainContext: TestContext = {
+			...base,
+			cwd: fixtureData.canonicalCwd,
+			sessionManager: {
+				...base.sessionManager,
+				getHeader: () => ({
+					type: "session",
+					version: 3,
+					id: "main",
+					timestamp: "2026-03-01T00:00:00Z",
+					cwd: fixtureData.canonicalCwd,
+				}),
+				getSessionId: () => "main",
+				getSessionDir: () => fixtureData.canonicalDir,
+				getSessionFile: () => fixtureData.mainFile,
+				getBranch: () => [],
+				buildSessionProjection: emptyProjection,
+			},
+		};
+
+		const fspOpenPaths: string[] = [];
+		const readRequests: Array<{ readonly path: string; readonly length: number }> = [];
+		const realFspOpen = fsPromises.open.bind(fsPromises);
+		const fspOpenSpy = mock.method(
+			fsPromises,
+			"open",
+			async (...args: Parameters<typeof fsPromises.open>) => {
+				const openedPath = resolve(String(args[0]));
+				fspOpenPaths.push(openedPath);
+				const handle = await realFspOpen(...args);
+				const realRead = handle.read.bind(handle);
+				mock.method(handle, "read", (...readArgs: Parameters<typeof handle.read>) => {
+					const length = readArgs.at(2);
+					if (typeof length === "number") {
+						readRequests.push({ path: openedPath, length });
+					}
+					return realRead(...readArgs);
+				});
+				return handle;
+			},
+		);
+		syncBuiltinESMExports();
+		try {
+			const giantOpenCount = () =>
+				fspOpenPaths.filter((path) => path === fixtureData.giantUnforkedSibling).length;
+			const giantReadSizes = () =>
+				readRequests
+					.filter((entry) => entry.path === fixtureData.giantUnforkedSibling)
+					.map((entry) => entry.length);
+
+			process.env.PI_CODING_AGENT_DIR = agentWithRg;
+			process.env.POSTHORSE_RG_LOG = rgLog;
+
+			// Cold scan: reads <= 4 KiB per header (including the 6 MiB unforked sibling) and never runs rg on it.
+			const coldHits = toolText(
+				await run(
+					tools,
+					"history",
+					{ op: "search", query: "BOUNDED_HEADER_NEEDLE", all: true, limit: 20 },
+					mainContext,
+				),
+			);
+			assert.match(coldHits, /canonical main/u);
+			assert.match(coldHits, /worktree fork a/u);
+			assert.match(coldHits, /grandchild fork b/u);
+			assert.match(coldHits, /subagent of fork a/u);
+			assert.doesNotMatch(coldHits, /unforked sibling body/u);
+
+			const rgRuns = parseLoggedRgRuns(rgLog);
+			assert.equal(
+				rgRuns.some((entry) => entry.args.some((arg) => arg.includes("parentSession"))),
+				false,
+				"rg must never prefilter sibling archives for parentSession",
+			);
+			assert.equal(
+				rgRuns.some((entry) =>
+					entry.args.some(
+						(arg) => resolve(entry.cwd, arg) === fixtureData.giantUnforkedSibling,
+					),
+				),
+				false,
+				"rg must never scan unrelated unforked sibling session files",
+			);
+			assert.equal(
+				giantOpenCount(),
+				1,
+				"cold header read opens unforked sibling once and sessionLines never reopens it",
+			);
+			assert.deepEqual(giantReadSizes(), [4096]);
+
+			// Warm scan with unchanged (mtimeMs, size): 0 opens and 0 header reads.
+			fspOpenPaths.length = 0;
+			readRequests.length = 0;
+			const warmHits = toolText(
+				await run(
+					tools,
+					"history",
+					{ op: "search", query: "BOUNDED_HEADER_NEEDLE", all: true, limit: 20 },
+					mainContext,
+				),
+			);
+			assert.equal(warmHits, coldHits);
+			assert.equal(
+				giantOpenCount(),
+				0,
+				"stat-cached header read performs 0 opens on repeat calls",
+			);
+			assert.deepEqual(giantReadSizes(), []);
+
+			// Without rg at all (and with invalidated mtime), discovery still finds all forks and reads <= 4 KiB.
+			utimesSync(fixtureData.giantUnforkedSibling, new Date(9_000), new Date(9_000));
+			process.env.PATH = "";
+			process.env.PI_CODING_AGENT_DIR = agentWithoutRg;
+			delete process.env.POSTHORSE_RG_LOG;
+			fspOpenPaths.length = 0;
+			readRequests.length = 0;
+			const noRgHits = toolText(
+				await run(
+					tools,
+					"history",
+					{ op: "search", query: "BOUNDED_HEADER_NEEDLE", all: true, limit: 20 },
+					mainContext,
+				),
+			);
+			assert.equal(noRgHits, coldHits);
+			assert.equal(giantOpenCount(), 1);
+			assert.deepEqual(giantReadSizes(), [4096]);
+		} finally {
+			fspOpenSpy.mock.restore();
+			syncBuiltinESMExports();
+		}
+	} finally {
+		for (const [key, value] of Object.entries(savedEnv)) {
+			if (value === undefined) {
+				delete process.env[key];
+			} else {
+				process.env[key] = value;
+			}
+		}
 		rmSync(root, { recursive: true, force: true });
 	}
 });
