@@ -2524,6 +2524,88 @@ for (const mode of ["structured", "custom", "forced-before", "forced-after"]) {
 	});
 }
 
+await test("the first unforced turn after a forced start seeds guidance for preview and reopen", async (t) => {
+	const h = await fixture(t, {
+		extension(pi) {
+			pi.on("before_agent_start", () => ({ systemPrompt: "OPAQUE_FORCED_POLICY" }));
+		},
+	});
+	h.faux.setResponses([
+		(ctx) => {
+			assert.equal(getCurrentSystemPrompt(ctx.messages), "OPAQUE_FORCED_POLICY");
+			return fauxAssistantMessage("Forced turn complete.");
+		},
+	]);
+	await h.session.prompt("Start with a forced prompt.");
+	assert.equal(
+		getCurrentSystemMessage(reopenedMessages(h.sessionManager))?.sections?.posthorse,
+		undefined,
+	);
+
+	let events: ExtensionAPI["events"] | undefined;
+	let startingSection: string | undefined;
+	const resumed = await resumeFixture(t, h, {
+		afterExtension(pi) {
+			events = pi.events;
+			pi.on("before_agent_start", (event) => {
+				startingSection = event.systemPromptOptions.sections.posthorse;
+			});
+		},
+	});
+	const sections: Record<string, string> = {};
+	requireValue(events).emit("system-prompt:preview-sections", {
+		ctx: resumed.session.extensionRunner.createCommandContext(),
+		sections,
+	});
+	assert.match(sections.posthorse ?? "", /Automatic context management/u);
+
+	resumed.faux.setResponses([fauxAssistantMessage("Unforced turn complete.")]);
+	await resumed.session.prompt("Continue with the normal prompt.");
+	assert.equal(startingSection, sections.posthorse);
+	assert.match(
+		getCurrentSystemMessage(reopenedMessages(resumed.sessionManager))?.sections?.posthorse ??
+			"",
+		/^<posthorse>\n## Automatic context management/u,
+	);
+
+	resumed.sessionManager.appendMessage({
+		role: "system",
+		content: "",
+		sections: { posthorse: null },
+		timestamp: Date.now(),
+	});
+	const removed: Record<string, string> = {};
+	requireValue(events).emit("system-prompt:preview-sections", {
+		ctx: resumed.session.extensionRunner.createCommandContext(),
+		sections: removed,
+	});
+	assert.equal(removed.posthorse, undefined);
+});
+
+await test("preview does not seed a structured Posthorse section into an established legacy session", async (t) => {
+	let events: ExtensionAPI["events"] | undefined;
+	const h = await fixture(t, {
+		seed(manager) {
+			manager.appendMessage({
+				role: "system",
+				content: "",
+				sections: { workspace: "Earlier prompt without structured Posthorse guidance." },
+				timestamp: Date.now(),
+			});
+			manager.appendMessage(fauxAssistantMessage("Earlier reply."));
+		},
+		afterExtension(pi) {
+			events = pi.events;
+		},
+	});
+	const sections: Record<string, string> = {};
+	requireValue(events).emit("system-prompt:preview-sections", {
+		ctx: h.session.extensionRunner.createCommandContext(),
+		sections,
+	});
+	assert.equal(sections.posthorse, undefined);
+});
+
 await test("forcing a prompt before Posthorse preserves guidance for the reopened session", async (t) => {
 	let forcePrompt = false;
 	const forcedPrompt = "OPAQUE_FORCED_POLICY";
@@ -4107,6 +4189,155 @@ await test("new_context reserves the prepared codemode declarations sent to the 
 	);
 	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
 });
+
+await test("codemode only ignores declarations hidden after a mid-run tool activation", async (t) => {
+	const h = await fixture(t, {
+		contextWindow: 27_500,
+		async extension(pi) {
+			await createCodemodeExtension({ mode: "only" })(pi);
+			pi.registerTool({
+				name: "activate_history",
+				label: "Activate history",
+				description: "Activate history as if it had just been discovered.",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					pi.setActiveTools([...pi.getActiveTools(), "history"]);
+					return { content: [{ type: "text", text: "done" }], details: {} };
+				},
+			});
+		},
+	});
+	h.session.setActiveToolsByName([
+		"codemode",
+		"new_context",
+		"get_context_remaining",
+		"activate_history",
+	]);
+	let limit = 0;
+	h.faux.setResponses([
+		() =>
+			toolTurn(fauxToolCall("codemode", { code: "return await tools.activate_history({})" })),
+		(request) => {
+			assert.ok(h.session.getActiveToolNames().includes("history"));
+			const toolsAdded = getCurrentTools(request.messages);
+			assert.deepEqual(
+				toolsAdded.map((tool) => tool.name),
+				["codemode"],
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			limit = freshPayloadChars(
+				policySnapshot(ctx, () => h.settingsManager.getCompactionSettings(ctx.model)),
+				estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 }),
+			);
+			return toolTurn(
+				fauxToolCall("codemode", {
+					code: `return await tools.new_context({handoff: "x".repeat(${limit + 1})})`,
+				}),
+			);
+		},
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Check the handoff limit after activating history.");
+	const receipt = textOf(lastToolResult(h.sessionManager, "codemode"));
+	assert.ok(receipt.includes(`limit ${limit.toLocaleString("en-US")}`), receipt);
+});
+
+for (const kind of ["fork", "agent-run"]) {
+	await test(`history keeps the active journal and follows destination peers after change_dir (${kind})`, async (t) => {
+		const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-scope-")));
+		t.after(() => rmSync(workspace, { recursive: true, force: true }));
+		const repoA = join(workspace, "repo-a");
+		const repoB = join(workspace, "repo-b");
+		for (const [cwd, text] of [
+			[repoA, "PEER_SCOPE_NEEDLE: launch project"],
+			[repoB, "PEER_SCOPE_NEEDLE: destination project"],
+		] as const) {
+			mkdirSync(join(cwd, "sub"), { recursive: true });
+			execFileSync("git", ["init", "-q"], { cwd, stdio: "ignore" });
+			const peer = await fixture(t, {
+				cwd,
+				fileExtension: cwd === repoA,
+				manager: (project) => SessionManager.create(project),
+			});
+			peer.faux.setResponses([fauxAssistantMessage("Peer reply.")]);
+			await peer.session.prompt(text);
+		}
+
+		const parent = await fixture(t, {
+			cwd: repoA,
+			manager: (project) => SessionManager.create(project),
+		});
+		parent.faux.setResponses([fauxAssistantMessage("Parent reply.")]);
+		await parent.session.prompt("Start a session in the launch project.");
+		const parentDir = parent.sessionManager.getSessionDir();
+		let activeCwd = join(repoA, "sub");
+		let archivedId = "";
+		const archived = "PEER_SCOPE_NEEDLE: abandoned branch";
+		const inContext = "PEER_SCOPE_NEEDLE: active branch";
+		const parentOnly = "PEER_SCOPE_NEEDLE: parent after fork";
+		const fork = await fixture(t, {
+			cwd: repoA,
+			manager: (cwd) => {
+				const dir =
+					kind === "fork"
+						? parentDir
+						: join(dirname(parentDir), "agent-runs", "owner-a", "run-a");
+				return SessionManager.forkFrom(
+					requireValue(parent.sessionManager.getSessionFile()),
+					cwd,
+					dir,
+				);
+			},
+			seed(manager) {
+				const branchPoint = requireValue(manager.getLeafId());
+				archivedId = manager.appendMessage({
+					role: "user",
+					content: archived,
+					timestamp: 1,
+				});
+				manager.branch(branchPoint);
+				manager.appendMessage({ role: "user", content: inContext, timestamp: 2 });
+			},
+			afterExtension(pi) {
+				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+					if (isRecord(value)) {
+						Reflect.set(value, "result", { cwd: activeCwd });
+					}
+				});
+			},
+		});
+		parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
+		await parent.session.prompt(parentOnly);
+		for (const [cwd, expected, other] of [
+			[repoA, "launch project", "destination project"],
+			[repoB, "destination project", "launch project"],
+		] as const) {
+			activeCwd = join(cwd, "sub");
+			const result = await nativeCall(
+				fork,
+				fauxToolCall("history", { op: "search", query: "PEER_SCOPE_NEEDLE", all: true }),
+			);
+			const output = textOf(result);
+			assert.equal(result.isError, false, output);
+			assert.ok(output.includes(`PEER_SCOPE_NEEDLE: ${expected}`), output);
+			assert.ok(!output.includes(`PEER_SCOPE_NEEDLE: ${other}`), output);
+			assert.equal(output.includes(parentOnly), cwd === repoA, output);
+			assert.ok(!output.includes(inContext), output);
+			assert.ok(output.includes(archived), output);
+			assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
+		}
+		const search = await nativeCall(
+			fork,
+			fauxToolCall("history", { op: "search", query: archived, all: true }),
+		);
+		const [qualified] = requireValue(textOf(search).match(new RegExp(`${archivedId}@[\\w-]+`)));
+		for (const id of [archivedId, qualified]) {
+			const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
+			assert.equal(read.isError, false, textOf(read));
+			assert.ok(textOf(read).includes(archived), textOf(read));
+		}
+	});
+}
 
 await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
 	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));

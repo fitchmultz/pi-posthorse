@@ -39,6 +39,8 @@ export type SessionScope = {
 	readonly dir: string;
 	readonly cwd: string;
 	readonly currentFile?: string | undefined;
+	/** Scan this journal without using its location, parent or descendants to discover peers. */
+	readonly detachedCurrentFile?: string | undefined;
 	readonly currentSessionId?: string | undefined;
 	readonly parentSession?: string | undefined;
 	readonly signal?: AbortSignal | undefined;
@@ -336,6 +338,26 @@ function agentRunContext(dir: string): AgentRunContext | undefined {
 		}
 		current = parent;
 	}
+}
+
+// Pi encodes the absolute cwd in default session directory names.
+function encodedCwd(cwd: string): string {
+	return `--${resolve(cwd)
+		.replace(/^[/\\]/u, "")
+		.replace(/[/\\:]/gu, "-")}--`;
+}
+
+export function destinationHistoryDir(
+	launch: Pick<SessionScope, "cwd" | "dir">,
+	destinationCwd: string,
+): string {
+	const run = agentRunContext(launch.dir);
+	if (run !== undefined) {
+		return join(run.sessionsRoot, encodedCwd(destinationCwd));
+	}
+	return basename(launch.dir) === encodedCwd(launch.cwd)
+		? join(dirname(launch.dir), encodedCwd(destinationCwd))
+		: launch.dir;
 }
 
 function isInsideSubagentTree(file: string): boolean {

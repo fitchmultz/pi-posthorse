@@ -197,17 +197,14 @@ await test("retained-tail correlation survives context image resizing, omission 
 			{ type: "image", data: "RAW_PNG_BASE64", mimeType: "image/png" },
 		],
 	};
-	const resizedScreenshot = {
+	const resizedScreenshot = (note: string) => ({
 		...rawScreenshot,
 		content: [
 			{ type: "text", text: "Inspect this layout regression." },
 			{ type: "image", data: "RESIZED_JPEG_BASE64", mimeType: "image/jpeg" },
-			{
-				type: "text",
-				text: "[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
-			},
+			{ type: "text", text: note },
 		],
-	};
+	});
 	const omittedImageOnly = {
 		role: "user",
 		timestamp: 1_700_000_000_002,
@@ -251,7 +248,6 @@ await test("retained-tail correlation survives context image resizing, omission 
 		],
 	};
 
-	assert.ok(sameRetainedMessage(rawScreenshot, resizedScreenshot));
 	assert.ok(sameRetainedMessage(omittedImageOnly, omittedNotice));
 	assert.ok(sameRetainedMessage(watchReceipt, rewrittenWatchReceipt));
 	assert.equal(
@@ -263,23 +259,39 @@ await test("retained-tail correlation survives context image resizing, omission 
 		false,
 	);
 
-	const messages = [
-		{ role: "system", content: "guidance" },
-		record,
-		resizedScreenshot,
-		omittedNotice,
-		watchCallReply,
-		rewrittenWatchReceipt,
-		{ role: "user", timestamp: 1_700_000_000_005, content: "Post-rollover follow-up." },
-	];
-	assert.equal(
-		retainedTailEnd(messages, 1, [
-			rawScreenshot,
-			omittedImageOnly,
+	for (const note of [
+		"[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
+		"[Image: original 3024x1964, displayed at 1568x1018. Multiply x coordinates by 3024/1568 and y coordinates by 1964/1018 to map to original image.]",
+	]) {
+		const resized = resizedScreenshot(note);
+		const messages = [
+			{ role: "system", content: "guidance" },
+			record,
+			resized,
+			omittedNotice,
 			watchCallReply,
-			watchReceipt,
-		]),
-		6,
+			rewrittenWatchReceipt,
+			{ role: "user", timestamp: 1_700_000_000_005, content: "Post-rollover follow-up." },
+		];
+		assert.equal(
+			retainedTailEnd(messages, 1, [
+				rawScreenshot,
+				omittedImageOnly,
+				watchCallReply,
+				watchReceipt,
+			]),
+			6,
+			note,
+		);
+	}
+	assert.equal(
+		sameRetainedMessage(
+			rawScreenshot,
+			resizedScreenshot(
+				"[Image: original 3024x1964, displayed at 1568x1018. Check this preview.]",
+			),
+		),
+		false,
 	);
 });
 
@@ -304,4 +316,53 @@ await test("a same-timestamp [done] message cannot stand in for a dropped image"
 		retainedTailEnd([summary, structuredClone(image), done], 0, [image], () => projected),
 		2,
 	);
+});
+
+await test("a same-timestamp notice cannot take a retained screenshot's position", () => {
+	const summary = { role: "compactionSummary", summary: "record" };
+	const screenshot = {
+		role: "user",
+		timestamp: 123,
+		content: [
+			{ type: "text", text: "Inspect this layout." },
+			{ type: "image", data: "ORIGINAL_PNG", mimeType: "image/png" },
+		],
+	};
+	const notice = {
+		...screenshot,
+		content: [{ type: "text", text: "Synthetic context notice." }],
+	};
+	const resized = {
+		...screenshot,
+		content: [
+			{ type: "text", text: "Inspect this layout." },
+			{ type: "image", data: "RESIZED_PNG", mimeType: "image/png" },
+		],
+	};
+	assert.equal(retainedTailEnd([summary, notice, resized], 0, [screenshot]), 3);
+	assert.ok(
+		!sameRetainedMessage(
+			{ ...screenshot, content: [screenshot.content[1]] },
+			{ ...notice, content: [{ type: "text", text: "[Image omitted: synthetic notice.]" }] },
+		),
+	);
+});
+
+await test("a codemode receipt belongs to the nested calls it recorded", () => {
+	const summary = { role: "compactionSummary", summary: "record" };
+	const receipt = {
+		role: "toolResult",
+		timestamp: 123,
+		toolCallId: "codemode-call",
+		toolName: "codemode",
+		isError: false,
+		content: [{ type: "text", text: "done" }],
+		nestedCalls: { calls: [{ toolCallId: "nested-call", toolName: "history" }] },
+	};
+	const synthetic = {
+		...receipt,
+		nestedCalls: { calls: [{ toolCallId: "other-call", toolName: "notes" }] },
+	};
+	assert.equal(retainedTailEnd([summary, synthetic, structuredClone(receipt)], 0, [receipt]), 3);
+	assert.ok(!sameRetainedMessage(receipt, { ...receipt, nestedCalls: undefined }));
 });

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Scope all-session `history` searches to destination-project peers plus the active journal when a fork or child run changes repositories, without launch-project ancestors or peers.
+- Keep rollover records after retained screenshots and codemode receipts when unrelated notices or receipts share their timestamps, including Fitch Pi per-axis image resize notes.
+- Save structured `<posthorse>` guidance on the first unforced turn after starting with a forced system prompt.
+- Keep the `new_context` handoff budget tied to model-visible declarations when codemode-only tools are activated mid-run.
+
 ## 0.10.49 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->

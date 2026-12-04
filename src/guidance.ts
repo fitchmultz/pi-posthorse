@@ -14,6 +14,7 @@ import { startsFreshGuidanceEpoch } from "./boundary.ts";
 import { createEpochCache, type EpochValue, type SessionContext } from "./epoch-cache.ts";
 import {
 	guidanceUpdateMessage,
+	pruneReplayedGuidancePatches,
 	resolveGuidancePlacement,
 	unwrapGuidanceSection,
 	wrapGuidanceSection,
@@ -22,6 +23,7 @@ import {
 } from "./guidance-placement.ts";
 import {
 	sessionEntry,
+	sessionBranchMetadata,
 	sessionIdentity,
 	sessionMessages,
 	toolFacts,
@@ -34,6 +36,7 @@ import {
 export type { GuidancePlan, GuidanceUpdate } from "./guidance-placement.ts";
 
 export const WINDOW_GUIDANCE_TYPE = "posthorse-window-guidance";
+const FORCED_START_TYPE = "posthorse-forced-start";
 const guidanceToolAvailabilitySchema = Type.Union([Type.Boolean(), Type.Literal("deferred")]);
 const guidanceRecordSchema = Type.Object({
 	version: Type.Union([Type.Literal(1), Type.Literal(2)]),
@@ -432,6 +435,21 @@ function stripSeededSection(forced: string, seeded: string): string {
 	}
 	return forced.replace(seeded, "");
 }
+function isForcedStart(entry: EntryLike): boolean {
+	return entry.type === "custom" && entry.customType === FORCED_START_TYPE;
+}
+function awaitsFirstUnforcedPrompt(ctx: ExtensionContext): boolean {
+	const branch = sessionBranchMetadata(ctx.sessionManager);
+	return (
+		branch.some(isForcedStart) &&
+		!branch.some(
+			(entry) =>
+				entry.message?.role === "system" &&
+				isRecord(entry.message.sections) &&
+				entry.message.sections.posthorse === null,
+		)
+	);
+}
 function runStartGuidanceBody(
 	ctx: ExtensionContext,
 	policy: SnapshotReader,
@@ -451,7 +469,7 @@ function runStartGuidanceBody(
 			message.role === "system" && "sections" in message && isRecord(message.sections),
 	);
 	const hasAssistant = messages.some((message) => message.role === "assistant");
-	if (hasSystem && hasAssistant) {
+	if (hasSystem && hasAssistant && !awaitsFirstUnforcedPrompt(ctx)) {
 		return undefined;
 	}
 	return windowGuidance.preview(ctx, policy(ctx));
@@ -472,7 +490,7 @@ function unsetPreviewSections(value: unknown): Readonly<Record<string, unknown>>
 	return prototype === Object.prototype || prototype === null ? value : undefined;
 }
 export function registerGuidance(
-	pi: Pick<ExtensionAPI, "on" | "events">,
+	pi: Pick<ExtensionAPI, "on" | "events" | "appendEntry">,
 	policy: SnapshotReader,
 	windowGuidance: WindowGuidance,
 ): void {
@@ -497,7 +515,15 @@ export function registerGuidance(
 		const forced = options.forceSystemPrompt !== undefined;
 		// Pi still diffs structured sections when the request uses forced text.
 		const body = runStartGuidanceBody(ctx, policy, windowGuidance, { replayOnly: forced });
-		if (!forced || body !== undefined) {
+		if (forced && body === undefined) {
+			// Pi journals structured sections, but not the forced request text or its origin.
+			const established = sessionBranchMetadata(ctx.sessionManager).some(
+				(entry) => entry.message?.role === "assistant" || isForcedStart(entry),
+			);
+			if (!established) {
+				pi.appendEntry(FORCED_START_TYPE);
+			}
+		} else {
 			writePosthorseSection(options, body);
 		}
 		seededWrapped = forced || body === undefined ? undefined : wrapGuidanceSection(body);
@@ -538,6 +564,7 @@ export function registerGuidance(
 			});
 			return;
 		}
+		pruneReplayedGuidancePatches(event.messages, plan);
 		const placement = resolveGuidancePlacement(event.messages, ctx, plan);
 		if (promptOptions !== undefined) {
 			writePosthorseSection(promptOptions, placement.leading);

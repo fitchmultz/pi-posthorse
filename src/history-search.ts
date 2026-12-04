@@ -17,6 +17,7 @@ import {
 	prefilterNeedles,
 	scopedSessionFiles,
 	sessionWindowEntries,
+	type SessionScope,
 } from "./session-files.ts";
 
 const DEFAULT_SEARCH_LIMIT = 10;
@@ -69,11 +70,7 @@ export const historyParameters = Type.Object(
 );
 export type HistoryParams = Immutable<Static<typeof historyParameters>>;
 export type HistorySource = {
-	readonly dir: string;
-	readonly cwd: string;
-	readonly currentFile?: string | undefined;
-	readonly currentSessionId?: string | undefined;
-	readonly parentSession?: string | undefined;
+	readonly scope: SessionScope;
 	/** Pi's parent-before-child branch order, not message timestamp order. */
 	readonly branch: () => readonly EntryLike[];
 	readonly entry?: ((id: string) => EntryLike | undefined) | undefined;
@@ -271,17 +268,12 @@ async function archivedMatches(
 ): Promise<number> {
 	const needles = prefilterNeedles(search.query);
 	const wanted = needles === undefined ? undefined : needleLines(needles);
+	const currentFile = source.scope.detachedCurrentFile ?? source.scope.currentFile;
 	const current =
-		source.currentFile === undefined || source.currentFile === ""
-			? undefined
-			: resolve(source.currentFile);
+		currentFile === undefined || currentFile === "" ? undefined : resolve(currentFile);
 	let skipped = 0;
 	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
-		dir: source.dir,
-		cwd: source.cwd,
-		currentFile: source.currentFile,
-		currentSessionId: source.currentSessionId,
-		parentSession: source.parentSession,
+		...source.scope,
 		signal: search.signal,
 		needles,
 	})) {
