@@ -11,18 +11,15 @@ const CI = ".github/workflows/ci.yml";
 const RELEASE = ".github/workflows/npm-release.yml";
 const VERSION = ".github/workflows/npm-version.yml";
 const NEXT_REF = "a".repeat(40);
-const BASE_REF = "b".repeat(40);
 
 function configurationFixture() {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-config-"));
 	mkdirSync(join(root, ".github/workflows"), { recursive: true });
 	const shared = (name: string) => ({
-		uses: `fitchmultz/.github/.github/workflows/${name}@${BASE_REF}`,
-		with: { "automation-ref": BASE_REF },
+		uses: `fitchmultz/.github/.github/workflows/${name}@main`,
 	});
 	const files = {
 		[CI]: {
-			env: { PI_AUTOMATION_REF: BASE_REF },
 			jobs: {
 				resolve: shared("resolve-hosts.yml"),
 				qualify: {
@@ -31,7 +28,7 @@ function configurationFixture() {
 							uses: "actions/checkout@fixture",
 							with: {
 								repository: "fitchmultz/.github",
-								ref: "${{ env.PI_AUTOMATION_REF }}",
+								ref: "${{ needs.resolve.outputs.automation-ref }}",
 							},
 						},
 					],
@@ -43,7 +40,14 @@ function configurationFixture() {
 				plan: shared("npm-release-plan.yml"),
 				publish: shared("npm-release-qualified.yml"),
 				qualification: {
-					steps: [{ with: { repository: "fitchmultz/.github", ref: BASE_REF } }],
+					steps: [
+						{
+							with: {
+								repository: "fitchmultz/.github",
+								ref: "${{ needs.plan.outputs.automation-ref }}",
+							},
+						},
+					],
 				},
 			},
 		},
@@ -87,37 +91,10 @@ function configurationFixture() {
 		dispose: () => rmSync(root, { recursive: true, force: true }),
 	};
 }
-await test("configuration policy accepts a coherent future pin and support-floor update through its real CLI", async () => {
+await test("configuration policy accepts coherent @main refs and a future support-floor update through its real CLI", async () => {
 	const project = configurationFixture();
 	try {
 		assert.deepEqual(checkConfiguration(project.root), []);
-		change(project.root, CI, ["env", "PI_AUTOMATION_REF"], NEXT_REF);
-		change(
-			project.root,
-			CI,
-			["jobs", "resolve", "uses"],
-			`fitchmultz/.github/.github/workflows/resolve-hosts.yml@${NEXT_REF}`,
-		);
-		change(project.root, CI, ["jobs", "resolve", "with", "automation-ref"], NEXT_REF);
-		for (const { file, job, workflow } of [
-			{ file: RELEASE, job: "plan", workflow: "npm-release-plan.yml" },
-			{ file: RELEASE, job: "publish", workflow: "npm-release-qualified.yml" },
-			{ file: VERSION, job: "reconcile", workflow: "npm-release-bump.yml" },
-		]) {
-			change(
-				project.root,
-				file,
-				["jobs", job, "uses"],
-				`fitchmultz/.github/.github/workflows/${workflow}@${NEXT_REF}`,
-			);
-			change(project.root, file, ["jobs", job, "with", "automation-ref"], NEXT_REF);
-		}
-		change(
-			project.root,
-			RELEASE,
-			["jobs", "qualification", "steps", 0, "with", "ref"],
-			NEXT_REF,
-		);
 		for (const name of ["pi-ai", "pi-coding-agent", "pi-tui"]) {
 			change(
 				project.root,
@@ -149,7 +126,7 @@ await test("configuration policy rejects each independently drifted workflow ref
 		path: readonly (string | number)[],
 		value: string,
 	])[] = [
-		[CI, ["env", "PI_AUTOMATION_REF"], "main"],
+		[CI, ["env", "PI_AUTOMATION_REF"], NEXT_REF],
 		[
 			CI,
 			["jobs", "resolve", "uses"],
@@ -189,10 +166,6 @@ await test("configuration policy rejects each independently drifted workflow ref
 					assert.equal(problems.length, 1, problems.join("\n"));
 					assert.ok(
 						problems.every((problem) => problem.startsWith(`${file}:`)),
-						problems.join("\n"),
-					);
-					assert.ok(
-						problems.some((problem) => problem.includes("PI_AUTOMATION_REF")),
 						problems.join("\n"),
 					);
 				} finally {
@@ -417,7 +390,7 @@ await test("configuration parsing rejects duplicate YAML authority keys and miss
 	const project = configurationFixture();
 	try {
 		const ci = readFileSync(join(project.root, CI), "utf8");
-		writeFileSync(join(project.root, CI), `${ci}\nenv: { PI_AUTOMATION_REF: ${NEXT_REF} }\n`);
+		writeFileSync(join(project.root, CI), `${ci}\njobs: {}\n`);
 		assert.throws(() => checkConfiguration(project.root), /ci\.yml:.*unique/u);
 		writeFileSync(join(project.root, CI), ci);
 		change(project.root, "renovate.json", ["packageRules"], []);

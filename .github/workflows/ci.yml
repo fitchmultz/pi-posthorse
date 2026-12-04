@@ -41,26 +41,24 @@ concurrency:
   group: pi-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PI_AUTOMATION_REF: 788061a362a34e0912b7c464d0ff0d854edb1805 # main
-
 jobs:
   quality:
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     name: Strict code quality
     uses: ./.github/workflows/release-qualification.yml
     with:
       source-ref: ${{ inputs.source-ref || github.sha }}
 
   resolve:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@788061a362a34e0912b7c464d0ff0d854edb1805 # main
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
     with:
-      automation-ref: 788061a362a34e0912b7c464d0ff0d854edb1805 # main
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
   qualify:
     needs: resolve
-    if: ${{ !cancelled() }}
+    if: "${{ !cancelled() && (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ')) }}"
     name: Pi ${{ matrix.host }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -87,7 +85,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fitchmultz/.github
-          ref: ${{ env.PI_AUTOMATION_REF }}
+          ref: ${{ needs.resolve.outputs.automation-ref }}
           path: automation
           persist-credentials: false
       - if: matrix.host == 'fork' && inputs.fork-artifact == ''
@@ -95,7 +93,7 @@ jobs:
         id: fork-cache
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.fork-ref }}-${{ env.PI_AUTOMATION_REF }}
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.fork-ref }}-${{ needs.resolve.outputs.automation-ref }}
       - if: matrix.host == 'fork' && inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: fork
