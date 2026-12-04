@@ -48,11 +48,7 @@ async function findEntry(
 		return { item: current, source: "", subagent: false };
 	}
 	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
-		dir: source.dir,
-		cwd: source.cwd,
-		currentFile: source.currentFile,
-		currentSessionId: source.currentSessionId,
-		parentSession: source.parentSession,
+		...source.scope,
 		signal,
 		fileKey,
 		needles:
@@ -81,14 +77,22 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
 	const cwd = queried.active ? historyProjectCwd(launchCwd, queried.resolve()) : launchCwd;
 	const dir = manager.getSessionDir();
+	const currentFile = manager.getSessionFile();
 	const sameScope = cwd === launchCwd;
 	return {
-		dir: sameScope ? dir : destinationHistoryDir({ dir, cwd: launchCwd }, cwd),
-		cwd,
-		// Archive discovery in a new project must not use the launch journal as a scope seed.
-		currentFile: sameScope ? manager.getSessionFile() : undefined,
-		currentSessionId: sameScope ? header?.id : undefined,
-		parentSession: sameScope ? header?.parentSession : undefined,
+		scope: sameScope
+			? {
+					dir,
+					cwd,
+					currentFile,
+					currentSessionId: header?.id,
+					parentSession: header?.parentSession,
+				}
+			: {
+					dir: destinationHistoryDir({ dir, cwd: launchCwd }, cwd),
+					cwd,
+					detachedCurrentFile: currentFile,
+				},
 		branch: () => sessionBranchMetadata(manager),
 		entry:
 			typeof getEntry === "function"

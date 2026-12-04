@@ -197,17 +197,14 @@ await test("retained-tail correlation survives context image resizing, omission 
 			{ type: "image", data: "RAW_PNG_BASE64", mimeType: "image/png" },
 		],
 	};
-	const resizedScreenshot = {
+	const resizedScreenshot = (note: string) => ({
 		...rawScreenshot,
 		content: [
 			{ type: "text", text: "Inspect this layout regression." },
 			{ type: "image", data: "RESIZED_JPEG_BASE64", mimeType: "image/jpeg" },
-			{
-				type: "text",
-				text: "[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
-			},
+			{ type: "text", text: note },
 		],
-	};
+	});
 	const omittedImageOnly = {
 		role: "user",
 		timestamp: 1_700_000_000_002,
@@ -251,7 +248,6 @@ await test("retained-tail correlation survives context image resizing, omission 
 		],
 	};
 
-	assert.ok(sameRetainedMessage(rawScreenshot, resizedScreenshot));
 	assert.ok(sameRetainedMessage(omittedImageOnly, omittedNotice));
 	assert.ok(sameRetainedMessage(watchReceipt, rewrittenWatchReceipt));
 	assert.equal(
@@ -263,23 +259,39 @@ await test("retained-tail correlation survives context image resizing, omission 
 		false,
 	);
 
-	const messages = [
-		{ role: "system", content: "guidance" },
-		record,
-		resizedScreenshot,
-		omittedNotice,
-		watchCallReply,
-		rewrittenWatchReceipt,
-		{ role: "user", timestamp: 1_700_000_000_005, content: "Post-rollover follow-up." },
-	];
-	assert.equal(
-		retainedTailEnd(messages, 1, [
-			rawScreenshot,
-			omittedImageOnly,
+	for (const note of [
+		"[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
+		"[Image: original 3024x1964, displayed at 1568x1018. Multiply x coordinates by 3024/1568 and y coordinates by 1964/1018 to map to original image.]",
+	]) {
+		const resized = resizedScreenshot(note);
+		const messages = [
+			{ role: "system", content: "guidance" },
+			record,
+			resized,
+			omittedNotice,
 			watchCallReply,
-			watchReceipt,
-		]),
-		6,
+			rewrittenWatchReceipt,
+			{ role: "user", timestamp: 1_700_000_000_005, content: "Post-rollover follow-up." },
+		];
+		assert.equal(
+			retainedTailEnd(messages, 1, [
+				rawScreenshot,
+				omittedImageOnly,
+				watchCallReply,
+				watchReceipt,
+			]),
+			6,
+			note,
+		);
+	}
+	assert.equal(
+		sameRetainedMessage(
+			rawScreenshot,
+			resizedScreenshot(
+				"[Image: original 3024x1964, displayed at 1568x1018. Check this preview.]",
+			),
+		),
+		false,
 	);
 });
 

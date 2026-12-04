@@ -69,7 +69,7 @@ paths are not resolved against the current filesystem merely to compare journal 
 
 History and notes pages read live data. They do not promise snapshot traversal across edits.
 Archive readers preserve LF/EOF and decoder state across chunks. Project scoping resolves a
-nested session's parent membership before including it. Concurrent enumeration and filtering
+nested peer session's parent membership before including it. Concurrent enumeration and filtering
 preserve discovery order before newest-first search phases. These contracts are covered by the
 Unicode archive, project/subagent scope, and tied-file ordering cases.
 

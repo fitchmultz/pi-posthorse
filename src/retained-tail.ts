@@ -290,7 +290,7 @@ const IMAGE_OMISSIONS = new Set([
 	"[Image omitted: could not be resized below Anthropic's inline image limits.]",
 ]);
 const IMAGE_DIMENSIONS =
-	/^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by \d+\.\d{2} to map to original image\.\]$/u;
+	/^\[Image: original \d+x\d+, displayed at \d+x\d+\. [^[\]\r\n]*to map to original image\.\]$/u;
 
 function mediaContentIdentity(content: readonly unknown[]): string {
 	const hasImage = content.some((part) => isMediaPart(part) && part.type === "image");

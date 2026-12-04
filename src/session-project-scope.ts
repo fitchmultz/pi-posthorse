@@ -39,6 +39,8 @@ export type SessionScope = {
 	readonly dir: string;
 	readonly cwd: string;
 	readonly currentFile?: string | undefined;
+	/** Scan this journal without using its location, parent or descendants to discover peers. */
+	readonly detachedCurrentFile?: string | undefined;
 	readonly currentSessionId?: string | undefined;
 	readonly parentSession?: string | undefined;
 	readonly signal?: AbortSignal | undefined;

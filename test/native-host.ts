@@ -4243,7 +4243,7 @@ await test("codemode only ignores declarations hidden after a mid-run tool activ
 });
 
 for (const kind of ["fork", "agent-run"]) {
-	await test(`history follows only the destination project after change_dir (${kind})`, async (t) => {
+	await test(`history keeps the active journal and follows destination peers after change_dir (${kind})`, async (t) => {
 		const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-scope-")));
 		t.after(() => rmSync(workspace, { recursive: true, force: true }));
 		const repoA = join(workspace, "repo-a");
@@ -4271,6 +4271,10 @@ for (const kind of ["fork", "agent-run"]) {
 		await parent.session.prompt("Start a session in the launch project.");
 		const parentDir = parent.sessionManager.getSessionDir();
 		let activeCwd = join(repoA, "sub");
+		let archivedId = "";
+		const archived = "PEER_SCOPE_NEEDLE: abandoned branch";
+		const inContext = "PEER_SCOPE_NEEDLE: active branch";
+		const parentOnly = "PEER_SCOPE_NEEDLE: parent after fork";
 		const fork = await fixture(t, {
 			cwd: repoA,
 			manager: (cwd) => {
@@ -4284,6 +4288,16 @@ for (const kind of ["fork", "agent-run"]) {
 					dir,
 				);
 			},
+			seed(manager) {
+				const branchPoint = requireValue(manager.getLeafId());
+				archivedId = manager.appendMessage({
+					role: "user",
+					content: archived,
+					timestamp: 1,
+				});
+				manager.branch(branchPoint);
+				manager.appendMessage({ role: "user", content: inContext, timestamp: 2 });
+			},
 			afterExtension(pi) {
 				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
 					if (isRecord(value)) {
@@ -4292,6 +4306,8 @@ for (const kind of ["fork", "agent-run"]) {
 				});
 			},
 		});
+		parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
+		await parent.session.prompt(parentOnly);
 		for (const [cwd, expected, other] of [
 			[repoA, "launch project", "destination project"],
 			[repoB, "destination project", "launch project"],
@@ -4305,6 +4321,20 @@ for (const kind of ["fork", "agent-run"]) {
 			assert.equal(result.isError, false, output);
 			assert.ok(output.includes(`PEER_SCOPE_NEEDLE: ${expected}`), output);
 			assert.ok(!output.includes(`PEER_SCOPE_NEEDLE: ${other}`), output);
+			assert.equal(output.includes(parentOnly), cwd === repoA, output);
+			assert.ok(!output.includes(inContext), output);
+			assert.ok(output.includes(archived), output);
+			assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
+		}
+		const search = await nativeCall(
+			fork,
+			fauxToolCall("history", { op: "search", query: archived, all: true }),
+		);
+		const [qualified] = requireValue(textOf(search).match(new RegExp(`${archivedId}@[\\w-]+`)));
+		for (const id of [archivedId, qualified]) {
+			const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
+			assert.equal(read.isError, false, textOf(read));
+			assert.ok(textOf(read).includes(archived), textOf(read));
 		}
 	});
 }

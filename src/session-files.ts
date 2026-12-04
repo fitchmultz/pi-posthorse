@@ -613,6 +613,18 @@ async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise
 	];
 }
 
+function sessionFileCandidates(
+	files: readonly string[],
+	detachedFile: string | undefined,
+	fileKeyMatch: ((file: string) => boolean) | undefined,
+): readonly string[] {
+	const candidates =
+		detachedFile === undefined || files.includes(detachedFile)
+			? files
+			: [...files, detachedFile];
+	return fileKeyMatch === undefined ? candidates : candidates.filter(fileKeyMatch);
+}
+
 /** Newest modified project session files, optionally limited by file key or needles. */
 export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<ScopedSessionFile> {
 	scope.signal?.throwIfAborted();
@@ -649,9 +661,11 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 		ownerByFile,
 		directOwnerFiles,
 	});
-	const selected = await newestFirst(
-		fileKeyMatch === undefined ? files : files.filter(fileKeyMatch),
-	);
+	const detached = presentText(scope.detachedCurrentFile);
+	const detachedFile = detached === undefined ? undefined : resolve(detached);
+	const canScan = async (file: string) =>
+		file === detachedFile ? (await readHeader(file)) !== undefined : belongs(file);
+	const selected = await newestFirst(sessionFileCandidates(files, detachedFile, fileKeyMatch));
 	const selectedPaths = selected.map(({ file }) => file);
 	const searchRoot = searchRootFor(layout, selectedPaths);
 	const prefilter =
@@ -662,7 +676,7 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 		// Older files are searched only when the newest ones did not satisfy the caller.
 		for (const file of prefilter === undefined ? phase : await prefilter(phase)) {
 			// Preserve newest-first traversal while closing each header stream before opening another.
-			if (await belongs(file)) {
+			if (await canScan(file)) {
 				yield {
 					file,
 					source: fileSource(file, layout),
