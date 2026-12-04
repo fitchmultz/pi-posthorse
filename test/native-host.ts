@@ -30,6 +30,7 @@ import {
 	createCodemodeExtension,
 	createToolSearchExtension,
 	discoverAndLoadExtensions,
+	estimateTokens,
 	ExtensionRunner,
 	ModelRegistry,
 	ModelRuntime,
@@ -61,6 +62,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { createPosthorse } from "../index.ts";
 import { ISOLATED_LOADER_FLAGS, record, requireValue, stringValue } from "./harness.ts";
+import { freshPayloadChars, policySnapshot } from "../src/budget.ts";
 import { isRecord } from "../src/contracts.ts";
 import {
 	enableBackgroundCodemode,
@@ -3824,10 +3826,11 @@ await test("retained pre-rollover tail stays ordered before compactionSummary af
 	assert.ok(followUpIndex > summaryIndex, "post-rollover prompt follows compactionSummary");
 });
 
-await test("posthorse guidance is visible to earlier extensions in before_agent_start and context_with_system and names deferred rollover tools", async (t) => {
+await test("cold prompt preview matches turn one and names deferred rollover tools", async (t) => {
 	const earlyContextSections: Array<string | undefined> = [];
 	const beforeAgentStartSections: Array<string | undefined> = [];
 	const beforeAgentStartPrompts: string[] = [];
+	let eventBus: ExtensionAPI["events"] | undefined;
 	const h = await fixture(t, {
 		extension(pi) {
 			pi.on("context_with_system", (event) => {
@@ -3839,6 +3842,7 @@ await test("posthorse guidance is visible to earlier extensions in before_agent_
 			return createToolSearchExtension()(pi);
 		},
 		afterExtension(pi) {
+			eventBus = pi.events;
 			pi.on("before_agent_start", (event) => {
 				beforeAgentStartSections.push(event.systemPromptOptions.sections.posthorse);
 				beforeAgentStartPrompts.push(event.systemPrompt);
@@ -3860,20 +3864,22 @@ await test("posthorse guidance is visible to earlier extensions in before_agent_
 	assert.equal(h.session.getActiveToolNames().includes("new_context"), false);
 	assert.equal(h.session.getActiveToolNames().includes("get_context_remaining"), false);
 
-	const coldDryRun = await h.session.extensionRunner.emitBeforeAgentStart(
-		{ messageType: "user", prompt: "" },
-		h.session.extensionRunner.createCommandContext().getSystemPromptOptions(),
-	);
-	assert.match(
-		coldDryRun.systemPromptOptions.sections.posthorse ?? "",
-		/new_context \(deferred\) is an optional clean reset\./u,
-	);
-	assert.match(
-		coldDryRun.systemPromptOptions.sections.posthorse ?? "",
-		/call get_context_remaining \(deferred\)\./u,
-	);
-	beforeAgentStartSections.length = 0;
-	beforeAgentStartPrompts.length = 0;
+	const previewCtx = h.session.extensionRunner.createCommandContext();
+	const events = requireValue(eventBus);
+	const sections: Record<string, string> = {};
+	const journalBeforePreview = structuredClone(h.sessionManager.getEntries());
+	events.emit("system-prompt:preview-sections", { ctx: previewCtx, sections });
+	assert.deepEqual(h.sessionManager.getEntries(), journalBeforePreview);
+	assert.equal(beforeAgentStartSections.length, 0);
+	const preview = requireValue(sections.posthorse);
+	assert.match(preview, /new_context \(deferred\) is an optional clean reset\./u);
+	assert.match(preview, /call get_context_remaining \(deferred\)\./u);
+	const preset = { posthorse: "supplied already" };
+	events.emit("system-prompt:preview-sections", {
+		ctx: previewCtx,
+		sections: preset,
+	});
+	assert.equal(preset.posthorse, "supplied already");
 
 	const deliveredHeads: Array<string | undefined> = [];
 	h.faux.setResponses([
@@ -3897,6 +3903,8 @@ await test("posthorse guidance is visible to earlier extensions in before_agent_
 
 	assert.equal(beforeAgentStartSections.length, 2);
 	assert.equal(earlyContextSections.length, 2);
+	assert.equal(beforeAgentStartSections[0], preview);
+	assert.equal(deliveredHeads[0], `<posthorse>\n${preview}\n</posthorse>`);
 	for (const section of beforeAgentStartSections) {
 		assert.match(section ?? "", /new_context \(deferred\) is an optional clean reset\./u);
 		assert.match(section ?? "", /call get_context_remaining \(deferred\)\./u);
@@ -3916,6 +3924,119 @@ await test("posthorse guidance is visible to earlier extensions in before_agent_
 	);
 });
 
+await test("unrelated workspace patches preserve rollover guidance in preview and requests", async (t) => {
+	let workspace = "initial";
+	let eventBus: ExtensionAPI["events"] | undefined;
+	const h = await fixture(t, {
+		afterExtension(pi) {
+			eventBus = pi.events;
+			pi.on("before_agent_start", (event) => {
+				Reflect.set(event.systemPromptOptions.sections, "workspace", workspace);
+			});
+		},
+	});
+	for (const turn of [1, 2, 3]) {
+		const ctx = h.session.extensionRunner.createCommandContext();
+		const sections: Record<string, string> = {};
+		requireValue(eventBus).emit("system-prompt:preview-sections", { ctx, sections });
+		assert.match(sections.posthorse ?? "", /Automatic context management/u);
+		h.faux.setResponses([
+			(request) => {
+				const prompt = getCurrentSystemPrompt(request.messages);
+				assert.match(prompt, /Automatic context management/u);
+				assert.ok(prompt.includes(workspace));
+				return fauxAssistantMessage("Done.");
+			},
+		]);
+		await h.session.prompt(`Turn ${turn}`);
+		workspace = "changed workspace";
+	}
+});
+
+await test("codemode only reserves the declarations present in the provider request", async (t) => {
+	const h = await fixture(t, {
+		contextWindow: 27_500,
+		extension: createCodemodeExtension({ mode: "only" }),
+	});
+	h.session.setActiveToolsByName([
+		"codemode",
+		"new_context",
+		"get_context_remaining",
+		"notes",
+		"history",
+	]);
+	let limit = 0;
+	h.faux.setResponses([
+		(request) => {
+			const toolsAdded = getCurrentTools(request.messages);
+			assert.deepEqual(
+				toolsAdded.map((tool) => tool.name),
+				["codemode"],
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			limit = freshPayloadChars(
+				policySnapshot(ctx, () => h.settingsManager.getCompactionSettings(ctx.model)),
+				estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 }),
+			);
+			return toolTurn(
+				fauxToolCall("codemode", {
+					code: `return await tools.new_context({handoff: "x".repeat(${limit + 1})})`,
+				}),
+			);
+		},
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Check the handoff limit.");
+	const receipt = textOf(lastToolResult(h.sessionManager, "codemode"));
+	assert.ok(receipt.includes(`limit ${limit.toLocaleString("en-US")}`), receipt);
+});
+
+await test("new_context reserves the prepared codemode declarations sent to the model", async (t) => {
+	const h = await fixture(t, { contextWindow: 27_500, extension: createCodemodeExtension() });
+	const names = ["codemode", "new_context", "get_context_remaining", "notes", "history"];
+	h.session.setActiveToolsByName(names);
+	h.faux.setResponses([
+		(request) => {
+			const toolsAdded = getCurrentTools(request.messages);
+			assert.match(
+				toolsAdded.find((tool) => tool.name === "new_context")?.description ?? "",
+				/Codemode: `tools\.new_context\(args\)` resolves to/u,
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			const budget = policySnapshot(ctx, () =>
+				h.settingsManager.getCompactionSettings(ctx.model),
+			);
+			const prepared = estimateTokens({
+				role: "system",
+				content: "",
+				toolsAdded,
+				timestamp: 0,
+			});
+			const raw = h.session
+				.getAllTools()
+				.filter((tool) => names.includes(tool.name))
+				.map(({ name, description, parameters }) => ({ name, description, parameters }));
+			const unprepared = estimateTokens({
+				role: "system",
+				content: "",
+				toolsAdded: raw,
+				timestamp: 0,
+			});
+			const length = freshPayloadChars(budget, prepared) + 4;
+			assert.ok(length <= freshPayloadChars(budget, unprepared));
+			return toolTurn(fauxToolCall("new_context", { handoff: "x".repeat(length) }));
+		},
+		fauxAssistantMessage("Finished."),
+	]);
+	await h.session.prompt("Try to reset with a handoff at the fresh-context limit.");
+	assert.equal(lastToolResult(h.sessionManager, "new_context").isError, true);
+	assert.match(
+		textOf(lastToolResult(h.sessionManager, "new_context")),
+		/Handoff is too large for the active model/u,
+	);
+	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
+});
+
 await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
 	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
 	t.after(() => rmSync(workspace, { recursive: true, force: true }));
@@ -3926,19 +4047,19 @@ await test("notes and history honor active change_dir execution cwd, fail closed
 	execFileSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
 
 	// Seed a separate session in repoB so history(all: true) can discover it after change_dir -> repoB.
-	const repoBSession = await fixture(t, { cwd: repoB });
+	const repoBSession = await fixture(t, {
+		cwd: repoB,
+		fileExtension: true,
+		manager: (cwd) => SessionManager.create(cwd),
+	});
 	repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
-	await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE");
+	await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE: destination session content");
 
 	let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
 	const targetManagers = new Set<unknown>();
 	const main = await fixture(t, {
 		cwd: launchDir,
-		manager: (cwd) =>
-			SessionManager.create(
-				cwd,
-				dirname(requireValue(repoBSession.sessionManager.getSessionFile())),
-			),
+		manager: (cwd) => SessionManager.create(cwd),
 		afterExtension(pi) {
 			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
 				if (!isRecord(value) || !targetManagers.has(value.sessionManager)) {
@@ -3978,7 +4099,11 @@ await test("notes and history honor active change_dir execution cwd, fail closed
 		}),
 	);
 	assert.equal(historySearch.isError, false, textOf(historySearch));
-	assert.match(textOf(historySearch), /REPO_B_HISTORICAL_NEEDLE/u);
+	assert.notEqual(
+		main.sessionManager.getSessionDir(),
+		repoBSession.sessionManager.getSessionDir(),
+	);
+	assert.match(textOf(historySearch), /REPO_B_HISTORICAL_NEEDLE: destination session content/u);
 
 	// Fail closed when active change_dir directory was removed.
 	const deletedDir = join(workspace, "deleted-worktree");

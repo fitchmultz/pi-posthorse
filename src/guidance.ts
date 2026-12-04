@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import {
@@ -8,13 +9,7 @@ import {
 	type GuidanceToolAvailability,
 	type GuidanceTools,
 } from "./budget.ts";
-import {
-	isRecord,
-	type EntryLike,
-	type MessageLike,
-	type PolicyContext,
-	type SnapshotReader,
-} from "./contracts.ts";
+import { isRecord, type EntryLike, type PolicyContext, type SnapshotReader } from "./contracts.ts";
 import { startsFreshGuidanceEpoch } from "./boundary.ts";
 import { createEpochCache, type EpochValue, type SessionContext } from "./epoch-cache.ts";
 import {
@@ -27,6 +22,7 @@ import {
 } from "./guidance-placement.ts";
 import {
 	sessionEntry,
+	sessionIdentity,
 	sessionMessages,
 	toolFacts,
 	type SessionHost,
@@ -390,15 +386,18 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			);
 		},
 		preview(ctx, host) {
-			const epoch = epochs.read(ctx);
+			const manager = ctx.sessionManager;
+			const epoch = scanGuidanceEpoch(
+				manager,
+				sessionIdentity(manager),
+				undefined,
+				memoryByManager.get(manager),
+			);
 			const key = budgetGuidanceKey(host);
-			const saved = epoch.byBudget.get(key);
-			if (saved !== undefined) {
-				return saved;
-			}
-			const tools = epoch.tools ?? activeGuidanceTools(pi);
-			cachedTools = tools;
-			return buildGuidance(host, tools);
+			return (
+				epoch.byBudget.get(key) ??
+				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi))
+			);
 		},
 		deliver(ctx, host) {
 			return plan(ctx, host).current;
@@ -433,28 +432,19 @@ function stripSeededSection(forced: string, seeded: string): string {
 	}
 	return forced.replace(seeded, "");
 }
-function existingPosthorseSection(messages: readonly MessageLike[]): string | undefined {
-	const currentSystem = messages.findLast(
-		(message) => message.role === "system" && isRecord(message.sections),
-	);
-	const sections =
-		currentSystem !== undefined && isRecord(currentSystem.sections)
-			? currentSystem.sections
-			: undefined;
-	return typeof sections?.posthorse === "string" ? sections.posthorse : undefined;
-}
 function runStartGuidanceBody(
 	ctx: ExtensionContext,
 	policy: SnapshotReader,
 	windowGuidance: WindowGuidance,
 ): string | undefined {
-	const messages = sessionMessages(ctx.sessionManager) ?? [];
-	const existing = existingPosthorseSection(messages);
-	if (existing !== undefined) {
+	const messages = sessionMessages(ctx.sessionManager);
+	const existing = getCurrentSystemMessage(messages)?.sections?.posthorse;
+	if (typeof existing === "string") {
 		return unwrapGuidanceSection(existing);
 	}
 	const hasSystem = messages.some(
-		(message) => message.role === "system" && isRecord(message.sections),
+		(message) =>
+			message.role === "system" && "sections" in message && isRecord(message.sections),
 	);
 	const hasAssistant = messages.some((message) => message.role === "assistant");
 	if (hasSystem && hasAssistant) {
@@ -462,13 +452,41 @@ function runStartGuidanceBody(
 	}
 	return windowGuidance.preview(ctx, policy(ctx));
 }
+function isPreviewContext(value: unknown): value is Readonly<ExtensionContext> {
+	return (
+		isRecord(value) &&
+		isRecord(value.sessionManager) &&
+		typeof value.getContextUsage === "function" &&
+		typeof value.getSystemPrompt === "function"
+	);
+}
+function unsetPreviewSections(value: unknown): Readonly<Record<string, unknown>> | undefined {
+	if (!isRecord(value) || Object.hasOwn(value, "posthorse")) {
+		return undefined;
+	}
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null ? value : undefined;
+}
 export function registerGuidance(
-	pi: Pick<ExtensionAPI, "on">,
+	pi: Pick<ExtensionAPI, "on" | "events">,
 	policy: SnapshotReader,
 	windowGuidance: WindowGuidance,
 ): void {
 	let promptOptions: SystemPromptOptionsLike | undefined;
 	let seededWrapped: string | undefined;
+	pi.events.on("system-prompt:preview-sections", (payload) => {
+		if (!isRecord(payload) || !isPreviewContext(payload.ctx)) {
+			return;
+		}
+		const sections = unsetPreviewSections(payload.sections);
+		if (sections === undefined) {
+			return;
+		}
+		const body = runStartGuidanceBody(payload.ctx, policy, windowGuidance);
+		if (body !== undefined && body !== "") {
+			Reflect.set(sections, "posthorse", body);
+		}
+	});
 	pi.on("before_agent_start", (event, ctx) => {
 		const options: SystemPromptOptionsLike = event.systemPromptOptions;
 		promptOptions = options;

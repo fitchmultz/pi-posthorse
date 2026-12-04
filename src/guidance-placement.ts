@@ -3,7 +3,7 @@ import type { MessageLike, ProjectedEntry } from "./contracts.ts";
 import type { SessionContext } from "./epoch-cache.ts";
 import { sessionProjection } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
-import { matchesProjectedMessage } from "./retained-tail.ts";
+import { projectedMessageMatcher, type ProjectedMessageMatcher } from "./retained-tail.ts";
 
 export type GuidanceUpdate = {
 	readonly entryId: string | undefined;
@@ -55,6 +55,7 @@ function findProjectedMessage(
 	messages: readonly ContextMessage[],
 	from: number,
 	journal: MessageLike,
+	matches: ProjectedMessageMatcher,
 ): number {
 	for (let index = from; index < messages.length; index++) {
 		const candidate = messages[index];
@@ -64,7 +65,7 @@ function findProjectedMessage(
 		if (
 			journal.role === "system"
 				? candidate.role === "system" && candidate.timestamp === journal.timestamp
-				: matchesProjectedMessage(journal, candidate)
+				: matches(journal, candidate)
 		) {
 			return index;
 		}
@@ -75,10 +76,11 @@ function advanceCursor(
 	messages: readonly ContextMessage[],
 	cursor: number,
 	projectedMessages: readonly MessageLike[],
+	matches: ProjectedMessageMatcher,
 ): number {
 	let next = cursor;
 	for (const msg of projectedMessages) {
-		const found = findProjectedMessage(messages, next, msg);
+		const found = findProjectedMessage(messages, next, msg, matches);
 		if (found >= 0) {
 			next = found + 1;
 		}
@@ -169,6 +171,7 @@ function collectUpdateInsertions(
 			? carriedSummarizedGuidance(projection, plan, updateById, summaryEntryIndex)
 			: undefined;
 	const start = projectionWindowStart(messages, projection, plan);
+	const matches = projectedMessageMatcher(() => projection.flatMap((item) => item.messages));
 	const insertions: GuidanceInsertion[] = [];
 	let cursor = start.cursor;
 	for (let index = start.entryIndex; index < projection.length; index++) {
@@ -176,7 +179,7 @@ function collectUpdateInsertions(
 		if (item === undefined) {
 			continue;
 		}
-		cursor = advanceCursor(messages, cursor, item.messages);
+		cursor = advanceCursor(messages, cursor, item.messages, matches);
 		if (carried !== undefined && index === summaryEntryIndex) {
 			insertions.push({ at: cursor, text: carried });
 			continue;

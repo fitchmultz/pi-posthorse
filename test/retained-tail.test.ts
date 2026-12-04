@@ -257,19 +257,8 @@ await test("retained-tail correlation survives context image resizing, omission 
 	assert.equal(
 		sameRetainedMessage(omittedImageOnly, {
 			...omittedImageOnly,
+			timestamp: 1_700_000_000_005,
 			content: [{ type: "text", text: "Unrelated post-rollover prompt." }],
-		}),
-		false,
-	);
-	assert.equal(
-		sameRetainedMessage(rawScreenshot, {
-			...rawScreenshot,
-			content: [
-				{
-					type: "text",
-					text: "[Image omitted: missing original prompt text must not match.]",
-				},
-			],
 		}),
 		false,
 	);
@@ -291,5 +280,28 @@ await test("retained-tail correlation survives context image resizing, omission 
 			watchReceipt,
 		]),
 		6,
+	);
+});
+
+await test("a same-timestamp [done] message cannot stand in for a dropped image", () => {
+	const summary = { role: "compactionSummary", summary: "record" };
+	const image = {
+		role: "user",
+		timestamp: 123,
+		content: [{ type: "image", data: "PNG_BASE64", mimeType: "image/png" }],
+	};
+	const done = {
+		role: "user",
+		timestamp: 123,
+		content: [{ type: "text", text: "[done]" }],
+	};
+	const projected = [image, done];
+	assert.equal(
+		retainedTailEnd([summary, done], 0, [image], () => projected),
+		undefined,
+	);
+	assert.equal(
+		retainedTailEnd([summary, structuredClone(image), done], 0, [image], () => projected),
+		2,
 	);
 });

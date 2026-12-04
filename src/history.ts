@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { toolCards } from "../ui.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
@@ -72,14 +72,25 @@ async function findEntry(
 function fallbackHistoryCwd(headerCwd: string | undefined, contextCwd: string): string {
 	return headerCwd !== undefined && headerCwd !== "" ? headerCwd : contextCwd;
 }
+// Pi encodes the absolute cwd in default session directory names.
+function encodedCwd(cwd: string): string {
+	return `--${resolve(cwd)
+		.replace(/^[/\\]/u, "")
+		.replace(/[/\\:]/gu, "-")}--`;
+}
 function historySource(events: EventHost | undefined, ctx: ExtensionContext): HistorySource {
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
 	const getEntry = (manager as { readonly getEntry?: (id: string) => unknown }).getEntry;
 	const queried = queryExecutionCwd(events, ctx);
-	const activeCwd = queried.active ? queried.resolve() : fallbackHistoryCwd(header?.cwd, ctx.cwd);
+	const launchCwd = fallbackHistoryCwd(header?.cwd, ctx.cwd);
+	const activeCwd = queried.active ? queried.resolve() : launchCwd;
+	const dir = manager.getSessionDir();
 	return {
-		dir: manager.getSessionDir(),
+		dir:
+			activeCwd !== launchCwd && basename(dir) === encodedCwd(launchCwd)
+				? join(dirname(dir), encodedCwd(activeCwd))
+				: dir,
 		cwd: resolve(activeCwd),
 		currentFile: manager.getSessionFile(),
 		currentSessionId: header?.id,

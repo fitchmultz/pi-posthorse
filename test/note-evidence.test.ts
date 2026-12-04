@@ -142,3 +142,48 @@ await test("same-receipt calls replay a clear before a later write", () => {
 		/Active note \(written\): task\.md/u,
 	);
 });
+
+await test("rollover recovers notes written in a background codemode completion", () => {
+	const done: EntryLike = {
+		type: "custom_message",
+		id: "completed",
+		customType: "codemode-background",
+		display: true,
+		content: "Background run finished",
+		details: {
+			runId: "script",
+			isError: false,
+			nestedCalls: {
+				complete: true,
+				calls: [
+					{
+						id: "script/1",
+						name: "notes",
+						status: "ok",
+						arguments: { op: "write", path: "task.md", content: "resume here" },
+					},
+					{
+						id: "script/2",
+						name: "notes",
+						status: "error",
+						arguments: { op: "write", path: "failed.md", content: "failed" },
+					},
+				],
+			},
+		},
+	};
+	const input = evidence([done]);
+	const projected = [
+		{
+			sourceEntry: done,
+			messages: [{ role: "custom", customType: done.customType, details: done.details }],
+		},
+	];
+	const rendered = renderSessionNotes(input.branch, input.allEntries, projected, {
+		retained: new Set(["completed"]),
+		span: undefined,
+		maxChars: 10_000,
+	});
+	assert.match(rendered ?? "", /Active note \(written\): task\.md.*read this note now/u);
+	assert.doesNotMatch(rendered ?? "", /failed\.md/u);
+});

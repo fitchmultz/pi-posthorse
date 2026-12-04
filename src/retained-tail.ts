@@ -69,12 +69,14 @@ export function retainedTailEnd(
 	messages: readonly MessageLike[],
 	summaryIndex: number,
 	retained: readonly MessageLike[],
+	projected: () => readonly MessageLike[] = () => retained,
 ): number | undefined {
 	if (retained.length === 0) {
 		return summaryIndex + 1;
 	}
 	let expected = 0;
 	let end: number | undefined;
+	const matches = projectedMessageMatcher(projected);
 	for (
 		let index = summaryIndex + 1;
 		index < messages.length && expected < retained.length;
@@ -85,7 +87,7 @@ export function retainedTailEnd(
 		if (message === undefined || journal === undefined) {
 			break;
 		}
-		if (matchesProjectedMessage(journal, message)) {
+		if (matches(journal, message)) {
 			expected += 1;
 			end = index + 1;
 		}
@@ -151,7 +153,9 @@ export function findRetainedTailEnd(
 		const retained = retainedProjectedMessages(projection, retainedIds, stale);
 		return retained.length === 0
 			? undefined
-			: retainedTailEnd(messages, summaryIndex, retained);
+			: retainedTailEnd(messages, summaryIndex, retained, () =>
+					projection.flatMap((item) => item.messages),
+				);
 	}
 	const edits = contextEdits(branch);
 	const count = branch.filter(
@@ -180,9 +184,24 @@ function isOpaquePresentation(journal: MessageLike, event: MessageLike): boolean
 	);
 }
 
-/** Whether `event` is the provider-context presentation of projected journal message `journal`. */
-export function matchesProjectedMessage(journal: MessageLike, event: MessageLike): boolean {
-	return sameRetainedMessage(journal, event) || isOpaquePresentation(journal, event);
+export type ProjectedMessageMatcher = (journal: MessageLike, event: MessageLike) => boolean;
+type EnvelopeCollision = (journal: MessageLike, envelope: string) => boolean;
+
+/** Queued messages can share a timestamp. Do not infer a rewrite when the journal is ambiguous. */
+export function projectedMessageMatcher(
+	projected: () => readonly MessageLike[],
+): ProjectedMessageMatcher {
+	let byTimestamp: ReadonlyMap<number | undefined, readonly MessageLike[]> | undefined;
+	const hasCollision: EnvelopeCollision = (journal, envelope) => {
+		byTimestamp ??= Map.groupBy(projected(), (message) => message.timestamp);
+		return (
+			(byTimestamp.get(journal.timestamp) ?? []).filter(
+				(other) => other.role === journal.role && envelopeIdentity(other) === envelope,
+			).length > 1
+		);
+	};
+	return (journal, event) =>
+		sameRetainedMessage(journal, event, hasCollision) || isOpaquePresentation(journal, event);
 }
 
 /**
@@ -191,16 +210,21 @@ export function matchesProjectedMessage(journal: MessageLike, event: MessageLike
  * and a role an earlier handler may only present as `system`. Journal and provider messages are
  * clones of each other, so identity is structural, never object equality.
  */
-export function sameRetainedMessage(journal: MessageLike, event: MessageLike): boolean {
+export function sameRetainedMessage(
+	journal: MessageLike,
+	event: MessageLike,
+	hasCollision?: EnvelopeCollision,
+): boolean {
 	if (event.role !== "system" && journal.role !== event.role) {
 		return false;
 	}
 	if (hasToolResultIdentity(journal)) {
 		return toolResultIdentity(journal) === toolResultIdentity(event);
 	}
+	const envelope = envelopeIdentity(journal);
 	return (
-		envelopeIdentity(journal) === envelopeIdentity(event) &&
-		sameMessageContent(journal.content, event.content)
+		envelope === envelopeIdentity(event) &&
+		sameMessageContent(journal, event, () => hasCollision?.(journal, envelope) === true)
 	);
 }
 
@@ -250,75 +274,24 @@ function isMediaPart(part: unknown): boolean {
 	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
 }
 
-function isBracketedNoticeText(text: string): boolean {
-	const trimmed = text.trim();
-	return trimmed.startsWith("[") && trimmed.endsWith("]");
+function hasMedia(content: unknown): boolean {
+	return Array.isArray(content) && content.some(isMediaPart);
 }
 
-function isMediaOrNoticePart(part: unknown): boolean {
-	if (isMediaPart(part)) {
+function sameMessageContent(
+	journal: MessageLike,
+	event: MessageLike,
+	hasCollision: () => boolean,
+): boolean {
+	if (
+		journal.timestamp !== undefined &&
+		(hasMedia(journal.content) || hasMedia(event.content)) &&
+		!hasCollision()
+	) {
 		return true;
 	}
 	return (
-		isRecord(part) &&
-		part.type === "text" &&
-		typeof part.text === "string" &&
-		isBracketedNoticeText(part.text)
+		journal.content === event.content ||
+		JSON.stringify(journal.content) === JSON.stringify(event.content)
 	);
-}
-
-function matchesNonMediaPart(expected: unknown, candidate: unknown): boolean {
-	if (JSON.stringify(expected) === JSON.stringify(candidate)) {
-		return true;
-	}
-	if (
-		!isRecord(expected) ||
-		!isRecord(candidate) ||
-		expected.type !== "text" ||
-		candidate.type !== "text" ||
-		typeof expected.text !== "string" ||
-		typeof candidate.text !== "string"
-	) {
-		return false;
-	}
-	if (!candidate.text.startsWith(`${expected.text}\n`)) {
-		return false;
-	}
-	return isBracketedNoticeText(candidate.text.slice(expected.text.length + 1));
-}
-
-function matchesMediaRewriteArray(
-	nonMedia: readonly unknown[],
-	eventParts: readonly unknown[],
-): boolean {
-	if (eventParts.length === 0) {
-		return false;
-	}
-	let expectedIndex = 0;
-	for (const part of eventParts) {
-		if (expectedIndex < nonMedia.length && matchesNonMediaPart(nonMedia[expectedIndex], part)) {
-			expectedIndex += 1;
-		} else if (!isMediaOrNoticePart(part)) {
-			return false;
-		}
-	}
-	return expectedIndex === nonMedia.length;
-}
-
-function sameMessageContent(journalContent: unknown, eventContent: unknown): boolean {
-	if (journalContent === eventContent) {
-		return true;
-	}
-	if (Array.isArray(journalContent) && journalContent.some(isMediaPart)) {
-		const nonMedia = journalContent.filter((part) => !isMediaPart(part));
-		if (Array.isArray(eventContent)) {
-			return matchesMediaRewriteArray(nonMedia, eventContent);
-		}
-		return (
-			nonMedia.length === 0 &&
-			typeof eventContent === "string" &&
-			isBracketedNoticeText(eventContent)
-		);
-	}
-	return JSON.stringify(journalContent) === JSON.stringify(eventContent);
 }

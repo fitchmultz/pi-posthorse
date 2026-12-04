@@ -7,9 +7,11 @@
 import {
 	SettingsManager,
 	estimateTokens,
+	type BeforeAgentStartEvent,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import { registerPosthorseMessages } from "./ui.ts";
 import { policySnapshot } from "./src/budget.ts";
 import type { CompactionPolicy, PolicyReader } from "./src/contracts.ts";
@@ -21,12 +23,19 @@ import { registerNoteGuards } from "./src/note-guards.ts";
 import { PageReservations } from "./src/paging.ts";
 import { registerRollover } from "./src/rollover.ts";
 
-function activeToolTokens(pi: ExtensionAPI): number {
+function activeToolTokens(pi: ExtensionAPI, prepared: Tool[] | undefined): number {
 	const active = new Set(pi.getActiveTools());
-	const toolsAdded = pi
-		.getAllTools()
-		.filter((tool) => active.has(tool.name))
-		.map(({ name, description, parameters }) => ({ name, description, parameters }));
+	const toolsAdded =
+		active.has("codemode") && prepared !== undefined
+			? prepared
+			: pi
+					.getAllTools()
+					.filter((tool) => active.has(tool.name))
+					.map(({ name, description, parameters }) => ({
+						name,
+						description,
+						parameters,
+					}));
 	return toolsAdded.length === 0
 		? 0
 		: estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
@@ -43,7 +52,20 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 				guidance: (target, host) => guidance.resolve(target, host),
 				guidanceTools: () => activeGuidanceTools(pi),
 			});
-		const toolTokens = () => activeToolTokens(pi);
+		let preparedTools: Tool[] | undefined;
+		let promptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
+		pi.on("before_agent_start", (event) => {
+			promptOptions = event.systemPromptOptions;
+		});
+		pi.on("context_with_system", ({ messages }) => {
+			// Pi prepares descriptions before this hook, then removes hidden declarations after it.
+			preparedTools = pi.getActiveTools().includes("codemode")
+				? getCurrentTools(messages).filter(
+						(tool) => promptOptions?.hiddenTools.includes(tool.name) !== true,
+					)
+				: undefined;
+		});
+		const toolTokens = () => activeToolTokens(pi, preparedTools);
 		const pages = new PageReservations(toolTokens);
 		registerPosthorseMessages(pi);
 		const notes = createNotesStore(pi);
@@ -55,7 +77,11 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 			guidance,
 		});
 		pi.on("session_start", async (_event, ctx) => {
+			preparedTools = undefined;
 			await notes.get(ctx);
+		});
+		pi.on("session_tree", () => {
+			preparedTools = undefined;
 		});
 		registerNoteGuards(pi, notes);
 		registerNotes(pi, policy, pages, notes);

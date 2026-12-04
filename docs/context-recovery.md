@@ -122,7 +122,8 @@ instructions are not an enforcement mechanism for every downstream action.
   Use `history read` to retrieve an entry's stored images and remaining text.
 - By default, history searches the active branch and skips entries whose full text is already in
   active context. `all: true` adds eligible session files in the project's Pi session directory whose
-  saved working directory matches the session's launch working directory, plus their project subagent
+  saved working directory matches the session's active `change_dir` working directory (or launch working
+  directory when `change_dir` is inactive), plus their project subagent
   runs under sibling `agent-runs/<session-id>/` directories (and nested subdirectories). It is not a
   search of every project, every worktree or every session directory on the machine.
 - Follow the returned search cursor, text offset and image offset. A page or excerpt is not the

@@ -1,11 +1,6 @@
 import { isAbsolute } from "node:path";
-import {
-	OWNER_QUESTION_TOOL,
-	isRecord,
-	type EntryLike,
-	type MessageLike,
-	type ProjectedEntry,
-} from "./contracts.ts";
+import type { TranscriptMessages } from "@earendil-works/pi-ai";
+import { OWNER_QUESTION_TOOL, isRecord, type EntryLike, type ProjectedEntry } from "./contracts.ts";
 
 const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
 const INVALID_EXECUTION_CWD =
@@ -23,7 +18,7 @@ export type SessionHost = {
 	readonly getBranch?: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly EntryLike[];
 	readonly buildSessionProjection?: () => {
 		readonly entries: readonly ProjectedEntry[];
-		readonly messages?: readonly MessageLike[];
+		readonly messages?: TranscriptMessages;
 	};
 };
 /** Only the registry members Posthorse reads. */
@@ -81,8 +76,8 @@ export function sessionBranchMetadata(manager: SessionHost): readonly EntryLike[
 export function sessionProjection(manager: SessionHost): readonly ProjectedEntry[] | undefined {
 	return manager.buildSessionProjection?.().entries;
 }
-export function sessionMessages(manager: SessionHost): readonly MessageLike[] | undefined {
-	return manager.buildSessionProjection?.().messages;
+export function sessionMessages(manager: SessionHost): TranscriptMessages {
+	return manager.buildSessionProjection?.().messages ?? [];
 }
 
 function parseExecutionCwdReply(result: unknown): string {
