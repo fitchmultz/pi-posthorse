@@ -17,11 +17,35 @@ import { policySnapshot } from "./src/budget.ts";
 import type { CompactionPolicy, PolicyReader } from "./src/contracts.ts";
 import { activeGuidanceTools, createWindowGuidance } from "./src/guidance.ts";
 import { registerHistory } from "./src/history.ts";
+import { allowsCaller, type ToolInfo } from "./src/host.ts";
 import { registerNotes } from "./src/notes.ts";
 import { createNotesStore } from "./src/note-store.ts";
 import { registerNoteGuards } from "./src/note-guards.ts";
 import { PageReservations } from "./src/paging.ts";
 import { registerRollover } from "./src/rollover.ts";
+
+function codemodeModelTools(
+	pi: ExtensionAPI,
+	tools: readonly Tool[],
+	hiddenAtRunStart: readonly string[],
+): Tool[] {
+	const registered = new Map<string, ToolInfo & { readonly description: string }>(
+		pi.getAllTools().map((tool) => [tool.name, tool]),
+	);
+	return tools.filter((tool) => {
+		const original = registered.get(tool.name);
+		// Codemode annotates callable direct tools in "on" mode and hides them without
+		// annotating them in "only" mode. A mid-run activation can add a newly hidden tool.
+		return (
+			!hiddenAtRunStart.includes(tool.name) &&
+			!(
+				original?.exposure === "direct" &&
+				allowsCaller(original.callers, "tools") &&
+				tool.description === original.description
+			)
+		);
+	});
+}
 
 function activeToolTokens(pi: ExtensionAPI, prepared: Tool[] | undefined): number {
 	const active = new Set(pi.getActiveTools());
@@ -60,8 +84,10 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 		pi.on("context_with_system", ({ messages }) => {
 			// Pi prepares descriptions before this hook, then removes hidden declarations after it.
 			preparedTools = pi.getActiveTools().includes("codemode")
-				? getCurrentTools(messages).filter(
-						(tool) => promptOptions?.hiddenTools.includes(tool.name) !== true,
+				? codemodeModelTools(
+						pi,
+						getCurrentTools(messages),
+						promptOptions?.hiddenTools ?? [],
 					)
 				: undefined;
 		});

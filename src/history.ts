@@ -1,4 +1,4 @@
-import { basename, dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { toolCards } from "../ui.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
@@ -8,7 +8,7 @@ import { historyMatches, historyParameters, type HistorySource } from "./history
 import { queryExecutionCwd, sessionBranchMetadata, type EventHost } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
 import { scopedSessionFiles, sessionWindowEntries } from "./session-files.ts";
-import { historyProjectCwd } from "./session-project-scope.ts";
+import { destinationHistoryDir, historyProjectCwd } from "./session-project-scope.ts";
 
 type LocatedEntry = {
 	readonly item: WindowedEntry;
@@ -73,12 +73,6 @@ async function findEntry(
 function fallbackHistoryCwd(headerCwd: string | undefined, contextCwd: string): string {
 	return headerCwd !== undefined && headerCwd !== "" ? headerCwd : contextCwd;
 }
-// Pi encodes the absolute cwd in default session directory names.
-function encodedCwd(cwd: string): string {
-	return `--${resolve(cwd)
-		.replace(/^[/\\]/u, "")
-		.replace(/[/\\:]/gu, "-")}--`;
-}
 function historySource(events: EventHost | undefined, ctx: ExtensionContext): HistorySource {
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
@@ -87,15 +81,14 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
 	const cwd = queried.active ? historyProjectCwd(launchCwd, queried.resolve()) : launchCwd;
 	const dir = manager.getSessionDir();
+	const sameScope = cwd === launchCwd;
 	return {
-		dir:
-			cwd !== launchCwd && basename(dir) === encodedCwd(launchCwd)
-				? join(dirname(dir), encodedCwd(cwd))
-				: dir,
+		dir: sameScope ? dir : destinationHistoryDir({ dir, cwd: launchCwd }, cwd),
 		cwd,
-		currentFile: manager.getSessionFile(),
-		currentSessionId: header?.id,
-		parentSession: header?.parentSession,
+		// Archive discovery in a new project must not use the launch journal as a scope seed.
+		currentFile: sameScope ? manager.getSessionFile() : undefined,
+		currentSessionId: sameScope ? header?.id : undefined,
+		parentSession: sameScope ? header?.parentSession : undefined,
 		branch: () => sessionBranchMetadata(manager),
 		entry:
 			typeof getEntry === "function"

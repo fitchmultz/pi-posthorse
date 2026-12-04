@@ -338,6 +338,26 @@ function agentRunContext(dir: string): AgentRunContext | undefined {
 	}
 }
 
+// Pi encodes the absolute cwd in default session directory names.
+function encodedCwd(cwd: string): string {
+	return `--${resolve(cwd)
+		.replace(/^[/\\]/u, "")
+		.replace(/[/\\:]/gu, "-")}--`;
+}
+
+export function destinationHistoryDir(
+	launch: Pick<SessionScope, "cwd" | "dir">,
+	destinationCwd: string,
+): string {
+	const run = agentRunContext(launch.dir);
+	if (run !== undefined) {
+		return join(run.sessionsRoot, encodedCwd(destinationCwd));
+	}
+	return basename(launch.dir) === encodedCwd(launch.cwd)
+		? join(dirname(launch.dir), encodedCwd(destinationCwd))
+		: launch.dir;
+}
+
 function isInsideSubagentTree(file: string): boolean {
 	let current = dirname(resolve(file));
 	while (true) {

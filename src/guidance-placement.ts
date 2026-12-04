@@ -1,4 +1,5 @@
 import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
+import type { SystemMessage } from "@earendil-works/pi-ai";
 import type { MessageLike, ProjectedEntry } from "./contracts.ts";
 import type { SessionContext } from "./epoch-cache.ts";
 import { sessionProjection } from "./host.ts";
@@ -51,6 +52,43 @@ export function guidanceUpdateMessage(text: string): {
 		timestamp: 0,
 	};
 }
+
+function hasSystemPatch(message: SystemMessage): boolean {
+	return (
+		message.content !== "" ||
+		Object.keys(message.sections ?? {}).length > 0 ||
+		(message.toolsAdded?.length ?? 0) > 0 ||
+		(message.toolsRemoved?.length ?? 0) > 0
+	);
+}
+
+/** Keep Pi's saved section seed in the journal, but replay it at Posthorse's window anchors. */
+export function pruneReplayedGuidancePatches(
+	messages: ContextWithSystemEvent["messages"],
+	plan: GuidancePlan,
+): void {
+	const leading = messages.find((message) => message.role === "system");
+	const replayed = new Set([
+		plan.leading,
+		plan.current,
+		...plan.updates.map((update) => update.text),
+	]);
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message?.role !== "system" || message === leading) {
+			continue;
+		}
+		const { posthorse, ...sections } = message.sections ?? {};
+		if (typeof posthorse !== "string" || !replayed.has(unwrapGuidanceSection(posthorse))) {
+			continue;
+		}
+		message.sections = sections;
+		if (!hasSystemPatch(message)) {
+			messages.splice(index, 1);
+		}
+	}
+}
+
 function findProjectedMessage(
 	messages: readonly ContextMessage[],
 	from: number,

@@ -9,6 +9,10 @@
 - Keep retained pre-rollover messages ordered before the rollover recovery record when `context` handlers resize images or rewrite media notices.
 - Mention `new_context` and `get_context_remaining` as `(deferred)` in `<posthorse>` guidance when reachable through `tool_search` or `codemode`, and populate `sections.posthorse` in `before_agent_start` regardless of extension load order.
 - Scope `notes` and `history` to the active `change_dir` working directory and skip `.pi/notes/.forks/` disk snapshots for read-only forked child runs.
+- Keep all-session `history` searches in the destination project when a fork or child run changes repositories.
+- Keep rollover records after retained screenshots and codemode receipts when unrelated notices or receipts share their timestamps.
+- Save structured `<posthorse>` guidance on the first unforced turn after starting with a forced system prompt.
+- Keep the `new_context` handoff budget tied to model-visible declarations when codemode-only tools are activated mid-run.
 
 <!-- npm-release:unreleased:end -->
 

@@ -120,7 +120,7 @@ export type ToolFacts = {
 	readonly activeUnnamespaced: ReadonlySet<string>;
 	readonly deferredUnnamespaced: ReadonlySet<string>;
 };
-function allowsCaller(callers: unknown, kind: "model" | "tools"): boolean {
+export function allowsCaller(callers: unknown, kind: "model" | "tools"): boolean {
 	return !Array.isArray(callers) || callers.includes(kind);
 }
 function isDeferredExposure(exposure: unknown): boolean {

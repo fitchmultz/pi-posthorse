@@ -305,3 +305,52 @@ await test("a same-timestamp [done] message cannot stand in for a dropped image"
 		2,
 	);
 });
+
+await test("a same-timestamp notice cannot take a retained screenshot's position", () => {
+	const summary = { role: "compactionSummary", summary: "record" };
+	const screenshot = {
+		role: "user",
+		timestamp: 123,
+		content: [
+			{ type: "text", text: "Inspect this layout." },
+			{ type: "image", data: "ORIGINAL_PNG", mimeType: "image/png" },
+		],
+	};
+	const notice = {
+		...screenshot,
+		content: [{ type: "text", text: "Synthetic context notice." }],
+	};
+	const resized = {
+		...screenshot,
+		content: [
+			{ type: "text", text: "Inspect this layout." },
+			{ type: "image", data: "RESIZED_PNG", mimeType: "image/png" },
+		],
+	};
+	assert.equal(retainedTailEnd([summary, notice, resized], 0, [screenshot]), 3);
+	assert.ok(
+		!sameRetainedMessage(
+			{ ...screenshot, content: [screenshot.content[1]] },
+			{ ...notice, content: [{ type: "text", text: "[Image omitted: synthetic notice.]" }] },
+		),
+	);
+});
+
+await test("a codemode receipt belongs to the nested calls it recorded", () => {
+	const summary = { role: "compactionSummary", summary: "record" };
+	const receipt = {
+		role: "toolResult",
+		timestamp: 123,
+		toolCallId: "codemode-call",
+		toolName: "codemode",
+		isError: false,
+		content: [{ type: "text", text: "done" }],
+		nestedCalls: { calls: [{ toolCallId: "nested-call", toolName: "history" }] },
+	};
+	const synthetic = {
+		...receipt,
+		nestedCalls: { calls: [{ toolCallId: "other-call", toolName: "notes" }] },
+	};
+	assert.equal(retainedTailEnd([summary, synthetic, structuredClone(receipt)], 0, [receipt]), 3);
+	assert.ok(!sameRetainedMessage(receipt, { ...receipt, nestedCalls: undefined }));
+});

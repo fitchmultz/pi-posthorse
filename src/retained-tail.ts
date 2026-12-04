@@ -243,6 +243,7 @@ function toolResultIdentity(message: MessageLike): string {
 		message.toolName,
 		message.namespace,
 		message.isError,
+		message.nestedCalls,
 		message.excludeFromContext,
 	]);
 }
@@ -267,15 +268,48 @@ function envelopeIdentity(message: MessageLike): string {
 	]);
 }
 
-function isMediaPart(part: unknown): boolean {
+function isMediaPart(part: unknown): part is { readonly type: string } {
 	if (!isRecord(part) || typeof part.type !== "string") {
 		return false;
 	}
 	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
 }
 
-function hasMedia(content: unknown): boolean {
-	return Array.isArray(content) && content.some(isMediaPart);
+// Pi's image processing and request budget, and pi-fitch-kit's Anthropic image guard.
+const IMAGE_OMISSIONS = new Set([
+	"[Image omitted: could not be converted to a supported inline image format.]",
+	"[Image omitted: could not be resized below the inline image size limit.]",
+	"[Image omitted: exceeds model per-message image limit.]",
+	"[Image omitted: exceeds model per-request image limit.]",
+	"[Image omitted: exceeds model per-image limit.]",
+	"[Image omitted: could not convert WebP image for this model.]",
+	"[Image omitted: exceeds model request size limit.]",
+	"[Image omitted: Anthropic request size limit.]",
+	"[Image omitted: Anthropic does not support this image type.]",
+	"[Image omitted: encoded source exceeds the Anthropic resize safety limit.]",
+	"[Image omitted: could not be resized below Anthropic's inline image limits.]",
+]);
+const IMAGE_DIMENSIONS =
+	/^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by \d+\.\d{2} to map to original image\.\]$/u;
+
+function mediaContentIdentity(content: readonly unknown[]): string {
+	const hasImage = content.some((part) => isMediaPart(part) && part.type === "image");
+	return JSON.stringify(
+		content.flatMap((part) => {
+			if (isMediaPart(part)) {
+				return [{ type: part.type }];
+			}
+			if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+				if (IMAGE_OMISSIONS.has(part.text)) {
+					return [{ type: "image" }];
+				}
+				if (hasImage && IMAGE_DIMENSIONS.test(part.text)) {
+					return [];
+				}
+			}
+			return [part];
+		}),
+	);
 }
 
 function sameMessageContent(
@@ -285,8 +319,11 @@ function sameMessageContent(
 ): boolean {
 	if (
 		journal.timestamp !== undefined &&
-		(hasMedia(journal.content) || hasMedia(event.content)) &&
-		!hasCollision()
+		Array.isArray(journal.content) &&
+		Array.isArray(event.content) &&
+		(journal.content.some(isMediaPart) || event.content.some(isMediaPart)) &&
+		!hasCollision() &&
+		mediaContentIdentity(journal.content) === mediaContentIdentity(event.content)
 	) {
 		return true;
 	}
