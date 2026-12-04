@@ -2,10 +2,24 @@
 
 ## Unreleased
 
+## 0.10.50 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+
 - Scope all-session `history` searches to destination-project peers plus the active journal when a fork or child run changes repositories, without launch-project ancestors or peers.
 - Keep rollover records after retained screenshots and codemode receipts when unrelated notices or receipts share their timestamps, including Fitch Pi per-axis image resize notes.
 - Save structured `<posthorse>` guidance on the first unforced turn after starting with a forced system prompt.
 - Keep the `new_context` handoff budget tied to model-visible declarations when codemode-only tools are activated mid-run.
+
+<!-- npm-release:unreleased:end -->
+
+- fix: harden cross-repo fork history scope, retained-tail matching, and forced-start guidance (PPH-211) (#253) ([12ef493](https://github.com/fitchmultz/pi-posthorse/commit/12ef49337ca1bec8223511f620fc203f3cd49036))
+
+### What's Changed
+
+- fix: harden cross-repo fork history scope, retained-tail matching, and forced-start guidance (PPH-211) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/253
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.49...v0.10.50
 
 ## 0.10.49 - 2026-12-04
 
