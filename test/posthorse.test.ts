@@ -6711,15 +6711,26 @@ await test("all-session history walks parentSession chains across canonical chec
 			},
 		});
 
-		// Spy on open() to prove unrelated project transcripts are never read by sessionLines.
+		// Spy on FileHandle.createReadStream() to prove unrelated project transcripts are never streamed by sessionLines
+		// (readSessionHeader only performs bounded 4 KiB positioned handle.read() probes on fork candidates).
 		const openedBySessionLines: string[] = [];
 		const realOpen = fsPromises.open.bind(fsPromises);
 		const openSpy = mock.method(
 			fsPromises,
 			"open",
 			async (...args: Parameters<typeof fsPromises.open>) => {
-				openedBySessionLines.push(String(args[0]));
-				return realOpen(...args);
+				const openedPath = String(args[0]);
+				const handle = await realOpen(...args);
+				const realCreateReadStream = handle.createReadStream.bind(handle);
+				mock.method(
+					handle,
+					"createReadStream",
+					(...streamArgs: Parameters<typeof handle.createReadStream>) => {
+						openedBySessionLines.push(openedPath);
+						return realCreateReadStream(...streamArgs);
+					},
+				);
+				return handle;
 			},
 		);
 		syncBuiltinESMExports();
