@@ -70,7 +70,8 @@ export const historyParameters = Type.Object(
 );
 export type HistoryParams = Immutable<Static<typeof historyParameters>>;
 export type HistorySource = {
-	readonly scope: SessionScope;
+	readonly launchScope: SessionScope;
+	readonly projectScope: () => SessionScope;
 	/** Pi's parent-before-child branch order, not message timestamp order. */
 	readonly branch: () => readonly EntryLike[];
 	readonly entry?: ((id: string) => EntryLike | undefined) | undefined;
@@ -268,12 +269,13 @@ async function archivedMatches(
 ): Promise<number> {
 	const needles = prefilterNeedles(search.query);
 	const wanted = needles === undefined ? undefined : needleLines(needles);
-	const currentFile = source.scope.detachedCurrentFile ?? source.scope.currentFile;
+	const scope = source.projectScope();
+	const currentFile = scope.detachedCurrentFile ?? scope.currentFile;
 	const current =
 		currentFile === undefined || currentFile === "" ? undefined : resolve(currentFile);
 	let skipped = 0;
 	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
-		...source.scope,
+		...scope,
 		signal: search.signal,
 		needles,
 	})) {

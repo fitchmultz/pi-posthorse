@@ -7,7 +7,13 @@ import { historyReadPage, searchPage } from "./history-pages.ts";
 import { historyMatches, historyParameters, type HistorySource } from "./history-search.ts";
 import { queryExecutionCwd, sessionBranchMetadata, type EventHost } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
-import { scopedSessionFiles, sessionWindowEntries } from "./session-files.ts";
+import {
+	currentSessionFile,
+	scopedSessionFiles,
+	sessionWindowEntries,
+	type ScopedSessionFile,
+	type SessionScope,
+} from "./session-files.ts";
 import { destinationHistoryDir, historyProjectCwd } from "./session-project-scope.ts";
 
 type LocatedEntry = {
@@ -37,6 +43,16 @@ function branchEntry(source: HistorySource, id: string): WindowedEntry | undefin
 	}
 	return undefined;
 }
+async function readFileEntry(
+	{ file, source, subagent }: ScopedSessionFile,
+	id: string,
+	signal: AbortSignal | undefined,
+): Promise<LocatedEntry | undefined> {
+	for await (const item of sessionWindowEntries(file, signal, (entry) => entry.id === id)) {
+		return { item, source, subagent };
+	}
+	return undefined;
+}
 async function findEntry(
 	source: HistorySource,
 	id: string,
@@ -47,19 +63,28 @@ async function findEntry(
 	if (current !== undefined) {
 		return { item: current, source: "", subagent: false };
 	}
-	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
-		...source.scope,
+	let scope: SessionScope;
+	try {
+		scope = source.projectScope();
+	} catch (error) {
+		// A missing execution directory cannot invalidate a locator for our own journal.
+		const file = await currentSessionFile(source.launchScope, fileKey, signal);
+		const located = file === undefined ? undefined : await readFileEntry(file, entryId, signal);
+		if (located !== undefined) {
+			return located;
+		}
+		throw error;
+	}
+	for await (const file of scopedSessionFiles({
+		...scope,
 		signal,
 		fileKey,
 		needles:
 			fileKey === undefined && /^[\w-]+$/.test(entryId) ? [`"id":"${entryId}"`] : undefined,
 	})) {
-		for await (const item of sessionWindowEntries(
-			file,
-			signal,
-			(entry) => entry.id === entryId,
-		)) {
-			return { item, source: entrySource, subagent };
+		const located = await readFileEntry(file, entryId, signal);
+		if (located !== undefined) {
+			return located;
 		}
 	}
 	throw new Error(
@@ -73,26 +98,28 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
 	const getEntry = (manager as { readonly getEntry?: (id: string) => unknown }).getEntry;
-	const queried = queryExecutionCwd(events, ctx);
-	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
-	const cwd = queried.active ? historyProjectCwd(launchCwd, queried.resolve()) : launchCwd;
-	const dir = manager.getSessionDir();
-	const currentFile = manager.getSessionFile();
-	const sameScope = cwd === launchCwd;
+	const launchScope: SessionScope = {
+		dir: manager.getSessionDir(),
+		cwd: resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd)),
+		currentFile: manager.getSessionFile(),
+		currentSessionId: header?.id,
+		parentSession: header?.parentSession,
+	};
 	return {
-		scope: sameScope
-			? {
-					dir,
-					cwd,
-					currentFile,
-					currentSessionId: header?.id,
-					parentSession: header?.parentSession,
-				}
-			: {
-					dir: destinationHistoryDir({ dir, cwd: launchCwd }, cwd),
-					cwd,
-					detachedCurrentFile: currentFile,
-				},
+		launchScope,
+		projectScope: () => {
+			const queried = queryExecutionCwd(events, ctx);
+			const cwd = queried.active
+				? historyProjectCwd(launchScope.cwd, queried.resolve())
+				: launchScope.cwd;
+			return cwd === launchScope.cwd
+				? launchScope
+				: {
+						dir: destinationHistoryDir(launchScope, cwd),
+						cwd,
+						detachedCurrentFile: launchScope.currentFile,
+					};
+		},
 		branch: () => sessionBranchMetadata(manager),
 		entry:
 			typeof getEntry === "function"
