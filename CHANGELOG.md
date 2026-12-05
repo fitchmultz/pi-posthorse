@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.51 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(history): allow current-session search and read when change_dir cwd is unavailable (#254) ([8eaa00b](https://github.com/fitchmultz/pi-posthorse/commit/8eaa00b4356f3dd42f45262a346c88ee5b75acad))
+
+### What's Changed
+
+- fix(history): allow current-session search and read when change_dir cwd is unavailable by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/254
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.50...v0.10.51
+
 ## 0.10.50 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
