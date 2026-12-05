@@ -4339,6 +4339,75 @@ for (const kind of ["fork", "agent-run"]) {
 	});
 }
 
+await test("history recovers current-session entries after change_dir is removed", async (t) => {
+	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-missing-cwd-")));
+	t.after(() => rmSync(workspace, { recursive: true, force: true }));
+	const launch = join(workspace, "launch");
+	const selected = join(workspace, "worktree");
+	mkdirSync(launch);
+	mkdirSync(selected);
+	const message = "CURRENT_SESSION_NEEDLE before rollover";
+	const unavailable = `Working directory is no longer available: ${selected}`;
+	const h = await fixture(t, {
+		cwd: launch,
+		manager: (cwd) => SessionManager.create(cwd),
+		seed(manager) {
+			manager.appendMessage({ role: "user", content: message, timestamp: 1 });
+			manager.appendMessage(fauxAssistantMessage("Saved reply."));
+			reset(manager, "Carry on.");
+		},
+		afterExtension(pi) {
+			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+				if (isRecord(value)) {
+					Reflect.set(
+						value,
+						"result",
+						existsSync(selected) ? { cwd: selected } : { error: unavailable },
+					);
+				}
+			});
+		},
+	});
+	const search = (all?: boolean) =>
+		nativeCall(
+			h,
+			fauxToolCall("history", {
+				op: "search",
+				query: message,
+				...(all === undefined ? {} : { all }),
+			}),
+		);
+	const before = await search(true);
+	assert.equal(before.isError, false, textOf(before));
+	const [qualified, entryId] = requireValue(textOf(before).match(/\b([\w-]+)@[\w-]+/u));
+	const id = requireValue(entryId);
+	rmSync(selected, { recursive: true });
+
+	await t.test("current-session search succeeds with all false or omitted", async () => {
+		for (const all of [false, undefined]) {
+			const result = await search(all);
+			assert.equal(result.isError, false, textOf(result));
+			assert.ok(textOf(result).includes(`[${id}] [user] ${message}`), textOf(result));
+		}
+	});
+	await t.test("current-session read accepts bare and file-qualified IDs", async () => {
+		for (const reference of [id, qualified]) {
+			const result = await nativeCall(
+				h,
+				fauxToolCall("history", { op: "read", id: reference }),
+			);
+			assert.equal(result.isError, false, textOf(result));
+			assert.ok(textOf(result).includes(`[${reference}]`), textOf(result));
+			assert.ok(textOf(result).includes(`[user] ${message}`), textOf(result));
+		}
+	});
+	await t.test("project-wide search reports the missing working directory", async () => {
+		const result = await search(true);
+		assert.equal(result.isError, true);
+		assert.equal(textOf(result), unavailable);
+	});
+});
+
 await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
 	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
 	t.after(() => rmSync(workspace, { recursive: true, force: true }));

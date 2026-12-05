@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -19,6 +19,7 @@ import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
 import {
+	destinationHistoryDir,
 	fileSource,
 	headerReader,
 	isEncodedSessionDir,
@@ -304,6 +305,37 @@ export type ScopedSessionFile = {
 	/** True only for genuine agent-runs or nested subagent session files. */
 	readonly subagent: boolean;
 };
+
+function matchesFileKey(source: string, fileKey: string | undefined): boolean {
+	return fileKey === undefined || fileKey.startsWith(shortKey(source));
+}
+
+/** Locate only the journal Pi already opened, using its launch or detached locator. */
+export async function currentSessionFile(
+	scope: SessionScope,
+	fileKey: string | undefined,
+	signal: AbortSignal | undefined,
+): Promise<ScopedSessionFile | undefined> {
+	const file = presentText(scope.currentFile);
+	if (file === undefined) {
+		return undefined;
+	}
+	const readHeader = headerReader(signal);
+	if ((await readHeader(file)) === undefined) {
+		return undefined;
+	}
+	const layout = await resolveProjectLayout(scope, readHeader);
+	// A detached journal can be tagged relative to the sessions root or a shared custom directory.
+	const sessionsRoot = dirname(destinationHistoryDir(scope, scope.cwd));
+	const source = [
+		fileSource(file, layout),
+		relative(sessionsRoot, file),
+		fileSource(file, { ...layout, projectDir: scope.dir, sessionsRoot }),
+	].find((candidate) => matchesFileKey(candidate, fileKey));
+	return source === undefined
+		? undefined
+		: { file, source, subagent: isSubagentFile(file, layout) };
+}
 
 type AgentRunDiscovery = {
 	readonly layout: ProjectLayout;
@@ -649,8 +681,7 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 	const fileKeyMatch =
 		scope.fileKey === undefined
 			? undefined
-			: (file: string) =>
-					scope.fileKey?.startsWith(shortKey(fileSource(file, layout))) === true;
+			: (file: string) => matchesFileKey(fileSource(file, layout), scope.fileKey);
 	const files = await discoverProjectSessionFiles({
 		layout,
 		currentFile: scope.currentFile,
