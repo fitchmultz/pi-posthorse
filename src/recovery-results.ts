@@ -9,15 +9,22 @@ import {
 	toolIdentity,
 } from "./message-text.ts";
 
-export type RecoveryEntry = EntryLike & { readonly retained: boolean };
+export type RecoveryEntry = EntryLike & {
+	readonly retained: boolean;
+	readonly cwd?: string | undefined;
+};
 const INCOMPLETE_STOPS = new Set(["error", "aborted", "length"]);
-type LinkedCall = { readonly entry: EntryLike; readonly block: ToolCallLike };
-export type RecoveryBlock = { readonly header: string; readonly text: string };
+export type LinkedCall = { readonly entry: RecoveryEntry; readonly block: ToolCallLike };
+export type RecoveryBlock = {
+	readonly result: RecoveryEntry;
+	readonly header: string;
+	readonly text: string;
+};
 export type RecoveryBatch = {
 	readonly callId?: string | undefined;
 	readonly blocks: readonly RecoveryBlock[];
 };
-function callsById(entries: readonly EntryLike[]): Map<string, LinkedCall> {
+export function callsById(entries: readonly RecoveryEntry[]): Map<string, LinkedCall> {
 	const calls = new Map<string, LinkedCall>();
 	for (const entry of entries) {
 		if (entry.message?.role !== "assistant") {
@@ -68,7 +75,7 @@ function callDetails(matching: LinkedCall | undefined, allLinked: boolean): stri
 	return `${entry}\nCall arguments: ${safeJsonStringify(matching.block.arguments ?? {})}${executionArgumentsText(matching.block)}`;
 }
 function resultBlock(
-	result: EntryLike,
+	result: RecoveryEntry,
 	matching: LinkedCall | undefined,
 	allLinked: boolean,
 ): RecoveryBlock {
@@ -79,6 +86,7 @@ function resultBlock(
 	);
 	const resultId = (result.id ?? "unknown").slice(0, 120);
 	return {
+		result,
 		header: `[${message.isError === true ? "error" : "result"} entry ${resultId}]`,
 		text: `${resultOutput(result)}\n\nTool: ${name}\nCall ID: ${message.toolCallId ?? "unknown"}${callDetails(matching, allLinked)}`,
 	};

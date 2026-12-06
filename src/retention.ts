@@ -31,6 +31,7 @@ type RecoveryCapacity = {
 	readonly pendingMessages?: readonly MessageLike[];
 	readonly firstKeptEntryId?: string | undefined;
 	readonly notes?: NotesRecovery | undefined;
+	readonly cwd?: string | undefined;
 	/** The host will ask the provider for a summary block, which needs an assistant message first in the tail. */
 	readonly providerSummary?: boolean | undefined;
 };
@@ -232,6 +233,7 @@ export function automaticRecovery(
 		ownerQuestionRegistered,
 		retainedEntryIds: retained.ids,
 		notes: capacity.notes,
+		cwd: capacity.cwd,
 	});
 	if (handoff.length > limit) {
 		return undefined;

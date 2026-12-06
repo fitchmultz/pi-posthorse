@@ -231,6 +231,7 @@ function thresholdFallback(
 			toolTokens: toolTokens(),
 			pendingMessages: event.context.pendingMessages,
 			notes: capacity.notes(ctx),
+			cwd: ctx.cwd,
 			providerSummary: hostMakesProviderSummary(ctx.model),
 		},
 		ownerQuestionRegistered,
@@ -293,6 +294,7 @@ function prepareAutomatic(
 			toolTokens: capacity.toolTokens(),
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			notes: capacity.notes(ctx),
+			cwd: ctx.cwd,
 			// Pi makes no block at an overflow, so the tail keeps its usual start there.
 			providerSummary: event.reason !== "overflow" && hostMakesProviderSummary(ctx.model),
 		},
