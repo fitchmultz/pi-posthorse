@@ -247,6 +247,41 @@ await test("nested file tools resolve against the directory at each call, not th
 	]);
 });
 
+await test("wrapped core file reads prefer receipt workingTarget over lexical symlink spelling", () => {
+	const canonical = join(cwd, "real", "target.ts");
+	const discardedSymlinkRead = operation(
+		"symlink-read",
+		"read",
+		{ path: "link-to-target.ts", offset: 1, limit: 2 },
+		{
+			content: [{ type: "text", text: "line 1\nline 2" }],
+			details: { workingTarget: canonical },
+		},
+	);
+	assert.deepEqual(indexLines(handoff([...discardedSymlinkRead, reply("done")])), [
+		`${canonical} (read L1-2)`,
+	]);
+
+	const retainedCanonicalRead = operation(
+		"real-read",
+		"read",
+		{ path: canonical, offset: 1, limit: 2 },
+		{
+			content: [{ type: "text", text: "line 1\nline 2" }],
+			details: { workingTarget: canonical },
+		},
+	);
+	assert.deepEqual(
+		indexLines(
+			handoff(
+				[...discardedSymlinkRead, ...retainedCanonicalRead, reply("done")],
+				new Set(["real-read-call", "real-read-result"]),
+			),
+		),
+		[],
+	);
+});
+
 await test("rapid rollover advice uses only assistant turns after the previous automatic boundary", () => {
 	const before = Array.from({ length: 30 }, (_, index) => reply(`old-${index}`));
 	const previous = {

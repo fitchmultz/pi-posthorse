@@ -96,6 +96,14 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	);
 }
 
+function recordedTarget(tool: string, receipt: MessageLike): string | undefined {
+	if (!isCoreFileTool(tool) || !isRecord(receipt.details)) {
+		return undefined;
+	}
+	const target = receipt.details.workingTarget;
+	return typeof target === "string" && isAbsolute(target) ? normalize(target) : undefined;
+}
+
 function activities(
 	name: string | undefined,
 	input: unknown,
@@ -105,11 +113,12 @@ function activities(
 	if (name === undefined || !FILE_TOOLS.has(name)) {
 		return [];
 	}
+	const target = recordedTarget(name, receipt);
 	return verifiedNoteOperations(name, input, {
 		isError: receipt.isError === true,
 		details: receipt.details,
 	}).flatMap((op) => {
-		const path = activityPath(name, op.path, cwd);
+		const path = target ?? activityPath(name, op.path, cwd);
 		if (path === undefined) {
 			return [];
 		}
