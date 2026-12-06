@@ -1,4 +1,25 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isRecord, optionalString, unknownArray } from "./contracts.ts";
+
+export function isCoreFileTool(tool: string): boolean {
+	return tool === "read" || tool === "write" || tool === "edit";
+}
+
+/** Pi's core file tools use different path syntax from the batch editing tools. */
+export function normalizeCoreToolPath(path: string): string {
+	let normalized = path
+		.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu, " ")
+		.replace(/^@/u, "");
+	if (normalized === "~" || normalized.startsWith("~/")) {
+		normalized = join(homedir(), normalized.slice(1));
+	}
+	if (normalized.startsWith("file://")) {
+		normalized = fileURLToPath(normalized);
+	}
+	return normalized;
+}
 
 export type NoteAction =
 	| "read"
