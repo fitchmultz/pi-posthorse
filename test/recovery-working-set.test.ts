@@ -1,0 +1,318 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { test } from "node:test";
+import { join } from "node:path";
+import {
+	AUTO_HANDOFF_PREFIX,
+	MAX_HANDOFF_CHARS,
+	posthorseDetails,
+	type EntryLike,
+	type MessageLike,
+} from "../src/contracts.ts";
+import { buildAutoRecovery } from "../src/recovery.ts";
+
+const cwd = process.cwd();
+
+function reply(id: string, content: unknown = []): EntryLike {
+	return { type: "message", id, message: { role: "assistant", content } };
+}
+
+function operation(
+	id: string,
+	name: string,
+	args: unknown,
+	result: Pick<MessageLike, "content" | "details" | "isError" | "nestedCalls"> = {},
+): EntryLike[] {
+	return [
+		reply(`${id}-call`, [{ type: "toolCall", id, name, arguments: args }]),
+		{
+			type: "message",
+			id: `${id}-result`,
+			message: { role: "toolResult", toolCallId: id, toolName: name, ...result },
+		},
+	];
+}
+
+function handoff(
+	entries: readonly EntryLike[],
+	retainedEntryIds = new Set<string>(),
+	limit = MAX_HANDOFF_CHARS,
+): string {
+	const projected = entries.map((sourceEntry) => ({
+		sourceEntry,
+		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+	}));
+	return buildAutoRecovery(entries, projected, limit, {
+		ownerQuestionRegistered: false,
+		retainedEntryIds,
+		cwd,
+	}).handoff;
+}
+
+function indexLines(record: string): readonly string[] {
+	const section = record.split("\n\n").find((part) => part.startsWith("Working set ("));
+	return section?.split("\n").slice(1) ?? [];
+}
+
+await test("the working set merges actual read ranges and marks confirmed edits", () => {
+	const path = join(cwd, "src", "file.ts");
+	const entries = [
+		...operation("a", "read", { path: "./src/file.ts", limit: 3 }, { content: "a\nb\nc" }),
+		...operation(
+			"b",
+			"read",
+			{ path, offset: 3, limit: 20 },
+			{
+				content: "c\nd\ne\n\n[Showing lines 3-5 of 30. Use offset=6 to continue.]",
+				details: { truncation: { outputLines: 3 } },
+			},
+		),
+		...operation(
+			"c",
+			"read",
+			{ path, offset: 6, limit: 2 },
+			{
+				content: "f\ng\n\n[23 more lines in file. Use offset=8 to continue.]",
+			},
+		),
+		...operation("d", "read", { path, offset: 12 }, { content: "l\nm" }),
+		...operation("edit", "edit", { path }),
+		...operation("patch", "apply_patch", {
+			input: "*** Begin Patch\n*** Add File: patch.ts\n+x\n*** End Patch",
+		}),
+		...operation("replace", "replace_text", { files: [{ path: "replace.ts" }] }),
+		...operation("batch", "write_files", { files: [{ path: "batch.ts", mode: "create" }] }),
+		...operation("write", "write", { path: "write.ts" }),
+		...operation("failed", "read", { path: "failed.ts" }, { isError: true }),
+		...operation("preview", "replace_text", { preview: true, files: [{ path: "preview.ts" }] }),
+		...operation(
+			"nested",
+			"codemode",
+			{ code: "Read and edit files" },
+			{
+				nestedCalls: {
+					calls: [
+						{
+							name: "read",
+							status: "ok",
+							arguments: { path: "nested-read.ts", offset: 22 },
+						},
+						{ name: "edit", status: "ok", arguments: { path: "nested-edit.ts" } },
+						{
+							name: "read",
+							status: "unfinished",
+							arguments: { path: "unfinished.ts" },
+						},
+					],
+				},
+			},
+		),
+		reply("answered"),
+		...operation("tail-overlap", "read", { path, offset: 2 }, { content: "b\nc" }),
+		...operation("tail-only", "read", { path: "tail.ts" }, { content: "visible" }),
+		...operation("evidence", "read", { path: "evidence.ts" }, { content: "still visible" }),
+	];
+	const record = handoff(
+		entries,
+		new Set(["tail-overlap-call", "tail-overlap-result", "tail-only-call", "tail-only-result"]),
+	);
+	assert.deepEqual(indexLines(record), [
+		`${join(cwd, "nested-edit.ts")} (edited)`,
+		`${join(cwd, "nested-read.ts")} (read)`,
+		`${join(cwd, "write.ts")} (edited)`,
+		`${join(cwd, "batch.ts")} (edited)`,
+		`${join(cwd, "replace.ts")} (edited)`,
+		`${join(cwd, "patch.ts")} (edited)`,
+		`${path} (read L1, L4-7, L12-13; edited)`,
+	]);
+	assert.match(record, /still visible/);
+	assert.doesNotMatch(record, /\[result entry (?:tail-only|tail-overlap)-result\]/u);
+});
+
+await test("a large working set fits only in spare handoff room without clipping recovery evidence", () => {
+	const historical = Array.from({ length: 300 }, (_, index) =>
+		operation(`file-${index}`, "read", { path: `file-${index}.ts` }, { content: "line" }),
+	).flat();
+	const priorities = [
+		{
+			type: "message",
+			id: "owner",
+			message: { role: "user", content: "Owner request.".repeat(500) },
+		},
+		...operation(
+			"task-note",
+			"notes",
+			{ op: "write", path: "task.md", content: "Goal and progress." },
+			{
+				content: `Wrote ${join(cwd, ".pi", "notes", "task.md")}`,
+			},
+		),
+		...operation(
+			"recent",
+			"bash",
+			{ command: "npm test" },
+			{ content: "Recent evidence.".repeat(200) },
+		),
+	];
+	const baseline = handoff(priorities);
+	assert.match(baseline, /Task notes in this session:/u);
+	const record = handoff([...historical, ...priorities]);
+	assert.ok(record.startsWith(`${baseline}\n\nWorking set (`));
+	assert.ok(record.length <= MAX_HANDOFF_CHARS);
+	const lines = indexLines(record);
+	assert.ok(lines.length > 0 && lines.length < 300);
+	assert.equal(lines[0], `${join(cwd, "file-299.ts")} (read L1)`);
+	const tightBaseline = handoff(priorities, new Set(), 1_100);
+	const tight = handoff([...historical, ...priorities], new Set(), 1_100);
+	assert.ok(tight.startsWith(tightBaseline));
+	assert.ok(tight.length <= 1_100);
+	assert.ok(indexLines(tight).length < lines.length);
+});
+
+await test("the working set distinguishes literal @ paths from Pi's @ file references", () => {
+	const modules = join(cwd, "node_modules");
+	const scopedPackage = join(modules, "@types", "node", "package.json");
+	assert.ok(existsSync(scopedPackage));
+	const entries = [
+		...operation("plain", "read", { path: "package.json" }, { content: "first" }),
+		...operation(
+			"reference",
+			"read",
+			{ path: "@package.json", offset: 2 },
+			{ content: "second" },
+		),
+		...operation("edit", "edit", { path: "@package.json" }),
+		...operation("write", "write", { path: "@README.md" }),
+		...operation("literal", "write_files", {
+			files: [{ path: "@literal.md", mode: "create" }],
+		}),
+		{
+			type: "custom_message",
+			id: "cwd-modules",
+			customType: "change-working-dir:context",
+			details: { cwd: modules },
+		},
+		...operation(
+			"scoped-package",
+			"read",
+			{ path: "@types/node/package.json" },
+			{ content: "first" },
+		),
+		reply("answered"),
+	];
+	assert.deepEqual(indexLines(handoff(entries)), [
+		`${scopedPackage} (read L1)`,
+		`${join(cwd, "@literal.md")} (edited)`,
+		`${join(cwd, "README.md")} (edited)`,
+		`${join(cwd, "package.json")} (read L1-2; edited)`,
+	]);
+});
+
+await test("nested file tools resolve against the directory at each call, not the final receipt", () => {
+	const destination = join(cwd, "next");
+	const script = operation(
+		"script",
+		"codemode",
+		{ code: "Read across directories" },
+		{
+			nestedCalls: {
+				calls: [
+					{ name: "read", status: "ok", arguments: { path: "README.md" } },
+					{ name: "change_dir", status: "ok", arguments: { path: "next" } },
+					{ name: "change_dir", status: "error", arguments: { path: "missing" } },
+					{ name: "read", status: "ok", arguments: { path: "README.md" } },
+					{ name: "change_dir", status: "ok" },
+					{ name: "read", status: "ok", arguments: { path: "unknown.md" } },
+					{ name: "change_dir", status: "ok", arguments: { path: destination } },
+					{ name: "edit", status: "ok", arguments: { path: "README.md" } },
+				],
+			},
+		},
+	);
+	const receiptDirectory = {
+		type: "custom_message",
+		id: "cwd-change",
+		customType: "change-working-dir:context",
+		details: { cwd: destination },
+	};
+	const entries = [
+		...script.slice(0, 1),
+		receiptDirectory,
+		...script.slice(1),
+		reply("answered"),
+	];
+	assert.deepEqual(indexLines(handoff(entries)), [
+		`${join(destination, "README.md")} (read; edited)`,
+		`${join(cwd, "README.md")} (read)`,
+	]);
+});
+
+await test("wrapped core file reads prefer receipt workingTarget over lexical symlink spelling", () => {
+	const canonical = join(cwd, "real", "target.ts");
+	const discardedSymlinkRead = operation(
+		"symlink-read",
+		"read",
+		{ path: "link-to-target.ts", offset: 1, limit: 2 },
+		{
+			content: [{ type: "text", text: "line 1\nline 2" }],
+			details: { workingTarget: canonical },
+		},
+	);
+	assert.deepEqual(indexLines(handoff([...discardedSymlinkRead, reply("done")])), [
+		`${canonical} (read L1-2)`,
+	]);
+
+	const retainedCanonicalRead = operation(
+		"real-read",
+		"read",
+		{ path: canonical, offset: 1, limit: 2 },
+		{
+			content: [{ type: "text", text: "line 1\nline 2" }],
+			details: { workingTarget: canonical },
+		},
+	);
+	assert.deepEqual(
+		indexLines(
+			handoff(
+				[...discardedSymlinkRead, ...retainedCanonicalRead, reply("done")],
+				new Set(["real-read-call", "real-read-result"]),
+			),
+		),
+		[],
+	);
+});
+
+await test("rapid rollover advice uses only assistant turns after the previous automatic boundary", () => {
+	const before = Array.from({ length: 30 }, (_, index) => reply(`old-${index}`));
+	const previous = {
+		type: "compaction",
+		id: "previous",
+		details: posthorseDetails("threshold"),
+		firstKeptEntryId: "old-0",
+		summary: AUTO_HANDOFF_PREFIX,
+	};
+	const after = Array.from({ length: 21 }, (_, index) => reply(`new-${index}`));
+	assert.match(
+		handoff([...before, previous, ...after.slice(0, 19)]),
+		/Rapid rollovers:.*offset\/limit.*grep.*notes/u,
+	);
+	for (const turns of [20, 21]) {
+		assert.doesNotMatch(
+			handoff([...before, previous, ...after.slice(0, turns)]),
+			/Rapid rollovers:/u,
+		);
+	}
+	assert.doesNotMatch(handoff(after.slice(0, 19)), /Rapid rollovers:/u);
+	for (const boundary of [
+		{ type: "context_window", id: "fork" },
+		{ type: "compaction", id: "reset", details: posthorseDetails("explicit") },
+		{ type: "compaction", id: "native" },
+		{ type: "compaction", id: "other-posthorse", details: posthorseDetails("legacy") },
+	]) {
+		assert.doesNotMatch(
+			handoff([previous, boundary, ...after.slice(0, 19)]),
+			/Rapid rollovers:/u,
+			boundary.id,
+		);
+	}
+});

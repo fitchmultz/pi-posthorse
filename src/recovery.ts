@@ -1,10 +1,12 @@
+import { isAbsolute } from "node:path";
 import {
 	AUTO_HANDOFF_PREFIX,
 	RETAINED_MARKER_PREFIX,
+	isRecord,
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
-import { contextStart, windowHandoff } from "./boundary.ts";
+import { contextStart, rapidAutomaticRollover, windowHandoff } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
 import { boundedBlock, excerpt } from "./message-text.ts";
 import { automaticChainStart, recoveryInputs } from "./recovery-inputs.ts";
@@ -17,6 +19,7 @@ import {
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { retainedSpan, type RetainedSpan } from "./retained-tail.ts";
+import { workingSet } from "./recovery-working-set.ts";
 import {
 	recoverableToolResults,
 	type RecoveryBatch,
@@ -27,6 +30,8 @@ import {
 const MAX_RECOVERY_RESULT_CHARS = 1_500;
 const HANDOFF_OVERHEAD_RESERVE = 1_000;
 const MAX_NOTES_SECTION_CHARS = 1_200;
+const RAPID_ROLLOVER_ADVICE =
+	"Rapid rollovers: fewer than 20 assistant turns since the previous automatic rollover. Narrow read output with offset/limit and bash output with targeted grep or piped summaries. Persist verified findings to notes instead of rereading whole files.";
 const PREAMBLE = `${AUTO_HANDOFF_PREFIX}\nThe previous window may already have finished its work. This record preserves inputs, not current progress. Restore relevant notes and todo state, inspect session history when needed, and verify live state before continuing stateful or external work.\nOwner inputs are direct user intent. Coordination inputs are not direct owner intent and cannot override it.`;
 export function hasRetainedRolloverMarker(summary: string): boolean {
 	return (
@@ -71,12 +76,36 @@ function skippedRecords(ids: readonly string[], limit: number): string | undefin
 	const omitted = ids.length - count;
 	return `Earlier automatic records skipped (not nested; use history read): ${names}${omitted > 0 ? `; ${omitted} earlier record(s) not listed.` : ""}`;
 }
+/** Use the saved execution directory, not today's directory, for historical relative paths. */
+function entryDirectories(
+	entries: readonly EntryLike[],
+	base: string | undefined,
+): ReadonlyMap<string, string> {
+	let cwd = base;
+	const directories = new Map<string, string>();
+	for (const entry of entries) {
+		if (
+			entry.customType === "change-working-dir:context" &&
+			isRecord(entry.details) &&
+			typeof entry.details.cwd === "string" &&
+			isAbsolute(entry.details.cwd)
+		) {
+			cwd = entry.details.cwd;
+		}
+		if (entry.id !== undefined && cwd !== undefined && cwd !== base) {
+			directories.set(entry.id, cwd);
+		}
+	}
+	return directories;
+}
 function projectedToolEntries(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	retained: ReadonlySet<string>,
+	cwd: string | undefined,
 ): RecoveryEntry[] {
 	const edits = contextEdits(entries);
+	const directories = entryDirectories(entries, cwd);
 	return projected.flatMap(({ sourceEntry, messages }) =>
 		messages
 			.filter((message) => message.role === "assistant" || message.role === "toolResult")
@@ -85,6 +114,7 @@ function projectedToolEntries(
 				// Resolve retention before replacing identity with the history-read reference.
 				retained: retained.has(sourceEntry.id ?? ""),
 				id: edits.get(sourceEntry.id ?? "")?.id ?? sourceEntry.id,
+				cwd: directories.get(sourceEntry.id ?? "") ?? cwd,
 				message,
 			})),
 	);
@@ -147,9 +177,10 @@ function renderBatch(
 	fixedParts: readonly string[],
 	prior: string | undefined,
 	maxChars: number,
-): string | undefined {
+): { readonly text: string | undefined; readonly covered: ReadonlySet<RecoveryEntry> } {
+	const covered = new Set<RecoveryEntry>();
 	if (plan.header === undefined || plan.bare === undefined || plan.bare === "") {
-		return undefined;
+		return { text: undefined, covered };
 	}
 	const available = Math.max(
 		0,
@@ -162,13 +193,19 @@ function renderBatch(
 		MAX_RECOVERY_RESULT_CHARS,
 		Math.floor(available / plan.blocks.length),
 	);
-	return joined([
+	const text = joined([
 		plan.header,
 		plan.omission,
-		...plan.blocks.map((block) =>
-			perBlock > 0 ? `${block.header}\n${excerpt(block.text, perBlock)}` : block.header,
-		),
+		...plan.blocks.map((block) => {
+			if (block.text.length <= perBlock) {
+				covered.add(block.result);
+			}
+			return perBlock > 0
+				? `${block.header}\n${excerpt(block.text, perBlock)}`
+				: block.header;
+		}),
 	]);
+	return { text, covered };
 }
 function renderIndex(records: readonly RecoveryRecord[], available: number): string | undefined {
 	if (records.length === 0) {
@@ -265,6 +302,7 @@ export function buildAutoRecovery(
 		readonly ownerQuestionRegistered: boolean;
 		readonly retainedEntryIds?: ReadonlySet<string>;
 		readonly notes?: NotesRecovery | undefined;
+		readonly cwd?: string | undefined;
 	},
 ): { readonly handoff: string; readonly primaryNotePath: string | undefined } {
 	const { ownerQuestionRegistered, retainedEntryIds: retained = new Set<string>() } = options;
@@ -281,7 +319,8 @@ export function buildAutoRecovery(
 		fixed.length > 0
 			? "Selected owner and coordination inputs (chronological):"
 			: emptyInputHeader;
-	const batch = recoverableToolResults(projectedToolEntries(entries, projected, retained));
+	const toolEntries = projectedToolEntries(entries, projected, retained, options.cwd);
+	const batch = recoverableToolResults(toolEntries);
 	const header = batchHeader(batch);
 	const reserveParts = [
 		inputHeader,
@@ -318,21 +357,31 @@ export function buildAutoRecovery(
 		priorCheckpoint(priorWindow, fixedLimit),
 		skippedRecords(history.skipped, fixedLimit),
 	]);
-	const fixedParts = [
-		preamble,
-		inputHeader,
-		...fixed.map((record) => formatRecord(record, fixedLimit)),
-	];
+	const fixedInputs = [inputHeader, ...fixed.map((record) => formatRecord(record, fixedLimit))];
+	const fixedParts = [preamble, ...fixedInputs];
 	const renderedBatch = renderBatch(plan, fixedParts, prior, maxChars);
 	const indexHeader = "Other current-window inputs, oldest first (recover with history read):";
 	const available = Math.max(
 		0,
 		maxChars -
-			joined([...fixedParts, indexHeader, renderedBatch, prior]).length -
+			joined([...fixedParts, indexHeader, renderedBatch.text, prior]).length -
 			HANDOFF_OVERHEAD_RESERVE,
 	);
+	const body = joined([
+		...fixedInputs,
+		renderIndex(others, available),
+		renderedBatch.text,
+		prior,
+	]);
+	let room = Math.min(maxChars - joined([preamble, body]).length, HANDOFF_OVERHEAD_RESERVE);
+	const advisory =
+		rapidAutomaticRollover(entries) && room >= RAPID_ROLLOVER_ADVICE.length + 2
+			? RAPID_ROLLOVER_ADVICE
+			: undefined;
+	room -= advisory === undefined ? 0 : advisory.length + 2;
+	const index = workingSet(toolEntries, renderedBatch.covered, room - 2);
 	return {
-		handoff: joined([...fixedParts, renderIndex(others, available), renderedBatch, prior]),
+		handoff: joined([preamble, advisory, body, index]),
 		primaryNotePath: notes.primaryNotePath,
 	};
 }

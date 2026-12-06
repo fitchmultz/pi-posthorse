@@ -1,6 +1,4 @@
-import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
 	withFileMutationQueue,
 	type ExtensionAPI,
@@ -15,26 +13,17 @@ import {
 	type NoteTouchRecord,
 } from "./note-scopes.ts";
 import { mapBatch } from "./note-snapshots.ts";
-import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
+import {
+	isCoreFileTool,
+	normalizeCoreToolPath,
+	noteOperations,
+	verifiedNoteOperations,
+	type NoteOperation,
+} from "./note-tool-effects.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 
 function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
 	return queryExecutionCwd(pi.events, ctx).resolve;
-}
-function isCoreFileTool(tool: string): boolean {
-	return tool === "read" || tool === "write" || tool === "edit";
-}
-function normalizeCoreToolPath(path: string): string {
-	let normalized = path
-		.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu, " ")
-		.replace(/^@/u, "");
-	if (normalized === "~" || normalized.startsWith("~/")) {
-		normalized = join(homedir(), normalized.slice(1));
-	}
-	if (normalized.startsWith("file://")) {
-		normalized = fileURLToPath(normalized);
-	}
-	return normalized;
 }
 function isAbsoluteToolPath(tool: string, path: string): boolean {
 	return isAbsolute(isCoreFileTool(tool) ? normalizeCoreToolPath(path) : path);

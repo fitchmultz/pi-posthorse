@@ -77,6 +77,21 @@ export function startsFreshGuidanceEpoch(entry: EntryLike): boolean {
 export function chainsAncestry(entry?: EntryLike): boolean {
 	return classifyBoundary(entry)?.chainsAncestry === true;
 }
+/** Count journaled assistant turns without counting the previous rollover's replayed tail. */
+export function rapidAutomaticRollover(entries: readonly EntryLike[]): boolean {
+	let turns = 0;
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		const kind = classifyBoundary(entry)?.kind;
+		if (kind !== undefined) {
+			return kind === "automatic";
+		}
+		if (entry?.message?.role === "assistant" && ++turns === 20) {
+			return false;
+		}
+	}
+	return false;
+}
 /** The boundary already applied to a projection: a compaction with a visible tail. -1 when none. */
 export function activeBoundaryIndex(projected: readonly ProjectedEntry[]): number {
 	return projected.findIndex(
