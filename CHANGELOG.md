@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.52 - 2026-12-06
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(recovery): add compact working-set index and rapid-rollover guidance (PPH-213) (#256) ([560ad6b](https://github.com/fitchmultz/pi-posthorse/commit/560ad6b93cf558db790f4b0b12af89a9f5f558ee))
+
+### What's Changed
+
+- feat(recovery): add compact working-set index and rapid-rollover guidance (PPH-213) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/256
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.51...v0.10.52
+
 ## 0.10.51 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
