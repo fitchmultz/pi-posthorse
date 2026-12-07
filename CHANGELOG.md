@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.53 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs (#257) ([ea792ce](https://github.com/fitchmultz/pi-posthorse/commit/ea792cee20c47ba7fb4c1a626ad2b9bc59151db8))
+
+### What's Changed
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/257
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.52...v0.10.53
+
 ## 0.10.52 - 2026-12-06
 
 <!-- npm-release:unreleased:start -->
