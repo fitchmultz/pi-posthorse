@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.55 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: reserve unannotated direct tools on codemode prompt-section hosts (#259) ([3456965](https://github.com/fitchmultz/pi-posthorse/commit/345696587219ecf51470ae09dea86e55d2e66bae))
+
+### What's Changed
+
+- fix: reserve unannotated direct tools on codemode prompt-section hosts by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/259
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.54...v0.10.55
+
 ## 0.10.54 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
