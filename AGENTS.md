@@ -4,7 +4,7 @@
 
 - Posthorse owns no-summary rollover policy, task-note provenance, and bounded recovery records; Pi owns the agent loop, tool execution, session journal, context projection, and file mutation queues across official Pi and Fitch Pi (see [`docs/ownership.md`](docs/ownership.md)).
 - Keep the complete public official-Pi path working and probe fork-only capabilities (such as `supportsProviderSummary` and background `codemode`) from the loaded host SDK rather than inferring from version strings.
-- Maintain zero inline lint, compiler, or formatter suppressions in maintained source (`scripts/quality-policy.ts` and `scripts/quality-directives.ts` enforce this).
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B adoption record: [`docs/quality.md`](docs/quality.md)). Maintain zero inline lint, compiler, or formatter suppressions in maintained source (`scripts/quality-policy.ts` and `scripts/quality-directives.ts` enforce this).
 
 ## Verification
 
