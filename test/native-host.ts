@@ -4145,15 +4145,46 @@ await test("codemode only reserves the declarations present in the provider requ
 });
 
 await test("new_context reserves the prepared codemode declarations sent to the model", async (t) => {
-	const h = await fixture(t, { contextWindow: 27_500, extension: createCodemodeExtension() });
-	const names = ["codemode", "new_context", "get_context_remaining", "notes", "history"];
+	const h = await fixture(t, {
+		contextWindow: 27_500,
+		async extension(pi) {
+			await createCodemodeExtension()(pi);
+			pi.registerTool({
+				name: "structured_probe",
+				label: "Structured probe",
+				description: "Return a structured value so codemode augments its declaration.",
+				parameters: { type: "object", properties: {} },
+				outputSchema: {
+					type: "object",
+					properties: { ok: { type: "boolean" } },
+					required: ["ok"],
+				},
+				async execute() {
+					return {
+						content: [{ type: "text", text: "ok" }],
+						structuredContent: { ok: true },
+						details: {},
+					};
+				},
+			});
+		},
+	});
+	const names = [
+		"codemode",
+		"new_context",
+		"get_context_remaining",
+		"notes",
+		"history",
+		"structured_probe",
+	];
 	h.session.setActiveToolsByName(names);
+	let expectedLimit = 0;
 	h.faux.setResponses([
 		(request) => {
 			const toolsAdded = getCurrentTools(request.messages);
 			assert.match(
-				toolsAdded.find((tool) => tool.name === "new_context")?.description ?? "",
-				/Codemode: `tools\.new_context\(args\)` resolves to/u,
+				toolsAdded.find((tool) => tool.name === "structured_probe")?.description ?? "",
+				/Codemode: `tools\.structured_probe\(args\)` resolves to/u,
 			);
 			const ctx = h.session.extensionRunner.createCommandContext();
 			const budget = policySnapshot(ctx, () =>
@@ -4175,7 +4206,8 @@ await test("new_context reserves the prepared codemode declarations sent to the 
 				toolsAdded: raw,
 				timestamp: 0,
 			});
-			const length = freshPayloadChars(budget, prepared) + 4;
+			expectedLimit = freshPayloadChars(budget, prepared);
+			const length = expectedLimit + 4;
 			assert.ok(length <= freshPayloadChars(budget, unprepared));
 			return toolTurn(fauxToolCall("new_context", { handoff: "x".repeat(length) }));
 		},
@@ -4183,14 +4215,13 @@ await test("new_context reserves the prepared codemode declarations sent to the 
 	]);
 	await h.session.prompt("Try to reset with a handoff at the fresh-context limit.");
 	assert.equal(lastToolResult(h.sessionManager, "new_context").isError, true);
-	assert.match(
-		textOf(lastToolResult(h.sessionManager, "new_context")),
-		/Handoff is too large for the active model/u,
-	);
+	const receipt = textOf(lastToolResult(h.sessionManager, "new_context"));
+	assert.match(receipt, /Handoff is too large for the active model/u);
+	assert.ok(receipt.includes(`limit ${expectedLimit.toLocaleString("en-US")}`), receipt);
 	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
 });
 
-await test("codemode only ignores declarations hidden after a mid-run tool activation", async (t) => {
+await test("codemode only matches the declarations sent after a mid-run tool activation", async (t) => {
 	const h = await fixture(t, {
 		contextWindow: 27_500,
 		async extension(pi) {
@@ -4220,9 +4251,12 @@ await test("codemode only ignores declarations hidden after a mid-run tool activ
 		(request) => {
 			assert.ok(h.session.getActiveToolNames().includes("history"));
 			const toolsAdded = getCurrentTools(request.messages);
+			const hasCodemodeSection = getCurrentSystemPrompt(request.messages).includes(
+				"<codemode>",
+			);
 			assert.deepEqual(
 				toolsAdded.map((tool) => tool.name),
-				["codemode"],
+				hasCodemodeSection ? ["codemode", "history"] : ["codemode"],
 			);
 			const ctx = h.session.extensionRunner.createCommandContext();
 			limit = freshPayloadChars(

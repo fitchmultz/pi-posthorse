@@ -28,21 +28,35 @@ function codemodeModelTools(
 	pi: ExtensionAPI,
 	tools: readonly Tool[],
 	hiddenAtRunStart: readonly string[],
+	hasCodemodeSection: boolean,
 ): Tool[] {
 	const registered = new Map<string, ToolInfo & { readonly description: string }>(
 		pi.getAllTools().map((tool) => [tool.name, tool]),
 	);
+	const preparedCodemode = tools.find((tool) => tool.name === "codemode");
+	const registeredCodemode = registered.get("codemode");
+	// Pre-section hosts embed listed declarations in the codemode tool description and hide
+	// every active callable direct tool in "only" mode (including mid-run activations) without
+	// annotating them, while "on" mode annotates every callable direct tool. Prompt-section
+	// hosts keep codemode's description fixed, only hide run-start listed tools (already in
+	// hiddenAtRunStart), and leave plain-text tools unannotated in "on" mode.
+	const hidesUnannotatedDirect =
+		!hasCodemodeSection &&
+		preparedCodemode !== undefined &&
+		registeredCodemode !== undefined &&
+		preparedCodemode.description !== registeredCodemode.description;
 	return tools.filter((tool) => {
+		if (hiddenAtRunStart.includes(tool.name)) {
+			return false;
+		}
+		if (!hidesUnannotatedDirect) {
+			return true;
+		}
 		const original = registered.get(tool.name);
-		// Codemode annotates callable direct tools in "on" mode and hides them without
-		// annotating them in "only" mode. A mid-run activation can add a newly hidden tool.
-		return (
-			!hiddenAtRunStart.includes(tool.name) &&
-			!(
-				original?.exposure === "direct" &&
-				allowsCaller(original.callers, "tools") &&
-				tool.description === original.description
-			)
+		return !(
+			original?.exposure === "direct" &&
+			allowsCaller(original.callers, "tools") &&
+			tool.description === original.description
 		);
 	});
 }
@@ -88,6 +102,7 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 						pi,
 						getCurrentTools(messages),
 						promptOptions?.hiddenTools ?? [],
+						promptOptions?.sections.codemode !== undefined,
 					)
 				: undefined;
 		});
