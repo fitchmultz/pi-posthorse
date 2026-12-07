@@ -68,13 +68,4 @@ Keep task notes current during work rather than relying on the reminder as the o
 Budget diagnostics remain available through `get_context_remaining`. The reminder itself contains
 no token countdown.
 
-## Sources and executable coverage
-
-- Pi 1.8.0 [default settings](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/core/settings-defaults.ts)
-  and [compaction settings](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/compaction.md#settings).
-- Posthorse's [effective-policy adapter](../index.ts), [budget](../src/budget.ts), and
-  [reminder delivery](../src/rollover.ts).
-- The budget-policy cases in [the unit suite](../test/posthorse.test.ts) check the first eligible
-  token, strict rollover boundary, once-per-window behavior, and the capped band.
-- The [real-SDK suite](../test/native-host.ts) checks working-turn delivery and preserves final
-  answers and native settlement. These tests verify policy and delivered instructions, not model compliance.
+See Pi's [compaction settings](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/compaction.md#settings) for the underlying host defaults and per-model overrides.

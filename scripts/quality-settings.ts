@@ -94,13 +94,30 @@ function commandProblems(root: string): readonly string[] {
 	);
 }
 
+function shadowedInstructionProblems(inventory: readonly string[]): readonly string[] {
+	const fileSet = new Set(inventory);
+	return inventory.flatMap((file) => {
+		if (file === "CLAUDE.md" || file.endsWith("/CLAUDE.md")) {
+			const sibling = `${file.slice(0, -"CLAUDE.md".length)}AGENTS.md`;
+			if (fileSet.has(sibling)) {
+				return [`Shadowed instruction file alongside ${sibling}: ${file}`];
+			}
+		}
+		return [];
+	});
+}
+
 /** Keep the root lookup and ignore scope explicit without duplicating native rule or style config. */
 export function settingsProblems(
 	root: string,
 	inventory: readonly string[],
 	lint: Configuration,
 ): readonly string[] {
-	const problems = [...commandProblems(root), ...lintGateProblems(lint)];
+	const problems = [
+		...commandProblems(root),
+		...lintGateProblems(lint),
+		...shadowedInstructionProblems(inventory),
+	];
 	const ignores = readObject(resolve(root, ".oxfmtrc.json")).ignorePatterns;
 	if (ignores !== undefined && (!Array.isArray(ignores) || ignores.length > 0)) {
 		problems.push(".oxfmtrc.json: qualify changed formatter ignore coverage");
