@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.54 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(deps): override transitive minimatch to 11.0.10 (#258) ([0af17c8](https://github.com/fitchmultz/pi-posthorse/commit/0af17c8542bcf1ecf5e69a64e8c632abdcd8cffe))
+
+### What's Changed
+
+- chore(deps): override transitive minimatch to 11.0.10 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/258
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.53...v0.10.54
+
 ## 0.10.53 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
