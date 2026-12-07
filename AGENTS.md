@@ -1,33 +1,16 @@
 # Agent instructions
 
-## Code quality and acceptance
+## Architecture and ownership
 
-Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md).
-[Code quality and acceptance](docs/quality.md) holds Posthorse's Appendix B adoption record,
-source profiles, and quality decisions. Preserve contracts, assertions, lifecycle ownership,
-and source coverage when changing the implementation.
+- Posthorse owns no-summary rollover policy, task-note provenance, and bounded recovery records; Pi owns the agent loop, tool execution, session journal, context projection, and file mutation queues across official Pi and Fitch Pi (see [`docs/ownership.md`](docs/ownership.md)).
+- Keep the complete public official-Pi path working and probe fork-only capabilities (such as `supportsProviderSummary` and background `codemode`) from the loaded host SDK rather than inferring from version strings.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B adoption record: [`docs/quality.md`](docs/quality.md)). Maintain zero inline lint, compiler, or formatter suppressions in maintained source (`scripts/quality-policy.ts` and `scripts/quality-directives.ts` enforce this).
 
-Use Node 24 or 26, the npm version declared in `package.json`, and the committed lockfile.
-Run `npm ci --ignore-scripts`, then `npm run verify`. The workflow requires independent
-policy, configuration, native lint, formatting, compiler, test, and package gates.
-[Quality acceptance](docs/quality.md) lists focused commands and verification evidence.
+## Verification
 
-## Repeated-correction safeguards
-
-| Rule                                                                                                         | Enforcement                                                                                                                                                                                                      |
-| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Resolve receipt retention against its source before substituting an edited history reference.                | `projectedToolEntries` owns the decision; `recoverableToolResults` receives a required boolean, never the retention set or source ID. The retained/discarded edited-receipt regression runs in `npm run verify`. |
-| Keep shared qualification/release refs, wildcard Pi peer policy, and declared support-floor policy coherent. | `scripts/config-policy.ts` parses the YAML/JSON authority fields in `npm run quality:config`, including normal lint and `npm run verify` in CI. It names the mismatched path and canonical source.               |
-| Run acceptance with Node 24 or 26 and the npm version declared by `package.json`.                            | `npm run verify` first runs `scripts/toolchain-policy.ts`, which checks the invoking npm's actual manifest through `npm_execpath`, not a PATH guess or advisory user-agent.                                      |
-
-Evidence and historical failure reproduction: [Correction safeguards](docs/corrections.md).
-Keep this table paired with executable enforcement when a correction repeats. Remove obsolete
-rules rather than preserving instructions for paths the architecture has eliminated.
-
-## Dependency maintenance
-
-- Frequently and proactively check releases and make appropriate upgrades across maintained packages and all runtime, development, build, test, and tool dependencies, prioritizing the latest stable official Pi and the intended maintained Pi fork. Routine in-scope maintenance needs no repeated approval; delivery remains subject to existing authority and gates. Keep the complete official-Pi path and distinguish any fork-enhanced capabilities.
-- Review crossed release notes, changelogs, migration guidance, and security advisories before upgrading. Verify real APIs and contracts across supported hosts and platforms using each target's exact SDK/CLI and compatible, consistently locked dependency cohort, including host-supplied companions. Preserve lockfile policies, peer contracts, and support floors; a matching version string or locked snapshot alone is not latest-host qualification.
-- Adopt beneficial current conventions, patterns, APIs, and functionality instead of extending deprecated or obsolete approaches. Preserve supported behavior and independent use; align affected callers, documentation, generated surfaces, and fixtures through their canonical owners.
-- Follow [development and host-qualification rules](docs/development.md) and [quality acceptance](docs/quality.md). Run all applicable required lint, format, type, test, build, package, native, CI, and review gates; report exact targets, commands, results, skips, and unverified limits honestly. Documentation checks alone do not qualify runtime behavior. Never weaken safety, checkers, fixture contracts, or supported-target requirements to make an update pass.
-- Roll out updates controllably with a rollback path through existing review, approval, and release gates; honor every explicit hold. This authorization is not blanket permission to publish, disclose private data, or change global model or authentication settings.
+- Run `npm ci --ignore-scripts` and invoke `npm run verify` with Node 24 or 26 and the exact npm version declared in `package.json#packageManager` (`scripts/toolchain-policy.ts` rejects mismatched invoking npm binaries):
+  ```bash
+  BASH_ENV=/dev/null npm exec --yes --package="$(node -p 'require("./package.json").packageManager')" -- npm run verify
+  ```
+- Keep `TypeBox` aligned with the locked Pi development cohort rather than upgrading it independently; `scripts/config-policy.ts` enforces coherent Pi dev baselines, optional `"*"` peers, `renovate.json`, and shared workflow `@main` contracts.
+- Host qualification and release details live in [`docs/development.md`](docs/development.md).

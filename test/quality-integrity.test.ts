@@ -79,6 +79,16 @@ await test("the real policy rejects configuration, composition and acceptance do
 				}
 			});
 		}
+		await t.test("CLAUDE.md", () => {
+			try {
+				writeFileSync(join(project.root, "CLAUDE.md"), "@AGENTS.md\n");
+				assert.deepEqual(checkPolicy(project.root), [
+					"Shadowed instruction file alongside AGENTS.md: CLAUDE.md",
+				]);
+			} finally {
+				rmSync(join(project.root, "CLAUDE.md"));
+			}
+		});
 		assert.deepEqual(checkPolicy(project.root), []);
 	} finally {
 		project.dispose();

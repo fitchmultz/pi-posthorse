@@ -85,7 +85,7 @@ scheduler was never shipped.
 See [Ownership and lifetimes](ownership.md) for runtime, journal, filesystem, and host-integration
 contracts.
 
-For the reserve's capacity, cache-cost, and headroom tradeoffs, see [Rollover frequency and cache cost](rollover-cache-cost.md). The owner's 64k reserve targets rollover before a 272k input-pricing boundary with a custom 335k window. The 32k and 24k examples cross that policy boundary and are counterfactuals, not equivalent cheaper settings or recommendations. The rollover threshold is not a hard request-size cap.
+A custom reserve (for example a 64k reserve on a 335k window so rollover triggers at 271,001 tokens before a 272k long-context pricing tier) moves the trigger line, but the rollover threshold is a trigger rather than a hard request-size cap.
 
 Posthorse follows Pi's effective `compaction` settings, including Pi's decision about whether project settings are trusted. Disabling `compaction.enabled` disables reminders and automatic rollover; `new_context` stays available. `keepRecentTokens` defaults to Pi's 20,000 tokens and supports runtime and per-model overrides. Existing injected policy readers that supply only `enabled` and `reserveTokens` remain compatible and use Pi's default retention on the turn-end fallback; the native hook always uses its resolved event settings.
 
@@ -226,7 +226,6 @@ Keep concise current-state notes, preserving decisions and safety constraints an
 
 ## Data and privacy
 
-- For cached-token cost diagnosis and a safe stock-compaction comparison, see the [cached-token investigation](../ARTIFACTS/investigation-report.md). It does not establish the cause of a production bill or claim a measured cost improvement.
 - Posthorse makes no network requests.
 - Notes are plaintext files under `.pi/notes`, the containing project's `.pi/package-notes` for project-local Git packages, or Pi's agent-directory `notes` for globally installed Git packages and their nested project packages. Relocated notes survive package removal, but not deletion of the containing project or agent directory, and may be committed unless ignored.
 - `history` with `all: true` scans project-matching JSONL files in the project's Pi session directory, cross-worktree `parentSession` ancestors and descendants in sibling Pi session directories, and their subagent runs under sibling `agent-runs/<session-id>/` directories (or nested subdirectories), not unrelated projects' transcripts. It runs ripgrep locally over those files when available.

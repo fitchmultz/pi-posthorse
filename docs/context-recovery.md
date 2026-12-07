@@ -243,11 +243,10 @@ contribute to later requests. Cached input can still be billable. Posthorse neit
 nor warms provider caches; the host and other extensions may have their own behavior.
 
 Compare the same workload with Posthorse loaded and unloaded, with automatic compaction enabled in
-both. Measure request counts, input/cache/output tokens, billed cost, latency and completion quality.
-Disabling compaction is not a stock-compaction comparison. The [cost investigation](../ARTIFACTS/investigation-report.md)
-provides a measurement plan, not a demonstrated saving or diagnosis of a production bill. The
+both (disabling `compaction.enabled` is not a stock-compaction baseline). Measure request counts,
+input/cache/output tokens, billed cost, latency, and completion quality. The
 [field study](field-study.md#what-a-rollover-costs) reports what note upkeep cost in one user's
-sessions. It does not compare total spend with stock compaction.
+sessions without comparing total spend against stock compaction.
 
 For everyday work:
 
