@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.56 - 2026-12-08
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat: add /new-context slash command (#260) ([5bae03a](https://github.com/fitchmultz/pi-posthorse/commit/5bae03a576232bafb8d0658d26bc7ca73f1c5672))
+
+### What's Changed
+
+- feat: add /new-context slash command by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/260
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.55...v0.10.56
+
 ## 0.10.55 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
