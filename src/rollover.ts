@@ -21,6 +21,7 @@ import { registerContextTools } from "./context-tools.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
+import { registerNewContextCommand } from "./new-context-command.ts";
 import { hostMakesProviderSummary, type ProviderSummaryRequest } from "./provider-summary.ts";
 import { hasRetainedRolloverMarker } from "./recovery.ts";
 import { automaticRecovery } from "./retention.ts";
@@ -119,7 +120,7 @@ function registerReminderFilter(
 function providerSummaryField(request: ProviderSummaryRequest | undefined) {
 	return request === undefined ? {} : { providerSummary: request };
 }
-function automaticDraft(
+function rolloverDraft(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	recovery: {
@@ -259,7 +260,7 @@ function thresholdFallback(
 	};
 }
 type AutomaticPreparation =
-	| Preparation<Parameters<typeof automaticDraft>[2]>
+	| Preparation<Parameters<typeof rolloverDraft>[2]>
 	| { readonly kind: "cancel" };
 function compactionCancelled(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
 	return event.signal.aborted || ctx.signal?.aborted === true;
@@ -274,9 +275,6 @@ function prepareAutomatic(
 		readonly notes: RolloverResources["notes"];
 	},
 ): AutomaticPreparation {
-	if (event.reason === "manual") {
-		return { kind: "delegate" };
-	}
 	if (compactionCancelled(event, ctx)) {
 		return { kind: "cancel" };
 	}
@@ -317,24 +315,35 @@ function prepareAutomatic(
 }
 function registerAutomaticRollover(
 	pi: ExtensionAPI,
-	policy: SnapshotReader,
-	activeToolTokens: () => number,
-	notes: RolloverResources["notes"],
+	capacity: Parameters<typeof prepareAutomatic>[3],
+	takeCommandReset: ReturnType<typeof registerNewContextCommand>,
 ): void {
 	pi.on("session_before_compact", (event, ctx) => {
 		try {
-			const preparation = prepareAutomatic(pi, event, ctx, {
-				policy,
-				toolTokens: activeToolTokens,
-				notes,
-			});
+			if (event.reason === "manual") {
+				const request = takeCommandReset(event, ctx);
+				if (request === undefined) {
+					return;
+				}
+				if (compactionCancelled(event, ctx)) {
+					return { cancel: true };
+				}
+				const draft = rolloverDraft(pi, ctx, {
+					handoff: request.summary,
+					tokensBefore: event.preparation.tokensBefore,
+					reason: "explicit",
+				});
+				request.markerId = draft.compaction.firstKeptEntryId;
+				return draft;
+			}
+			const preparation = prepareAutomatic(pi, event, ctx, capacity);
 			switch (preparation.kind) {
 				case "delegate":
 					return;
 				case "cancel":
 					return { cancel: true };
 				case "draft":
-					return automaticDraft(pi, ctx, preparation.value);
+					return rolloverDraft(pi, ctx, preparation.value);
 				default: {
 					const exhaustive: never = preparation;
 					return exhaustive;
@@ -342,7 +351,7 @@ function registerAutomaticRollover(
 			}
 		} catch (error) {
 			// Hook errors are swallowed by Pi, which would run its summarizer; cancel instead.
-			if (!compactionCancelled(event, ctx)) {
+			if (event.reason !== "manual" && !compactionCancelled(event, ctx)) {
 				reportAutomaticFailure(ctx, error);
 			}
 			return { cancel: true };
@@ -383,7 +392,8 @@ export function registerRollover(
 	});
 	registerReminderFilter(pi, policy, reminders);
 	registerGuidance(pi, policy, resources.guidance);
-	registerAutomaticRollover(pi, policy, activeToolTokens, resources.notes);
+	const capacity = { policy, toolTokens: activeToolTokens, notes: resources.notes };
+	registerAutomaticRollover(pi, capacity, registerNewContextCommand(pi, capacity));
 	pi.on("turn_end", (event, ctx) => {
 		const reset = resetRequests.settle(event.toolResults, {
 			aborted: event.outcome === "aborted" || ctx.signal?.aborted === true,

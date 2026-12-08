@@ -17,6 +17,7 @@ Shutdown does not delete journal entries or notes.
 | State               | Owner and validity                                                                                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Reset requests      | The current foreground tool batch. A request from a background call that outlives the batch is rejected.                                                                                                                                         |
+| Manual reset        | One in-flight `/new-context [message]` command per session manager, separate from foreground tool requests. The fallback claims its opaque token once, and the command releases its state when Pi completes or refuses the reset.                |
 | Page reservations   | One model turn. They track output not yet reflected in Pi's usage, not a durable entitlement to future capacity. A late background result is admitted using the current usage and current turn's reservations.                                   |
 | Prompt options      | One agent run, from `before_agent_start` through `agent_settled`. A run may include several model turns. Pi fires `turn_start` after `before_agent_start`; a turn boundary must not clear these options.                                         |
 | Captured note calls | From `tool_call` through `tool_execution_end`, including their captured scope and working directory. If initialization failed before capture, later successful notes calls can record their own call ID but cannot reconstruct missing ancestry. |
@@ -26,8 +27,8 @@ Shutdown does not delete journal entries or notes.
 | Note digests        | A discovery instance. A digest is reused only while the file identity and session revision still match.                                                                                                                                          |
 | Card expansion      | A saved message object, weakly held. Pi calls renderers with that message; replacing it starts fresh click state.                                                                                                                                |
 
-The provider-summary capability is fixed by the loaded host package. It is probed at import,
-not inferred from a version string. The package loader must resolve Posthorse's SDK imports
+The provider-summary and direct compaction boundary capabilities are fixed by the loaded host
+packages. Posthorse probes them at import without comparing version strings. The package loader must resolve Posthorse's SDK imports
 to the host SDK. In particular, sharing `withFileMutationQueue` requires sharing that module
 instance, not installing a second copy with the same version.
 
@@ -68,6 +69,12 @@ the extension API; it never rewrites a journal file.
   setting changes never re-insert it mid-history.
 - A cancelled compaction can leave an inert `posthorse-boundary` marker. Only the compaction entry
   establishes a boundary.
+- `/new-context` writes only a retain-none boundary with bounded note pointers from the active
+  branch. A bare command stays idle. A supplied follow-up stays outside the boundary and is sent
+  through Pi as a user message after commit. Fitch Pi hosts with direct boundary support commit
+  it without the fallback marker; official Pi must first accept native compaction preparation
+  and then return the command's marker as the kept entry. A refusal leaves the context unchanged
+  and does not send the follow-up. Untagged manual `/compact` stays Pi-owned.
 - Entry types, version markers, and receipt wording are storage formats. Changing their producers
   requires preserving readers for journals written by previous releases.
 
