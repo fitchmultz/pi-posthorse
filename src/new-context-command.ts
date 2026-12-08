@@ -54,17 +54,25 @@ function notify(ctx: ExtensionContext, message: string, level: "info" | "warning
 	}
 }
 
-function alreadyFresh(projected: readonly ProjectedEntry[]): boolean {
+type FreshState =
+	| { readonly fresh: false }
+	| { readonly fresh: true; readonly checkpointLength: number };
+
+function freshState(projected: readonly ProjectedEntry[]): FreshState {
 	const conversation = projected.filter((entry) =>
 		entry.messages.some((message) => message.role !== "system"),
 	);
 	const [checkpoint] = conversation;
 	if (checkpoint === undefined) {
-		return true;
+		return { fresh: true, checkpointLength: 0 };
 	}
-	return (
-		conversation.length === 1 && classifyBoundary(checkpoint.sourceEntry)?.kind === "explicit"
-	);
+	if (
+		conversation.length === 1 &&
+		classifyBoundary(checkpoint.sourceEntry)?.kind === "explicit"
+	) {
+		return { fresh: true, checkpointLength: checkpoint.sourceEntry.summary?.length ?? 0 };
+	}
+	return { fresh: false };
 }
 
 function cleanSummary(
@@ -158,13 +166,30 @@ async function commitReset(
 	}
 }
 
-function handleAlreadyFresh(pi: ExtensionAPI, ctx: ExtensionContext, followUp: string): void {
+function handleAlreadyFresh(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	resources: CommandResources,
+	state: { readonly followUp: string; readonly checkpointLength: number },
+): void {
+	const { followUp, checkpointLength } = state;
 	if (followUp === "") {
 		notify(ctx, "Context is already fresh.", "info");
-	} else {
-		notify(ctx, "Context is already fresh; sending your message.", "info");
-		pi.sendUserMessage(followUp, { deliverAs: "followUp" });
+		return;
 	}
+	const maxChars = freshPayloadChars(resources.policy(ctx), resources.toolTokens(), {
+		pendingMessages: [{ role: "user", content: followUp }],
+	});
+	if (maxChars < Math.max(1, checkpointLength)) {
+		notify(
+			ctx,
+			"Too little fresh context capacity for this follow-up message. Shorten the message and retry.",
+			"error",
+		);
+		return;
+	}
+	notify(ctx, "Context is already fresh; sending your message.", "info");
+	pi.sendUserMessage(followUp, { deliverAs: "followUp" });
 }
 
 function refuseCommand(
@@ -205,8 +230,12 @@ export function registerNewContextCommand(
 			const projected =
 				sessionProjection(manager) ??
 				codingAgent.buildSessionProjection([...branch]).entries;
-			if (alreadyFresh(projected)) {
-				handleAlreadyFresh(pi, ctx, followUp);
+			const fresh = freshState(projected);
+			if (fresh.fresh) {
+				handleAlreadyFresh(pi, ctx, resources, {
+					followUp,
+					checkpointLength: fresh.checkpointLength,
+				});
 				return;
 			}
 			const summary = cleanSummary(ctx, resources, { branch, projected, followUp });

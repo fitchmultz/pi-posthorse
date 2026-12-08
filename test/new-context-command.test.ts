@@ -233,3 +233,53 @@ await test("oversized follow-up is rejected against fresh capacity before resett
 	assert.equal(notice.level, "error");
 	assert.match(notice.message, /Too little fresh context capacity/);
 });
+
+await test("oversized follow-up is rejected in an already-fresh window without sending or resetting", async () => {
+	for (const { seedExplicit, followUpChars } of [
+		{ seedExplicit: false, followUpChars: 60_000 },
+		{ seedExplicit: true, followUpChars: 48_000 },
+	]) {
+		const manager = SessionManager.inMemory();
+		if (seedExplicit) {
+			manager.appendMessage({ role: "user", content: "Old.", timestamp: 1 });
+			manager.appendCompaction(
+				`${EMPTY_HANDOFF}\n\n${"n".repeat(4_000)}`,
+				null,
+				100,
+				posthorseDetails("explicit"),
+			);
+		}
+		const { extension, runtime } = await loadFixture((pi) => {
+			registerNewContextCommand(pi, {
+				notes: () => undefined,
+				toolTokens: () => 0,
+				policy: () => ({
+					getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+					getContextUsage: () => ({ tokens: null, contextWindow: 30_000, percent: null }),
+					getSystemPrompt: () => "",
+				}),
+			});
+		});
+		const notices: { readonly message: string; readonly level: string | undefined }[] = [];
+		const compactions: CapturedCompact[] = [];
+		const sent: unknown[] = [];
+		runtime.sendUserMessage = (message) => sent.push(message);
+		const command = requireValue(extension.commands.get("new-context"));
+		const ctx: CommandContext = {
+			hasUI: true,
+			cwd: manager.getCwd(),
+			sessionManager: manager,
+			model: fauxProvider({ models: [{ id: "small", contextWindow: 30_000 }] }).getModel(),
+			isIdle: () => true,
+			compact: (options?: CapturedCompact) => compactions.push(requireValue(options)),
+			ui: { notify: (message, level) => notices.push({ message, level }) },
+		};
+		await Reflect.apply(command.handler, undefined, ["x".repeat(followUpChars), ctx]);
+		assert.deepEqual(compactions, []);
+		assert.deepEqual(sent, []);
+		assert.equal(notices.length, 1);
+		const notice = requireValue(notices[0]);
+		assert.equal(notice.level, "error");
+		assert.match(notice.message, /Too little fresh context capacity/);
+	}
+});
