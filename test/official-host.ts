@@ -11,8 +11,10 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import * as codingAgent from "@earendil-works/pi-coding-agent";
 import {
 	createCodemodeExtension,
+	type ExtensionFactory,
 	type SessionManager,
 	type ExtensionAPI,
 	type BeforeAgentStartEvent,
@@ -46,7 +48,7 @@ import {
 	type TranscriptMessages,
 } from "./host-helpers.ts";
 import { record, requireValue } from "./harness.ts";
-import { isRecord } from "../src/contracts.ts";
+import { BOUNDARY_TYPE, EMPTY_HANDOFF, isRecord, posthorseDetails } from "../src/contracts.ts";
 
 const overflow = () =>
 	fauxAssistantMessage("", {
@@ -57,6 +59,271 @@ const boundaries = (h: HostFixture) => posthorseBoundaries(h.sessionManager);
 const toolResult = (h: HostFixture, name: string) => lastToolResult(h.sessionManager, name);
 const fixture = (t: TestContext, options: HostFixtureOptions = {}) =>
 	hostFixture(t, { systemPrompt: "OFFICIAL_SYSTEM_POLICY", ...options });
+
+function seedResettableTail(manager: SessionManager): void {
+	manager.appendMessage({ role: "user", content: "Earlier user input.", timestamp: 1 });
+	manager.appendMessage(fauxAssistantMessage("Earlier reply."));
+	manager.appendMessage({ role: "user", content: "Most recent user input.", timestamp: 2 });
+}
+
+function afterNextRun(): { readonly extension: ExtensionFactory; readonly settled: Promise<void> } {
+	const { promise, resolve } = Promise.withResolvers<undefined>();
+	return {
+		extension: (pi) => {
+			pi.on("agent_settled", () => {
+				resolve(undefined);
+			});
+		},
+		settled: promise,
+	};
+}
+
+await test("/new-context resets without starting a run and points to notes from earlier windows", async (t) => {
+	const h = await fixture(t, { keepRecentTokens: 1 });
+	h.faux.setResponses([
+		toolTurn(
+			fauxToolCall("notes", { op: "write", path: "task.md", content: "PRIVATE_NOTE_BODY" }),
+		),
+		fauxAssistantMessage("Saved the task note."),
+	]);
+	await h.session.prompt("Save the task note.");
+	h.sessionManager.appendCompaction(
+		"Earlier explicit handoff.",
+		null,
+		100,
+		posthorseDetails("explicit"),
+	);
+	seedResettableTail(h.sessionManager);
+	const callsBefore = h.faux.state.callCount;
+	await h.session.prompt("/new-context");
+
+	const reset = requireValue(boundaries(h).at(-1));
+	assert.equal(boundaries(h).length, 2);
+	assert.deepEqual(reset.details, posthorseDetails("explicit"));
+	assert.ok(reset.summary.startsWith(`${EMPTY_HANDOFF}\n\n`));
+	assert.match(reset.summary, /task\.md/);
+	assert.doesNotMatch(reset.summary, /PRIVATE_NOTE_BODY|Earlier explicit handoff/);
+	assert.equal(reset.usage, undefined);
+	if (reset.firstKeptEntryId !== reset.id) {
+		assert.equal(
+			record(h.sessionManager.getEntry(reset.firstKeptEntryId)).customType,
+			BOUNDARY_TYPE,
+		);
+	}
+	assert.deepEqual(
+		h.sessionManager.buildSessionProjection().messages.map((message) => message.role),
+		["system", "compactionSummary"],
+	);
+	assert.equal(h.faux.state.callCount, callsBefore);
+	assert.equal(h.session.isIdle, true);
+});
+
+await test("/new-context sends optional text once, as a user message after resetting", async (t) => {
+	const nextRun = afterNextRun();
+	const h = await fixture(t, {
+		keepRecentTokens: 1,
+		seed: seedResettableTail,
+		extension: nextRun.extension,
+	});
+	const requestText: string[] = [];
+	h.faux.setResponses([
+		(ctx) => {
+			requestText.push(...ctx.messages.map(textOf));
+			return fauxAssistantMessage("Continued.");
+		},
+	]);
+	await h.session.prompt("/new-context   continue finishing task  ");
+	await nextRun.settled;
+
+	const reset = requireValue(boundaries(h)[0]);
+	assert.equal(reset.summary, EMPTY_HANDOFF);
+	assert.equal(reset.usage, undefined);
+	assert.equal(requestText.at(-1), "continue finishing task");
+	assert.ok(requestText.some((text) => text.includes(EMPTY_HANDOFF)));
+	assert.ok(!requestText.some((text) => /Earlier user input|Most recent user input/.test(text)));
+	const branch = h.sessionManager.getBranch();
+	const tail = branch.slice(branch.indexOf(reset) + 1);
+	const users = tail.flatMap((entry) =>
+		entry.type === "message" && entry.message.role === "user" ? [textOf(entry.message)] : [],
+	);
+	assert.deepEqual(users, ["continue finishing task"]);
+	assert.equal(h.faux.state.callCount, 1, "only the continuation called the model");
+});
+
+await test("/new-context queues its follow-up when a compaction_end listener starts another run", async (t) => {
+	let settledCount = 0;
+	const { promise: done, resolve: markDone } = Promise.withResolvers<undefined>();
+	const h = await fixture(t, {
+		keepRecentTokens: 1,
+		seed: seedResettableTail,
+		extension: (pi) => {
+			pi.on("agent_settled", () => {
+				settledCount++;
+				if (settledCount >= 1) {
+					markDone(undefined);
+				}
+			});
+		},
+	});
+	let queuedPrompt: Promise<void> | undefined;
+	h.session.subscribe((event) => {
+		if (event.type === "compaction_end" && event.result && queuedPrompt === undefined) {
+			queuedPrompt = h.session.prompt("Queued prompt from compaction_end");
+		}
+	});
+	h.faux.setResponses([
+		fauxAssistantMessage("Handled queued prompt."),
+		fauxAssistantMessage("Handled follow-up."),
+	]);
+	await h.session.prompt("/new-context my follow-up message");
+	await done;
+	await queuedPrompt;
+	const users = h.sessionManager
+		.buildSessionProjection()
+		.messages.filter((message) => message.role === "user")
+		.map(textOf);
+	assert.deepEqual(users, ["Queued prompt from compaction_end", "my follow-up message"]);
+	assert.equal(h.faux.state.callCount, 2);
+});
+
+await test(
+	"/new-context resets a short Fitch Pi window directly without aborting background runs",
+	{
+		skip: Reflect.get(codingAgent, "supportsCompactBoundary") !== true,
+	},
+	async (t) => {
+		const release = Promise.withResolvers<undefined>();
+		const completed = Promise.withResolvers<undefined>();
+		let backgroundAborted: boolean | undefined;
+		let waitingForBackground = false;
+		const h = await fixture(t, {
+			keepRecentTokens: 20_000,
+			extension: (pi) => {
+				pi.registerTool({
+					name: "start_bg_for_reset",
+					label: "start_bg_for_reset",
+					description: "Start a background run",
+					parameters: { type: "object", properties: {} },
+					execute: (...[, , , , ctx]) => {
+						const runInBackground: unknown = Reflect.get(ctx, "runInBackground");
+						assert.equal(typeof runInBackground, "function");
+						if (typeof runInBackground === "function") {
+							Reflect.apply(runInBackground, ctx, [
+								"posthorse-bg-test",
+								async (signal: AbortSignal) => {
+									await release.promise;
+									backgroundAborted = signal.aborted;
+									return {
+										content: [
+											{ type: "text", text: "Background finished cleanly" },
+										],
+										details: undefined,
+									};
+								},
+							]);
+						}
+						return Promise.resolve({
+							content: [{ type: "text", text: "Started background run" }],
+							details: undefined,
+						});
+					},
+				});
+				pi.on("agent_settled", () => {
+					if (waitingForBackground) {
+						completed.resolve(undefined);
+					}
+				});
+			},
+		});
+		h.faux.setResponses([
+			toolTurn(fauxToolCall("start_bg_for_reset", {})),
+			fauxAssistantMessage("Waiting on background work."),
+			fauxAssistantMessage("Received background completion in clean window."),
+		]);
+		await h.session.prompt("Kick off background work.");
+		const callsBefore = h.faux.state.callCount;
+		await h.session.prompt("/new-context");
+		const reset = requireValue(boundaries(h).at(-1));
+		assert.equal(reset.firstKeptEntryId, reset.id);
+		assert.equal(reset.summary, EMPTY_HANDOFF);
+		assert.equal(h.faux.state.callCount, callsBefore);
+		assert.deepEqual(
+			h.sessionManager.buildSessionProjection().messages.map((message) => message.role),
+			["system", "compactionSummary"],
+		);
+
+		waitingForBackground = true;
+		release.resolve(undefined);
+		await completed.promise;
+		assert.equal(backgroundAborted, false);
+		assert.deepEqual(
+			h.sessionManager.buildSessionProjection().messages.map((message) => message.role),
+			["system", "compactionSummary", "custom", "assistant"],
+		);
+	},
+);
+
+await test("/new-context in a fresh official-host window skips compaction and can still send text", async (t) => {
+	const nextRun = afterNextRun();
+	const notices: unknown[] = [];
+	t.mock.method(console, "info", (message: unknown) => notices.push(message));
+	const h = await fixture(t, {
+		keepRecentTokens: 1,
+		seed: seedResettableTail,
+		extension: nextRun.extension,
+	});
+	await h.session.prompt("/new-context");
+	const checkpoint = requireValue(boundaries(h)[0]);
+	await h.session.prompt("/new-context");
+	assert.equal(h.sessionManager.getLeafId(), checkpoint.id);
+	assert.equal(h.faux.state.callCount, 0);
+
+	h.faux.setResponses([fauxAssistantMessage("Continued.")]);
+	await h.session.prompt("/new-context follow up");
+	await nextRun.settled;
+	assert.deepEqual(boundaries(h), [checkpoint]);
+	assert.deepEqual(notices, [
+		"Context is already fresh.",
+		"Context is already fresh; sending your message.",
+	]);
+	assert.equal(h.faux.state.callCount, 1);
+	assert.deepEqual(
+		h.sessionManager
+			.buildSessionProjection()
+			.messages.filter((message) => message.role === "user")
+			.map(textOf),
+		["follow up"],
+	);
+});
+
+await test(
+	"/new-context on a short official-host window leaves it unchanged and /compact still summarizes",
+	{
+		skip: Reflect.get(codingAgent, "supportsCompactBoundary") === true,
+	},
+	async (t) => {
+		const notices: unknown[] = [];
+		t.mock.method(console, "error", (message: unknown) => notices.push(message));
+		const h = await fixture(t, { keepRecentTokens: 20_000, seed: seedResettableTail });
+		const before = h.sessionManager.buildSessionProjection().messages;
+		await h.session.prompt("/new-context");
+		await h.session.prompt("/new-context do not send");
+		assert.deepEqual(notices, [
+			"This Pi host can't reset this short window. Your context is unchanged.",
+			"This Pi host can't reset this short window. Your context is unchanged; no message was sent.",
+		]);
+		assert.deepEqual(h.sessionManager.buildSessionProjection().messages, before);
+		assert.equal(boundaries(h).length, 0);
+		assert.equal(h.faux.state.callCount, 0);
+
+		h.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		h.faux.setResponses([fauxAssistantMessage("Native summary.")]);
+		const native = await h.session.compact();
+		assert.equal(native.summary, "Native summary.");
+		assert.equal(h.faux.state.callCount, 1);
+		assert.equal(boundaries(h).length, 0);
+	},
+);
 
 await test("official explicit reset preserves system/tools and raw transcript; notes/history work after reset and resume", async (t) => {
 	const h = await fixture(t, {

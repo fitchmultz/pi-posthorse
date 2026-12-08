@@ -27,8 +27,10 @@ Posthorse can send a routine task-note reminder before rollover. The reminder te
 
 Automatic rollover retains a safe recent-message tail using Pi's `compaction.keepRecentTokens`, alongside a bounded recovery record for discarded inputs and tool evidence. No model summarizes the work. The model must restore notes and check live state before it continues. On [fitchmultz/pi](https://github.com/fitchmultz/pi), a Claude model also writes one line that points to the task note, so that Claude keeps [the reasoning of the retained replies](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/context-recovery.md#claude-reasoning-in-the-retained-tail). Optional `new_context` deliberately retains no prior messages; manual `/compact` uses Pi's normal summarization.
 
+Run [`/new-context [message]`](docs/reference.md#new-context-message) while Pi is idle to clear the active conversation without a model-generated summary. The reset keeps pointers to task notes and leaves the original conversation in history. With no message, Pi stays idle; with a message, Pi sends it as a new user message after the reset. Fitch Pi uses a direct boundary when the host supports it. Official Pi can refuse a short window; if it does, the context stays unchanged and no message is sent. `/compact` still uses Pi's native summarizer.
+
 Posthorse does not schedule rollover when a provider cache expires. An idle session below the
-rollover threshold keeps its context; use an explicit `new_context` when a deliberate clean reset
+rollover threshold keeps its context; use `/new-context` or ask the model to call `new_context` when a deliberate clean reset
 is useful. See [idle sessions and cache expiry](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#idle-sessions-and-cache-expiry).
 
 See the [changelog](https://github.com/fitchmultz/pi-posthorse/blob/main/CHANGELOG.md) for release history. Default-branch documentation may describe changes not yet published.
@@ -73,7 +75,7 @@ Two Posthorse copies can register the same tools and compete for rollover. Keep 
 
 Multiple compaction-policy extensions can make rollover depend on load order. Enable only one.
 
-Oversized input and some overflow or truncated responses can reach the provider before automatic recovery. Save task state in notes. Posthorse's automatic and explicit rollovers do not stop background work outside the foreground tool batch. Manual `/compact` follows Pi's abort behavior instead.
+Oversized input and some overflow or truncated responses can reach the provider before automatic recovery. Save task state in notes. Posthorse's automatic rollover and `new_context` tool do not stop background work outside the foreground tool batch. `/compact` and the `/new-context` fallback use Pi's manual compaction entry point and inherit its abort behavior.
 
 See [size limits and extension order](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#settings).
 Check the [legacy-session details](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#official-pi-and-the-fork) before you move old fork sessions to official Pi.

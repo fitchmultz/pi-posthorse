@@ -9,13 +9,15 @@ const INVALID_EXECUTION_CWD =
 // Fitch Pi leaves journal images on disk. Official Pi ignores the extra argument.
 const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
 
+type BranchReader<Entry extends EntryLike> = {
+	readonly getBranch?: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly Entry[];
+};
 /** Only the session-manager members Posthorse reads; a host may omit any of them. */
-export type SessionHost = {
+export type SessionHost = BranchReader<EntryLike> & {
 	readonly getEntry?: (id: string) => EntryLike | undefined;
 	readonly getSessionId?: () => string;
 	readonly getSessionFile?: () => string | undefined;
 	readonly getLeafId?: () => string | null;
-	readonly getBranch?: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly EntryLike[];
 	readonly buildSessionProjection?: () => {
 		readonly entries: readonly ProjectedEntry[];
 		readonly messages?: TranscriptMessages;
@@ -70,7 +72,9 @@ export function sessionEntriesMetadata(manager: {
 }): readonly EntryLike[] {
 	return manager.getEntries(DEFER_IMAGES);
 }
-export function sessionBranchMetadata(manager: SessionHost): readonly EntryLike[] {
+export function sessionBranchMetadata<Entry extends EntryLike = EntryLike>(
+	manager: BranchReader<NoInfer<Entry>>,
+): readonly Entry[] {
 	return manager.getBranch?.(undefined, DEFER_IMAGES) ?? [];
 }
 export function sessionProjection(manager: SessionHost): readonly ProjectedEntry[] | undefined {
