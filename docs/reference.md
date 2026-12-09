@@ -5,7 +5,7 @@ For a quick start, see the [README](../README.md).
 
 ## Install
 
-Posthorse requires Node.js `^24.22.3 || >=26.13.1` and Pi `>=1.9.0`. Update an older host before you install Posthorse.
+Posthorse requires macOS, Linux, or Android, Node.js `^24.22.3 || >=26.13.1`, and Pi `>=1.9.0`. Update an older host before you install Posthorse.
 
 ```bash
 pi install npm:pi-posthorse                        # from npm
