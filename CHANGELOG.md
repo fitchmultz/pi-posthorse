@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.59 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Declare OS targets and derive SessionHost scalar methods from ExtensionContext (PEA-243) (#263) ([92fa9f6](https://github.com/fitchmultz/pi-posthorse/commit/92fa9f6973eda2abc1f83a5a4a01a7578bc3926e))
+
+### What's Changed
+
+- Declare OS targets and derive SessionHost scalar methods from ExtensionContext (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/263
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.58...v0.10.59
+
 ## 0.10.58 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->
