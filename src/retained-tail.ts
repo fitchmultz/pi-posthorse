@@ -1,7 +1,5 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord, type EntryLike, type MessageLike, type ProjectedEntry } from "./contracts.ts";
-import { contextEdits } from "./history-entries.ts";
-import { sessionBranchMetadata, sessionProjection } from "./host.ts";
+import { sessionBranchMetadata, sessionProjection, type SessionHost } from "./host.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
@@ -116,31 +114,11 @@ function retainedProjectedMessages(
 	return retained;
 }
 
-function entryProducesRetainedMessage(
-	entry: EntryLike,
-	edits: ReadonlyMap<string, EntryLike>,
-	stale: StaleReminderPredicate,
-): boolean {
-	if (edits.get(entry.id ?? "")?.replacement === null) {
-		return false;
-	}
-	if (entry.type === "message") {
-		return entry.message?.role !== "system" && entry.message?.excludeFromContext !== true;
-	}
-	if (entry.type === "custom_message") {
-		return !stale({ role: "custom", customType: entry.customType, details: entry.details });
-	}
-	return entry.type === "branch_summary";
-}
-
-/**
- * Match the projected journal tail in `messages`, falling back to entry counts only when the host
- * exposes no session projection. An unmatched projection never falls back to a positional count.
- */
+/** Find the retained journal tail using Pi's projected messages. */
 export function findRetainedTailEnd(
 	messages: readonly MessageLike[],
 	summaryIndex: number,
-	ctx: ExtensionContext,
+	ctx: { readonly sessionManager: Pick<SessionHost, "getBranch" | "buildSessionProjection"> },
 	stale: StaleReminderPredicate,
 ): number | undefined {
 	const branch = sessionBranchMetadata(ctx.sessionManager);
@@ -149,22 +127,12 @@ export function findRetainedTailEnd(
 		return undefined;
 	}
 	const projection = sessionProjection(ctx.sessionManager);
-	if (projection !== undefined) {
-		const retained = retainedProjectedMessages(projection, retainedIds, stale);
-		return retained.length === 0
-			? undefined
-			: retainedTailEnd(messages, summaryIndex, retained, () =>
-					projection.flatMap((item) => item.messages),
-				);
-	}
-	const edits = contextEdits(branch);
-	const count = branch.filter(
-		(entry) =>
-			retainedIds.has(entry.id ?? "") && entryProducesRetainedMessage(entry, edits, stale),
-	).length;
-	return count > 0 && summaryIndex + 1 + count <= messages.length
-		? summaryIndex + 1 + count
-		: undefined;
+	const retained = retainedProjectedMessages(projection, retainedIds, stale);
+	return retained.length === 0
+		? undefined
+		: retainedTailEnd(messages, summaryIndex, retained, () =>
+				projection.flatMap((item) => item.messages),
+			);
 }
 
 /**

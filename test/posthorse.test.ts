@@ -65,9 +65,9 @@ type TestContext = {
 		getHeader: SessionManager["getHeader"];
 		getEntries: () => readonly unknown[];
 		getBranch: () => readonly unknown[];
-		getLeafId?: () => string | null;
-		getEntry?: (id: string) => unknown;
-		getSessionId?: () => string;
+		getLeafId: () => string | null;
+		getEntry: (id: string) => unknown;
+		getSessionId: () => string;
 		getSessionFile: () => string | undefined;
 		getSessionDir: () => string;
 		buildSessionProjection: () => {
@@ -86,17 +86,25 @@ type TestContext = {
 		| undefined;
 	getCompactionSettings: () => { readonly enabled: boolean; readonly reserveTokens: number };
 	getSystemPrompt: () => string;
-	hasPendingMessages?: (() => boolean) | undefined;
+	hasPendingMessages: () => boolean;
 };
 
 /** Fixture branches put nothing in the model's active context unless a test projects entries. */
-const emptyProjection = () => ({ entries: [] });
+const emptyProjection = () => ({ entries: [], messages: [] });
 
 function sessionIdentity() {
 	const manager = SessionManager.inMemory();
 	return {
 		getHeader: () => manager.getHeader(),
 		getSessionId: () => manager.getSessionId(),
+		getLeafId(this: Pick<TestContext["sessionManager"], "getBranch">): string | null {
+			const leaf = this.getBranch().at(-1);
+			const id = leaf === undefined ? undefined : record(leaf).id;
+			return typeof id === "string" ? id : null;
+		},
+		getEntry(this: Pick<TestContext["sessionManager"], "getBranch">, id: string): unknown {
+			return this.getBranch().find((entry) => record(entry).id === id);
+		},
 		getEntries(this: Pick<TestContext["sessionManager"], "getBranch">): readonly unknown[] {
 			return this.getBranch();
 		},
@@ -248,6 +256,7 @@ async function setup() {
 		getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
 		getSystemPrompt: () => "You are a test assistant.",
+		hasPendingMessages: () => false,
 	};
 	return { handlers, tools, toolDefinitions, messages, context };
 }
@@ -384,6 +393,7 @@ function automaticResult(
 			sessionManager: {
 				...context.sessionManager,
 				getLeafId: () => "boundary",
+				getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
 				getBranch: () => {
 					throw new Error("Use compaction event history");
 				},
@@ -750,6 +760,7 @@ for (const { contextWindow, reserve, remindAt } of [
 					reserveTokens: reserve,
 				}),
 				getSystemPrompt: () => "You are a test assistant.",
+				hasPendingMessages: () => false,
 			};
 
 			await requireValue(handlers.get("session_start"))({}, context);
@@ -830,11 +841,11 @@ for (const { contextWindow, reserve, remindAt } of [
 
 await test("reminders respect live pending messages and tool calls even with a stop reason", async () => {
 	await Promise.all(
-		[undefined, false, true].map(async (pending) => {
+		[false, true].map(async (pending) => {
 			const { handlers, messages, context } = await setup();
 			const host = {
 				...usageContext(context, 100_000, 80_000),
-				hasPendingMessages: pending === undefined ? undefined : () => pending,
+				hasPendingMessages: () => pending,
 			};
 			const event = {
 				message: { role: "assistant", stopReason: "stop", content: [] },
@@ -844,7 +855,7 @@ await test("reminders respect live pending messages and tool calls even with a s
 				context: { pendingMessages: [] },
 			};
 			requireValue(handlers.get("turn_end"))(event, host);
-			assert.equal(messages.length, pending === true ? 1 : 0);
+			assert.equal(messages.length, pending ? 1 : 0);
 		}),
 	);
 	const { handlers, messages, context } = await setup();
@@ -1471,6 +1482,7 @@ await test("all-session history recurses and returns newest matching entries fir
 				return [];
 			},
 		});
+		context.sessionManager.getLeafId = () => null;
 		const search = await run(
 			tools,
 			"history",

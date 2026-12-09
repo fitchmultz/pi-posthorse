@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	ownerQuestionRegistered,
 	sessionBranchMetadata,
@@ -9,12 +10,16 @@ import {
 	toolFacts,
 } from "../src/host.ts";
 
-await test("a host that omits session members reports no data instead of throwing", () => {
-	const partial = {};
-	assert.equal(sessionEntry(partial, "entry-1"), undefined);
-	assert.deepEqual(sessionIdentity(partial), { sessionId: "", file: undefined, leaf: undefined });
-	assert.deepEqual(sessionBranchMetadata(partial), []);
-	assert.equal(sessionProjection(partial), undefined);
+await test("an in-memory session has an identity, an empty projection, and no file or leaf", () => {
+	const manager = SessionManager.inMemory();
+	assert.equal(sessionEntry(manager, "entry-1"), undefined);
+	assert.deepEqual(sessionIdentity(manager), {
+		sessionId: manager.getSessionId(),
+		file: undefined,
+		leaf: undefined,
+	});
+	assert.deepEqual(sessionBranchMetadata(manager), []);
+	assert.deepEqual(sessionProjection(manager), []);
 });
 
 await test("session capabilities read the members the host does provide", () => {
@@ -25,7 +30,10 @@ await test("session capabilities read the members the host does provide", () => 
 		getSessionFile: () => "/tmp/session.jsonl",
 		getLeafId: () => "entry-1",
 		getBranch: () => [entry],
-		buildSessionProjection: () => ({ entries: [{ sourceEntry: entry, messages: [] }] }),
+		buildSessionProjection: () => ({
+			entries: [{ sourceEntry: entry, messages: [] }],
+			messages: [],
+		}),
 	};
 	assert.equal(sessionEntry(manager, "entry-1"), entry);
 	assert.equal(sessionEntry(manager, ""), undefined);

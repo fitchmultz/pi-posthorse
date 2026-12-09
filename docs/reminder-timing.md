@@ -27,7 +27,7 @@ These are Posthorse policy choices, not provider limits or a guarantee that ever
 
 ## Reserve and retention have different jobs
 
-Official Pi 1.8.0 and the maintained fork default to automatic compaction enabled,
+Official Pi 1.9.0 and the maintained fork default to automatic compaction enabled,
 `reserveTokens: 16384`, and `keepRecentTokens: 20000`.
 
 - `reserveTokens` determines the rollover threshold and therefore moves the reminder band.
@@ -68,4 +68,4 @@ Keep task notes current during work rather than relying on the reminder as the o
 Budget diagnostics remain available through `get_context_remaining`. The reminder itself contains
 no token countdown.
 
-See Pi's [compaction settings](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/compaction.md#settings) for the underlying host defaults and per-model overrides.
+See Pi's [compaction settings](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/docs/compaction.md#settings) for the underlying host defaults and per-model overrides.

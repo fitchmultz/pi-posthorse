@@ -232,8 +232,8 @@ function collectUpdateInsertions(
 }
 /**
  * Computes the immutable leading guidance text and anchored mid-conversation section updates.
- * Hosts with a session projection anchor each update directly after the message that preceded its
- * journal entry; hosts without one fall back to appending once an assistant reply locks the prefix.
+ * Anchor each update to its projected journal entry. If it has no projected anchor, append once
+ * an assistant reply locks the prefix.
  */
 export function resolveGuidancePlacement(
 	messages: ContextWithSystemEvent["messages"],
@@ -244,7 +244,7 @@ export function resolveGuidancePlacement(
 		return { leading: plan.leading, insertions: [] };
 	}
 	const projection = sessionProjection(ctx.sessionManager);
-	if (projection !== undefined && projection.length > 0) {
+	if (projection.length > 0) {
 		const insertions = collectUpdateInsertions(messages, projection, plan);
 		if (insertions.length > 0) {
 			return { leading: plan.leading, insertions };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	findRetainedTailEnd,
 	journalRetainedIds,
 	retainedSpan,
 	sameRetainedMessage,
@@ -34,6 +35,26 @@ await test("a tail that cannot be located reports no retained ids", () => {
 	);
 	assert.equal(
 		journalRetainedIds([{ type: "compaction", id: "c", firstKeptEntryId: "a" }, message]),
+		undefined,
+	);
+});
+
+await test("an empty Pi projection never guesses the end of a retained tail from journal positions", () => {
+	const retained = {
+		type: "message",
+		id: "retained",
+		message: { role: "user", content: "kept" },
+	};
+	const compaction = { type: "compaction", id: "boundary", firstKeptEntryId: retained.id };
+	const messages = [{ role: "compactionSummary", summary: "past" }, retained.message];
+	const ctx = {
+		sessionManager: {
+			getBranch: () => [retained, compaction],
+			buildSessionProjection: () => ({ entries: [], messages: [] }),
+		},
+	};
+	assert.equal(
+		findRetainedTailEnd(messages, 0, ctx, () => false),
 		undefined,
 	);
 });

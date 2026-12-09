@@ -69,16 +69,6 @@ function configurationFixture() {
 				"@earendil-works/pi-tui": { optional: true },
 			},
 		},
-		"renovate.json": {
-			packageRules: [
-				{
-					matchManagers: ["npm"],
-					matchPackageNames: ["@earendil-works/**"],
-					matchDepTypes: ["devDependencies"],
-					allowedVersions: ">=1.4.0",
-				},
-			],
-		},
 	};
 	for (const [file, value] of Object.entries(files)) {
 		writeFileSync(
@@ -103,7 +93,6 @@ await test("configuration policy accepts coherent @main refs and a future suppor
 				"2.0.0",
 			);
 		}
-		change(project.root, "renovate.json", ["packageRules", 0, "allowedVersions"], ">=2.0.0");
 		const result = await runCli(
 			process.execPath,
 			[join(repository, "scripts/config-policy.ts"), project.root],
@@ -174,29 +163,6 @@ await test("configuration policy rejects each independently drifted workflow ref
 			});
 		}),
 	);
-});
-
-await test("configuration CLI rejects the historical stale support floor rather than a parse or process error", async () => {
-	const project = configurationFixture();
-	try {
-		// #91 head 53083d4 left this range after both peers moved to >=1.3.0.
-		change(project.root, "renovate.json", ["packageRules", 0, "allowedVersions"], ">=1.0.0");
-		const result = await runCli(
-			process.execPath,
-			[join(repository, "scripts/config-policy.ts"), project.root],
-			repository,
-		);
-		assert.equal(result.signal, null);
-		assert.equal(result.status, 1);
-		assert.equal(result.stdout, "");
-		assert.match(
-			result.stderr,
-			/^renovate\.json:Pi development-cohort allowedVersions .*package\.json devDependencies\.@earendil-works\/pi-coding-agent floor/u,
-		);
-		assert.doesNotMatch(result.stderr, /SyntaxError|TypeError|ERR_MODULE_NOT_FOUND/u);
-	} finally {
-		project.dispose();
-	}
 });
 
 await test("Pi devDependencies cannot drift from the coding-agent support-floor baseline", async (t) => {
@@ -329,74 +295,12 @@ await test("Pi peerDependencies must remain optional wildcard entries", async (t
 	);
 });
 
-await test("local Renovate rules cannot hide or override the single applicable Pi floor", async (t) => {
-	const overrides = [
-		{
-			matchPackageNames: ["@earendil-works/pi-coding-agent"],
-			matchDepTypes: ["devDependencies"],
-			allowedVersions: ">=1.0.0",
-		},
-		{ matchPackageNames: ["@Earendil-Works/pi-coding-agent"], allowedVersions: ">=1.0.0" },
-		{ matchPackageNames: ["/pi/"], allowedVersions: ">=1.0.0" },
-		{ allowedVersions: ">=1.0.0" },
-		{ matchManagers: ["NPM"], allowedVersions: ">=1.0.0" },
-	];
-	const cases: readonly (readonly [
-		path: readonly (string | number)[],
-		value: unknown,
-		diagnostic: string,
-	])[] = [
-		[["packageRules", 0, "matchManagers"], ["dockerfile"], "matchManagers"],
-		[["packageRules", 0, "matchFileNames"], ["elsewhere/**"], "matchFileNames"],
-		...overrides.map(
-			(value) => [["packageRules", 1], value, "packageRules[1].allowedVersions"] as const,
-		),
-	];
-	await Promise.all(
-		cases.map(async ([path, value, diagnostic]) => {
-			await t.test(`${diagnostic}: ${JSON.stringify(value)}`, () => {
-				const project = configurationFixture();
-				try {
-					change(project.root, "renovate.json", path, value);
-					const problems = checkConfiguration(project.root);
-					assert.equal(problems.length, 1, problems.join("\n"));
-					assert.ok(problems[0]?.includes(diagnostic) === true, problems.join("\n"));
-				} finally {
-					project.dispose();
-				}
-			});
-		}),
-	);
-});
-
-await test("unrelated literal-package and non-npm ranges retain independent owners", () => {
-	const project = configurationFixture();
-	try {
-		change(project.root, "renovate.json", ["packageRules", 1], {
-			matchPackageNames: ["typescript", "@types/node"],
-			allowedVersions: "<9",
-		});
-		change(project.root, "renovate.json", ["packageRules", 2], {
-			matchManagers: ["dockerfile"],
-			allowedVersions: "<30",
-		});
-		assert.deepEqual(checkConfiguration(project.root), []);
-	} finally {
-		project.dispose();
-	}
-});
-
-await test("configuration parsing rejects duplicate YAML authority keys and missing support policy", () => {
+await test("configuration parsing rejects duplicate YAML authority keys", () => {
 	const project = configurationFixture();
 	try {
 		const ci = readFileSync(join(project.root, CI), "utf8");
 		writeFileSync(join(project.root, CI), `${ci}\njobs: {}\n`);
 		assert.throws(() => checkConfiguration(project.root), /ci\.yml:.*unique/u);
-		writeFileSync(join(project.root, CI), ci);
-		change(project.root, "renovate.json", ["packageRules"], []);
-		assert.deepEqual(checkConfiguration(project.root), [
-			"renovate.json: expected one Pi development-cohort rule matching package.json's support floor",
-		]);
 	} finally {
 		project.dispose();
 	}

@@ -111,71 +111,6 @@ function automationCheckout(config: Configuration, file: string, expectedRef: st
 		? [...problems, `${file}: shared automation checkout must use ${expectedRef}`]
 		: problems;
 }
-function includes(value: unknown, item: string): boolean {
-	return Array.isArray(value) && value.includes(item);
-}
-function cohortRuleProblems(rule: Configuration, range: string): string[] {
-	const selectors: readonly (readonly [string, string])[] = [
-		["matchManagers", "npm"],
-		["matchDepTypes", "devDependencies"],
-		["matchPackageNames", "@earendil-works/**"],
-	];
-	const problems: string[] = [];
-	for (const [key, expected] of selectors) {
-		const values = field(rule, key);
-		if (!Array.isArray(values) || values.length !== 1 || values[0] !== expected) {
-			problems.push(
-				`renovate.json:Pi development-cohort ${key} must contain only ${expected}; keep the support floor in one applicable npm rule`,
-			);
-		}
-	}
-	const allowed = new Set(["description", "allowedVersions", ...selectors.map(([key]) => key)]);
-	for (const key of Object.keys(rule)) {
-		if (!allowed.has(key)) {
-			problems.push(
-				`renovate.json:Pi development-cohort ${key} is unsupported; keep applicability in matchManagers/matchDepTypes/matchPackageNames`,
-			);
-		}
-	}
-	return [
-		...problems,
-		...mismatch(
-			`renovate.json:Pi development-cohort allowedVersions (use package.json devDependencies.${PI_CODING_AGENT} floor)`,
-			rule.allowedVersions,
-			range,
-		),
-	];
-}
-/** Other local range rules must demonstrably not override the Pi npm floor. */
-function independentRange(rule: unknown): boolean {
-	if (field(rule, "allowedVersions") === undefined) {
-		return true;
-	}
-	const managers = field(rule, "matchManagers");
-	if (
-		Array.isArray(managers) &&
-		managers.length > 0 &&
-		managers.every(
-			(manager: unknown) =>
-				typeof manager === "string" &&
-				/^[a-z][a-z0-9-]*$/u.test(manager) &&
-				manager !== "npm",
-		)
-	) {
-		return true;
-	}
-	const names = field(rule, "matchPackageNames");
-	if (!Array.isArray(names) || names.length === 0) {
-		return false;
-	}
-	const packages: readonly unknown[] = names;
-	return packages.every(
-		(name) =>
-			typeof name === "string" &&
-			/^(?:@[\w.-]+\/)?[\w.-]+$/u.test(name) &&
-			!name.toLowerCase().startsWith("@earendil-works/"),
-	);
-}
 function piPackageNames(section: unknown): readonly string[] {
 	const declared = objectValue(section)
 		? Object.keys(section).filter((name) => name.startsWith(PI_SCOPE))
@@ -219,33 +154,7 @@ function piDevCohortProblems(manifest: Configuration, version: string): string[]
 	}
 	return problems;
 }
-function renovateFloorProblems(renovate: Configuration, range: string): string[] {
-	const rules = field(renovate, "packageRules");
-	const entries: readonly unknown[] = Array.isArray(rules) ? rules : [];
-	const cohort = entries.filter(
-		(rule): rule is Configuration =>
-			objectValue(rule) &&
-			includes(field(rule, "matchPackageNames"), "@earendil-works/**") &&
-			includes(field(rule, "matchDepTypes"), "devDependencies"),
-	);
-	const [primary] = cohort;
-	if (primary === undefined || cohort.length !== 1) {
-		return [
-			"renovate.json: expected one Pi development-cohort rule matching package.json's support floor",
-		];
-	}
-	return [
-		...cohortRuleProblems(primary, range),
-		...entries.flatMap((rule, index) =>
-			rule === primary || independentRange(rule)
-				? []
-				: [
-						`renovate.json:packageRules[${index}].allowedVersions may override the Pi floor; use the single Pi cohort rule, literal non-Pi package names, or a non-npm manager`,
-					],
-		),
-	];
-}
-function floorProblems(manifest: Configuration, renovate: Configuration): string[] {
+function floorProblems(manifest: Configuration): string[] {
 	const problems = piPeerProblems(manifest);
 	const baseline = field(manifest, "devDependencies", PI_CODING_AGENT);
 	if (typeof baseline !== "string" || !/^\d+\.\d+\.\d+$/u.test(baseline)) {
@@ -254,11 +163,7 @@ function floorProblems(manifest: Configuration, renovate: Configuration): string
 			`package.json:devDependencies.${PI_CODING_AGENT} must declare the exact x.y.z Pi support-floor baseline`,
 		];
 	}
-	return [
-		...problems,
-		...piDevCohortProblems(manifest, baseline),
-		...renovateFloorProblems(renovate, `>=${baseline}`),
-	];
+	return [...problems, ...piDevCohortProblems(manifest, baseline)];
 }
 /** Validate shared @main reusable-workflow refs, dynamic automation checkouts, and Pi support floors. */
 export function checkConfiguration(root: string): readonly string[] {
@@ -271,10 +176,7 @@ export function checkConfiguration(root: string): readonly string[] {
 		...sharedJobs(version, VERSION),
 		...automationCheckout(ci, CI, "${{ needs.resolve.outputs.automation-ref }}"),
 		...automationCheckout(release, RELEASE, "${{ needs.plan.outputs.automation-ref }}"),
-		...floorProblems(
-			readObject(resolve(root, "package.json")),
-			readObject(resolve(root, "renovate.json")),
-		),
+		...floorProblems(readObject(resolve(root, "package.json"))),
 	];
 }
 

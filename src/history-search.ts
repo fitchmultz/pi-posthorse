@@ -74,7 +74,7 @@ export type HistorySource = {
 	readonly projectScope: () => SessionScope;
 	/** Pi's parent-before-child branch order, not message timestamp order. */
 	readonly branch: () => readonly EntryLike[];
-	readonly entry?: ((id: string) => EntryLike | undefined) | undefined;
+	readonly entry: (id: string) => EntryLike | undefined;
 	readonly projection: () => readonly ProjectedEntry[];
 };
 export type HistoryMatches = {

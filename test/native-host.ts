@@ -4251,12 +4251,10 @@ await test("codemode only matches the declarations sent after a mid-run tool act
 		(request) => {
 			assert.ok(h.session.getActiveToolNames().includes("history"));
 			const toolsAdded = getCurrentTools(request.messages);
-			const hasCodemodeSection = getCurrentSystemPrompt(request.messages).includes(
-				"<codemode>",
-			);
+			assert.ok(getCurrentSystemPrompt(request.messages).includes("<codemode>"));
 			assert.deepEqual(
 				toolsAdded.map((tool) => tool.name),
-				hasCodemodeSection ? ["codemode", "history"] : ["codemode"],
+				["codemode", "history"],
 			);
 			const ctx = h.session.extensionRunner.createCommandContext();
 			limit = freshPayloadChars(

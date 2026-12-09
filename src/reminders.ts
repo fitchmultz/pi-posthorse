@@ -104,33 +104,22 @@ export function reminderFingerprint(
 	return typeof windowId === "string" ? fingerprintOf(windowId, host) : undefined;
 }
 type JournalReminder = { readonly id: string; readonly key: string };
-function activeJournalReminders(
-	ctx: SessionContext,
-	state: ReminderFacts,
-): readonly JournalReminder[] {
-	const projection = sessionProjection(ctx.sessionManager);
-	if (projection !== undefined && projection.length > 0) {
-		const projected: JournalReminder[] = [];
-		for (const item of projection) {
-			const id = item.sourceEntry.id;
-			const first = item.messages[0];
-			if (
-				typeof id === "string" &&
-				id !== "" &&
-				item.sourceEntry.type === "custom_message" &&
-				isReminderType(item.sourceEntry.customType) &&
-				first !== undefined
-			) {
-				projected.push({ id, key: reminderContentKey(first) });
-			}
+function activeJournalReminders(ctx: SessionContext): readonly JournalReminder[] {
+	const projected: JournalReminder[] = [];
+	for (const item of sessionProjection(ctx.sessionManager)) {
+		const id = item.sourceEntry.id;
+		const first = item.messages[0];
+		if (
+			typeof id === "string" &&
+			id !== "" &&
+			item.sourceEntry.type === "custom_message" &&
+			isReminderType(item.sourceEntry.customType) &&
+			first !== undefined
+		) {
+			projected.push({ id, key: reminderContentKey(first) });
 		}
-		return projected;
 	}
-	return state.reminders.flatMap((entry) =>
-		typeof entry.id === "string" && entry.id !== ""
-			? [{ id: entry.id, key: reminderContentKey(entry) }]
-			: [],
-	);
+	return projected;
 }
 function matchReminderEntryIds(
 	messages: readonly ContextMessage[],
@@ -235,7 +224,7 @@ export function reminderFilter(
 	const entryIds =
 		facts === undefined
 			? new Map<number, string>()
-			: matchReminderEntryIds(messages, activeJournalReminders(ctx, facts));
+			: matchReminderEntryIds(messages, activeJournalReminders(ctx));
 	const held = messagesHeldByProviderSummary(messages);
 	const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
 	const removable: RemovableReminderPredicate = (message, index) => {
@@ -315,14 +304,14 @@ function reminderBudget(
 }
 function endsRun(
 	event: TurnEndEvent,
-	ctx: { readonly hasPendingMessages?: () => boolean },
+	ctx: { readonly hasPendingMessages: () => boolean },
 ): boolean {
 	return (
 		event.message.role === "assistant" &&
 		!event.message.content.some((part) => part.type === "toolCall") &&
 		!event.continue &&
 		event.context.pendingMessages.length === 0 &&
-		ctx.hasPendingMessages?.() !== true
+		!ctx.hasPendingMessages()
 	);
 }
 export function reminderDecision(
