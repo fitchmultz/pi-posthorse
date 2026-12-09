@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.57 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Raise the Pi floor to 1.9.0 (#261) ([bab9a2b](https://github.com/fitchmultz/pi-posthorse/commit/bab9a2baadc9dd04aa0177821418c215f2e3966a))
+
+### What's Changed
+
+- Use native Pi 1.9.0 session projections directly (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/261
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.56...v0.10.57
+
 ## 0.10.56 - 2026-12-08
 
 <!-- npm-release:unreleased:start -->
