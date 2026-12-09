@@ -147,8 +147,8 @@ function automaticGuidance(
 			: `The rollover line is ${formatCount(budget.rolloverAt)} tokens used. `;
 	const reset =
 		newContextRef === undefined ? "" : ` ${newContextRef} is an optional clean reset.`;
-	return `Pi rolls context over automatically, so the context window is not a deadline. Do not reduce scope, skip steps or verification, or write a final summary because rollover is near, and do not wait for the user to say "continue". Finish when the requested work and its verification are complete, or report a genuine blocker.
-${line}Rollover keeps a recent-message tail without summarizing. One task-note reminder may arrive at the end of a working turn near the line: update the note only if it is stale, or write one if the task has none, then continue with the next step in the same run.${reset}`;
+	return `Pi rolls context over automatically without summarizing (retaining a recent tail), so context limits never justify cutting scope, skipping verification, or stopping early.
+${line}Near the line, update the note only if it is stale (or write one if missing), then continue.${reset}`;
 }
 export function buildGuidance(
 	ctx: PolicyContext,
@@ -169,8 +169,7 @@ export function buildGuidance(
 	return `## Automatic context management (Posthorse)
 ${automaticGuidance(budget, enabled, tools)}
 ${capacity} Do not guess capacity or remaining space from response-token or reasoning limits.${checkRemaining} If usage is unknown, report it as unknown. No routine budget checks are needed.
-After a rollover, earlier conversation stays in history. Restore notes and todos, then verify live state before stateful or external work; automatic handoffs record inputs, not progress.
-Keep one concise current-state note per task: goal, progress, decisions, and next steps. Preserve decisions and safety constraints, link fuller evidence instead of copying it, and edit only changed sections.`;
+After rollover, earlier turns stay in history; restore notes and verify live state before stateful or external work (handoffs record inputs, not progress). Keep one note per task (goal, progress, decisions, and next steps). Preserve decisions and safety constraints, link evidence, and edit only changed sections.`;
 }
 export function guidanceFor(ctx: PolicyContext): string {
 	return ctx.getGuidance !== undefined
