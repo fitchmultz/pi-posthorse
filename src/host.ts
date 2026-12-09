@@ -10,17 +10,17 @@ const INVALID_EXECUTION_CWD =
 const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
 
 type BranchReader<Entry extends EntryLike> = {
-	readonly getBranch?: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly Entry[];
+	readonly getBranch: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly Entry[];
 };
-/** Only the session-manager members Posthorse reads; a host may omit any of them. */
+/** Only the session-manager members Posthorse reads. */
 export type SessionHost = BranchReader<EntryLike> & {
-	readonly getEntry?: (id: string) => EntryLike | undefined;
-	readonly getSessionId?: () => string;
-	readonly getSessionFile?: () => string | undefined;
-	readonly getLeafId?: () => string | null;
-	readonly buildSessionProjection?: () => {
+	readonly getEntry: (id: string) => EntryLike | undefined;
+	readonly getSessionId: () => string;
+	readonly getSessionFile: () => string | undefined;
+	readonly getLeafId: () => string | null;
+	readonly buildSessionProjection: () => {
 		readonly entries: readonly ProjectedEntry[];
-		readonly messages?: TranscriptMessages;
+		readonly messages: TranscriptMessages;
 	};
 };
 /** Only the registry members Posthorse reads. */
@@ -51,20 +51,17 @@ export type SessionIdentity = {
 	readonly leaf: EntryLike | undefined;
 };
 
-/** A host that omits a member reports no data for it instead of failing the caller. */
 export function sessionEntry(
-	manager: SessionHost,
+	manager: Pick<SessionHost, "getEntry">,
 	id: string | null | undefined,
 ): EntryLike | undefined {
-	return id === undefined || id === null || id === "" || manager.getEntry === undefined
-		? undefined
-		: manager.getEntry(id);
+	return id === undefined || id === null || id === "" ? undefined : manager.getEntry(id);
 }
 export function sessionIdentity(manager: SessionHost): SessionIdentity {
 	return {
-		sessionId: manager.getSessionId?.() ?? "",
-		file: manager.getSessionFile?.(),
-		leaf: sessionEntry(manager, manager.getLeafId?.() ?? null),
+		sessionId: manager.getSessionId(),
+		file: manager.getSessionFile(),
+		leaf: sessionEntry(manager, manager.getLeafId()),
 	};
 }
 export function sessionEntriesMetadata(manager: {
@@ -75,13 +72,17 @@ export function sessionEntriesMetadata(manager: {
 export function sessionBranchMetadata<Entry extends EntryLike = EntryLike>(
 	manager: BranchReader<NoInfer<Entry>>,
 ): readonly Entry[] {
-	return manager.getBranch?.(undefined, DEFER_IMAGES) ?? [];
+	return manager.getBranch(undefined, DEFER_IMAGES);
 }
-export function sessionProjection(manager: SessionHost): readonly ProjectedEntry[] | undefined {
-	return manager.buildSessionProjection?.().entries;
+export function sessionProjection(
+	manager: Pick<SessionHost, "buildSessionProjection">,
+): readonly ProjectedEntry[] {
+	return manager.buildSessionProjection().entries;
 }
-export function sessionMessages(manager: SessionHost): TranscriptMessages {
-	return manager.buildSessionProjection?.().messages ?? [];
+export function sessionMessages(
+	manager: Pick<SessionHost, "buildSessionProjection">,
+): TranscriptMessages {
+	return manager.buildSessionProjection().messages;
 }
 
 function parseExecutionCwdReply(result: unknown): string {

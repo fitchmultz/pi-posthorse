@@ -36,7 +36,7 @@ function branchEntry(source: HistorySource, id: string): WindowedEntry | undefin
 	for (const entry of source.branch()) {
 		const windowId = project(entry);
 		const item =
-			entry.id === id ? toWindowedEntry(source.entry?.(id) ?? entry, windowId) : undefined;
+			entry.id === id ? toWindowedEntry(source.entry(id) ?? entry, windowId) : undefined;
 		if (item !== undefined) {
 			return item;
 		}
@@ -97,7 +97,6 @@ function fallbackHistoryCwd(headerCwd: string | undefined, contextCwd: string): 
 function historySource(events: EventHost | undefined, ctx: ExtensionContext): HistorySource {
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
-	const getEntry = (manager as { readonly getEntry?: (id: string) => unknown }).getEntry;
 	const launchScope: SessionScope = {
 		dir: manager.getSessionDir(),
 		cwd: resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd)),
@@ -121,10 +120,7 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 					};
 		},
 		branch: () => sessionBranchMetadata(manager),
-		entry:
-			typeof getEntry === "function"
-				? (id) => manager.getEntry(id)
-				: (id) => manager.getBranch().find((candidate) => candidate.id === id),
+		entry: (id) => manager.getEntry(id),
 		projection: () => manager.buildSessionProjection().entries,
 	};
 }

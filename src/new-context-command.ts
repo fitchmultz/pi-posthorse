@@ -227,9 +227,7 @@ export function registerNewContextCommand(
 			}
 			const manager = ctx.sessionManager;
 			const branch = sessionBranchMetadata<SessionEntry>(manager);
-			const projected =
-				sessionProjection(manager) ??
-				codingAgent.buildSessionProjection([...branch]).entries;
+			const projected = sessionProjection(manager);
 			const fresh = freshState(projected);
 			if (fresh.fresh) {
 				handleAlreadyFresh(pi, ctx, resources, {

@@ -11,6 +11,8 @@ function session(entries: readonly EntryLike[], sessionId = "session-1") {
 		getSessionFile: () => "/tmp/session.jsonl",
 		getLeafId: () => entries.at(-1)?.id ?? null,
 		getEntry: (id: string) => entries.find((entry) => entry.id === id),
+		getBranch: () => entries,
+		buildSessionProjection: () => ({ entries: [], messages: [] }),
 	};
 	return { sessionManager: host };
 }
@@ -53,7 +55,10 @@ await test("a different session or manager resets the cached value", () => {
 	assert.equal(cache.read(session(entries)), 1);
 	assert.equal(cache.read(session(entries, "session-2")), 2);
 	const replacement: { sessionManager: SessionHost } = {
-		sessionManager: { getSessionId: () => "session-2", getLeafId: () => "a" },
+		sessionManager: {
+			...session(entries, "session-2").sessionManager,
+			getSessionFile: () => undefined,
+		},
 	};
 	assert.equal(cache.read(replacement), 3);
 	cache.reset();

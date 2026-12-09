@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { createPosthorse } from "../index.ts";
 import { hint } from "../src/ui/text.ts";
-import { executeFixtureTool, fixturePolicy, loadFixture, requireValue } from "./harness.ts";
+import { executeFixtureTool, fixturePolicy, loadFixture, record, requireValue } from "./harness.ts";
 import { fixtureDisplay } from "./results.ts";
 
 initTheme("dark");
@@ -118,7 +118,7 @@ function click(
 }
 
 function context(cwd: string, branch: readonly unknown[] = []) {
-	const header = SessionManager.inMemory(cwd).getHeader();
+	const manager = SessionManager.inMemory(cwd);
 	return {
 		cwd,
 		model: { contextWindow: 100_000 },
@@ -126,10 +126,17 @@ function context(cwd: string, branch: readonly unknown[] = []) {
 		getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 		getSystemPrompt: () => "test",
 		sessionManager: {
-			getHeader: () => header,
+			getHeader: () => manager.getHeader(),
+			getSessionId: () => manager.getSessionId(),
+			getLeafId: () => {
+				const leaf = branch.at(-1);
+				const id = leaf === undefined ? undefined : record(leaf).id;
+				return typeof id === "string" ? id : null;
+			},
+			getEntry: (id: string) => branch.find((entry) => record(entry).id === id),
 			getEntries: () => branch,
 			getSessionFile: (): string | undefined => undefined,
-			buildSessionProjection: () => ({ entries: [] }),
+			buildSessionProjection: () => ({ entries: [], messages: [] }),
 			getBranch: () => branch,
 			getSessionDir: () => cwd,
 		},

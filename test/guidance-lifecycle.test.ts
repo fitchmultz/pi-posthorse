@@ -26,6 +26,8 @@ function session() {
 			getSessionFile: () => "/tmp/session.jsonl",
 			getLeafId: () => entries.at(-1)?.id ?? null,
 			getEntry: (id: string) => entries.find((entry) => entry.id === id),
+			getBranch: () => entries,
+			buildSessionProjection: () => ({ entries: [], messages: [] }),
 		},
 	};
 	return { entries, append, ctx };
@@ -250,7 +252,12 @@ await test("carried guidance under a provider summary block lands after the last
 	];
 	const placement = resolveGuidancePlacement(
 		messages,
-		{ sessionManager: { buildSessionProjection: () => ({ entries: projection }) } },
+		{
+			sessionManager: {
+				...session().ctx.sessionManager,
+				buildSessionProjection: () => ({ entries: projection, messages }),
+			},
+		},
 		{
 			anchorId: undefined,
 			firstPostAnchorId: "u1",

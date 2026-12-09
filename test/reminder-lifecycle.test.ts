@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { EntryLike, PolicyContext } from "../src/contracts.ts";
 import {
 	SUPPRESSED_REMINDER_TYPE,
@@ -35,7 +36,7 @@ function lookup(windowId: string): ReminderLookup {
 		},
 	};
 }
-const ctx = { sessionManager: {} };
+const ctx = { sessionManager: SessionManager.inMemory() };
 
 await test("a context without reminders never filters a message", () => {
 	const stale = staleReminderPredicate([{ role: "user" }], ctx, host(), lookup("window-1"));
@@ -171,12 +172,43 @@ await test("suppressing a trailing stale reminder stays durable across later rep
 		leafId = added.id ?? null;
 		return added;
 	};
+	const getEntry = (id: string) => entries.find((entry) => entry.id === id);
+	function getBranch() {
+		const branch: EntryLike[] = [];
+		let entry = leafId === null ? undefined : getEntry(leafId);
+		while (entry !== undefined) {
+			branch.push(entry);
+			entry = typeof entry.parentId === "string" ? getEntry(entry.parentId) : undefined;
+		}
+		return branch.reverse();
+	}
 	const journalCtx = {
 		sessionManager: {
 			getSessionId: () => "session-suppressed",
 			getSessionFile: () => "/tmp/suppressed.jsonl",
 			getLeafId: () => leafId,
-			getEntry: (id: string) => entries.find((entry) => entry.id === id),
+			getEntry,
+			getBranch,
+			buildSessionProjection: () => ({
+				entries: getBranch().flatMap((sourceEntry) =>
+					sourceEntry.type === "custom_message"
+						? [
+								{
+									sourceEntry,
+									messages: [
+										{
+											role: "custom",
+											customType: sourceEntry.customType,
+											content: sourceEntry.content,
+											details: sourceEntry.details,
+										},
+									],
+								},
+							]
+						: [],
+				),
+				messages: [],
+			}),
 		},
 	};
 	const recorded: { readonly type: string; readonly data: unknown }[] = [];

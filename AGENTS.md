@@ -12,5 +12,5 @@
   ```bash
   BASH_ENV=/dev/null npm exec --yes --package="$(node -p 'require("./package.json").packageManager')" -- npm run verify
   ```
-- Keep `TypeBox` aligned with the locked Pi development cohort rather than upgrading it independently; `scripts/config-policy.ts` enforces coherent Pi dev baselines, optional `"*"` peers, `renovate.json`, and shared workflow `@main` contracts.
+- Keep `TypeBox` aligned with the locked Pi development cohort rather than upgrading it independently; `scripts/config-policy.ts` enforces coherent Pi dev baselines, optional `"*"` peers and shared workflow `@main` contracts.
 - Host qualification and release details live in [`docs/development.md`](docs/development.md).

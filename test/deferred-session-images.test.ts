@@ -26,6 +26,8 @@ await test("fork startup and history search leave archived images on disk; histo
 		cwd,
 		sessionManager: {
 			getHeader: manager.getHeader.bind(manager),
+			getSessionId: manager.getSessionId.bind(manager),
+			getLeafId: manager.getLeafId.bind(manager),
 			getSessionDir: manager.getSessionDir.bind(manager),
 			getSessionFile: manager.getSessionFile.bind(manager),
 			buildSessionProjection: manager.buildSessionProjection.bind(manager),
@@ -72,7 +74,7 @@ await test("fork startup and history search leave archived images on disk; histo
 	const read = await executeFixtureTool(extension, "history", { op: "read", id: imageId }, ctx);
 	assert.deepEqual(read.content.slice(1), [FIXTURE_PNG]);
 	assert.deepEqual(
-		getEntry.mock.calls.map((call) => call.arguments),
+		getEntry.mock.calls.map((call) => call.arguments).filter(([id]) => id === imageId),
 		[[imageId]],
 	);
 	for (const call of getBranch.mock.calls) {
