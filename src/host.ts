@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { OWNER_QUESTION_TOOL, isRecord, type EntryLike, type ProjectedEntry } from "./contracts.ts";
 
 const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
@@ -13,16 +14,17 @@ type BranchReader<Entry extends EntryLike> = {
 	readonly getBranch: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly Entry[];
 };
 /** Only the session-manager members Posthorse reads. */
-export type SessionHost = BranchReader<EntryLike> & {
-	readonly getEntry: (id: string) => EntryLike | undefined;
-	readonly getSessionId: () => string;
-	readonly getSessionFile: () => string | undefined;
-	readonly getLeafId: () => string | null;
-	readonly buildSessionProjection: () => {
-		readonly entries: readonly ProjectedEntry[];
-		readonly messages: TranscriptMessages;
+export type SessionHost = Pick<
+	ExtensionContext["sessionManager"],
+	"getSessionId" | "getSessionFile" | "getLeafId"
+> &
+	BranchReader<EntryLike> & {
+		readonly getEntry: (id: string) => EntryLike | undefined;
+		readonly buildSessionProjection: () => {
+			readonly entries: readonly ProjectedEntry[];
+			readonly messages: TranscriptMessages;
+		};
 	};
-};
 /** Only the registry members Posthorse reads. */
 export type ToolInfo = {
 	readonly name: string;
