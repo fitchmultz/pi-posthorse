@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.58 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(guidance): trim every-turn <posthorse> prompt prose and duplicated history ID wording (PPH-215) (#262) ([93aedff](https://github.com/fitchmultz/pi-posthorse/commit/93aedffacfada9355a84c9b3178566c28aa54a4d))
+
+### What's Changed
+
+- chore(guidance): trim every-turn <posthorse> prompt prose and duplicated history ID wording by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/262
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.57...v0.10.58
+
 ## 0.10.57 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->
