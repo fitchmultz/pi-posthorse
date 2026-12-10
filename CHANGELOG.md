@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.63 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Fix tilde note adoption and missing-path guidance (#268) ([14c0955](https://github.com/fitchmultz/pi-posthorse/commit/14c09558db1ee9fef8dd249779654a78e10e686f))
+
+### What's Changed
+
+- Fix tilde note adoption and missing-path guidance by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/268
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.62...v0.10.63
+
 ## 0.10.62 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
