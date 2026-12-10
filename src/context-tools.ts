@@ -103,7 +103,7 @@ export function registerContextTools(
 			"Estimate tokens left before Pi's automatic rollover and the configured context limit. Check before reporting remaining space or changing your work plan because of context limits. A notes-only reminder may arrive before rollover on a working turn; continue afterward and let rollover happen automatically. No routine checks are needed.",
 		promptSnippet:
 			"verify remaining context before reporting a token count or changing plans because of context limits",
-		parameters: Type.Object({}),
+		parameters: Type.Object({}, { additionalProperties: false }),
 		async execute(...[, , , , ctx]) {
 			return contextReport(policy(ctx), activeGuidanceTools(pi).newContext);
 		},
