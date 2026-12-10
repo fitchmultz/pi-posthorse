@@ -191,9 +191,14 @@ export function formatCount(value: number): string {
 export function presentText(value: unknown): string | undefined {
 	return typeof value === "string" && value !== "" ? value : undefined;
 }
-export function requireValue(value: string | undefined, name: string, op: string): string {
+export function requireValue(
+	value: string | undefined,
+	name: string,
+	op: string,
+	repair?: string,
+): string {
 	if (value === undefined || value === "") {
-		throw new Error(`"${name}" is required for op "${op}".`);
+		throw new Error(repair ?? `"${name}" is required for op "${op}".`);
 	}
 	return value;
 }

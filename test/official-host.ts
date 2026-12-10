@@ -581,21 +581,20 @@ await test("explicit handoff admission counts the real prompt and active tool sc
 			pi.on("before_agent_start", (event) => {
 				promptOptions = event.systemPromptOptions;
 				const active = new Set(pi.getActiveTools());
-				toolTokens = pi
+				const toolsAdded = pi
 					.getAllTools()
 					.filter((tool) => active.has(tool.name))
-					.reduce(
-						(total, tool) =>
-							total +
-							Math.ceil(
-								JSON.stringify({
-									name: tool.name,
-									description: tool.description,
-									parameters: tool.parameters,
-								}).length / 4,
-							),
-						0,
-					);
+					.map(({ name, description, parameters }) => ({
+						name,
+						description,
+						parameters,
+					}));
+				toolTokens = codingAgent.estimateTokens({
+					role: "system",
+					content: "",
+					toolsAdded,
+					timestamp: 0,
+				});
 				return { systemPrompt: "FORCED_POLICY" };
 			});
 			pi.on("context_with_system", (event) => {

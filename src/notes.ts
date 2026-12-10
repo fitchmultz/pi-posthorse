@@ -90,7 +90,7 @@ async function readNote(
 	access: NotesAccess,
 ): Promise<TextResult> {
 	const { pages } = access;
-	const requested = requireValue(params.path, "path", params.op);
+	const requested = requireNotePath(params);
 	const target = await session.access(requested, {
 		scope: params.scope,
 		includeDirectories: true,
@@ -149,7 +149,7 @@ async function writeNote(
 	params: NotesParams,
 	access: NotesAccess,
 ): Promise<TextResult> {
-	const relative = requireValue(params.path, "path", params.op);
+	const relative = requireNotePath(params);
 	const content = params.content;
 	if (content === undefined) {
 		throw new Error('"content" is required for op "write" (use "" to clear a note).');
@@ -178,7 +178,7 @@ async function appendNote(
 	params: NotesParams,
 	access: NotesAccess,
 ): Promise<TextResult> {
-	const relative = requireValue(params.path, "path", params.op);
+	const relative = requireNotePath(params);
 	const content = requireValue(params.content, "content", params.op);
 	const path = notePath(session.binding, relative);
 	await withFileMutationQueue(path, async () => {
@@ -290,6 +290,15 @@ async function searchNotes(
 		header: hits.skipped > 0 ? `[Not searched: ${skipped} over 1 MiB.]\n` : "",
 	});
 }
+function requireNotePath({ path, op }: NotesParams): string {
+	const content = op === "write" || op === "append" ? ',"content":"..."' : "";
+	return requireValue(
+		path,
+		"path",
+		op,
+		`notes ${op} requires "path" relative to the notes directory (for example: {"op":"${op}","path":"task.md"${content}})`,
+	);
+}
 function withoutEmptyScope(params: NotesParams): NotesParams {
 	const { scope, ...unscoped } = params;
 	return presentText(scope) === undefined ? unscoped : params;
@@ -303,7 +312,7 @@ const notesParameters = Type.Object(
 		path: Type.Optional(
 			Type.String({
 				description:
-					"Note or folder path relative to the notes directory (read also accepts a path in this session's notes directory)",
+					"Path relative to the notes directory. Required for read, write, and append; optional folder filter for list; unused for search. Read also accepts an absolute path in this session's notes directory.",
 			}),
 		),
 		scope: Type.Optional(

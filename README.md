@@ -8,6 +8,8 @@ Posthorse starts fresh context windows for long [Pi](https://github.com/earendil
 
 Check the [Node.js and Pi requirements](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#install) before installing. Posthorse supports official Pi and [fitchmultz/pi](https://github.com/fitchmultz/pi).
 
+Windows is supported on a best-effort basis (file an issue or PR for Windows bugs).
+
 Update an older Pi installation before you install Posthorse. Run these commands:
 
 ```bash

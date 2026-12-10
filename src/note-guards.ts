@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { join, relative, sep } from "node:path";
 import {
 	withFileMutationQueue,
@@ -31,15 +32,34 @@ import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
 	return queryExecutionCwd(pi.events, ctx).resolve;
 }
+function normalizeGuardedToolPath(
+	tool: string,
+	path: string,
+	platform: NodeJS.Platform,
+	home?: string,
+): string {
+	if (isCoreFileTool(tool)) {
+		return normalizeCoreToolPath(path, platform, home);
+	}
+	// Match pi-apply-edits: expand tilde, preserve @ and native path traversal.
+	if (path === "~") {
+		return home ?? homedir();
+	}
+	if (path.startsWith("~/") || (platform === "win32" && path.startsWith("~\\"))) {
+		const directory = home ?? homedir();
+		const separator = platformPath(platform).sep;
+		const prefix = directory.endsWith(separator) ? directory : `${directory}${separator}`;
+		return `${prefix}${path.slice(2)}`;
+	}
+	return path;
+}
 export function isAbsoluteToolPath(
 	tool: string,
 	path: string,
 	platform: NodeJS.Platform = process.platform,
 	home?: string,
 ): boolean {
-	return platformPath(platform).isAbsolute(
-		isCoreFileTool(tool) ? normalizeCoreToolPath(path, platform, home) : path,
-	);
+	return platformPath(platform).isAbsolute(normalizeGuardedToolPath(tool, path, platform, home));
 }
 export type GuardPathOptions = {
 	readonly platform?: NodeJS.Platform;
@@ -67,7 +87,6 @@ function resolveNonCoreToolPath(
 	const prefix = cwd.endsWith(api.sep) ? cwd : `${cwd}${api.sep}`;
 	return `${prefix}${path}`;
 }
-/** Native core tools expand @/~ paths; pi-apply-edits deliberately treats them literally. */
 export function resolveGuardedToolPath(
 	tool: string,
 	path: string,
@@ -75,11 +94,11 @@ export function resolveGuardedToolPath(
 	options: GuardPathOptions = {},
 ): string {
 	const platform = options.platform ?? process.platform;
+	const normalized = normalizeGuardedToolPath(tool, path, platform, options.home);
 	if (!isCoreFileTool(tool)) {
-		return resolveNonCoreToolPath(path, resolveCwd, platform, options.processCwd);
+		return resolveNonCoreToolPath(normalized, resolveCwd, platform, options.processCwd);
 	}
 	const api = platformPath(platform);
-	const normalized = normalizeCoreToolPath(path, platform, options.home);
 	if (api.isAbsolute(normalized)) {
 		return options.processCwd === undefined
 			? api.resolve(normalized)
