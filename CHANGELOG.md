@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.60 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(guidance): restore explicit rollover continuity guardrails in <posthorse> (PPH-216) (#264) ([7529664](https://github.com/fitchmultz/pi-posthorse/commit/7529664e067178ae54450e412aa60c5999e598b8))
+
+### What's Changed
+
+- fix(guidance): restore explicit rollover continuity guardrails in <posthorse> by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/264
+- Close get_context_remaining input schema against unknown properties (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/265
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.59...v0.10.60
+
 ## 0.10.59 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->
