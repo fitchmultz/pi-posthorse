@@ -3,6 +3,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { errorCode, type EntryLike, type Immutable } from "./contracts.ts";
+import {
+	hasWindowsDrivePrefix,
+	isFullyQualifiedWindowsPath,
+	platformPath,
+	samePath,
+	toPosixSlashes,
+} from "./paths.ts";
 
 export const NOTES_BINDING = "posthorse-notes-scope";
 export const NOTES_TOUCH = "posthorse-note-touch";
@@ -80,21 +87,29 @@ export function addressIn(scope: NoteScope, path: string): NoteAddress {
 	return { root: scope.root, scope: scope.scope, path };
 }
 export function sameScope(left: NoteScope, right: NoteScope): boolean {
-	return left.root === right.root && left.scope === right.scope;
+	return samePath(left.root, right.root) && left.scope === right.scope;
 }
 export function inside(directory: string, path: string): boolean {
 	const part = relative(directory, path);
 	return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part));
 }
-export function noteRelative(path: string): string {
-	if (path === "" || isAbsolute(path) || path.includes("\0")) {
+function isDisallowedNoteInput(path: string, platform: NodeJS.Platform): boolean {
+	if (path === "" || path.includes("\0") || platformPath(platform).isAbsolute(path)) {
+		return true;
+	}
+	return platform === "win32" && hasWindowsDrivePrefix(path);
+}
+export function noteRelative(path: string, platform: NodeJS.Platform = process.platform): string {
+	if (isDisallowedNoteInput(path, platform)) {
 		throw new Error(`Invalid note path ${JSON.stringify(path)}: use a relative path.`);
 	}
-	const normalized = relative(resolve("/"), resolve("/", path));
+	const api = platformPath(platform);
+	const base = platform === "win32" ? "C:\\" : "/";
+	const normalized = api.relative(base, api.resolve(base, path)).replaceAll(api.sep, "/");
 	if (
 		path.split(/[/\\]/u).includes("..") ||
 		normalized === "" ||
-		normalized.split(sep)[0] === ".forks"
+		normalized.split("/")[0] === ".forks"
 	) {
 		throw new Error(
 			`Invalid note path ${JSON.stringify(path)}: must stay outside managed .forks paths and inside its scope.`,
@@ -123,8 +138,8 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 	) {
 		const targetDirectory = canonicalPath(scopeDirectory(scope));
 		const resolved = resolve(path);
-		const matched = ancestorsOf(resolved).find(
-			(ancestor) => canonicalPath(ancestor) === targetDirectory,
+		const matched = ancestorsOf(resolved).find((ancestor) =>
+			samePath(canonicalPath(ancestor), targetDirectory),
 		);
 		if (matched !== undefined) {
 			return noteRelative(relative(matched, resolved));
@@ -134,7 +149,14 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 }
 /** Resolve existing ancestors too, so aliases to files not created yet have one owner. */
 export function canonicalPath(path: string): string {
-	const absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+	let absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+	if (
+		process.platform === "win32" &&
+		(hasWindowsDrivePrefix(path) || isAbsolute(path)) &&
+		!isFullyQualifiedWindowsPath(path)
+	) {
+		absolute = resolve(path);
+	}
 	try {
 		return realpathSync(absolute);
 	} catch (error) {
@@ -292,11 +314,20 @@ export function ownedPaths(binding: NoteBinding, entries: readonly EntryLike[]):
 export function matchNoteDirectory(
 	path: string,
 	directories: readonly string[],
+	platform: NodeJS.Platform = process.platform,
 ): { readonly directory: string; readonly path: string } | undefined {
-	const slash = path.replaceAll("\\", "/");
+	const slash = toPosixSlashes(path);
 	for (const directory of directories.toSorted((a, b) => b.length - a.length)) {
-		const normalized = directory.replaceAll("\\", "/").replace(/\/+$/u, "");
-		const part = slash.startsWith(`${normalized}/`) ? slash.slice(normalized.length + 1) : "";
+		const normalized = toPosixSlashes(directory).replace(/\/+$/u, "");
+		const prefix = `${normalized}/`;
+		const head = slash.slice(0, prefix.length);
+		const matches =
+			platform === "win32" ||
+			hasWindowsDrivePrefix(slash) ||
+			hasWindowsDrivePrefix(normalized)
+				? head.toLowerCase() === prefix.toLowerCase()
+				: head === prefix;
+		const part = matches ? slash.slice(prefix.length) : "";
 		if (part !== "" && part !== ".forks" && !part.startsWith(".forks/")) {
 			return { directory, path: part };
 		}

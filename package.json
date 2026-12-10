@@ -22,7 +22,8 @@
 	"os": [
 		"darwin",
 		"linux",
-		"android"
+		"android",
+		"win32"
 	],
 	"type": "module",
 	"scripts": {

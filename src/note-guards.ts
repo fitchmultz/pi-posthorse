@@ -5,6 +5,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { queryExecutionCwd } from "./host.ts";
+import { hasWindowsDrivePrefix, isFullyQualifiedWindowsPath } from "./paths.ts";
 import {
 	addressOf,
 	canonicalPath,
@@ -26,15 +27,35 @@ function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => str
 	return queryExecutionCwd(pi.events, ctx).resolve;
 }
 function isAbsoluteToolPath(tool: string, path: string): boolean {
-	return isAbsolute(isCoreFileTool(tool) ? normalizeCoreToolPath(path) : path);
+	if (!isCoreFileTool(tool)) {
+		return process.platform === "win32" ? isFullyQualifiedWindowsPath(path) : isAbsolute(path);
+	}
+	const normalized = normalizeCoreToolPath(path);
+	return process.platform === "win32"
+		? isFullyQualifiedWindowsPath(normalized)
+		: isAbsolute(normalized);
 }
 /** Native core tools expand @/~ paths; pi-apply-edits deliberately treats them literally. */
 function toolPath(tool: string, path: string, resolveCwd: () => string): string {
 	if (!isCoreFileTool(tool)) {
+		if (process.platform === "win32") {
+			if (isFullyQualifiedWindowsPath(path)) {
+				return path;
+			}
+			return hasWindowsDrivePrefix(path) || isAbsolute(path)
+				? resolve(resolveCwd(), path)
+				: `${resolveCwd()}${sep}${path}`;
+		}
 		return isAbsolute(path) ? path : `${resolveCwd()}/${path}`;
 	}
 	const normalized = normalizeCoreToolPath(path);
-	return isAbsolute(normalized) ? resolve(normalized) : resolve(resolveCwd(), normalized);
+	return (
+		process.platform === "win32"
+			? isFullyQualifiedWindowsPath(normalized)
+			: isAbsolute(normalized)
+	)
+		? resolve(normalized)
+		: resolve(resolveCwd(), normalized);
 }
 type CapturedCall = {
 	readonly session: SessionNotes;

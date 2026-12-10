@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
+import { toPosixSlashes } from "./paths.ts";
 import { sessionLines } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
@@ -102,7 +103,10 @@ function legacySource(entries: readonly EntryLike[]): NoteScope | undefined {
 	});
 	const roots = new Set(defaultDir === undefined ? [] : [defaultDir]);
 	for (const touch of touches) {
-		if (touch.absPath !== undefined && touch.absPath.endsWith(`/${touch.notePath}`)) {
+		if (
+			touch.absPath !== undefined &&
+			toPosixSlashes(touch.absPath).endsWith(`/${touch.notePath}`)
+		) {
 			roots.add(touch.absPath.slice(0, -touch.notePath.length - 1));
 		}
 	}

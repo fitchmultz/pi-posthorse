@@ -22,7 +22,7 @@ function completeFixture() {
 			recursive: true,
 			filter: (path) => ![".git", "node_modules"].includes(basename(path)),
 		});
-		symlinkSync(join(repository, "node_modules"), join(root, "node_modules"), "dir");
+		symlinkSync(join(repository, "node_modules"), join(root, "node_modules"), "junction");
 		return { root, dispose: () => rmSync(root, { recursive: true, force: true }) };
 	} catch (error) {
 		rmSync(root, { recursive: true, force: true });

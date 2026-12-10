@@ -1,8 +1,8 @@
-import { resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import type { LineMatcher } from "./session-lines.ts";
 import {
 	isReminderType,
+	presentText,
 	requireValue,
 	type EntryLike,
 	type HistoryHit,
@@ -12,6 +12,7 @@ import {
 import { decodeCursor, type HistoryCursor } from "./history-cursor.ts";
 import { historyHit, seenText, reverseWindowEntries } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
+import { samePath } from "./paths.ts";
 import {
 	needleLines,
 	prefilterNeedles,
@@ -271,15 +272,14 @@ async function archivedMatches(
 	const wanted = needles === undefined ? undefined : needleLines(needles);
 	const scope = source.projectScope();
 	const currentFile = scope.detachedCurrentFile ?? scope.currentFile;
-	const current =
-		currentFile === undefined || currentFile === "" ? undefined : resolve(currentFile);
+	const current = presentText(currentFile);
 	let skipped = 0;
 	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
 		...scope,
 		signal: search.signal,
 		needles,
 	})) {
-		const inCurrent = resolve(file) === current;
+		const inCurrent = current !== undefined && samePath(file, current);
 		const recent = await scanArchive(
 			file,
 			{

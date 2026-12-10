@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -17,6 +17,13 @@ import {
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
+import {
+	pathComparisonKey,
+	ripgrepArgumentBudget,
+	ripgrepBinaryName,
+	samePath,
+	uniquePaths,
+} from "./paths.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
 import {
 	destinationHistoryDir,
@@ -40,8 +47,8 @@ export type { SessionScope } from "./session-project-scope.ts";
 
 /** Newest archive bytes searched before the rest; common queries finish within them. */
 const FIRST_SEARCH_BYTES = 256 * 1024 * 1024;
-/** File-list characters per ripgrep run, well within POSIX ARG_MAX limits. */
-const ARGUMENT_CHARS = 256 * 1024;
+/** File-list characters per ripgrep run, within Windows' 32,767 and POSIX ARG_MAX limits. */
+const ARGUMENT_CHARS = ripgrepArgumentBudget();
 /** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
 const ENTRY_HEAD = /^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(null|"[^"\\]*")[,}]/u;
 const execFileAsync = promisify(execFile);
@@ -122,12 +129,12 @@ export function needleLines(needles: readonly string[]): LineMatcher {
 	return { test: (text) => pattern.test(text), encoding: "utf8", overlap };
 }
 /** File lists that each fit one ripgrep command line. */
-function commandGroups(paths: readonly string[]): string[][] {
+export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHARS): string[][] {
 	const groups: string[][] = [];
 	let group: string[] = [];
 	let chars = 0;
 	for (const path of paths) {
-		if (group.length > 0 && chars + path.length > ARGUMENT_CHARS) {
+		if (group.length > 0 && chars + path.length > maxChars) {
 			groups.push(group);
 			group = [];
 			chars = 0;
@@ -143,7 +150,8 @@ function ripgrepFilter(
 	needles: readonly string[],
 	signal?: AbortSignal,
 ): (files: readonly string[]) => Promise<string[]> {
-	let binaries = [join(getAgentDir(), "bin", "rg"), "rg"];
+	const rg = ripgrepBinaryName();
+	let binaries = [join(getAgentDir(), "bin", rg), rg];
 	const flags = [
 		"--files-with-matches",
 		"--null",
@@ -329,7 +337,7 @@ export async function currentSessionFile(
 	const sessionsRoot = dirname(destinationHistoryDir(scope, scope.cwd));
 	const source = [
 		fileSource(file, layout),
-		relative(sessionsRoot, file),
+		relative(sessionsRoot, file).replaceAll(sep, "/"),
 		fileSource(file, { ...layout, projectDir: scope.dir, sessionsRoot }),
 	].find((candidate) => matchesFileKey(candidate, fileKey));
 	return source === undefined
@@ -435,11 +443,12 @@ async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]
 	for (const { target, files } of groups) {
 		for (const file of files) {
 			const resolved = resolve(file);
+			const key = pathComparisonKey(resolved);
 			discovered.push(resolved);
 			if (target.ownerFile !== undefined) {
-				input.ownerByFile.set(resolved, target.ownerFile);
+				input.ownerByFile.set(key, target.ownerFile);
 			} else {
-				input.directOwnerFiles.add(resolved);
+				input.directOwnerFiles.add(key);
 			}
 		}
 	}
@@ -465,7 +474,7 @@ async function siblingSessionDirs(layout: ProjectLayout): Promise<string[]> {
 	const excluded = new Set(
 		[layout.projectDir, layout.localDir]
 			.filter((dir): dir is string => dir !== undefined)
-			.map((dir) => resolve(dir)),
+			.map((dir) => pathComparisonKey(dir)),
 	);
 	try {
 		const entries = await readdir(layout.sessionsRoot, { withFileTypes: true });
@@ -477,7 +486,7 @@ async function siblingSessionDirs(layout: ProjectLayout): Promise<string[]> {
 					(!requireEncoded || isEncodedSessionDir(entry.name)),
 			)
 			.map((entry) => resolve(join(layout.sessionsRoot, entry.name)))
-			.filter((dir) => !excluded.has(dir));
+			.filter((dir) => !excluded.has(pathComparisonKey(dir)));
 	} catch (error) {
 		if (errorCode(error) === "ENOENT") {
 			return [];
@@ -510,13 +519,7 @@ async function collectBaseProjectFiles(
 		resolvedCurrent !== undefined && existsSync(resolvedCurrent)
 			? [resolve(resolvedCurrent)]
 			: [];
-	return [
-		...new Set(
-			[...primary, ...local, ...layout.ancestorFiles, ...currentDisk].map((file) =>
-				resolve(file),
-			),
-		),
-	];
+	return uniquePaths([...primary, ...local, ...layout.ancestorFiles, ...currentDisk]);
 }
 
 async function indexSiblingParents(
@@ -533,7 +536,7 @@ async function indexSiblingParents(
 		if (parent === undefined) {
 			continue;
 		}
-		const parentKey = resolve(parent);
+		const parentKey = pathComparisonKey(parent);
 		const resolvedFile = resolve(file);
 		const list = childrenByParent.get(parentKey) ?? [];
 		list.push(resolvedFile);
@@ -571,8 +574,9 @@ function collectDescendants(
 	const queue: string[] = [];
 	for (const seed of seeds) {
 		const resolved = resolve(seed);
-		if (!visited.has(resolved)) {
-			visited.add(resolved);
+		const key = pathComparisonKey(resolved);
+		if (!visited.has(key)) {
+			visited.add(key);
 			queue.push(resolved);
 		}
 	}
@@ -582,9 +586,10 @@ function collectDescendants(
 		if (current === undefined) {
 			continue;
 		}
-		for (const child of childrenByParent.get(current) ?? []) {
-			if (!visited.has(child)) {
-				visited.add(child);
+		for (const child of childrenByParent.get(pathComparisonKey(current)) ?? []) {
+			const childKey = pathComparisonKey(child);
+			if (!visited.has(childKey)) {
+				visited.add(childKey);
 				discovered.push(child);
 				queue.push(child);
 			}
@@ -612,7 +617,7 @@ async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise
 	if (input.fileKeyMatch !== undefined) {
 		const direct = [...baseFiles, ...siblingFiles].filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(direct, input.belongs)) {
-			return [...new Set(direct.map((file) => resolve(file)))];
+			return uniquePaths(direct);
 		}
 	}
 	const childrenByParent =
@@ -636,13 +641,7 @@ async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise
 		directOwnerFiles: input.directOwnerFiles,
 	});
 	const agentForks = collectDescendants(agentRunFiles, childrenByParent, visited);
-	return [
-		...new Set(
-			[...eligibleBase, ...forkFiles, ...agentRunFiles, ...agentForks].map((file) =>
-				resolve(file),
-			),
-		),
-	];
+	return uniquePaths([...eligibleBase, ...forkFiles, ...agentRunFiles, ...agentForks]);
 }
 
 function sessionFileCandidates(
@@ -651,7 +650,7 @@ function sessionFileCandidates(
 	fileKeyMatch: ((file: string) => boolean) | undefined,
 ): readonly string[] {
 	const candidates =
-		detachedFile === undefined || files.includes(detachedFile)
+		detachedFile === undefined || files.some((file) => samePath(file, detachedFile))
 			? files
 			: [...files, detachedFile];
 	return fileKeyMatch === undefined ? candidates : candidates.filter(fileKeyMatch);
@@ -671,11 +670,12 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 		ancestorFiles: layout.ancestorFiles,
 		readHeader,
 		ownerOf: (file) => {
-			const ownerFile = ownerByFile.get(file);
+			const key = pathComparisonKey(file);
+			const ownerFile = ownerByFile.get(key);
 			if (ownerFile !== undefined) {
 				return { kind: "file", file: ownerFile };
 			}
-			return directOwnerFiles.has(file) ? { kind: "current" } : undefined;
+			return directOwnerFiles.has(key) ? { kind: "current" } : undefined;
 		},
 	});
 	const fileKeyMatch =
@@ -695,7 +695,9 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 	const detached = presentText(scope.detachedCurrentFile);
 	const detachedFile = detached === undefined ? undefined : resolve(detached);
 	const canScan = async (file: string) =>
-		file === detachedFile ? (await readHeader(file)) !== undefined : belongs(file);
+		detachedFile !== undefined && samePath(file, detachedFile)
+			? (await readHeader(file)) !== undefined
+			: belongs(file);
 	const selected = await newestFirst(sessionFileCandidates(files, detachedFile, fileKeyMatch));
 	const selectedPaths = selected.map(({ file }) => file);
 	const searchRoot = searchRootFor(layout, selectedPaths);

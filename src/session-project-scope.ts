@@ -1,10 +1,11 @@
 import { type Dirent, existsSync, type Stats } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
-import { errorCode, isRecord, optionalString } from "./contracts.ts";
+import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
 import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
+import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
 
 const HEADER_CHUNK_BYTES = 4 * 1024;
 const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
@@ -111,10 +112,6 @@ export async function newestFirst(files: readonly string[]): Promise<SessionFile
 		.sort((a, b) => b.mtime - a.mtime);
 }
 
-function nonEmpty(value: string | undefined): string | undefined {
-	return value === undefined || value === "" ? undefined : value;
-}
-
 function insideDir(dir: string, file: string): boolean {
 	const rel = relative(dir, file);
 	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -122,12 +119,15 @@ function insideDir(dir: string, file: string): boolean {
 
 export function historyProjectCwd(launchCwd: string, activeCwd: string): string {
 	const active = resolve(activeCwd);
-	if (active === launchCwd) {
+	if (samePath(active, launchCwd)) {
 		return launchCwd;
 	}
 	const activeRoot = gitWorktreeRoot(active);
 	if (activeRoot !== undefined) {
-		return activeRoot === gitWorktreeRoot(launchCwd) ? launchCwd : activeRoot;
+		const launchRoot = gitWorktreeRoot(launchCwd);
+		return launchRoot !== undefined && samePath(activeRoot, launchRoot)
+			? launchCwd
+			: activeRoot;
 	}
 	return insideDir(launchCwd, active) ? launchCwd : active;
 }
@@ -169,8 +169,8 @@ type CachedHeader = {
 };
 const cachedHeaders = new Map<string, CachedHeader>();
 
-function matchingCachedHeader(file: string, info: Stats): CachedHeader | undefined {
-	const cached = cachedHeaders.get(file);
+function matchingCachedHeader(key: string, info: Stats): CachedHeader | undefined {
+	const cached = cachedHeaders.get(key);
 	if (cached === undefined) {
 		return undefined;
 	}
@@ -181,23 +181,23 @@ function matchingCachedHeader(file: string, info: Stats): CachedHeader | undefin
 		cached.mtimeMs === info.mtimeMs &&
 		cached.ctimeMs === info.ctimeMs
 	) {
-		cachedHeaders.delete(file);
-		cachedHeaders.set(file, cached);
+		cachedHeaders.delete(key);
+		cachedHeaders.set(key, cached);
 		return cached;
 	}
-	cachedHeaders.delete(file);
+	cachedHeaders.delete(key);
 	return undefined;
 }
 
-function rememberHeader(file: string, info: Stats, header: SessionHeaderInfo | undefined): void {
-	cachedHeaders.delete(file);
+function rememberHeader(key: string, info: Stats, header: SessionHeaderInfo | undefined): void {
+	cachedHeaders.delete(key);
 	if (cachedHeaders.size >= MAX_CACHED_HEADERS) {
 		const oldest = cachedHeaders.keys().next().value;
 		if (oldest !== undefined) {
 			cachedHeaders.delete(oldest);
 		}
 	}
-	cachedHeaders.set(file, {
+	cachedHeaders.set(key, {
 		dev: info.dev,
 		ino: info.ino,
 		size: info.size,
@@ -277,6 +277,7 @@ async function scanSessionHeader(
 
 async function readSessionHeader(
 	file: string,
+	key: string,
 	signal?: AbortSignal,
 ): Promise<SessionHeaderInfo | undefined> {
 	signal?.throwIfAborted();
@@ -285,17 +286,17 @@ async function readSessionHeader(
 		if (!info.isFile()) {
 			return undefined;
 		}
-		const cached = matchingCachedHeader(file, info);
+		const cached = matchingCachedHeader(key, info);
 		if (cached !== undefined) {
 			return cached.header;
 		}
 		const header = await scanSessionHeader(file, signal);
-		rememberHeader(file, info, header);
+		rememberHeader(key, info, header);
 		return header;
 	} catch (error) {
 		signal?.throwIfAborted();
 		if (isIgnorableDiscoveryError(error)) {
-			cachedHeaders.delete(file);
+			cachedHeaders.delete(key);
 			return undefined;
 		}
 		throw error;
@@ -305,10 +306,11 @@ async function readSessionHeader(
 export function headerReader(signal?: AbortSignal): HeaderReader {
 	const cache = new Map<string, Promise<SessionHeaderInfo | undefined>>();
 	return (file) => {
-		const key = resolve(file);
+		const resolved = resolve(file);
+		const key = pathComparisonKey(resolved);
 		let pending = cache.get(key);
 		if (pending === undefined) {
-			pending = readSessionHeader(key, signal);
+			pending = readSessionHeader(resolved, key, signal);
 			cache.set(key, pending);
 		}
 		return pending;
@@ -355,7 +357,7 @@ export function destinationHistoryDir(
 	if (run !== undefined) {
 		return join(run.sessionsRoot, encodedCwd(destinationCwd));
 	}
-	return basename(launch.dir) === encodedCwd(launch.cwd)
+	return samePlatformText(basename(launch.dir), encodedCwd(launch.cwd))
 		? join(dirname(launch.dir), encodedCwd(destinationCwd))
 		: launch.dir;
 }
@@ -383,22 +385,23 @@ async function ancestorChain(
 ): Promise<SessionAncestor[]> {
 	const seen = new Set<string>();
 	if (originFile !== undefined) {
-		seen.add(resolve(originFile));
+		seen.add(pathComparisonKey(originFile));
 	}
 	const chain: SessionAncestor[] = [];
-	const first = nonEmpty(start);
+	const first = presentText(start);
 	let current = first === undefined ? undefined : resolve(first);
 	while (current !== undefined) {
-		if (seen.has(current)) {
+		const key = pathComparisonKey(current);
+		if (seen.has(key)) {
 			break;
 		}
-		seen.add(current);
+		seen.add(key);
 		const header = await readHeader(current);
 		if (header === undefined) {
 			break;
 		}
 		chain.push({ file: current, header });
-		const next = nonEmpty(header.parentSession);
+		const next = presentText(header.parentSession);
 		current = next === undefined ? undefined : resolve(next);
 	}
 	return chain;
@@ -445,11 +448,11 @@ export function isSubagentFile(file: string, layout: ProjectLayout): boolean {
 	}
 	for (const dir of [layout.projectDir, layout.localDir]) {
 		if (dir !== undefined && insideDir(dir, resolved)) {
-			return dirname(resolved) !== dir;
+			return !samePath(dirname(resolved), dir);
 		}
 	}
 	const siblingDir = siblingProjectDirOf(resolved, layout.sessionsRoot);
-	return siblingDir !== undefined && dirname(resolved) !== siblingDir;
+	return siblingDir !== undefined && !samePath(dirname(resolved), siblingDir);
 }
 
 async function listSiblingSessionFiles(sessionsRoot: string): Promise<string[]> {
@@ -481,18 +484,19 @@ async function toCachedOwnerLayout(
 ): Promise<CachedSiblingLayout> {
 	const resolvedFile = resolve(file);
 	const localDir = siblingProjectDirOf(resolvedFile, lookup.runCtx.sessionsRoot);
-	const ownerCwd = nonEmpty(header.cwd);
+	const ownerCwd = presentText(header.cwd);
 	const resolvedOwnerCwd = ownerCwd === undefined ? lookup.cwd : resolve(ownerCwd);
 	const chain = await ancestorChain(header.parentSession, lookup.readHeader, resolvedFile);
 	const root = chain.at(-1);
 	if (root !== undefined && agentRunContext(dirname(root.file)) === undefined) {
 		const rootDir = dirname(root.file);
-		const rootCwd = nonEmpty(root.header.cwd);
+		const rootCwd = presentText(root.header.cwd);
 		return {
 			anchorFile: resolvedFile,
 			layout: {
 				projectDir: rootDir,
-				localDir: localDir === rootDir ? undefined : localDir,
+				localDir:
+					localDir !== undefined && samePath(localDir, rootDir) ? undefined : localDir,
 				projectCwd: rootCwd === undefined ? resolvedOwnerCwd : resolve(rootCwd),
 				localCwd: resolvedOwnerCwd,
 				ancestorFiles: [resolvedFile, ...chain.map((item) => item.file)],
@@ -560,8 +564,8 @@ async function matchFallbackCwdLayout(
 	}));
 	const matchingFiles = headers
 		.filter(({ header }) => {
-			const headerCwd = nonEmpty(header?.cwd);
-			return headerCwd !== undefined && resolve(headerCwd) === lookup.cwd;
+			const headerCwd = presentText(header?.cwd);
+			return headerCwd !== undefined && samePath(headerCwd, lookup.cwd);
 		})
 		.map(({ file }) => file);
 	if (matchingFiles.length === 0) {
@@ -589,7 +593,7 @@ async function discoverSiblingProjectLayout(
 	runCtx: AgentRunContext,
 	readHeader: HeaderReader,
 ): Promise<DiscoveredLayout> {
-	const cacheKey = `${runCtx.sessionsRoot}\0${runCtx.ownerId}\0${cwd}`;
+	const cacheKey = `${pathComparisonKey(runCtx.sessionsRoot)}\0${runCtx.ownerId}\0${pathComparisonKey(cwd)}`;
 	const cached = resolvedSiblingLayouts.get(cacheKey);
 	if (cached !== undefined && isValidCachedLayout(cached)) {
 		return cached.layout;
@@ -621,11 +625,11 @@ function ancestorAgentRunLayout(
 	const rootDir = dirname(ancestor.file);
 	const nearestMain = chain.find((item) => agentRunContext(dirname(item.file)) === undefined);
 	const localDir = nearestMain === undefined ? undefined : dirname(nearestMain.file);
-	const ancestorCwd = nonEmpty(ancestor.header.cwd);
-	const localMainCwd = nonEmpty(nearestMain?.header.cwd);
+	const ancestorCwd = presentText(ancestor.header.cwd);
+	const localMainCwd = presentText(nearestMain?.header.cwd);
 	return {
 		projectDir: rootDir,
-		localDir: localDir === rootDir ? undefined : localDir,
+		localDir: localDir !== undefined && samePath(localDir, rootDir) ? undefined : localDir,
 		projectCwd: ancestorCwd === undefined ? cwd : resolve(ancestorCwd),
 		localCwd: localMainCwd === undefined ? cwd : resolve(localMainCwd),
 		sessionsRoot: runCtx.sessionsRoot,
@@ -641,9 +645,9 @@ async function resolveAgentRunLayout(
 	runCtx: AgentRunContext,
 	readHeader: HeaderReader,
 ): Promise<ProjectLayout> {
-	const currentFile = nonEmpty(scope.currentFile);
+	const currentFile = presentText(scope.currentFile);
 	const parent =
-		nonEmpty(scope.parentSession) ??
+		presentText(scope.parentSession) ??
 		(currentFile === undefined ? undefined : (await readHeader(currentFile))?.parentSession);
 	const chain = await ancestorChain(parent, readHeader, currentFile);
 	const ancestor = chain.at(-1);
@@ -665,7 +669,7 @@ async function resolveAgentRunLayout(
 
 function existingAgentRunsDir(sessionsRoot: string, projectDir: string): string | undefined {
 	const candidate = join(sessionsRoot, "agent-runs");
-	return resolve(candidate) !== projectDir && existsSync(candidate) ? candidate : undefined;
+	return !samePath(candidate, projectDir) && existsSync(candidate) ? candidate : undefined;
 }
 
 function chooseSessionsRoot(localDir: string, rootDir: string): string {
@@ -687,7 +691,7 @@ async function resolveRootAgentRunMainLayout(
 ): Promise<ProjectLayout> {
 	const discovered = await discoverSiblingProjectLayout(local.cwd, rootRunCtx, readHeader);
 	const localDir =
-		discovered.projectDir === undefined || discovered.projectDir === local.dir
+		discovered.projectDir === undefined || samePath(discovered.projectDir, local.dir)
 			? undefined
 			: local.dir;
 	return {
@@ -707,9 +711,9 @@ async function resolveMainSessionLayout(
 	cwd: string,
 	readHeader: HeaderReader,
 ): Promise<ProjectLayout> {
-	const currentFile = nonEmpty(scope.currentFile);
+	const currentFile = presentText(scope.currentFile);
 	const parent =
-		nonEmpty(scope.parentSession) ??
+		presentText(scope.parentSession) ??
 		(currentFile === undefined ? undefined : (await readHeader(currentFile))?.parentSession);
 	const chain = await ancestorChain(parent, readHeader, currentFile);
 	const ancestorFiles = chain.map((item) => item.file);
@@ -729,11 +733,11 @@ async function resolveMainSessionLayout(
 		return resolveRootAgentRunMainLayout(rootRunCtx, { dir, cwd, ancestorFiles }, readHeader);
 	}
 	const rootDir = dirname(root.file);
-	const rootCwd = nonEmpty(root.header.cwd);
+	const rootCwd = presentText(root.header.cwd);
 	const sessionsRoot = chooseSessionsRoot(dir, rootDir);
 	return {
 		projectDir: rootDir,
-		localDir: rootDir === dir ? undefined : dir,
+		localDir: samePath(rootDir, dir) ? undefined : dir,
 		projectCwd: rootCwd === undefined ? cwd : resolve(rootCwd),
 		localCwd: cwd,
 		sessionsRoot,
@@ -748,7 +752,7 @@ export async function resolveProjectLayout(
 ): Promise<ProjectLayout> {
 	const dir = resolve(scope.dir);
 	const cwd = resolve(scope.cwd);
-	const currentFile = nonEmpty(scope.currentFile);
+	const currentFile = presentText(scope.currentFile);
 	const runCtx = agentRunContext(currentFile === undefined ? dir : dirname(currentFile));
 	if (runCtx === undefined) {
 		return resolveMainSessionLayout(scope, dir, cwd, readHeader);
@@ -758,21 +762,25 @@ export async function resolveProjectLayout(
 
 export function fileSource(file: string, layout: ProjectLayout): string {
 	const resolved = resolve(file);
-	if (layout.projectDir !== undefined && insideDir(layout.projectDir, resolved)) {
-		return relative(layout.projectDir, resolved);
-	}
-	return relative(layout.sessionsRoot, resolved);
+	const rel =
+		layout.projectDir !== undefined && insideDir(layout.projectDir, resolved)
+			? relative(layout.projectDir, resolved)
+			: relative(layout.sessionsRoot, resolved);
+	return rel.replaceAll(sep, "/");
 }
 
 export function searchRootFor(layout: ProjectLayout, files: readonly string[]): string {
 	const { projectDir, sessionsRoot } = layout;
-	if (files.length === 0) {
+	const first = files[0];
+	if (first === undefined) {
 		return projectDir ?? sessionsRoot;
 	}
 	if (projectDir !== undefined && files.every((file) => insideDir(projectDir, file))) {
 		return projectDir;
 	}
-	return files.every((file) => insideDir(sessionsRoot, file)) ? sessionsRoot : resolve("/");
+	return files.every((file) => insideDir(sessionsRoot, file))
+		? sessionsRoot
+		: (presentText(parse(resolve(first)).root) ?? resolve("/"));
 }
 
 type RunOwner =
@@ -790,35 +798,38 @@ export type MembershipConfig = {
 };
 
 function matchesProjectCwd(headerCwd: string | undefined, config: MembershipConfig): boolean {
-	const cwd = nonEmpty(headerCwd);
+	const cwd = presentText(headerCwd);
 	if (cwd === undefined) {
 		return false;
 	}
-	const resolvedCwd = resolve(cwd);
 	return (
-		resolvedCwd === config.cwd ||
-		(config.localCwd !== undefined && resolvedCwd === config.localCwd)
+		samePath(cwd, config.cwd) ||
+		(config.localCwd !== undefined && samePath(cwd, config.localCwd))
 	);
 }
 
 /** Scope memoization is owned by one enumeration; forked and subagent runs inherit their parent's project. */
 export function membership(config: MembershipConfig): (file: string) => Promise<boolean> {
 	const visible = new Map<string, boolean>();
-	const rawCurrent = nonEmpty(config.currentFile);
-	const currentFile = rawCurrent === undefined ? undefined : resolve(rawCurrent);
-	const ancestors = new Set((config.ancestorFiles ?? []).map((file) => resolve(file)));
-	const fileBelongs = async (key: string, header: SessionHeaderInfo): Promise<boolean> => {
-		if (key === currentFile || ancestors.has(key)) {
+	const rawCurrent = presentText(config.currentFile);
+	const currentKey = rawCurrent === undefined ? undefined : pathComparisonKey(rawCurrent);
+	const ancestors = new Set((config.ancestorFiles ?? []).map((file) => pathComparisonKey(file)));
+	const fileBelongs = async (
+		resolvedFile: string,
+		key: string,
+		header: SessionHeaderInfo,
+	): Promise<boolean> => {
+		if (key === currentKey || ancestors.has(key)) {
 			return true;
 		}
-		const parent = nonEmpty(header.parentSession);
+		const parent = presentText(header.parentSession);
 		if (parent !== undefined) {
 			const resolvedParent = resolve(parent);
 			if ((await config.readHeader(resolvedParent)) !== undefined) {
 				return belongs(resolvedParent);
 			}
 		}
-		const owner = config.ownerOf(key);
+		const owner = config.ownerOf(resolvedFile);
 		if (owner?.kind === "current") {
 			return true;
 		}
@@ -828,17 +839,18 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 		return matchesProjectCwd(header.cwd, config);
 	};
 	const belongs = async (file: string): Promise<boolean> => {
-		const key = resolve(file);
+		const resolved = resolve(file);
+		const key = pathComparisonKey(resolved);
 		const known = visible.get(key);
 		if (known !== undefined) {
 			return known;
 		}
 		visible.set(key, false);
-		const header = await config.readHeader(key);
+		const header = await config.readHeader(resolved);
 		if (header === undefined) {
 			return false;
 		}
-		const allowed = await fileBelongs(key, header);
+		const allowed = await fileBelongs(resolved, key, header);
 		visible.set(key, allowed);
 		return allowed;
 	};

@@ -25,13 +25,17 @@ export function checkPolicy(root: string): readonly string[] {
 	const maintained = files.filter((file) => /\.[cm]?[jt]sx?$/u.test(file));
 	const problems = [...settingsProblems(root, files, lintConfig)];
 	const linted = new Set(
-		execFileSync(resolve(root, "node_modules/.bin/oxlint"), ["--debug", "files", "."], {
-			cwd: root,
-			encoding: "utf8",
-		})
+		execFileSync(
+			process.execPath,
+			[resolve(root, "node_modules/oxlint/bin/oxlint"), "--debug", "files", "."],
+			{
+				cwd: root,
+				encoding: "utf8",
+			},
+		)
 			.trim()
-			.split("\n")
-			.map((file) => relative(root, resolve(root, file))),
+			.split(/\r?\n/u)
+			.map((file) => relative(root, resolve(root, file)).replaceAll("\\", "/")),
 	);
 	for (const file of maintained) {
 		if (!linted.has(file)) {

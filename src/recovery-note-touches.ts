@@ -13,6 +13,7 @@ import {
 import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
+import { hasWindowsDrivePrefix, samePlatformText, toPosixSlashes } from "./paths.ts";
 
 export type ScannedNoteEntry = {
 	readonly entry: EntryLike;
@@ -26,11 +27,17 @@ export type NoteTarget = {
 	readonly referenceScope?: string | undefined;
 };
 /** Normalize journal path spelling without resolving archived evidence against today's filesystem. */
-export function noteTargetKey(target: NoteTarget): string {
+export function noteTargetKey(
+	target: NoteTarget,
+	platform: NodeJS.Platform = process.platform,
+): string {
 	const location = target.referenceScope ?? target.absPath ?? "";
+	const normalizedLocation = posix.normalize(toPosixSlashes(location));
+	const normalizedPath = posix.normalize(toPosixSlashes(target.notePath));
+	const caseFold = platform === "win32" || hasWindowsDrivePrefix(normalizedLocation);
 	return JSON.stringify([
-		posix.normalize(location.replaceAll("\\", "/")),
-		posix.normalize(target.notePath.replaceAll("\\", "/")),
+		caseFold ? normalizedLocation.toLowerCase() : normalizedLocation,
+		caseFold ? normalizedPath.toLowerCase() : normalizedPath,
 	]);
 }
 export type NoteTouch = NoteTarget & {
@@ -195,6 +202,13 @@ function collectResultMap(
 	return results;
 }
 
+function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
+	const slash = toPosixSlashes(rawPath.trim());
+	const suffix = `/${callPath}`;
+	return slash.length > suffix.length && samePlatformText(slash.slice(-suffix.length), suffix)
+		? slash.slice(0, slash.length - suffix.length)
+		: undefined;
+}
 function inferDirFromCall(
 	call: ToolCallLike,
 	results: ReadonlyMap<string, ToolResultInfo>,
@@ -207,14 +221,9 @@ function inferDirFromCall(
 	const parsed = extractNotesResultTarget(res.text);
 	const rawCallPath = isRecord(call.arguments) ? optionalString(call.arguments.path) : undefined;
 	const callPath = rawCallPath === undefined ? "" : normalizeRelPath(rawCallPath);
-	if (parsed === undefined || callPath === "") {
-		return undefined;
-	}
-	const slash = parsed.rawPath.trim().replaceAll("\\", "/");
-	const suffix = `/${callPath}`;
-	return slash.endsWith(suffix) && slash.length > suffix.length
-		? slash.slice(0, slash.length - suffix.length)
-		: undefined;
+	return parsed === undefined || callPath === ""
+		? undefined
+		: stripNotesFileSuffix(parsed.rawPath, callPath);
 }
 
 function assistantCallsOf(entry: EntryLike): readonly ToolCallLike[] {

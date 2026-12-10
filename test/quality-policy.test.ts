@@ -94,8 +94,8 @@ await test("used formatter suppressions cannot hide maintained source from accep
 				const source = sourcePolicies(project.root, ["hidden.ts"])[0];
 				assert.ok(source);
 				const ignored = await runCli(
-					join(repository, "node_modules/.bin/oxfmt"),
-					["--check", "hidden.ts"],
+					process.execPath,
+					[join(repository, "node_modules/oxfmt/bin/oxfmt"), "--check", "hidden.ts"],
 					project.root,
 				);
 				assert.equal(ignored.signal, null);
