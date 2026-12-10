@@ -19,12 +19,6 @@
 		"ui.ts",
 		"src"
 	],
-	"os": [
-		"darwin",
-		"linux",
-		"android",
-		"win32"
-	],
 	"type": "module",
 	"scripts": {
 		"check": "tsc --noEmit",

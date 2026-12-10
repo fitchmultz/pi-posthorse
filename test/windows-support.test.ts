@@ -29,15 +29,15 @@ import { renderSessionNotes } from "../src/recovery-notes.ts";
 import { commandGroups, matchesFileKey } from "../src/session-files.ts";
 import { fixture, repository } from "./quality-support.ts";
 
-await test("package manifests include win32 alongside darwin, linux, and android", () => {
+await test("package manifests omit os allowlists so Windows and other Node platforms install without EBADPLATFORM", () => {
 	const pkg = readObject(join(repository, "package.json"));
 	const lock = readObject(join(repository, "package-lock.json"));
 	const packages = lock.packages;
 	assert.ok(isRecord(packages), "expected packages map in package-lock.json");
 	const rootLock = packages[""];
 	assert.ok(isRecord(rootLock), "expected root package entry in package-lock.json");
-	assert.deepEqual(pkg.os, ["darwin", "linux", "android", "win32"]);
-	assert.deepEqual(rootLock.os, ["darwin", "linux", "android", "win32"]);
+	assert.equal(pkg.os, undefined);
+	assert.equal(rootLock.os, undefined);
 });
 
 await test("noteRelative normalizes Windows backslashes to forward slashes and rejects Windows absolute or drive-relative paths", () => {
