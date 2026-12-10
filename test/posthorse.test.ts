@@ -5930,6 +5930,11 @@ await test("notes, history, and new_context tool schemas disallow unknown extra 
 			valid: { handoff: "continue" },
 			invalid: { handoff: "continue", unknownExtra: "nope" },
 		},
+		{
+			name: "get_context_remaining",
+			valid: {},
+			invalid: { unknownExtra: true },
+		},
 	] as const;
 	for (const { name, valid, invalid } of cases) {
 		const schema = requireValue(byName.get(name)?.parameters, `${name} schema`);
