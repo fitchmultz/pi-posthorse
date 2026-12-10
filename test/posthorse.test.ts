@@ -20,7 +20,7 @@ import {
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { test, mock } from "node:test";
 import { promisify } from "node:util";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -3808,6 +3808,67 @@ await test("bash and codemode start without consulting the notes session", async
 	assert.equal(header.mock.callCount(), 0);
 });
 
+await test("batch edits using tilde paths adopt inherited fork notes", async (t) => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-tilde-notes-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const homeVar = process.platform === "win32" ? "USERPROFILE" : "HOME";
+	const originalHome = process.env[homeVar];
+	process.env[homeVar] = home;
+	t.after(() => {
+		if (originalHome === undefined) {
+			delete process.env[homeVar];
+		} else {
+			process.env[homeVar] = originalHome;
+		}
+	});
+	const cwd = join(home, "project");
+	const root = join(cwd, ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	const parentFile = join(cwd, "parent.jsonl");
+	const manager = SessionManager.inMemory(cwd);
+	manager.newSession({ parentSession: parentFile });
+	const owner = requireValue(manager.getHeader());
+	const scope = forkScope(owner);
+	manager.appendCustomEntry(NOTES_BINDING, {
+		version: 1,
+		kind: "fork",
+		owner,
+		root,
+		scope,
+		source: { root, scope: "" },
+		seeds: [],
+		absent: [],
+	});
+	const { handlers, tools, context: base } = await setup();
+	const context = { ...base, cwd, sessionManager: manager };
+	const call = requireValue(handlers.get("tool_call"));
+	for (const toolName of ["replace_text", "write_files", "apply_patch"]) {
+		const name = `${toolName}.md`;
+		const source = join(root, name);
+		const target = join(root, scope, name);
+		const path = `~/${relative(home, target).split(sep).join("/")}`;
+		writeFileSync(source, "inherited");
+		const read = await run(tools, "notes", { op: "read", path: name }, context);
+		assert.match(toolText(read), /^Read-only live reference:/u);
+		assert.equal(existsSync(target), false);
+		const input =
+			toolName === "apply_patch"
+				? {
+						input: `*** Begin Patch\n*** Update File: ${path}\n@@\n-inherited\n+edited\n*** End Patch`,
+					}
+				: {
+						files: [
+							toolName === "replace_text"
+								? { path, edits: [{ oldText: "inherited", newText: "edited" }] }
+								: { path, mode: "replace", content: "edited" },
+						],
+					};
+		await call({ toolName, toolCallId: toolName, input }, context);
+		assert.equal(readFileSync(target, "utf8"), "inherited", toolName);
+		assert.equal(readFileSync(source, "utf8"), "inherited", toolName);
+	}
+});
+
 await test("resuming a fork defers ancestor reads and still discovers legacy cross-project notes", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-resumed-notes-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -4274,6 +4335,12 @@ await test("long notes page fully, empty writes clear, appends stay separated, a
 			notes({ op: "write", path: "big.md" }),
 			/"content" is required for op "write"/,
 		);
+
+		for (const op of ["write", "append"]) {
+			await assert.rejects(notes({ op, content: "text" }), {
+				message: `notes ${op} requires "path" relative to the notes directory (for example: {"op":"${op}","path":"task.md","content":"..."})`,
+			});
+		}
 
 		await notes({ op: "append", path: "log.md", content: "A" });
 		await notes({ op: "append", path: "log.md", content: "B\n" });
