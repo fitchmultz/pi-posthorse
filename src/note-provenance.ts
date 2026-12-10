@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
-import { toPosixSlashes } from "./paths.ts";
+import { noteLookupKey, toPosixSlashes } from "./paths.ts";
 import { sessionLines } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
@@ -184,7 +184,7 @@ export async function resolveReference(
 		if (
 			binding === undefined ||
 			binding.kind === "project" ||
-			ownedPaths(binding, entries).has(path)
+			ownedPaths(binding, entries).has(noteLookupKey(path))
 		) {
 			return;
 		}

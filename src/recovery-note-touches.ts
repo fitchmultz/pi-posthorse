@@ -13,7 +13,12 @@ import {
 import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
-import { hasWindowsDrivePrefix, samePlatformText, toPosixSlashes } from "./paths.ts";
+import {
+	hasWindowsDrivePrefix,
+	isArchivedManagedForksPath,
+	samePlatformText,
+	toPosixSlashes,
+} from "./paths.ts";
 
 export type ScannedNoteEntry = {
 	readonly entry: EntryLike;
@@ -138,6 +143,22 @@ function unscopedNoteTarget(trimmed: string, slash: string): NoteTarget | undefi
 	const rel = normalizeRelPath(slash);
 	return rel === "" ? undefined : { notePath: rel };
 }
+function matchedNoteTarget(
+	trimmed: string,
+	slash: string,
+	matched: string,
+	fromNotesTool: boolean,
+): NoteTarget | undefined {
+	const rel = isArchivedManagedForksPath(matched, slash) ? "" : normalizeRelPath(matched);
+	if (rel === "") {
+		return undefined;
+	}
+	if (absoluteSlashPath(slash)) {
+		return { notePath: rel, absPath: trimmed };
+	}
+	// The journal does not record a file tool's working directory, so its relative path has no known base.
+	return fromNotesTool ? { notePath: rel } : undefined;
+}
 function resolveNoteTarget(
 	rawPath: string | undefined,
 	knownDirs: ReadonlySet<string>,
@@ -147,18 +168,10 @@ function resolveNoteTarget(
 		return undefined;
 	}
 	const trimmed = rawPath.trim();
-	const slash = trimmed.replaceAll("\\", "/");
+	const slash = toPosixSlashes(trimmed);
 	const matched = matchNoteDirectory(slash, [...knownDirs])?.path ?? matchMarkerPath(slash);
 	if (matched !== undefined) {
-		const rel = matched.startsWith(".forks/") ? "" : normalizeRelPath(matched);
-		if (rel === "") {
-			return undefined;
-		}
-		if (absoluteSlashPath(slash)) {
-			return { notePath: rel, absPath: trimmed };
-		}
-		// The journal does not record a file tool's working directory, so its relative path has no known base.
-		return fromNotesTool ? { notePath: rel } : undefined;
+		return matchedNoteTarget(trimmed, slash, matched, fromNotesTool);
 	}
 	return fromNotesTool ? unscopedNoteTarget(trimmed, slash) : undefined;
 }
@@ -425,6 +438,27 @@ function touchesFromToolResult(
 	];
 }
 
+function notesDirectoryKey(directory: string): string {
+	const slash = toPosixSlashes(directory.trim()).replace(/\/+$/u, "");
+	return process.platform === "win32" || hasWindowsDrivePrefix(slash)
+		? slash.toLowerCase()
+		: slash;
+}
+
+function mergeKnownDirectories(
+	directories: ReadonlySet<string>,
+	learned: ReadonlySet<string>,
+): ReadonlySet<string> {
+	const byKey = new Map<string, string>();
+	for (const directory of [...directories, ...learned]) {
+		const key = notesDirectoryKey(directory);
+		if (key !== "" && !byKey.has(key)) {
+			byKey.set(key, directory);
+		}
+	}
+	return new Set(byKey.values());
+}
+
 export function collectTouches(
 	entries: readonly ScannedNoteEntry[],
 	directories: ReadonlySet<string> = new Set(),
@@ -433,7 +467,7 @@ export function collectTouches(
 	readonly defaultDir?: string | undefined;
 } {
 	const results = collectResultMap(entries);
-	const knownDirs = new Set(directories).union(learnNotesDirs(entries, results));
+	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(entries, results));
 	const handledResultIds = new Set<string>();
 	const touches: NoteTouch[] = [];
 	for (const item of entries) {

@@ -8,6 +8,10 @@ import {
 	isFullyQualifiedWindowsPath,
 	platformPath,
 	samePath,
+	isManagedForksPath,
+	noteLookupKey,
+	isArchivedManagedForksPath,
+	samePlatformText,
 	toPosixSlashes,
 } from "./paths.ts";
 
@@ -109,7 +113,7 @@ export function noteRelative(path: string, platform: NodeJS.Platform = process.p
 	if (
 		path.split(/[/\\]/u).includes("..") ||
 		normalized === "" ||
-		normalized.split("/")[0] === ".forks"
+		isManagedForksPath(normalized, platform)
 	) {
 		throw new Error(
 			`Invalid note path ${JSON.stringify(path)}: must stay outside managed .forks paths and inside its scope.`,
@@ -292,10 +296,15 @@ export function seedsOf(binding: NoteBinding, entries: readonly EntryLike[]): re
 	}
 	return [...seeds.values()];
 }
-export function ownedPaths(binding: NoteBinding, entries: readonly EntryLike[]): Set<string> {
+export function ownedPaths(
+	binding: NoteBinding,
+	entries: readonly EntryLike[],
+	platform: NodeJS.Platform = process.platform,
+): Set<string> {
+	const keyOf = (path: string): string => noteLookupKey(path, platform);
 	const paths = new Set(
 		binding.kind === "fork"
-			? [...binding.absent, ...binding.seeds.map((seed) => seed.path)]
+			? [...binding.absent.map(keyOf), ...binding.seeds.map((seed) => keyOf(seed.path))]
 			: [],
 	);
 	for (const record of touchRecords(entries)) {
@@ -304,13 +313,30 @@ export function ownedPaths(binding: NoteBinding, entries: readonly EntryLike[]):
 		}
 		for (const file of record.files) {
 			if (file.kind !== "read" && sameScope(binding, file)) {
-				paths.add(file.path);
+				paths.add(keyOf(file.path));
 			}
 		}
 	}
 	return paths;
 }
 /** Pure longest-prefix matching is also used for historical paths on unavailable filesystems. */
+function matchSingleNoteDirectory(
+	slash: string,
+	directory: string,
+	platform: NodeJS.Platform,
+): string | undefined {
+	const normalized = toPosixSlashes(directory).replace(/\/+$/u, "");
+	const prefix = `${normalized}/`;
+	const foldCase =
+		platform === "win32" || hasWindowsDrivePrefix(slash) || hasWindowsDrivePrefix(normalized);
+	if (!samePlatformText(slash.slice(0, prefix.length), prefix, foldCase ? "win32" : platform)) {
+		return undefined;
+	}
+	const part = slash.slice(prefix.length);
+	return part === "" || isArchivedManagedForksPath(part, slash, foldCase ? "win32" : platform)
+		? undefined
+		: part;
+}
 export function matchNoteDirectory(
 	path: string,
 	directories: readonly string[],
@@ -318,17 +344,8 @@ export function matchNoteDirectory(
 ): { readonly directory: string; readonly path: string } | undefined {
 	const slash = toPosixSlashes(path);
 	for (const directory of directories.toSorted((a, b) => b.length - a.length)) {
-		const normalized = toPosixSlashes(directory).replace(/\/+$/u, "");
-		const prefix = `${normalized}/`;
-		const head = slash.slice(0, prefix.length);
-		const matches =
-			platform === "win32" ||
-			hasWindowsDrivePrefix(slash) ||
-			hasWindowsDrivePrefix(normalized)
-				? head.toLowerCase() === prefix.toLowerCase()
-				: head === prefix;
-		const part = matches ? slash.slice(prefix.length) : "";
-		if (part !== "" && part !== ".forks" && !part.startsWith(".forks/")) {
+		const part = matchSingleNoteDirectory(slash, directory, platform);
+		if (part !== undefined) {
 			return { directory, path: part };
 		}
 	}

@@ -84,6 +84,35 @@ export function samePlatformText(
 		: left === right;
 }
 
+/** True when a forward-slash relative path enters `.forks` (case-insensitive on Windows). */
+export function isManagedForksPath(
+	slashPath: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	const first = slashPath.split("/")[0] ?? "";
+	return platform === "win32" ? first.toLowerCase() === ".forks" : first === ".forks";
+}
+
+/** True when `slashPath` enters `.forks` under `platform` or a Windows-drive-prefixed context path. */
+export function isArchivedManagedForksPath(
+	slashPath: string,
+	contextPath: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	return isManagedForksPath(
+		slashPath,
+		platform === "win32" || hasWindowsDrivePrefix(contextPath) ? "win32" : platform,
+	);
+}
+
+/** Case-fold relative note paths on Windows for fork-ownership lookups while keeping POSIX exact. */
+export function noteLookupKey(
+	relativePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	return platform === "win32" ? relativePath.toLowerCase() : relativePath;
+}
+
 /** Native ripgrep executable name on `platform`, matching Pi's managed `bin` directory. */
 export function ripgrepBinaryName(platform: NodeJS.Platform = process.platform): string {
 	return platform === "win32" ? "rg.exe" : "rg";

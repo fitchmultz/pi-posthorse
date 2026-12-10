@@ -1,23 +1,32 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { test } from "node:test";
 import { readObject, resolvedLint, settingsProblems } from "../scripts/quality-settings.ts";
 import { isRecord, type EntryLike, type ProjectedEntry } from "../src/contracts.ts";
-import { matchNoteDirectory, noteRelative } from "../src/note-scopes.ts";
+import { isAbsoluteToolPath, resolveGuardedToolPath } from "../src/note-guards.ts";
+import { shortKey } from "../src/message-text.ts";
+import {
+	NOTES_BINDING,
+	matchNoteDirectory,
+	noteRelative,
+	ownedPaths,
+	type NoteBinding,
+} from "../src/note-scopes.ts";
 import { normalizeCoreToolPath } from "../src/note-tool-effects.ts";
 import {
 	isFullyQualifiedWindowsPath,
 	normalizeWindowsShellPath,
+	noteLookupKey,
 	pathComparisonKey,
 	ripgrepArgumentBudget,
 	ripgrepBinaryName,
 	samePath,
 	uniquePaths,
 } from "../src/paths.ts";
-import { noteTargetKey } from "../src/recovery-note-touches.ts";
+import { collectTouches, noteTargetKey } from "../src/recovery-note-touches.ts";
 import { renderSessionNotes } from "../src/recovery-notes.ts";
-import { commandGroups } from "../src/session-files.ts";
+import { commandGroups, matchesFileKey } from "../src/session-files.ts";
 import { fixture, repository } from "./quality-support.ts";
 
 await test("package manifests include win32 alongside darwin, linux, and android", () => {
@@ -47,6 +56,8 @@ await test("noteRelative normalizes Windows backslashes to forward slashes and r
 		"sub\\..\\..\\outside.md",
 		".forks\\child\\notes\\task.md",
 		".\\.forks\\child\\notes\\task.md",
+		".FORKS\\child\\notes\\task.md",
+		".\\.FoRkS\\child\\notes\\task.md",
 	]) {
 		assert.throws(() => noteRelative(invalid, "win32"), /Invalid note path/u, invalid);
 	}
@@ -86,6 +97,50 @@ await test("normalizeCoreToolPath expands Windows tildes, shell drive paths, and
 	assert.equal(isFullyQualifiedWindowsPath("\\rooted-without-drive.md"), false);
 });
 
+await test("note guards resolve drive-less rooted Windows paths on Pi's process drive across cross-drive tool cwds", () => {
+	const processCwd = "C:\\Users\\proweb\\launch";
+	const executionCwd = "D:\\worktrees\\feature";
+	const home = "C:\\Users\\proweb";
+	const piCoreResolve = (rawPath: string): string => {
+		const normalized = normalizeCoreToolPath(rawPath, "win32", home);
+		return win32.isAbsolute(normalized)
+			? win32.resolve(processCwd, normalized)
+			: win32.resolve(executionCwd, normalized);
+	};
+
+	for (const tool of ["read", "write", "edit"] as const) {
+		let queriedExecutionCwd = false;
+		const resolveCwd = (): string => {
+			queriedExecutionCwd = true;
+			return executionCwd;
+		};
+		assert.equal(isAbsoluteToolPath(tool, "\\repo\\.pi\\notes\\task.md", "win32", home), true);
+		const guardedRooted = resolveGuardedToolPath(
+			tool,
+			"\\repo\\.pi\\notes\\task.md",
+			resolveCwd,
+			{
+				platform: "win32",
+				processCwd,
+				home,
+			},
+		);
+		assert.equal(guardedRooted, "C:\\repo\\.pi\\notes\\task.md");
+		assert.equal(guardedRooted, piCoreResolve("\\repo\\.pi\\notes\\task.md"));
+		assert.equal(queriedExecutionCwd, false);
+
+		assert.equal(isAbsoluteToolPath(tool, ".pi\\notes\\task.md", "win32", home), false);
+		const guardedRelative = resolveGuardedToolPath(tool, ".pi\\notes\\task.md", resolveCwd, {
+			platform: "win32",
+			processCwd,
+			home,
+		});
+		assert.equal(guardedRelative, "D:\\worktrees\\feature\\.pi\\notes\\task.md");
+		assert.equal(guardedRelative, piCoreResolve(".pi\\notes\\task.md"));
+		assert.equal(queriedExecutionCwd, true);
+	}
+});
+
 await test("Windows path comparison and directory matching fold case while preserving display casing", () => {
 	assert.equal(samePath("c:\\Users\\ProWeb\\Repo", "C:/users/proweb/repo/", "win32"), true);
 	assert.equal(samePath("/Users/ProWeb/Repo", "/users/proweb/repo", "linux"), false);
@@ -119,6 +174,77 @@ await test("Windows path comparison and directory matching fold case while prese
 		),
 		undefined,
 	);
+});
+
+await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, and legacy history fileKey hashes hold", () => {
+	assert.equal(
+		matchNoteDirectory(
+			"C:\\Users\\ProWeb\\repo\\.pi\\notes\\.FORKS\\child\\notes\\Task.md",
+			["C:\\Users\\ProWeb\\repo\\.pi\\notes"],
+			"win32",
+		),
+		undefined,
+	);
+
+	const forkBinding: NoteBinding = {
+		version: 1,
+		kind: "fork",
+		owner: { id: "fork-1", timestamp: "2026-12-10T00:00:00.000Z" },
+		root: "C:\\Users\\ProWeb\\repo\\.pi\\notes",
+		scope: ".forks/2026-12-10T00-00-00-000Z_fork-1/notes",
+		source: { root: "C:\\Users\\ProWeb\\repo\\.pi\\notes", scope: "" },
+		seeds: [],
+		absent: ["Sub/Plan.md"],
+	};
+	const winOwned = ownedPaths(forkBinding, [], "win32");
+	assert.equal(winOwned.has(noteLookupKey("sub/plan.md", "win32")), true);
+	const posixOwned = ownedPaths(
+		{
+			...forkBinding,
+			root: "/workspace/.pi/notes",
+			source: { root: "/workspace/.pi/notes", scope: "" },
+		},
+		[],
+		"linux",
+	);
+	assert.equal(posixOwned.has(noteLookupKey("sub/plan.md", "linux")), false);
+	assert.equal(posixOwned.has(noteLookupKey("Sub/Plan.md", "linux")), true);
+
+	const bindingEntry: EntryLike = {
+		type: "custom",
+		id: "b1",
+		customType: NOTES_BINDING,
+		data: {
+			version: 1,
+			kind: "project",
+			owner: { id: "main-1", timestamp: "2026-12-10T00:00:00.000Z" },
+			root: "C:\\Users\\ProWeb\\repo\\.pi\\notes",
+			scope: "",
+		},
+	};
+	const listResult: EntryLike = {
+		type: "message",
+		id: "r1",
+		message: {
+			role: "toolResult",
+			toolName: "notes",
+			toolCallId: "c1",
+			content: "Notes directory: c:\\users\\proweb\\repo\\.pi\\notes\n(no notes yet)",
+		},
+	};
+	const collected = collectTouches(
+		[
+			{ entry: bindingEntry, entryId: "b1", inRetained: false },
+			{ entry: listResult, entryId: "r1", inRetained: false },
+		],
+		new Set(["C:\\Users\\ProWeb\\repo\\.pi\\notes"]),
+	);
+	assert.equal(collected.defaultDir, "C:\\Users\\ProWeb\\repo\\.pi\\notes");
+
+	const portableSource = "agent-runs/owner-1/run-2/2026-12-10_child.jsonl";
+	const legacyWinSource = "agent-runs\\owner-1\\run-2\\2026-12-10_child.jsonl";
+	assert.equal(matchesFileKey(portableSource, shortKey(portableSource)), true);
+	assert.equal(matchesFileKey(portableSource, shortKey(legacyWinSource)), true);
 });
 
 await test("archived Windows note receipts reconcile mixed drive casing and separators in session recovery", () => {

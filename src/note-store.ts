@@ -37,6 +37,7 @@ import {
 	type NoteScope,
 	type NoteTouchRecord,
 } from "./note-scopes.ts";
+import { noteLookupKey } from "./paths.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
@@ -103,7 +104,7 @@ export class SessionNotes {
 	#ownsPath(path: string): boolean {
 		return (
 			this.binding.kind === "project" ||
-			this.#owned.has(path) ||
+			this.#owned.has(noteLookupKey(path)) ||
 			existsSync(notePath(this.binding, path))
 		);
 	}
@@ -114,7 +115,7 @@ export class SessionNotes {
 		const normalized = files.map((file) => ({ ...file, path: noteRelative(file.path) }));
 		for (const file of normalized) {
 			if (file.kind !== "read" && sameScope(file, this.binding)) {
-				this.#owned.add(file.path);
+				this.#owned.add(noteLookupKey(file.path));
 				const path = canonicalPath(notePath(file, file.path));
 				this.#revisions.set(path, this.revision(path) + 1);
 			}

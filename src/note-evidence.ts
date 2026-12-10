@@ -7,6 +7,7 @@ import {
 	type NoteTouch,
 	type ScannedNoteEntry,
 } from "./recovery-note-touches.ts";
+import { noteLookupKey } from "./paths.ts";
 import {
 	addressOf,
 	bindingsOf,
@@ -187,7 +188,7 @@ export function scopeRecoveryTouches(
 		if (touch.owner !== undefined && sameOwner(touch.owner, recovery.binding.owner)) {
 			return touch;
 		}
-		if (owned.has(touch.notePath)) {
+		if (owned.has(noteLookupKey(touch.notePath))) {
 			return {
 				...touch,
 				absPath: notePath(recovery.binding, touch.notePath),

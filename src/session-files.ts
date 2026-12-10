@@ -314,8 +314,12 @@ export type ScopedSessionFile = {
 	readonly subagent: boolean;
 };
 
-function matchesFileKey(source: string, fileKey: string | undefined): boolean {
-	return fileKey === undefined || fileKey.startsWith(shortKey(source));
+export function matchesFileKey(source: string, fileKey: string | undefined): boolean {
+	if (fileKey === undefined || fileKey.startsWith(shortKey(source))) {
+		return true;
+	}
+	const winSource = source.replaceAll("/", "\\");
+	return winSource !== source && fileKey.startsWith(shortKey(winSource));
 }
 
 /** Locate only the journal Pi already opened, using its launch or detached locator. */
