@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, normalize, resolve } from "node:path";
+import { isAbsolute, join, normalize, resolve } from "node:path";
 import { isRecord, presentText, type MessageLike } from "./contracts.ts";
 import { imagesOf, nestedToolCalls, textOf } from "./message-text.ts";
 import {
@@ -8,6 +8,7 @@ import {
 	normalizeCoreToolPath,
 	verifiedNoteOperations,
 } from "./note-tool-effects.ts";
+import { pathComparisonKey } from "./paths.ts";
 import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-results.ts";
 
 const HEADER = "Working set (compacted window; verify live state if modified):";
@@ -20,6 +21,7 @@ type FileActivity = {
 	readonly range?: LineRange | undefined;
 };
 type FileCoverage = {
+	displayPath: string;
 	edited: boolean;
 	read: boolean;
 	ranges: LineRange[];
@@ -132,7 +134,12 @@ function changedDirectory(args: unknown, cwd: string | undefined): string | unde
 	if (path === undefined) {
 		return undefined;
 	}
-	const expanded = path === "~" || path.startsWith("~/") ? homedir() + path.slice(1) : path;
+	const expanded =
+		path === "~" ||
+		path.startsWith("~/") ||
+		(process.platform === "win32" && path.startsWith("~\\"))
+			? join(homedir(), path.slice(1))
+			: path;
 	return pathKey(expanded, cwd);
 }
 
@@ -159,9 +166,16 @@ function* nestedActivities(
 }
 
 function addActivity(files: Map<string, FileCoverage>, activity: FileActivity): void {
-	const file = files.get(activity.path) ?? { edited: false, read: false, ranges: [] };
-	files.delete(activity.path);
-	files.set(activity.path, file);
+	const key = pathComparisonKey(activity.path);
+	const file = files.get(key) ?? {
+		displayPath: activity.path,
+		edited: false,
+		read: false,
+		ranges: [],
+	};
+	files.delete(key);
+	files.set(key, file);
+	file.displayPath = activity.path;
 	file.edited ||= activity.edit;
 	file.read ||= !activity.edit;
 	if (activity.range !== undefined) {
@@ -281,8 +295,8 @@ export function workingSet(
 	const { hidden, visible } = collectFiles(entries, covered);
 	const lines = [HEADER];
 	let used = HEADER.length;
-	for (const [path, file] of [...hidden].toReversed()) {
-		const line = fileLine(path, file, visible.get(path));
+	for (const [key, file] of [...hidden].toReversed()) {
+		const line = fileLine(file.displayPath, file, visible.get(key));
 		if (line !== undefined && used + line.length + 1 <= limit) {
 			lines.push(line);
 			used += line.length + 1;

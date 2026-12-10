@@ -1,10 +1,16 @@
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import {
 	withFileMutationQueue,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { queryExecutionCwd } from "./host.ts";
+import {
+	hasWindowsDrivePrefix,
+	isFullyQualifiedWindowsPath,
+	platformPath,
+	samePlatformText,
+} from "./paths.ts";
 import {
 	addressOf,
 	canonicalPath,
@@ -25,16 +31,61 @@ import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
 	return queryExecutionCwd(pi.events, ctx).resolve;
 }
-function isAbsoluteToolPath(tool: string, path: string): boolean {
-	return isAbsolute(isCoreFileTool(tool) ? normalizeCoreToolPath(path) : path);
+export function isAbsoluteToolPath(
+	tool: string,
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+	home?: string,
+): boolean {
+	return platformPath(platform).isAbsolute(
+		isCoreFileTool(tool) ? normalizeCoreToolPath(path, platform, home) : path,
+	);
+}
+export type GuardPathOptions = {
+	readonly platform?: NodeJS.Platform;
+	readonly processCwd?: string;
+	readonly home?: string;
+};
+function resolveNonCoreToolPath(
+	path: string,
+	resolveCwd: () => string,
+	platform: NodeJS.Platform,
+	processCwd: string | undefined,
+): string {
+	const api = platformPath(platform);
+	if (api.isAbsolute(path)) {
+		return platform === "win32" &&
+			!isFullyQualifiedWindowsPath(path) &&
+			processCwd !== undefined
+			? api.resolve(processCwd, path)
+			: path;
+	}
+	const cwd = resolveCwd();
+	if (platform === "win32" && hasWindowsDrivePrefix(path)) {
+		return api.resolve(cwd, path);
+	}
+	const prefix = cwd.endsWith(api.sep) ? cwd : `${cwd}${api.sep}`;
+	return `${prefix}${path}`;
 }
 /** Native core tools expand @/~ paths; pi-apply-edits deliberately treats them literally. */
-function toolPath(tool: string, path: string, resolveCwd: () => string): string {
+export function resolveGuardedToolPath(
+	tool: string,
+	path: string,
+	resolveCwd: () => string,
+	options: GuardPathOptions = {},
+): string {
+	const platform = options.platform ?? process.platform;
 	if (!isCoreFileTool(tool)) {
-		return isAbsolute(path) ? path : `${resolveCwd()}/${path}`;
+		return resolveNonCoreToolPath(path, resolveCwd, platform, options.processCwd);
 	}
-	const normalized = normalizeCoreToolPath(path);
-	return isAbsolute(normalized) ? resolve(normalized) : resolve(resolveCwd(), normalized);
+	const api = platformPath(platform);
+	const normalized = normalizeCoreToolPath(path, platform, options.home);
+	if (api.isAbsolute(normalized)) {
+		return options.processCwd === undefined
+			? api.resolve(normalized)
+			: api.resolve(options.processCwd, normalized);
+	}
+	return api.resolve(resolveCwd(), normalized);
 }
 type CapturedCall = {
 	readonly session: SessionNotes;
@@ -42,6 +93,18 @@ type CapturedCall = {
 	readonly resolveCwd: () => string;
 	readonly tool: string;
 };
+function forkScopeDirectory(root: string, canonicalTarget: string): string | undefined {
+	const parts = relative(root, canonicalTarget).split(sep);
+	const [forksDir, forkName, notesDirName] = parts;
+	return parts.length >= 4 &&
+		forksDir !== undefined &&
+		forkName !== undefined &&
+		notesDirName !== undefined &&
+		samePlatformText(forksDir, ".forks") &&
+		samePlatformText(notesDirName, "notes")
+		? join(root, ".forks", forkName, "notes")
+		: undefined;
+}
 async function noteAddress(path: string, session: SessionNotes): Promise<NoteAddress | undefined> {
 	const known = addressOf(path, session.scopes);
 	if (known !== undefined) {
@@ -53,18 +116,13 @@ async function noteAddress(path: string, session: SessionNotes): Promise<NoteAdd
 	if (ancestor !== undefined) {
 		return ancestor;
 	}
+	const canonicalTarget = canonicalPath(path);
 	for (const { root } of [...session.scopes, ...scopes]) {
-		const parts = relative(root, canonicalPath(path)).split(sep);
-		if (
-			parts[0] !== ".forks" ||
-			parts[1] === undefined ||
-			parts[2] !== "notes" ||
-			parts.length < 4
-		) {
-			continue;
+		const selector = forkScopeDirectory(root, canonicalTarget);
+		if (selector !== undefined) {
+			const scope = await session.selectScope(selector);
+			return addressOf(path, [scope]);
 		}
-		const scope = await session.selectScope(join(root, ".forks", parts[1], "notes"));
-		return addressOf(path, [scope]);
 	}
 	return;
 }
@@ -81,7 +139,7 @@ async function prepareOperation(operation: NoteOperation, captured: CapturedCall
 		return;
 	}
 	const { session, call, tool, resolveCwd } = captured;
-	const path = toolPath(tool, operation.path, resolveCwd);
+	const path = resolveGuardedToolPath(tool, operation.path, resolveCwd);
 	const address = await noteAddress(path, session);
 	if (address === undefined || !sameScope(address, session.binding)) {
 		return;
@@ -102,7 +160,7 @@ async function recordedFiles(
 	const addressed = await mapBatch(operations, async (operation) => ({
 		operation,
 		address: await noteAddress(
-			toolPath(captured.tool, operation.path, captured.resolveCwd),
+			resolveGuardedToolPath(captured.tool, operation.path, captured.resolveCwd),
 			captured.session,
 		),
 	}));

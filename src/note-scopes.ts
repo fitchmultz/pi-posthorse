@@ -3,6 +3,17 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { errorCode, type EntryLike, type Immutable } from "./contracts.ts";
+import {
+	hasWindowsDrivePrefix,
+	isFullyQualifiedWindowsPath,
+	platformPath,
+	samePath,
+	isManagedForksPath,
+	noteLookupKey,
+	isArchivedManagedForksPath,
+	samePlatformText,
+	toPosixSlashes,
+} from "./paths.ts";
 
 export const NOTES_BINDING = "posthorse-notes-scope";
 export const NOTES_TOUCH = "posthorse-note-touch";
@@ -80,21 +91,29 @@ export function addressIn(scope: NoteScope, path: string): NoteAddress {
 	return { root: scope.root, scope: scope.scope, path };
 }
 export function sameScope(left: NoteScope, right: NoteScope): boolean {
-	return left.root === right.root && left.scope === right.scope;
+	return samePath(left.root, right.root) && left.scope === right.scope;
 }
 export function inside(directory: string, path: string): boolean {
 	const part = relative(directory, path);
 	return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part));
 }
-export function noteRelative(path: string): string {
-	if (path === "" || isAbsolute(path) || path.includes("\0")) {
+function isDisallowedNoteInput(path: string, platform: NodeJS.Platform): boolean {
+	if (path === "" || path.includes("\0") || platformPath(platform).isAbsolute(path)) {
+		return true;
+	}
+	return platform === "win32" && hasWindowsDrivePrefix(path);
+}
+export function noteRelative(path: string, platform: NodeJS.Platform = process.platform): string {
+	if (isDisallowedNoteInput(path, platform)) {
 		throw new Error(`Invalid note path ${JSON.stringify(path)}: use a relative path.`);
 	}
-	const normalized = relative(resolve("/"), resolve("/", path));
+	const api = platformPath(platform);
+	const base = platform === "win32" ? "C:\\" : "/";
+	const normalized = api.relative(base, api.resolve(base, path)).replaceAll(api.sep, "/");
 	if (
 		path.split(/[/\\]/u).includes("..") ||
 		normalized === "" ||
-		normalized.split(sep)[0] === ".forks"
+		isManagedForksPath(normalized, platform)
 	) {
 		throw new Error(
 			`Invalid note path ${JSON.stringify(path)}: must stay outside managed .forks paths and inside its scope.`,
@@ -123,8 +142,8 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 	) {
 		const targetDirectory = canonicalPath(scopeDirectory(scope));
 		const resolved = resolve(path);
-		const matched = ancestorsOf(resolved).find(
-			(ancestor) => canonicalPath(ancestor) === targetDirectory,
+		const matched = ancestorsOf(resolved).find((ancestor) =>
+			samePath(canonicalPath(ancestor), targetDirectory),
 		);
 		if (matched !== undefined) {
 			return noteRelative(relative(matched, resolved));
@@ -134,7 +153,14 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 }
 /** Resolve existing ancestors too, so aliases to files not created yet have one owner. */
 export function canonicalPath(path: string): string {
-	const absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+	let absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+	if (
+		process.platform === "win32" &&
+		(hasWindowsDrivePrefix(path) || isAbsolute(path)) &&
+		!isFullyQualifiedWindowsPath(path)
+	) {
+		absolute = resolve(path);
+	}
 	try {
 		return realpathSync(absolute);
 	} catch (error) {
@@ -270,10 +296,15 @@ export function seedsOf(binding: NoteBinding, entries: readonly EntryLike[]): re
 	}
 	return [...seeds.values()];
 }
-export function ownedPaths(binding: NoteBinding, entries: readonly EntryLike[]): Set<string> {
+export function ownedPaths(
+	binding: NoteBinding,
+	entries: readonly EntryLike[],
+	platform: NodeJS.Platform = process.platform,
+): Set<string> {
+	const keyOf = (path: string): string => noteLookupKey(path, platform);
 	const paths = new Set(
 		binding.kind === "fork"
-			? [...binding.absent, ...binding.seeds.map((seed) => seed.path)]
+			? [...binding.absent.map(keyOf), ...binding.seeds.map((seed) => keyOf(seed.path))]
 			: [],
 	);
 	for (const record of touchRecords(entries)) {
@@ -282,22 +313,39 @@ export function ownedPaths(binding: NoteBinding, entries: readonly EntryLike[]):
 		}
 		for (const file of record.files) {
 			if (file.kind !== "read" && sameScope(binding, file)) {
-				paths.add(file.path);
+				paths.add(keyOf(file.path));
 			}
 		}
 	}
 	return paths;
 }
 /** Pure longest-prefix matching is also used for historical paths on unavailable filesystems. */
+function matchSingleNoteDirectory(
+	slash: string,
+	directory: string,
+	platform: NodeJS.Platform,
+): string | undefined {
+	const normalized = toPosixSlashes(directory).replace(/\/+$/u, "");
+	const prefix = `${normalized}/`;
+	const foldCase =
+		platform === "win32" || hasWindowsDrivePrefix(slash) || hasWindowsDrivePrefix(normalized);
+	if (!samePlatformText(slash.slice(0, prefix.length), prefix, foldCase ? "win32" : platform)) {
+		return undefined;
+	}
+	const part = slash.slice(prefix.length);
+	return part === "" || isArchivedManagedForksPath(part, slash, foldCase ? "win32" : platform)
+		? undefined
+		: part;
+}
 export function matchNoteDirectory(
 	path: string,
 	directories: readonly string[],
+	platform: NodeJS.Platform = process.platform,
 ): { readonly directory: string; readonly path: string } | undefined {
-	const slash = path.replaceAll("\\", "/");
+	const slash = toPosixSlashes(path);
 	for (const directory of directories.toSorted((a, b) => b.length - a.length)) {
-		const normalized = directory.replaceAll("\\", "/").replace(/\/+$/u, "");
-		const part = slash.startsWith(`${normalized}/`) ? slash.slice(normalized.length + 1) : "";
-		if (part !== "" && part !== ".forks" && !part.startsWith(".forks/")) {
+		const part = matchSingleNoteDirectory(slash, directory, platform);
+		if (part !== undefined) {
 			return { directory, path: part };
 		}
 	}

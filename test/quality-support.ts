@@ -37,7 +37,7 @@ export function fixture(options: FixtureOptions): {
 			symlinkSync(
 				join(repository, "node_modules", name),
 				join(root, "node_modules", name),
-				"dir",
+				"junction",
 			);
 		}
 		writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));

@@ -1,22 +1,34 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isRecord, optionalString, unknownArray } from "./contracts.ts";
+import { normalizeWindowsShellPath, platformPath } from "./paths.ts";
 
 export function isCoreFileTool(tool: string): boolean {
 	return tool === "read" || tool === "write" || tool === "edit";
 }
 
 /** Pi's core file tools use different path syntax from the batch editing tools. */
-export function normalizeCoreToolPath(path: string): string {
+export function normalizeCoreToolPath(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+	home: string = homedir(),
+): string {
+	const api = platformPath(platform);
 	let normalized = path
 		.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu, " ")
 		.replace(/^@/u, "");
-	if (normalized === "~" || normalized.startsWith("~/")) {
-		normalized = join(homedir(), normalized.slice(1));
+	if (platform === "win32") {
+		normalized = normalizeWindowsShellPath(normalized);
+	}
+	if (
+		normalized === "~" ||
+		normalized.startsWith("~/") ||
+		(platform === "win32" && normalized.startsWith("~\\"))
+	) {
+		normalized = api.join(home, normalized.slice(1));
 	}
 	if (normalized.startsWith("file://")) {
-		normalized = fileURLToPath(normalized);
+		normalized = fileURLToPath(normalized, { windows: platform === "win32" });
 	}
 	return normalized;
 }

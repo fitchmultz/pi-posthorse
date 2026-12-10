@@ -1,6 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
-import { basename, join, relative } from "node:path";
-import { errorCode, type EntryLike } from "./contracts.ts";
+import { basename, join, relative, sep } from "node:path";
+import { errorCode, presentText, type EntryLike } from "./contracts.ts";
 import { isPublicationTemporaryName } from "./files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { notesUnder, type NoteFile } from "./note-inventory.ts";
@@ -12,6 +12,7 @@ import {
 	sameIdentity,
 } from "./note-snapshots.ts";
 import {
+	noteRelative,
 	sameScope,
 	scopeDirectory,
 	scopesOf,
@@ -89,7 +90,7 @@ async function scopedFiles(
 	});
 	const seeds = new Map(inventory.manifest?.seeds.map((seed) => [seed.path, seed]));
 	return files.map((file) => {
-		const path = relative(scopeDirectory(inventory.scope), file.path);
+		const path = relative(scopeDirectory(inventory.scope), file.path).replaceAll(sep, "/");
 		const address = { root: inventory.scope.root, scope: inventory.scope.scope, path };
 		const seed = seeds.get(path);
 		return Object.assign({}, file, {
@@ -264,11 +265,11 @@ export class NoteDiscovery {
 			),
 		});
 		const paths = new Set(touches.map((touch) => touch.notePath));
+		const requested = presentText(options.path);
+		const folder =
+			requested === undefined || requested === "." ? undefined : noteRelative(requested);
 		const candidates = [...paths].filter(
-			(path) =>
-				options.path === undefined ||
-				path === options.path ||
-				path.startsWith(`${options.path}/`),
+			(path) => folder === undefined || path === folder || path.startsWith(`${folder}/`),
 		);
 		if (candidates.length === 0) {
 			return [];

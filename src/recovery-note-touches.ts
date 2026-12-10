@@ -13,6 +13,12 @@ import {
 import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
+import {
+	hasWindowsDrivePrefix,
+	isArchivedManagedForksPath,
+	samePlatformText,
+	toPosixSlashes,
+} from "./paths.ts";
 
 export type ScannedNoteEntry = {
 	readonly entry: EntryLike;
@@ -26,11 +32,17 @@ export type NoteTarget = {
 	readonly referenceScope?: string | undefined;
 };
 /** Normalize journal path spelling without resolving archived evidence against today's filesystem. */
-export function noteTargetKey(target: NoteTarget): string {
+export function noteTargetKey(
+	target: NoteTarget,
+	platform: NodeJS.Platform = process.platform,
+): string {
 	const location = target.referenceScope ?? target.absPath ?? "";
+	const normalizedLocation = posix.normalize(toPosixSlashes(location));
+	const normalizedPath = posix.normalize(toPosixSlashes(target.notePath));
+	const caseFold = platform === "win32" || hasWindowsDrivePrefix(normalizedLocation);
 	return JSON.stringify([
-		posix.normalize(location.replaceAll("\\", "/")),
-		posix.normalize(target.notePath.replaceAll("\\", "/")),
+		caseFold ? normalizedLocation.toLowerCase() : normalizedLocation,
+		caseFold ? normalizedPath.toLowerCase() : normalizedPath,
 	]);
 }
 export type NoteTouch = NoteTarget & {
@@ -131,6 +143,22 @@ function unscopedNoteTarget(trimmed: string, slash: string): NoteTarget | undefi
 	const rel = normalizeRelPath(slash);
 	return rel === "" ? undefined : { notePath: rel };
 }
+function matchedNoteTarget(
+	trimmed: string,
+	slash: string,
+	matched: string,
+	fromNotesTool: boolean,
+): NoteTarget | undefined {
+	const rel = isArchivedManagedForksPath(matched, slash) ? "" : normalizeRelPath(matched);
+	if (rel === "") {
+		return undefined;
+	}
+	if (absoluteSlashPath(slash)) {
+		return { notePath: rel, absPath: trimmed };
+	}
+	// The journal does not record a file tool's working directory, so its relative path has no known base.
+	return fromNotesTool ? { notePath: rel } : undefined;
+}
 function resolveNoteTarget(
 	rawPath: string | undefined,
 	knownDirs: ReadonlySet<string>,
@@ -140,18 +168,10 @@ function resolveNoteTarget(
 		return undefined;
 	}
 	const trimmed = rawPath.trim();
-	const slash = trimmed.replaceAll("\\", "/");
+	const slash = toPosixSlashes(trimmed);
 	const matched = matchNoteDirectory(slash, [...knownDirs])?.path ?? matchMarkerPath(slash);
 	if (matched !== undefined) {
-		const rel = matched.startsWith(".forks/") ? "" : normalizeRelPath(matched);
-		if (rel === "") {
-			return undefined;
-		}
-		if (absoluteSlashPath(slash)) {
-			return { notePath: rel, absPath: trimmed };
-		}
-		// The journal does not record a file tool's working directory, so its relative path has no known base.
-		return fromNotesTool ? { notePath: rel } : undefined;
+		return matchedNoteTarget(trimmed, slash, matched, fromNotesTool);
 	}
 	return fromNotesTool ? unscopedNoteTarget(trimmed, slash) : undefined;
 }
@@ -195,6 +215,13 @@ function collectResultMap(
 	return results;
 }
 
+function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
+	const slash = toPosixSlashes(rawPath.trim());
+	const suffix = `/${callPath}`;
+	return slash.length > suffix.length && samePlatformText(slash.slice(-suffix.length), suffix)
+		? slash.slice(0, slash.length - suffix.length)
+		: undefined;
+}
 function inferDirFromCall(
 	call: ToolCallLike,
 	results: ReadonlyMap<string, ToolResultInfo>,
@@ -207,14 +234,9 @@ function inferDirFromCall(
 	const parsed = extractNotesResultTarget(res.text);
 	const rawCallPath = isRecord(call.arguments) ? optionalString(call.arguments.path) : undefined;
 	const callPath = rawCallPath === undefined ? "" : normalizeRelPath(rawCallPath);
-	if (parsed === undefined || callPath === "") {
-		return undefined;
-	}
-	const slash = parsed.rawPath.trim().replaceAll("\\", "/");
-	const suffix = `/${callPath}`;
-	return slash.endsWith(suffix) && slash.length > suffix.length
-		? slash.slice(0, slash.length - suffix.length)
-		: undefined;
+	return parsed === undefined || callPath === ""
+		? undefined
+		: stripNotesFileSuffix(parsed.rawPath, callPath);
 }
 
 function assistantCallsOf(entry: EntryLike): readonly ToolCallLike[] {
@@ -416,6 +438,27 @@ function touchesFromToolResult(
 	];
 }
 
+function notesDirectoryKey(directory: string): string {
+	const slash = toPosixSlashes(directory.trim()).replace(/\/+$/u, "");
+	return process.platform === "win32" || hasWindowsDrivePrefix(slash)
+		? slash.toLowerCase()
+		: slash;
+}
+
+function mergeKnownDirectories(
+	directories: ReadonlySet<string>,
+	learned: ReadonlySet<string>,
+): ReadonlySet<string> {
+	const byKey = new Map<string, string>();
+	for (const directory of [...directories, ...learned]) {
+		const key = notesDirectoryKey(directory);
+		if (key !== "" && !byKey.has(key)) {
+			byKey.set(key, directory);
+		}
+	}
+	return new Set(byKey.values());
+}
+
 export function collectTouches(
 	entries: readonly ScannedNoteEntry[],
 	directories: ReadonlySet<string> = new Set(),
@@ -424,7 +467,7 @@ export function collectTouches(
 	readonly defaultDir?: string | undefined;
 } {
 	const results = collectResultMap(entries);
-	const knownDirs = new Set(directories).union(learnNotesDirs(entries, results));
+	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(entries, results));
 	const handledResultIds = new Set<string>();
 	const touches: NoteTouch[] = [];
 	for (const item of entries) {

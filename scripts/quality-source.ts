@@ -102,7 +102,7 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 	}
 	const canonical = snapshot.getProject(resolve(root, "tsconfig.json"));
 	const membership =
-		relative(root, project.configFileName) === "tsconfig.json" &&
+		relative(root, project.configFileName).replaceAll("\\", "/") === "tsconfig.json" &&
 		canonical?.program.getSourceFile(absolute)?.path === source.path;
 	const comments = parsedComments(file, source);
 	const imports = source.imports.flatMap(
@@ -110,7 +110,9 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 			project.checker.getSymbolAtLocation(node)?.declarations.flatMap((declaration) => {
 				// Handles use canonical paths; source filenames retain filesystem spelling.
 				const imported = declaration.resolve()?.getSourceFile();
-				return imported === undefined ? [] : [relative(root, imported.fileName)];
+				return imported === undefined
+					? []
+					: [relative(root, imported.fileName).replaceAll("\\", "/")];
 			}) ?? [],
 	);
 	return {

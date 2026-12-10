@@ -1,8 +1,9 @@
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { contextStart } from "./boundary.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
 import { scopeDirectory } from "./note-scopes.ts";
+import { hasWindowsDrivePrefix, toPosixSlashes } from "./paths.ts";
 import { noteTargetKey, type NoteTarget, type NoteTouch } from "./recovery-note-touches.ts";
 import type { RetainedSpan } from "./retained-tail.ts";
 
@@ -78,14 +79,23 @@ function applyTouch(
 		order,
 	};
 }
+function sameArchivedNotePath(left: string, right: string): boolean {
+	const leftNorm = posix.normalize(toPosixSlashes(left));
+	const rightNorm = posix.normalize(toPosixSlashes(right));
+	return process.platform === "win32" ||
+		hasWindowsDrivePrefix(leftNorm) ||
+		hasWindowsDrivePrefix(rightNorm)
+		? leftNorm.toLowerCase() === rightNorm.toLowerCase()
+		: leftNorm === rightNorm;
+}
 /** `notes read` resolves a bare name in this session's own notes, so a note elsewhere is named by its path. */
 function pathElsewhere(note: TrackedNote, notesDirectory: string | undefined): string | undefined {
 	if (note.referenceScope !== undefined) {
-		return note.absPath ?? `${note.referenceScope}/${note.notePath}`;
+		return note.absPath ?? join(note.referenceScope, note.notePath);
 	}
 	return note.absPath !== undefined &&
 		notesDirectory !== undefined &&
-		note.absPath !== join(notesDirectory, note.notePath)
+		!sameArchivedNotePath(note.absPath, `${toPosixSlashes(notesDirectory)}/${note.notePath}`)
 		? note.absPath
 		: undefined;
 }
@@ -217,7 +227,12 @@ function trackedNotes(
 	for (const [order, rawTouch] of touches.entries()) {
 		const touch =
 			rawTouch.absPath === undefined && defaultDir !== undefined
-				? { ...rawTouch, absPath: `${defaultDir}/${rawTouch.notePath}` }
+				? {
+						...rawTouch,
+						absPath: hasWindowsDrivePrefix(defaultDir)
+							? `${defaultDir}/${rawTouch.notePath}`.replaceAll("/", "\\")
+							: join(defaultDir, rawTouch.notePath),
+					}
 				: rawTouch;
 		const key = noteTargetKey(touch);
 		const next = applyTouch(tracked.get(key), touch, order);

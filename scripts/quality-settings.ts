@@ -43,10 +43,14 @@ function parseObject(text: string, source: string): Configuration {
 /** Oxlint owns JSONC parsing and resolves the root configuration used by the lint gate. */
 export function resolvedLint(root: string): Configuration {
 	return parseObject(
-		execFileSync(resolve(root, "node_modules/.bin/oxlint"), ["--print-config"], {
-			cwd: root,
-			encoding: "utf8",
-		}),
+		execFileSync(
+			process.execPath,
+			[resolve(root, "node_modules/oxlint/bin/oxlint"), "--print-config"],
+			{
+				cwd: root,
+				encoding: "utf8",
+			},
+		),
 		"oxlint --print-config",
 	);
 }
@@ -134,7 +138,10 @@ export function settingsProblems(
 			problems.push(`Unqualified lint/format composition: ${file}`);
 		}
 	}
-	if (readFileSync(resolve(root, ".gitignore"), "utf8") !== "node_modules/\n") {
+	if (
+		readFileSync(resolve(root, ".gitignore"), "utf8").replaceAll("\r\n", "\n") !==
+		"node_modules/\n"
+	) {
 		problems.push(".gitignore: qualify changed formatter/linter ignore coverage");
 	}
 	return problems;

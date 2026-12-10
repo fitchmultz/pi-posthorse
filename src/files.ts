@@ -27,6 +27,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { StringDecoder } from "node:string_decoder";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { errorCode } from "./contracts.ts";
+import { samePath } from "./paths.ts";
 
 async function lstatOrMissing(path: string) {
 	try {
@@ -265,7 +266,7 @@ function projectPackageNotes(root: string, cwd: string): string | undefined {
 	let checkout = root;
 	for (let dir = cwd; dirname(dir) !== dir; dir = dirname(dir)) {
 		// Retain the logical checkout path when a package container or source segment is linked.
-		if (existsSync(join(dir, ".git")) && realpathSync(dir) === root) {
+		if (existsSync(join(dir, ".git")) && samePath(realpathSync(dir), root)) {
 			checkout = dir;
 		}
 		if (basename(dir) !== "git" || basename(dirname(dir)) !== CONFIG_DIR_NAME) {
@@ -336,7 +337,7 @@ export function notesDir(cwd: string): string {
 		}
 		try {
 			// Sessions still running an older Posthorse keep reaching the notes until they reload.
-			symlinkSync(moved, local);
+			symlinkSync(moved, local, "junction");
 		} catch (error) {
 			if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
 				throw error;
