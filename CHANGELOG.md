@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.61 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: restore best-effort Windows support (PPH-217) (#266) ([d43c789](https://github.com/fitchmultz/pi-posthorse/commit/d43c7897ed6c5ea377c677e9218e09cd9a117bb2))
+
+### What's Changed
+
+- fix: restore best-effort Windows support (PPH-217) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/266
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.60...v0.10.61
+
 ## 0.10.60 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
