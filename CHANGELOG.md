@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.62 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: omit OS allowlist from package metadata (PPH-217) (#267) ([8fe702a](https://github.com/fitchmultz/pi-posthorse/commit/8fe702a7aa688b77f17a759c231fd9aebfca0fbe))
+
+### What's Changed
+
+- chore: omit OS allowlist from package metadata (PPH-217) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/267
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.61...v0.10.62
+
 ## 0.10.61 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
