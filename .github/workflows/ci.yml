@@ -207,6 +207,7 @@ jobs:
         id: floor
         env:
           GH_TOKEN: ${{ github.token }}
+          PI_COMPAT_LANE_LABEL: floor
         run: |
           # Preserve the minimum in docs/reference.md independently of the moving dev pin.
           node automation/scripts/qualify.mjs \
