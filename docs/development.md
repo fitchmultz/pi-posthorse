@@ -16,6 +16,6 @@ npm run check:compat
 
 ## Host qualification and automatic npm releases
 
-CI verifies the locked development cohort (`npm run verify` plus `scripts/release-quality-controls.sh` when scoped by `scripts/release-quality-scope.ts`). It also qualifies the [minimum supported Pi version](reference.md#requirements), latest stable official Pi, and Fitch Pi `main` in isolated environments.
+CI verifies the locked development cohort (`npm run verify` plus `scripts/release-quality-controls.sh` when scoped by `scripts/release-quality-scope.ts`). It also qualifies the [minimum supported Pi version](reference.md#install), latest stable official Pi, and Fitch Pi `main` in isolated environments.
 
 Merged user-facing changes on `main` publish automatically through the [shared release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) after full CI and retained-candidate qualification pass; CI/test/tooling-only merges ship with the next package change. Set `NPM_RELEASE_ENABLED` away from `true` to pause new release plans.
