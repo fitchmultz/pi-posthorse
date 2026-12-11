@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { EntryLike } from "../src/contracts.ts";
 import { registerHistory } from "../src/history.ts";
 import { PageReservations } from "../src/paging.ts";
 import { retainFile } from "./fixture-files.ts";
 import { executeFixtureTool, loadFixture, requireValue } from "./harness.ts";
 
-async function historyAt(dir: string) {
+async function historyAt(dir: string, branch: readonly EntryLike[] = []) {
 	const { extension } = await loadFixture((pi) => {
 		registerHistory(
 			pi,
@@ -26,7 +27,8 @@ async function historyAt(dir: string) {
 			getHeader: () => null,
 			getSessionDir: () => dir,
 			getSessionFile: () => join(dir, "synthetic.jsonl"),
-			getBranch: () => [],
+			getBranch: () => branch,
+			getEntry: (id: string) => branch.find((entry) => entry.id === id),
 			buildSessionProjection: () => ({ entries: [] }),
 		},
 	};
@@ -58,6 +60,34 @@ function header(dir: string): string {
 function message(id: string, content: unknown, parentId: string | null = null): string {
 	return JSON.stringify({ type: "message", id, parentId, message: { role: "user", content } });
 }
+
+await test("history searches and reads structured system messages in memory and on disk", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-system-archive-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const model = "<model>\nYou are powered by the model Blackbird.\n</model>";
+	const workspace = "<workspace>Session working directory patch</workspace>";
+	const system = {
+		type: "message",
+		id: "system-patch",
+		parentId: null,
+		message: { role: "system", content: "", sections: { model, workspace, removed: null } },
+	};
+	const live = await historyAt(dir, [system]);
+	const assertHistory = async (history: Awaited<ReturnType<typeof historyAt>>, all: boolean) => {
+		const found = text(await history({ op: "search", query: "<model>", all }));
+		const id = requireValue(found.match(/\[(system-patch(?:@[^\]]+)?)\] \[system\]/u)?.[1]);
+		assert.ok(found.includes(model));
+		assert.ok(
+			text(await history({ op: "search", query: "directory patch", all })).includes(id),
+		);
+		const read = text(await history({ op: "read", id }));
+		assert.ok(read.includes(`[system] ${model}\n\n${workspace}`));
+		assert.doesNotMatch(read, /removed|null/u);
+	};
+	await assertHistory(live, false);
+	writeFileSync(join(dir, "synthetic.jsonl"), header(dir) + JSON.stringify(system) + "\n");
+	await assertHistory(await historyAt(dir), true);
+});
 
 await test("archive search and later reads pass a nonmatching image beyond V8's string limit", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "posthorse-giant-archive-"));

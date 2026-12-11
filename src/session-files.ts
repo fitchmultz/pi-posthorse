@@ -195,6 +195,7 @@ function messageFrom(value: unknown): MessageLike | undefined {
 		stopReason: optionalString(value.stopReason),
 		errorMessage: optionalString(value.errorMessage),
 		content: value.content,
+		sections: value.sections,
 		summary: optionalString(value.summary),
 		toolName: optionalString(value.toolName),
 		namespace: optionalString(value.namespace),

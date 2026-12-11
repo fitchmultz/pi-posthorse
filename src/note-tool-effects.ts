@@ -166,13 +166,10 @@ export function noteOperationKind(
 	}
 }
 function committedAction(
-	file: unknown,
-	operation: NoteOperation | undefined,
+	file: Readonly<Record<string, unknown>>,
+	fallback: NoteAction,
 	path: string,
 ): NoteAction {
-	if (!isRecord(file)) {
-		return operation?.action ?? "edit";
-	}
 	// modifiedFiles is path-qualified; a partly committed move can still have status "failed".
 	if (file.operation === "delete" || (file.operation === "move" && file.path === path)) {
 		return "delete";
@@ -180,9 +177,21 @@ function committedAction(
 	if (file.bytesAfter === 0) {
 		return "clear";
 	}
-	return operation?.action ?? "edit";
+	switch (file.operation) {
+		case "create":
+			return "create";
+		case "replace":
+		case "rewrite":
+			// A BOM-preserving empty replacement leaves bytesAfter === 3; preserve an explicit clear.
+			return fallback === "clear" ? "clear" : "write";
+		case "patch":
+			return "edit";
+		default:
+			return fallback;
+	}
 }
 function committedOperations(
+	tool: string,
 	details: Readonly<Record<string, unknown>>,
 	operations: readonly NoteOperation[],
 ): NoteOperation[] | undefined {
@@ -190,19 +199,20 @@ function committedOperations(
 	if (modified === undefined) {
 		return;
 	}
-	const files = unknownArray(details.files) ?? [];
+	const files = (unknownArray(details.files) ?? []).filter(isRecord);
 	return modified.flatMap((path) => {
 		if (typeof path !== "string") {
 			return [];
 		}
-		const file = files.find(
-			(value) => isRecord(value) && (value.path === path || value.moveTo === path),
-		);
-		const action = committedAction(
-			file,
-			operations.find((operation) => operation.path === path),
-			path,
-		);
+		const fileIndex = files.findIndex((value) => value.path === path || value.moveTo === path);
+		const file = files[fileIndex];
+		// Only write_files has a 1:1 receipt-index correspondence with parsed input operations
+		// (apply_patch expands a single move receipt into delete + create operations).
+		const matched =
+			operations.find((operation) => operation.path === path) ??
+			(tool === "write_files" ? operations[fileIndex] : undefined);
+		const fallback = matched?.action ?? "edit";
+		const action = file === undefined ? fallback : committedAction(file, fallback, path);
 		return [{ path, action }];
 	});
 }
@@ -221,7 +231,7 @@ export function verifiedNoteOperations(
 		return [];
 	}
 	if (details !== undefined && ["replace_text", "write_files", "apply_patch"].includes(tool)) {
-		const committed = committedOperations(details, operations);
+		const committed = committedOperations(tool, details, operations);
 		if (committed !== undefined) {
 			return committed;
 		}

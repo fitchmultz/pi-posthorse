@@ -103,7 +103,13 @@ export function contentText(content: unknown): string {
 		.join("\n");
 }
 export function textOf(message: MessageLike): string {
-	return contentText(message.content);
+	const text = contentText(message.content);
+	if (text !== "" || message.role !== "system" || !isRecord(message.sections)) {
+		return text;
+	}
+	return Object.values(message.sections)
+		.filter((section) => typeof section === "string" && section !== "")
+		.join("\n\n");
 }
 export function assistantFailure(message: MessageLike): string {
 	if (message.role !== "assistant") {
