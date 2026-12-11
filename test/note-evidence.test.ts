@@ -283,3 +283,47 @@ await test("rollover recovers notes written in a background codemode completion"
 	assert.match(rendered ?? "", /Active note \(written\): task\.md.*read this note now/u);
 	assert.doesNotMatch(rendered ?? "", /failed\.md/u);
 });
+
+await test("write_files empty replacement preserving a 3-byte UTF-8 BOM stays classified as clear", () => {
+	const target = "/workspace/.pi/notes/bom-clear.md";
+	const entries: EntryLike[] = [
+		{
+			type: "message",
+			id: "call-bom",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc-bom",
+						name: "write_files",
+						arguments: {
+							files: [{ path: target, content: "", mode: "replace" }],
+						},
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "result-bom",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-bom",
+				toolName: "write_files",
+				content: "Replaced bom-clear.md",
+				details: {
+					modifiedFiles: [target],
+					files: [
+						{ path: target, operation: "rewrite", status: "applied", bytesAfter: 3 },
+					],
+				},
+			},
+		},
+	];
+	const input = evidence(entries);
+	assert.deepEqual(
+		sessionNoteTouches(input).touches.map(({ notePath, kind }) => [notePath, kind]),
+		[["bom-clear.md", "clear"]],
+	);
+});

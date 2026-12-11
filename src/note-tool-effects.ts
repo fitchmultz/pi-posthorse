@@ -182,7 +182,8 @@ function committedAction(
 			return "create";
 		case "replace":
 		case "rewrite":
-			return "write";
+			// A BOM-preserving empty replacement leaves bytesAfter === 3; preserve an explicit clear.
+			return fallback === "clear" ? "clear" : "write";
 		default:
 			return fallback;
 	}
@@ -200,8 +201,12 @@ function committedOperations(
 		if (typeof path !== "string") {
 			return [];
 		}
-		const file = files.find((value) => value.path === path || value.moveTo === path);
-		const fallback = operations.find((operation) => operation.path === path)?.action ?? "edit";
+		const fileIndex = files.findIndex((value) => value.path === path || value.moveTo === path);
+		const file = fileIndex >= 0 ? files[fileIndex] : undefined;
+		const matched =
+			operations.find((operation) => operation.path === path) ??
+			(fileIndex >= 0 ? operations[fileIndex] : undefined);
+		const fallback = matched?.action ?? "edit";
 		const action = file === undefined ? fallback : committedAction(file, fallback, path);
 		return [{ path, action }];
 	});
