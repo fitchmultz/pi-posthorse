@@ -202,6 +202,15 @@ jobs:
           node automation/scripts/qualify.mjs \
             --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
             --host official --target "$version" --output "$RUNNER_TEMP/posthorse-official"
+      - if: matrix.host == 'official'
+        name: Qualify the supported Pi floor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Preserve the minimum in docs/reference.md independently of the moving dev pin.
+          node automation/scripts/qualify.mjs \
+            --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
+            --host official --target 1.9.0 --output "$RUNNER_TEMP/posthorse-floor"
       - if: matrix.host == 'fork'
         name: Qualify fork Pi
         env:
