@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.10.64 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Update pinned GitHub Actions (#269) ([170976e](https://github.com/fitchmultz/pi-posthorse/commit/170976e5353e89c4870c5eba4fd5663d2cf643a0))
+
+### What's Changed
+
+- Update pinned GitHub Actions by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/269
+- chore: upgrade Pi devDependencies to 1.9.1 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/270
+- fix: canonicalize APFS case aliases, classify write_files receipts, and surface system sections in history by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/271
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.63...v0.10.64
+
 ## 0.10.63 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
