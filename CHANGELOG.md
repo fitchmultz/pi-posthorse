@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.65 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade dev dependencies to latest and remove unused lfLines helper (#272) ([65bd1ce](https://github.com/fitchmultz/pi-posthorse/commit/65bd1cebf92a0ec887159ffa118902b601a29bec))
+
+### What's Changed
+
+- chore: upgrade dev dependencies and remove dead lfLines wrapper by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/272
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.64...v0.10.65
+
 ## 0.10.64 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
