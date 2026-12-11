@@ -156,21 +156,6 @@ export async function* lfChunks(
 		yield { bytes: Buffer.alloc(0), end: true };
 	}
 }
-/** Raw LF-delimited lines; UTF-8 never encodes LF inside another character. */
-export async function* lfLines(
-	file: string,
-	signal?: AbortSignal,
-	highWaterMark = 64 * 1024,
-): AsyncGenerator<Buffer> {
-	let pending: Buffer[] = [];
-	for await (const { bytes, end } of lfChunks(file, signal, highWaterMark)) {
-		pending.push(bytes);
-		if (end) {
-			yield pending.length === 1 ? bytes : Buffer.concat(pending);
-			pending = [];
-		}
-	}
-}
 /** Git's heuristic: a NUL in the first 8,000 bytes marks binary content. */
 const BINARY_SAMPLE_BYTES = 8_000;
 /** Count UTF-16 code units, retaining only the requested page. Binary notes have no text window. */
