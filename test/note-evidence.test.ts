@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { EntryLike } from "../src/contracts.ts";
 import { sessionNoteTouches } from "../src/note-evidence.ts";
+import { verifiedNoteOperations } from "../src/note-tool-effects.ts";
 import {
 	addressOf,
 	NOTES_TOUCH,
@@ -332,6 +333,50 @@ await test("apply_patch relative update after a move in the same batch stays cla
 	const movedSource = "/workspace/src/old.ts";
 	const movedDest = "/workspace/src/new.ts";
 	const noteTarget = "/workspace/.pi/notes/task.md";
+	const patchArgs = {
+		input: [
+			"*** Begin Patch",
+			"*** Update File: src/old.ts",
+			"*** Move to: src/new.ts",
+			"@@",
+			"-a",
+			"+b",
+			"*** Update File: .pi/notes/task.md",
+			"@@",
+			"-old line",
+			"+new line",
+			"*** End Patch",
+		].join("\n"),
+	};
+	const patchDetails = {
+		modifiedFiles: [movedSource, movedDest, noteTarget],
+		files: [
+			{
+				path: movedSource,
+				moveTo: movedDest,
+				operation: "move",
+				status: "applied",
+				bytesAfter: 2,
+			},
+			{
+				path: noteTarget,
+				operation: "patch",
+				status: "applied",
+				bytesAfter: 9,
+			},
+		],
+	};
+	assert.deepEqual(
+		verifiedNoteOperations("apply_patch", patchArgs, {
+			isError: false,
+			details: patchDetails,
+		}),
+		[
+			{ path: movedSource, action: "delete" },
+			{ path: movedDest, action: "edit" },
+			{ path: noteTarget, action: "edit" },
+		],
+	);
 	const entries: EntryLike[] = [
 		{
 			type: "message",
@@ -343,21 +388,7 @@ await test("apply_patch relative update after a move in the same batch stays cla
 						type: "toolCall",
 						id: "tc-patch",
 						name: "apply_patch",
-						arguments: {
-							input: [
-								"*** Begin Patch",
-								"*** Update File: src/old.ts",
-								"*** Move to: src/new.ts",
-								"@@",
-								"-a",
-								"+b",
-								"*** Update File: .pi/notes/task.md",
-								"@@",
-								"-old line",
-								"+new line",
-								"*** End Patch",
-							].join("\n"),
-						},
+						arguments: patchArgs,
 					},
 				],
 			},
@@ -370,24 +401,7 @@ await test("apply_patch relative update after a move in the same batch stays cla
 				toolCallId: "tc-patch",
 				toolName: "apply_patch",
 				content: "Patched 2 files",
-				details: {
-					modifiedFiles: [movedSource, movedDest, noteTarget],
-					files: [
-						{
-							path: movedSource,
-							moveTo: movedDest,
-							operation: "move",
-							status: "applied",
-							bytesAfter: 2,
-						},
-						{
-							path: noteTarget,
-							operation: "patch",
-							status: "applied",
-							bytesAfter: 9,
-						},
-					],
-				},
+				details: patchDetails,
 			},
 		},
 	];
