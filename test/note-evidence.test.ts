@@ -327,3 +327,73 @@ await test("write_files empty replacement preserving a 3-byte UTF-8 BOM stays cl
 		[["bom-clear.md", "clear"]],
 	);
 });
+
+await test("apply_patch relative update after a move in the same batch stays classified as edit", () => {
+	const movedSource = "/workspace/src/old.ts";
+	const movedDest = "/workspace/src/new.ts";
+	const noteTarget = "/workspace/.pi/notes/task.md";
+	const entries: EntryLike[] = [
+		{
+			type: "message",
+			id: "call-patch",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc-patch",
+						name: "apply_patch",
+						arguments: {
+							input: [
+								"*** Begin Patch",
+								"*** Update File: src/old.ts",
+								"*** Move to: src/new.ts",
+								"@@",
+								"-a",
+								"+b",
+								"*** Update File: .pi/notes/task.md",
+								"@@",
+								"-old line",
+								"+new line",
+								"*** End Patch",
+							].join("\n"),
+						},
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "result-patch",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-patch",
+				toolName: "apply_patch",
+				content: "Patched 2 files",
+				details: {
+					modifiedFiles: [movedSource, movedDest, noteTarget],
+					files: [
+						{
+							path: movedSource,
+							moveTo: movedDest,
+							operation: "move",
+							status: "applied",
+							bytesAfter: 2,
+						},
+						{
+							path: noteTarget,
+							operation: "patch",
+							status: "applied",
+							bytesAfter: 9,
+						},
+					],
+				},
+			},
+		},
+	];
+	const input = evidence(entries);
+	assert.deepEqual(
+		sessionNoteTouches(input).touches.map(({ notePath, kind }) => [notePath, kind]),
+		[["task.md", "partial-write"]],
+	);
+});

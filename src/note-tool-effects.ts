@@ -184,11 +184,14 @@ function committedAction(
 		case "rewrite":
 			// A BOM-preserving empty replacement leaves bytesAfter === 3; preserve an explicit clear.
 			return fallback === "clear" ? "clear" : "write";
+		case "patch":
+			return "edit";
 		default:
 			return fallback;
 	}
 }
 function committedOperations(
+	tool: string,
 	details: Readonly<Record<string, unknown>>,
 	operations: readonly NoteOperation[],
 ): NoteOperation[] | undefined {
@@ -202,10 +205,12 @@ function committedOperations(
 			return [];
 		}
 		const fileIndex = files.findIndex((value) => value.path === path || value.moveTo === path);
-		const file = fileIndex >= 0 ? files[fileIndex] : undefined;
+		const file = files[fileIndex];
+		// Only write_files has a 1:1 receipt-index correspondence with parsed input operations
+		// (apply_patch expands a single move receipt into delete + create operations).
 		const matched =
 			operations.find((operation) => operation.path === path) ??
-			(fileIndex >= 0 ? operations[fileIndex] : undefined);
+			(tool === "write_files" ? operations[fileIndex] : undefined);
 		const fallback = matched?.action ?? "edit";
 		const action = file === undefined ? fallback : committedAction(file, fallback, path);
 		return [{ path, action }];
@@ -226,7 +231,7 @@ export function verifiedNoteOperations(
 		return [];
 	}
 	if (details !== undefined && ["replace_text", "write_files", "apply_patch"].includes(tool)) {
-		const committed = committedOperations(details, operations);
+		const committed = committedOperations(tool, details, operations);
 		if (committed !== undefined) {
 			return committed;
 		}
