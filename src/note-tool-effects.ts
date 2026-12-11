@@ -166,13 +166,10 @@ export function noteOperationKind(
 	}
 }
 function committedAction(
-	file: unknown,
-	operation: NoteOperation | undefined,
+	file: Readonly<Record<string, unknown>>,
+	fallback: NoteAction,
 	path: string,
 ): NoteAction {
-	if (!isRecord(file)) {
-		return operation?.action ?? "edit";
-	}
 	// modifiedFiles is path-qualified; a partly committed move can still have status "failed".
 	if (file.operation === "delete" || (file.operation === "move" && file.path === path)) {
 		return "delete";
@@ -180,7 +177,15 @@ function committedAction(
 	if (file.bytesAfter === 0) {
 		return "clear";
 	}
-	return operation?.action ?? "edit";
+	switch (file.operation) {
+		case "create":
+			return "create";
+		case "replace":
+		case "rewrite":
+			return "write";
+		default:
+			return fallback;
+	}
 }
 function committedOperations(
 	details: Readonly<Record<string, unknown>>,
@@ -190,19 +195,14 @@ function committedOperations(
 	if (modified === undefined) {
 		return;
 	}
-	const files = unknownArray(details.files) ?? [];
+	const files = (unknownArray(details.files) ?? []).filter(isRecord);
 	return modified.flatMap((path) => {
 		if (typeof path !== "string") {
 			return [];
 		}
-		const file = files.find(
-			(value) => isRecord(value) && (value.path === path || value.moveTo === path),
-		);
-		const action = committedAction(
-			file,
-			operations.find((operation) => operation.path === path),
-			path,
-		);
+		const file = files.find((value) => value.path === path || value.moveTo === path);
+		const fallback = operations.find((operation) => operation.path === path)?.action ?? "edit";
+		const action = file === undefined ? fallback : committedAction(file, fallback, path);
 		return [{ path, action }];
 	});
 }

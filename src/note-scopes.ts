@@ -151,7 +151,7 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 	}
 	return noteRelative(path);
 }
-/** Resolve existing ancestors too, so aliases to files not created yet have one owner. */
+/** Use on-disk spelling for existing ancestors, leaving missing segments unchanged. */
 export function canonicalPath(path: string): string {
 	let absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
 	if (
@@ -162,7 +162,7 @@ export function canonicalPath(path: string): string {
 		absolute = resolve(path);
 	}
 	try {
-		return realpathSync(absolute);
+		return realpathSync.native(absolute);
 	} catch (error) {
 		const code = errorCode(error);
 		if (code !== "ENOENT" && code !== "ENOTDIR") {

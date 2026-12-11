@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { EntryLike } from "../src/contracts.ts";
 import { sessionNoteTouches } from "../src/note-evidence.ts";
+import {
+	addressOf,
+	NOTES_TOUCH,
+	scopeNoteRelative,
+	type NoteTouchRecord,
+} from "../src/note-scopes.ts";
 import { renderSessionNotes } from "../src/recovery-notes.ts";
-import { NOTES_TOUCH, type NoteTouchRecord } from "../src/note-scopes.ts";
 
 const scope = { root: "/workspace/.pi/notes", scope: "" };
 const owner = { id: "child", timestamp: "2026-11-12T00:00:00Z" };
@@ -26,6 +34,94 @@ function evidence(entries: readonly EntryLike[]) {
 		retained: new Set<string>(),
 	};
 }
+
+await test("note scopes follow the filesystem's case rules for existing and missing paths", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-case-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, "Notes");
+	const alias = join(dir, "notes");
+	mkdirSync(root);
+	writeFileSync(join(root, "Task.md"), "checkpoint");
+	const stat = statSync(root);
+	const aliasStat = statSync(alias, { throwIfNoEntry: false });
+	const insensitive = stat.ino === aliasStat?.ino && stat.dev === aliasStat.dev;
+	const project = { root, scope: "" };
+	for (const name of ["Task.md", "New/Next.md"]) {
+		const expected = { ...project, path: name };
+		assert.deepEqual(addressOf(join(root, name), [project]), expected);
+		assert.equal(scopeNoteRelative(project, join(root, name)), name);
+		const alternate = join(alias, name);
+		if (insensitive) {
+			assert.deepEqual(addressOf(alternate, [project]), expected);
+			assert.equal(scopeNoteRelative(project, alternate), name);
+		} else {
+			assert.equal(addressOf(alternate, [project]), undefined);
+			assert.throws(() => scopeNoteRelative(project, alternate), /use a relative path/u);
+		}
+	}
+});
+
+await test("absolute write_files receipts prove retained full writes despite aliased inputs", () => {
+	const files = [
+		{ path: "~/.pi/notes/note-a.md", mode: "create", content: "home checkpoint" },
+		{ path: "note-b.md", mode: "replace", content: "relative checkpoint" },
+		{ path: "./note-c.md", mode: "replace", content: "rewritten checkpoint" },
+		{ path: "cleared.md", mode: "replace", content: "" },
+	];
+	const receipts = [
+		["/home/user/.pi/notes/note-a.md", "create", 15],
+		[`${scope.root}/note-b.md`, "replace", 19],
+		[`${scope.root}/note-c.md`, "rewrite", 20],
+		[`${scope.root}/cleared.md`, "rewrite", 0],
+	] as const;
+	const entries: EntryLike[] = [
+		{
+			type: "message",
+			id: "batch-call",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "batch", name: "write_files", arguments: { files } },
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "batch-result",
+			message: {
+				role: "toolResult",
+				toolCallId: "batch",
+				toolName: "write_files",
+				details: {
+					modifiedFiles: receipts.map(([path]) => path),
+					files: receipts.map(([path, operation, bytesAfter]) => ({
+						path,
+						operation,
+						bytesAfter,
+						status: "applied",
+					})),
+				},
+			},
+		},
+	];
+	const input = { ...evidence(entries), retained: new Set(["batch-call", "batch-result"]) };
+	assert.deepEqual(
+		sessionNoteTouches(input).touches.map(({ notePath, kind }) => [notePath, kind]),
+		[
+			["note-a.md", "full-write"],
+			["note-b.md", "full-write"],
+			["note-c.md", "full-write"],
+			["cleared.md", "clear"],
+		],
+	);
+	const rendered = renderSessionNotes(entries, entries, input.projected, {
+		retained: input.retained,
+		span: { firstId: "batch-call", lastId: "batch-result" },
+		maxChars: 10_000,
+	});
+	assert.match(rendered ?? "", /latest full write .* already visible above at entry batch-call/u);
+	assert.doesNotMatch(rendered ?? "", /partial edits|read full note|cleared\.md/u);
+});
 
 for (const withArguments of [false, true]) {
 	await test(`completed clear/delete effects replace adoption without losing other files (arguments=${withArguments})`, () => {
