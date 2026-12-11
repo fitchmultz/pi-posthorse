@@ -202,6 +202,17 @@ jobs:
           node automation/scripts/qualify.mjs \
             --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
             --host official --target "$version" --output "$RUNNER_TEMP/posthorse-official"
+      - if: matrix.host == 'official'
+        name: Qualify the supported Pi floor
+        id: floor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PI_COMPAT_LANE_LABEL: floor
+        run: |
+          # Preserve the minimum in docs/reference.md independently of the moving dev pin.
+          node automation/scripts/qualify.mjs \
+            --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
+            --host official --target 1.9.0 --output "$RUNNER_TEMP/posthorse-floor"
       - if: matrix.host == 'fork'
         name: Qualify fork Pi
         env:
@@ -221,16 +232,26 @@ jobs:
         if: always()
         env:
           EVIDENCE: ${{ runner.temp }}/posthorse-${{ matrix.host }}
+          FLOOR_EVIDENCE: ${{ runner.temp }}/posthorse-floor
         run: |
-          if test -d "$EVIDENCE/probes/contracts"; then
-            cd "$EVIDENCE"
-            find probes/contracts -type f -print0 | sort -z | xargs -0 -r sha256sum > fixture-sha256sums.txt
-          fi
+          for evidence in "$EVIDENCE" "$FLOOR_EVIDENCE"; do
+            if test -d "$evidence/probes/contracts"; then
+              (cd "$evidence" && find probes/contracts -type f -print0 | sort -z | xargs -0 -r sha256sum > fixture-sha256sums.txt)
+            fi
+          done
       - name: Retain qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: host-qualification-${{ matrix.host }}
           path: ${{ runner.temp }}/posthorse-${{ matrix.host }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Retain Pi floor qualification evidence
+        if: always() && (steps.floor.outcome == 'success' || steps.floor.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-qualification-floor
+          path: ${{ runner.temp }}/posthorse-floor
           if-no-files-found: error
           retention-days: 3
