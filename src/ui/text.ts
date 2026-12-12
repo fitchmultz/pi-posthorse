@@ -1,6 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import { isRecord } from "../contracts.ts";
+import { graphemes } from "../message-text.ts";
 
 export type OutputColor = "toolOutput" | "muted" | "dim" | "error" | "warning";
 
@@ -39,8 +40,6 @@ export function textOf(content: unknown): string {
 export function textBlock(text: string, theme: Theme, color: OutputColor = "toolOutput"): Text {
 	return new Text(text.length > 0 ? theme.fg(color, clean(text)) : "", 0, 0);
 }
-
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
  * Rows of `textBlock(text)` wrapped only as far as a preview needs, so resizing long text stays

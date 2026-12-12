@@ -9,6 +9,8 @@ import {
 	type ToolCallLike,
 } from "./contracts.ts";
 
+export const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 function isImage(part: unknown): part is ImageLike {
 	return (
 		isRecord(part) &&
