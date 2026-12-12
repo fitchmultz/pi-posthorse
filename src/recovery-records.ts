@@ -1,5 +1,5 @@
 import { isReminderType, OWNER_QUESTION_TOOL, type EntryLike } from "./contracts.ts";
-import { boundedBlock, contentText, imageSummary, imagesOf } from "./message-text.ts";
+import { boundedBlock, contentText, graphemes, imageSummary, imagesOf } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
 export const MAX_RECOVERY_RECORD_CHARS = 4_000;
@@ -107,5 +107,10 @@ export function indexLine(record: RecoveryRecord): string {
 		return header;
 	}
 	const preview = record.text.replace(/\s+/g, " ").trim();
-	return `${header} ${preview.length > 120 ? `${preview.slice(0, 119)}…` : preview}`;
+	const limit = 120;
+	if (preview.length <= limit) {
+		return `${header} ${preview}`;
+	}
+	const end = graphemes.segment(preview).containing(limit - 1)?.index ?? 0;
+	return `${header} ${preview.slice(0, end)}…`;
 }

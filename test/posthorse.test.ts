@@ -578,6 +578,20 @@ await test("a short owner follow-up keeps the earlier task in later recovery rec
 	assert.doesNotMatch(later, /auto-1/);
 });
 
+await test("automatic recovery keeps whole graphemes in truncated owner previews", async () => {
+	const { handlers, context } = await setup();
+	const rocket = "x".repeat(118);
+	const coder = "y".repeat(117);
+	const branch = ["start", `${rocket}🚀 tail`, `${coder}👩‍💻 tail`, "end"].map((content, id) => ({
+		type: "message",
+		id: String(id),
+		message: { role: "user", content },
+	}));
+	const handoff = automaticHandoff(handlers, context, branch);
+	assert.ok(handoff.includes(`entry 1] ${rocket}…`));
+	assert.ok(handoff.includes(`entry 2] ${coder}…`));
+});
+
 await test("automatic recovery keeps owner anchors and visible coordination without stale transcript guesses", async () => {
 	const { handlers, context, toolDefinitions } = await setup();
 	toolDefinitions.push({ name: "ask_question" });
