@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.66 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Sync Pi development dependencies to 1.10.0 (PEA-246) (#273) ([f15ea26](https://github.com/fitchmultz/pi-posthorse/commit/f15ea26884aff0474745bcc551b61b52eba66cf0))
+
+### What's Changed
+
+- Sync Pi development dependencies to 1.10.0 (PEA-246) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/273
+- Keep complete characters at rollover preview boundaries by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/274
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.65...v0.10.66
+
 ## 0.10.65 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
