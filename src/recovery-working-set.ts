@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
+import { truncateHead } from "@earendil-works/pi-coding-agent";
 import { isRecord, presentText, type MessageLike } from "./contracts.ts";
 import { imagesOf, nestedToolCalls, textOf } from "./message-text.ts";
 import {
@@ -83,7 +84,7 @@ function measuredRange(
 	const first = fallback === null ? start : Number(fallback[1]);
 	const body = text.slice(fallback?.[0].length ?? 0);
 	// A continuation footer without truncation is only appended after the requested limit is met.
-	const lines = truncatedLines ?? Math.min(body.split("\n").length, limit);
+	const lines = truncatedLines ?? Math.min(truncateHead(body).totalLines, limit);
 	const end = first + lines - 1;
 	return lines > 0 && Number.isSafeInteger(end) ? { start: first, end } : undefined;
 }

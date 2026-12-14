@@ -54,6 +54,30 @@ function indexLines(record: string): readonly string[] {
 	return section?.split("\n").slice(1) ?? [];
 }
 
+await test("working-set ranges count returned lines, not the slot after a final newline", () => {
+	const record = handoff([
+		...operation("whole", "read", { path: "whole" }, { content: "line\n".repeat(60) }),
+		...operation("blank", "read", { path: "blank", offset: 4 }, { content: "a\r\n\r\n" }),
+		...operation("last", "read", { path: "last", offset: 9, limit: 4 }, { content: "z\n" }),
+		...operation(
+			"tail",
+			"read",
+			{ path: "tail", offset: 99 },
+			{
+				content:
+					"[Offset 99 is past the end: the file has 3 lines. Reading from line 2 instead.]\n\nb\nc\n",
+			},
+		),
+		reply("answered"),
+	]);
+	assert.deepEqual(indexLines(record), [
+		`${join(cwd, "tail")} (read L2-3)`,
+		`${join(cwd, "last")} (read L9)`,
+		`${join(cwd, "blank")} (read L4-5)`,
+		`${join(cwd, "whole")} (read L1-60)`,
+	]);
+});
+
 await test("the working set merges actual read ranges and marks confirmed edits", () => {
 	const path = join(cwd, "src", "file.ts");
 	const entries = [

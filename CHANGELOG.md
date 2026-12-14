@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Rollover points to a complete task note already visible in a retained read instead of asking the agent to read it again.
+- Rollover reports the last line actually read, without counting a final newline as an extra line.
+
 ## 0.10.71 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->

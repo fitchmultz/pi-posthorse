@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { EntryLike } from "../src/contracts.ts";
+import { noteReadHeader, type EntryLike, type MessageLike } from "../src/contracts.ts";
 import { sessionNoteTouches } from "../src/note-evidence.ts";
 import { verifiedNoteOperations } from "../src/note-tool-effects.ts";
 import {
@@ -16,12 +16,17 @@ import { renderSessionNotes } from "../src/recovery-notes.ts";
 
 const scope = { root: "/workspace/.pi/notes", scope: "" };
 const owner = { id: "child", timestamp: "2026-11-12T00:00:00Z" };
-function record(id: string, toolCallId: string, files: NoteTouchRecord["files"]): EntryLike {
+function record(
+	id: string,
+	toolCallId: string,
+	files: NoteTouchRecord["files"],
+	rootToolCallId = "batch",
+): EntryLike {
 	return {
 		type: "custom",
 		id,
 		customType: NOTES_TOUCH,
-		data: { version: 1, owner, scope, rootToolCallId: "batch", toolCallId, files },
+		data: { version: 1, owner, scope, rootToolCallId, toolCallId, files },
 	};
 }
 function evidence(entries: readonly EntryLike[]) {
@@ -238,6 +243,276 @@ await test("same-receipt calls replay a clear before a later write", () => {
 		}) ?? "",
 		/Active note \(written\): task\.md/u,
 	);
+});
+
+await test("only an intact retained read restores the full text of a previously written note", () => {
+	const path = "task.md";
+	const header = noteReadHeader(`${scope.root}/${path}`);
+	const body = "current state";
+	const write: EntryLike = {
+		type: "message",
+		id: "write",
+		message: {
+			role: "toolResult",
+			toolName: "codemode",
+			toolCallId: "batch",
+			nestedCalls: {
+				calls: [
+					{
+						name: "notes",
+						status: "ok",
+						arguments: { op: "write", path, content: body },
+						result: `Wrote ${scope.root}/${path}`,
+					},
+				],
+			},
+		},
+	};
+	const readCall = {
+		type: "toolCall",
+		id: "read",
+		name: "notes",
+		arguments: { op: "read", path },
+	};
+	const readRecord = record("read-record", "read", [{ ...scope, path, kind: "read" }], "read");
+	const call: EntryLike = {
+		type: "message",
+		id: "call",
+		message: { role: "assistant", content: [readCall] },
+	};
+	const details = {
+		kind: "note-read",
+		offset: 0,
+		end: body.length,
+		total: body.length,
+		headerLength: header.length,
+	};
+	const read: MessageLike = {
+		role: "toolResult",
+		toolName: "notes",
+		toolCallId: "read",
+		isError: false,
+		content: header + body,
+		details,
+	};
+	function render({
+		message = read,
+		shown = message,
+		later = [],
+		kept = true,
+		before = [call, readRecord],
+	}: {
+		message?: MessageLike;
+		shown?: MessageLike;
+		later?: readonly EntryLike[];
+		kept?: boolean;
+		before?: readonly EntryLike[];
+	} = {}): string {
+		const result = { type: "message", id: "result", message };
+		const entries = [write, ...before, result, ...later];
+		const projected = evidence(entries).projected.map((item) =>
+			item.sourceEntry === result ? { sourceEntry: result, messages: [shown] } : item,
+		);
+		return (
+			renderSessionNotes(entries, entries, projected, {
+				retained: new Set([
+					"call",
+					...(kept ? ["result"] : []),
+					...later.map((e) => e.id ?? ""),
+				]),
+				span: { firstId: "call", lastId: later.at(-1)?.id ?? "result" },
+				maxChars: 10_000,
+			}) ?? ""
+		);
+	}
+	const restored = render();
+	assert.match(restored, /full note.*entry result/u);
+	assert.doesNotMatch(restored, /read this note|Read task\.md|latest full write/u);
+	const append: EntryLike = {
+		type: "message",
+		id: "append",
+		message: {
+			role: "toolResult",
+			toolName: "notes",
+			toolCallId: "append",
+			content: `Appended to ${scope.root}/${path}`,
+		},
+	};
+	const edited = render({ later: [append] });
+	assert.match(edited, /read full note now/u);
+	assert.match(edited, /Read task\.md /u);
+	const newer = render({
+		later: [
+			{
+				...append,
+				message: { ...append.message, content: `Appended to ${scope.root}/next.md` },
+			},
+		],
+	});
+	assert.match(newer, /task\.md .*full note.*entry result/u);
+	assert.match(newer, /Read next\.md /u);
+	const other = noteReadHeader("/another/.pi/notes/task.md");
+	const appendCall = {
+		...readCall,
+		id: "append",
+		arguments: { op: "append", path, content: " more" },
+	};
+	const mutation = record("mutation", "append", [{ ...scope, path, kind: "write" }], "append");
+	const omitted = [
+		{ ...call, id: "change", message: { role: "assistant", content: [appendCall] } },
+		mutation,
+		append,
+		{ type: "context_edit", targetId: "change", replacement: null },
+		{ type: "context_edit", targetId: "append", replacement: null },
+	];
+	const parallel = [
+		{ ...call, message: { role: "assistant", content: [appendCall, readCall] } },
+		readRecord,
+		mutation,
+		append,
+	];
+	const namespaced = {
+		...call,
+		message: { role: "assistant", content: [{ ...readCall, namespace: "other" }] },
+	};
+	const partial = {
+		type: "message",
+		id: "page",
+		message: {
+			...read,
+			toolCallId: "next",
+			content: header + "new",
+			details: { ...details, end: 3, total: 25 },
+		},
+	};
+	const laterRead = {
+		...call,
+		id: "next-call",
+		message: { role: "assistant", content: [{ ...readCall, id: "next" }] },
+	};
+	const laterRecord = record("next-record", "next", [{ ...scope, path, kind: "read" }], "next");
+	const hidden = render({ later: omitted });
+	assert.doesNotMatch(hidden, / more|mutation|entry append/u);
+	const sameLength = {
+		...partial,
+		message: { ...partial.message, details: { ...details, end: 3 } },
+	};
+	for (const missing of [
+		hidden,
+		render({ before: parallel }),
+		render({ later: [laterRead, laterRecord, partial] }),
+		render({ later: [laterRead, laterRecord, sameLength] }),
+		render({ before: [namespaced, readRecord] }),
+		render({ before: [call] }),
+		render({ message: { ...read, details: { ...details, end: body.length - 1 } } }),
+		render({ message: { ...read, details: { ...details, offset: 1 } } }),
+		render({ message: { ...read, content: header + body.slice(1) } }),
+		render({
+			message: {
+				...read,
+				content: other + body,
+				details: { ...details, headerLength: other.length },
+			},
+		}),
+		render({ message: { ...read, isError: true } }),
+		render({ message: { ...read, namespace: "other" } }),
+		render({ message: { ...read, details: undefined } }),
+		render({ shown: { ...read, content: header + "x".repeat(body.length) } }),
+		render({ kept: false }),
+		render({ later: [{ ...write, id: "later-write" }] }),
+	]) {
+		assert.match(missing, /read (?:this|full) note(?: on its path)? now/u);
+		assert.match(missing, /Read (?:\/workspace\/\.pi\/notes\/)?task\.md /u);
+	}
+});
+
+await test("a hidden change through another spelling invalidates only the same live note", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-alias-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	const path = "café-ß-İ.md";
+	const file = join(root, path);
+	const header = noteReadHeader(file);
+	const read: EntryLike[] = [
+		{
+			type: "message",
+			id: "write",
+			message: {
+				role: "toolResult",
+				toolName: "notes",
+				toolCallId: "write",
+				content: `Wrote ${file}`,
+			},
+		},
+		{
+			type: "message",
+			id: "call",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "notes",
+						id: "read",
+						arguments: { op: "read", path },
+					},
+				],
+			},
+		},
+		record("read-record", "read", [{ root, scope: "", path, kind: "read" }], "read"),
+		{
+			type: "message",
+			id: "result",
+			message: {
+				role: "toolResult",
+				toolName: "notes",
+				toolCallId: "read",
+				isError: false,
+				content: `${header}old`,
+				details: {
+					kind: "note-read",
+					headerLength: header.length,
+					offset: 0,
+					end: 3,
+					total: 3,
+				},
+			},
+		},
+	];
+	function afterChange(alias: string): string {
+		const changed = record(
+			"change",
+			"append",
+			[{ root, scope: "", path: alias, kind: "write" }],
+			"append",
+		);
+		const text = renderSessionNotes(read, [...read, changed], evidence(read).projected, {
+			retained: new Set(["call", "result"]),
+			span: { firstId: "call", lastId: "result" },
+			maxChars: 10_000,
+		});
+		assert.ok(text !== undefined);
+		assert.doesNotMatch(text, /entry change/u);
+		return text;
+	}
+	assert.ok(afterChange("Café-ß-İ.md").includes(`Read ${path} `));
+	for (const alias of [
+		"Café-ß-İ.md",
+		"cafe\u0301-ß-İ.md",
+		"café-ẞ-İ.md",
+		"café-ß-i\u0307.md",
+		"different.md",
+	]) {
+		writeFileSync(file, "old");
+		const target = join(root, alias);
+		writeFileSync(target, "new");
+		const a = statSync(file);
+		const b = statSync(target);
+		const sameFile = a.dev === b.dev && a.ino === b.ino;
+		const expected = sameFile ? `Read ${path} ` : `Use the retained text of ${path} `;
+		assert.ok(afterChange(alias).includes(expected), alias);
+	}
 });
 
 await test("rollover recovers notes written in a background codemode completion", () => {
