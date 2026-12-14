@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { join, posix } from "node:path";
 import { contextStart } from "./boundary.ts";
 import {
@@ -60,6 +61,27 @@ type ReadEvidence = {
 	readonly retained: ReadonlySet<string>;
 };
 
+// Decompose before case conversion (İ and i + combining dot). Lowercase first so both
+// ß and ẞ expand to SS. A matching spelling is only a reason to check file identity.
+function aliasCandidate(path: string): string {
+	return path.normalize("NFD").toLowerCase().toUpperCase();
+}
+
+/** Only consult the live filesystem for ambiguous spellings. An unavailable file cannot
+ * establish that the other spelling was a separate note. */
+function possibleAlias(left: string, right: string): boolean {
+	if (aliasCandidate(left) !== aliasCandidate(right)) {
+		return false;
+	}
+	try {
+		const a = statSync(left, { bigint: true });
+		const b = statSync(right, { bigint: true });
+		return a.dev === b.dev && a.ino === b.ino;
+	} catch {
+		return true;
+	}
+}
+
 /** Pi publishes parallel results in call order. Demand a single recorded effect on this
  * file since the call was issued, including effects whose messages were later omitted. */
 function onlyRecordedRead(entries: readonly EntryLike[], read: NoteTouch, path: string): boolean {
@@ -69,13 +91,20 @@ function onlyRecordedRead(entries: readonly EntryLike[], read: NoteTouch, path: 
 	}
 	const effects = touchRecords(entries.slice(start + 1)).flatMap((record) =>
 		record.files
-			.filter((file) => sameArchivedNotePath(join(scopeDirectory(file), file.path), path))
-			.map((file) => ({ kind: file.kind, record })),
+			.map((file) => ({
+				kind: file.kind,
+				record,
+				target: join(scopeDirectory(file), file.path),
+			}))
+			.filter(
+				({ target }) => sameArchivedNotePath(target, path) || possibleAlias(target, path),
+			),
 	);
 	const [effect] = effects;
 	return (
 		effects.length === 1 &&
 		effect?.kind === "read" &&
+		sameArchivedNotePath(effect.target, path) &&
 		effect.record.rootToolCallId === read.toolCallId &&
 		effect.record.toolCallId === read.toolCallId
 	);

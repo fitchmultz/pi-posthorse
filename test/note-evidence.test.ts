@@ -426,6 +426,95 @@ await test("only an intact retained read restores the full text of a previously 
 	}
 });
 
+await test("a hidden change through another spelling invalidates only the same live note", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-alias-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	const path = "café-ß-İ.md";
+	const file = join(root, path);
+	const header = noteReadHeader(file);
+	const read: EntryLike[] = [
+		{
+			type: "message",
+			id: "write",
+			message: {
+				role: "toolResult",
+				toolName: "notes",
+				toolCallId: "write",
+				content: `Wrote ${file}`,
+			},
+		},
+		{
+			type: "message",
+			id: "call",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "notes",
+						id: "read",
+						arguments: { op: "read", path },
+					},
+				],
+			},
+		},
+		record("read-record", "read", [{ root, scope: "", path, kind: "read" }], "read"),
+		{
+			type: "message",
+			id: "result",
+			message: {
+				role: "toolResult",
+				toolName: "notes",
+				toolCallId: "read",
+				isError: false,
+				content: `${header}old`,
+				details: {
+					kind: "note-read",
+					headerLength: header.length,
+					offset: 0,
+					end: 3,
+					total: 3,
+				},
+			},
+		},
+	];
+	function afterChange(alias: string): string {
+		const changed = record(
+			"change",
+			"append",
+			[{ root, scope: "", path: alias, kind: "write" }],
+			"append",
+		);
+		const text = renderSessionNotes(read, [...read, changed], evidence(read).projected, {
+			retained: new Set(["call", "result"]),
+			span: { firstId: "call", lastId: "result" },
+			maxChars: 10_000,
+		});
+		assert.ok(text !== undefined);
+		assert.doesNotMatch(text, /entry change/u);
+		return text;
+	}
+	assert.ok(afterChange("Café-ß-İ.md").includes(`Read ${path} `));
+	for (const alias of [
+		"Café-ß-İ.md",
+		"cafe\u0301-ß-İ.md",
+		"café-ẞ-İ.md",
+		"café-ß-i\u0307.md",
+		"different.md",
+	]) {
+		writeFileSync(file, "old");
+		const target = join(root, alias);
+		writeFileSync(target, "new");
+		const a = statSync(file);
+		const b = statSync(target);
+		const sameFile = a.dev === b.dev && a.ino === b.ino;
+		const expected = sameFile ? `Read ${path} ` : `Use the retained text of ${path} `;
+		assert.ok(afterChange(alias).includes(expected), alias);
+	}
+});
+
 await test("rollover recovers notes written in a background codemode completion", () => {
 	const done: EntryLike = {
 		type: "custom_message",
