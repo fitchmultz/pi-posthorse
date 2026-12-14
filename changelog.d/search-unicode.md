@@ -1,0 +1,1 @@
+- History and notes searches no longer split a Unicode code point at either edge of a result preview.
