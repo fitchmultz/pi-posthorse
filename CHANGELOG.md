@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.67 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Honor page limits on note lookups instead of rejecting the call (#276) ([3439d67](https://github.com/fitchmultz/pi-posthorse/commit/3439d67b3d1203bcc0643bbb86c20df8ad491bd6))
+
+### What's Changed
+
+- Honor page limits on note lookups instead of rejecting the call by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/276
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.66...v0.10.67
+
 ## 0.10.66 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
