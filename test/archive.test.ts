@@ -89,6 +89,27 @@ await test("history searches and reads structured system messages in memory and 
 	await assertHistory(await historyAt(dir), true);
 });
 
+await test("history search keeps complete code points at both excerpt boundaries", async () => {
+	// The 100-unit lookback starts inside the first emoji. The other hit ends inside the last.
+	const history = await historyAt(tmpdir(), [
+		{
+			type: "message",
+			id: "left",
+			message: { role: "user", content: `📨${"x".repeat(99)}needle` },
+		},
+		{
+			type: "message",
+			id: "right",
+			parentId: "left",
+			message: { role: "user", content: `${"x".repeat(100)}needle${"y".repeat(293)}📨` },
+		},
+	]);
+	const result = text(await history({ op: "search", query: "needle" }));
+	assert.ok(result.isWellFormed());
+	assert.ok(result.includes(`[left] …📨${"x".repeat(99)}needle`));
+	assert.ok(result.includes(`[right] …${"x".repeat(100)}needle${"y".repeat(293)}…`));
+});
+
 await test("archive search and later reads pass a nonmatching image beyond V8's string limit", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "posthorse-giant-archive-"));
 	t.diagnostic(`generated public archive: ${dir}`);

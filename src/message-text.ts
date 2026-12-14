@@ -138,9 +138,13 @@ export function shortKey(text: string): string {
 export function sourceTag(subagent: boolean): string {
 	return subagent ? " [subagent]" : "";
 }
+/** Move a UTF-16 cut back one unit only when it splits a surrogate pair. */
+function codePointBoundary(text: string, offset: number): number {
+	return (text.codePointAt(offset - 1) ?? 0) > 0xffff ? offset - 1 : offset;
+}
 export function excerptAround(text: string, index: number, before: number, length: number): string {
-	const start = Math.max(0, index - before);
-	const end = Math.min(text.length, start + length);
+	const start = codePointBoundary(text, Math.max(0, index - before));
+	const end = codePointBoundary(text, Math.min(text.length, start + length));
 	return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 export function excerpt(text: string, limit: number): string {
