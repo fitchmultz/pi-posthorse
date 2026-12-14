@@ -79,6 +79,7 @@ async function listNotes(
 	return pages.notes(host(), {
 		rows,
 		offset: params.offset ?? 0,
+		maxRows: params.limit ?? 100,
 		kind: "notes-list",
 		empty: folder === undefined ? "(no notes yet)" : `(no notes in ${folder})`,
 		header: notesDirectoryHeader(dir),
@@ -110,7 +111,8 @@ async function readNote(
 		);
 	}
 	const offset = params.offset ?? 0;
-	const page = await readNoteWindow(path, offset, MAX_PAGE_CHARS, access.signal);
+	const limit = Math.min(params.limit ?? MAX_PAGE_CHARS, MAX_PAGE_CHARS);
+	const page = await readNoteWindow(path, offset, limit, access.signal);
 	if (page === undefined) {
 		throw new Error(
 			`${relative} is a binary file (${formatSize(info.size)}); notes read returns text only.`,
@@ -129,7 +131,7 @@ async function readNote(
 			? noteReadHeader(path)
 			: `Read-only live reference: notes read ${JSON.stringify({ scope: scopeDirectory(target.address), path: target.address.path })}\n`;
 	return pages.deliver(access.host(), { headerChars: header.length }, (chars) => {
-		const end = Math.min(total, offset + chars);
+		const end = Math.min(total, offset + Math.min(chars, limit));
 		const more =
 			end < total
 				? `\n[chars ${offset}-${end} of ${total}; continue with offset ${end}]`
@@ -284,6 +286,7 @@ async function searchNotes(
 	return pages.notes(host(), {
 		rows: hits.rows,
 		more: hits.more,
+		maxRows: params.limit ?? 20,
 		offset,
 		kind: "notes-search",
 		empty: `No notes match "${excerpt(query, 200)}".`,
@@ -325,6 +328,13 @@ const notesParameters = Type.Object(
 			Type.String({ description: "Full file content (write) or text to add (append)" }),
 		),
 		query: Type.Optional(Type.String({ description: "Substring to find in notes (search)" })),
+		limit: Type.Optional(
+			Type.Integer({
+				description:
+					"Maximum rows for list (default 100) or search (default 20), or body characters for read. Context budget may return fewer.",
+				minimum: 1,
+			}),
+		),
 		offset: Type.Optional(
 			Type.Integer({
 				description: "Character offset for list/read/search (default 0)",

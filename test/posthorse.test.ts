@@ -3018,6 +3018,13 @@ await test("notes list and search page every result through the shared budget, i
 			writeFileSync(join(root, path), `needle sample ${"s".repeat(180)}`);
 			utimesSync(join(root, path), modified(index), modified(index));
 		}
+		const read = await run(
+			tools,
+			"notes",
+			{ op: "read", path: files[0], offset: 2, limit: 3 },
+			context,
+		);
+		assert.ok(toolText(read).endsWith("\nedl\n[chars 2-5 of 194; continue with offset 5]"));
 		for (const op of ["list", "search"]) {
 			const expectedRows = files.map((path, index) =>
 				op === "list"
@@ -3026,6 +3033,18 @@ await test("notes list and search page every result through the shared budget, i
 			);
 			const expected = expectedRows.join("\n");
 			const header = op === "list" ? `Notes directory: ${root}\n` : "";
+			const first = await run(tools, "notes", { op, query: "needle", limit: 1 }, context);
+			const firstRow = requireValue(expectedRows[0]);
+			assert.ok(toolText(first).startsWith(`${header}${firstRow}\n[chars `));
+			const next = await run(
+				tools,
+				"notes",
+				{ op, query: "needle", limit: 1, offset: firstRow.length },
+				context,
+			);
+			assert.ok(
+				toolText(next).startsWith(`${header}\n${requireValue(expectedRows[1])}\n[chars `),
+			);
 			let offset = 0;
 			let recovered = "";
 			for (let page = 0; page < 100; page++) {

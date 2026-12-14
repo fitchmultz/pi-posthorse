@@ -16,6 +16,7 @@ export type PageRequest = {
 };
 export type NotesPage = {
 	readonly rows: readonly string[];
+	readonly maxRows: number;
 	readonly offset: number;
 	readonly kind: "notes-list" | "notes-search";
 	readonly empty: string;
@@ -119,7 +120,7 @@ export class PageReservations {
 			const range = notesRange(rows, {
 				offset,
 				end: Math.min(text.length, offset + chars),
-				maxRows: kind === "notes-search" ? 20 : 100,
+				maxRows: page.maxRows,
 			});
 			const end =
 				range.end < text.length
