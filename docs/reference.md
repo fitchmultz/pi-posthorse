@@ -165,8 +165,10 @@ scope under that root in the destination project:
 
 The timestamp uses the session header's ISO timestamp with colons and dots replaced by hyphens.
 The manifest describes completed copies and their source files. Manifests, temporary snapshots,
-and unrecognized management data are not notes. Lists report unrecognized management data rather
-than silently adopting it.
+and unrecognized management data are not notes. Lists and searches ignore Finder’s `.DS_Store`
+file in `.forks/` and report incomplete or unrecognized data in a separate warning header.
+Warnings never count as notes or matches, change result offsets, or replace an empty result.
+Expand the tool card to see the warnings. Long warning lists show how many more were omitted.
 
 The initial copy includes notes used on the selected branch, with inherited copy associations
 that remain visible there. It does not copy the whole project store or abandoned branches.

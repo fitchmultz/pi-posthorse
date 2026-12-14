@@ -7,7 +7,8 @@ import {
 	PAGE_MARGIN_TOKENS,
 	type PolicyContext,
 } from "./contracts.ts";
-import { textResult, type TextResult } from "./ui/display.ts";
+import { excerpt } from "./message-text.ts";
+import { skippedNotesNotice, textResult, type TextResult } from "./ui/display.ts";
 
 /** What else the page carries: images share the budget, and the header comes out of the body. */
 export type PageRequest = {
@@ -16,14 +17,16 @@ export type PageRequest = {
 };
 export type NotesPage = {
 	readonly rows: readonly string[];
+	readonly notices: readonly string[];
 	readonly maxRows: number;
 	readonly offset: number;
-	readonly kind: "notes-list" | "notes-search";
 	readonly empty: string;
-	readonly header?: string;
 	/** Rows stop before the last match, so their joined length is only a lower bound. */
 	readonly more?: boolean;
-};
+} & (
+	| { readonly kind: "notes-list"; readonly header: string }
+	| { readonly kind: "notes-search"; readonly skipped: number }
+);
 export type PageAccess = {
 	/** Reconcile, build synchronously, and reserve before another page can be admitted. */
 	readonly deliver: (
@@ -107,7 +110,13 @@ export class PageReservations {
 		throw new Error(message);
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {
-		const { rows, offset, kind, empty, header = "", more } = page;
+		const { rows, notices, offset, kind, empty, more } = page;
+		const skipped = kind === "notes-search" && page.skipped > 0 ? page.skipped : undefined;
+		const prefix = kind === "notes-list" ? page.header : "";
+		const header =
+			prefix +
+			(skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`) +
+			discoveryHeader(notices);
 		const text = rows.length > 0 ? rows.join("\n") : empty;
 		return this.deliver(ctx, { headerChars: header.length }, (chars) => {
 			const footer = (end: number) =>
@@ -132,6 +141,8 @@ export class PageReservations {
 				{
 					kind,
 					headerLength: header.length,
+					...(skipped === undefined ? {} : { skipped }),
+					...(notices.length > 0 ? { warningCount: notices.length } : {}),
 					count: range.starts.filter((start) => start < end).length,
 					page: { offset, end, total: text.length },
 					...(more === true ? { more } : {}),
@@ -139,6 +150,17 @@ export class PageReservations {
 			);
 		});
 	}
+}
+/** Warnings repeat outside the row offsets, so keep their cost bounded even near rollover. */
+function discoveryHeader(notices: readonly string[]): string {
+	let header = "";
+	for (const [index, notice] of notices.entries()) {
+		if (index > 0 && header.length + notice.length > MIN_PAGE_CHARS) {
+			return `${header}[Additional discovery warnings omitted: ${notices.length - index}.]\n`;
+		}
+		header += `${excerpt(notice, MIN_PAGE_CHARS)}\n`;
+	}
+	return header;
 }
 function notesRange(
 	rows: readonly string[],

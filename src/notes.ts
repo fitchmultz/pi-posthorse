@@ -29,7 +29,12 @@ import { NoteDiscovery, noteLabel } from "./note-discovery.ts";
 import { excerpt, excerptAround } from "./message-text.ts";
 import type { PageAccess } from "./paging.ts";
 
-type NoteHits = { readonly rows: string[]; readonly more: boolean; readonly skipped: number };
+type NoteHits = {
+	readonly rows: string[];
+	readonly notices: readonly string[];
+	readonly more: boolean;
+	readonly skipped: number;
+};
 /** Paged operations take a fresh policy snapshot after their filesystem awaits. */
 type NotesAccess = {
 	readonly host: () => PolicyContext;
@@ -75,9 +80,9 @@ async function listNotes(
 			);
 		}
 	}
-	rows.push(...inventory.notices);
 	return pages.notes(host(), {
 		rows,
+		notices: inventory.notices,
 		offset: params.offset ?? 0,
 		maxRows: params.limit ?? 100,
 		kind: "notes-list",
@@ -264,11 +269,11 @@ async function noteHits(
 				pageRows++;
 			}
 			if (pageRows > options.maxRows || length > options.offset + MAX_PAGE_CHARS) {
-				return { rows, more: true, skipped };
+				return { rows, notices: inventory.notices, more: true, skipped };
 			}
 		}
 	}
-	return { rows: [...rows, ...inventory.notices], more: false, skipped };
+	return { rows, notices: inventory.notices, more: false, skipped };
 }
 async function searchNotes(
 	session: SessionNotes,
@@ -291,15 +296,12 @@ async function searchNotes(
 		{ offset, maxRows, scope: params.scope },
 		access,
 	);
-	const skipped = hits.skipped === 1 ? "1 note" : `${hits.skipped} notes`;
 	return pages.notes(host(), {
-		rows: hits.rows,
-		more: hits.more,
+		...hits,
 		maxRows,
 		offset,
 		kind: "notes-search",
 		empty: `No notes match "${excerpt(query, 200)}".`,
-		header: hits.skipped > 0 ? `[Not searched: ${skipped} over 1 MiB.]\n` : "",
 	});
 }
 function requireNotePath({ path, op }: NotesParams): string {
