@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.74 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: cache notesDir/scopes on file tools, share per-leaf projections, avoid per-turn JSON.stringify, and bound header caches (#282) ([616128c](https://github.com/fitchmultz/pi-posthorse/commit/616128c616e2cf35048c8284b5133dc6e9a7e7b9))
+
+### What's Changed
+
+- perf: cache notesDir/scopes on file tools, share per-leaf projections, avoid per-turn JSON.stringify, and bound header caches by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/282
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.73...v0.10.74
+
 ## 0.10.73 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
