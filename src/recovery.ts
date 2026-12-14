@@ -7,6 +7,7 @@ import {
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { contextStart, rapidAutomaticRollover, windowHandoff } from "./boundary.ts";
+import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import { boundedBlock, excerpt } from "./message-text.ts";
 import { recoveryInputs } from "./recovery-inputs.ts";
@@ -427,6 +428,7 @@ export function buildAutoRecovery(
 	room -= advisory === undefined ? 0 : advisory.length + 2;
 	const { index, fileLists } = workingSet(toolEntries, renderedBatch.covered, room - 2, {
 		fileOps: options.fileOps,
+		fileTargets: fileTargets(entries),
 		cwd: options.cwd,
 	});
 	return {

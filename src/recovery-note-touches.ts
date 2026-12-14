@@ -11,6 +11,7 @@ import {
 	type ToolCallLike,
 } from "./contracts.ts";
 import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
+import { isCoreFileTool, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
 import {
@@ -76,11 +77,11 @@ type TouchContext = {
 	readonly sourceId: string;
 	readonly inRetained: boolean;
 	readonly knownDirs: ReadonlySet<string>;
+	readonly targets: ReadonlyMap<string, string>;
 };
 
 function normalizeRelPath(raw: string): string {
 	const cleaned = raw
-		.trim()
 		.replaceAll("\\", "/")
 		.replace(/^(?:\.\/)+/u, "")
 		.replace(/^\/+/u, "");
@@ -143,16 +144,16 @@ export function notesDirectoryOf(text: string): string | undefined {
 	return receiptPattern(NOTE_RECEIPT.directory).exec(text)?.[1];
 }
 
-function unscopedNoteTarget(trimmed: string, slash: string): NoteTarget | undefined {
+function unscopedNoteTarget(rawPath: string, slash: string): NoteTarget | undefined {
 	if (absoluteSlashPath(slash)) {
 		const base = normalizeRelPath(slash.slice(slash.lastIndexOf("/") + 1));
-		return base === "" ? undefined : { notePath: base, absPath: trimmed };
+		return base === "" ? undefined : { notePath: base, absPath: rawPath };
 	}
 	const rel = normalizeRelPath(slash);
 	return rel === "" ? undefined : { notePath: rel };
 }
 function matchedNoteTarget(
-	trimmed: string,
+	rawPath: string,
 	slash: string,
 	matched: string,
 	fromNotesTool: boolean,
@@ -162,7 +163,7 @@ function matchedNoteTarget(
 		return undefined;
 	}
 	if (absoluteSlashPath(slash)) {
-		return { notePath: rel, absPath: trimmed };
+		return { notePath: rel, absPath: rawPath };
 	}
 	// The journal does not record a file tool's working directory, so its relative path has no known base.
 	return fromNotesTool ? { notePath: rel } : undefined;
@@ -175,13 +176,12 @@ function resolveNoteTarget(
 	if (rawPath === undefined) {
 		return undefined;
 	}
-	const trimmed = rawPath.trim();
-	const slash = toPosixSlashes(trimmed);
+	const slash = toPosixSlashes(rawPath);
 	const matched = matchNoteDirectory(slash, [...knownDirs])?.path ?? matchMarkerPath(slash);
 	if (matched !== undefined) {
-		return matchedNoteTarget(trimmed, slash, matched, fromNotesTool);
+		return matchedNoteTarget(rawPath, slash, matched, fromNotesTool);
 	}
-	return fromNotesTool ? unscopedNoteTarget(trimmed, slash) : undefined;
+	return fromNotesTool ? unscopedNoteTarget(rawPath, slash) : undefined;
 }
 
 export function extractNotesResultTarget(
@@ -224,7 +224,7 @@ function collectResultMap(
 }
 
 function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
-	const slash = toPosixSlashes(rawPath.trim());
+	const slash = toPosixSlashes(rawPath);
 	const suffix = `/${callPath}`;
 	return slash.length > suffix.length && samePlatformText(slash.slice(-suffix.length), suffix)
 		? slash.slice(0, slash.length - suffix.length)
@@ -279,11 +279,19 @@ function learnNotesDirs(
 function fileToolTouches(
 	tool: string,
 	args: Readonly<Record<string, unknown>>,
-	result: { readonly details: unknown; readonly isError: boolean },
+	result: {
+		readonly details: unknown;
+		readonly isError: boolean;
+		readonly callId: string | undefined;
+	},
 	context: TouchContext,
 ): NoteTouch[] {
 	return verifiedNoteOperations(tool, args, result).flatMap((operation) => {
-		const target = resolveNoteTarget(operation.path, context.knownDirs, false);
+		const path = isCoreFileTool(tool)
+			? (replayTarget(context.targets, result.callId, result.details) ??
+				legacyCorePath(operation.path))
+			: operation.path;
+		const target = resolveNoteTarget(path, context.knownDirs, false);
 		return target === undefined
 			? []
 			: [
@@ -389,7 +397,16 @@ function touchesFromNested(
 		const touches =
 			name === "notes"
 				? notesToolTouches(args, optionalString(raw.result), context)
-				: fileToolTouches(name, args, { details: raw.result, isError: false }, context);
+				: fileToolTouches(
+						name,
+						args,
+						{
+							details: raw.details ?? raw.result,
+							isError: false,
+							callId: optionalString(raw.id),
+						},
+						context,
+					);
 		return touches.map((touch): NoteTouch =>
 			Object.assign({}, touch, {
 				kind:
@@ -414,11 +431,12 @@ function touchesFromAssistantCall(
 		return { consumedCallId, touches: [] };
 	}
 	const tool = bareToolName(call.name);
-	const args = isRecord(call.arguments) ? call.arguments : {};
+	const input = call.executionArguments ?? call.arguments;
+	const args = isRecord(input) ? input : {};
 	const touches =
 		tool === "notes"
 			? notesToolTouches(args, res.text, context)
-			: fileToolTouches(tool, args, res, context);
+			: fileToolTouches(tool, args, { ...res, callId }, context);
 	return {
 		consumedCallId,
 		touches: touches.map((touch) =>
@@ -469,7 +487,8 @@ function mergeKnownDirectories(
 
 export function collectTouches(
 	entries: readonly ScannedNoteEntry[],
-	directories: ReadonlySet<string> = new Set(),
+	directories: ReadonlySet<string>,
+	targets: ReadonlyMap<string, string>,
 ): {
 	readonly touches: readonly NoteTouch[];
 	readonly defaultDir?: string | undefined;
@@ -485,6 +504,7 @@ export function collectTouches(
 			sourceId: item.entry.id ?? item.entryId,
 			inRetained: item.inRetained,
 			knownDirs,
+			targets,
 		};
 		for (const call of assistantCallsOf(item.entry)) {
 			const out = touchesFromAssistantCall(call, results, context);

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { join } from "node:path";
 import {
@@ -10,6 +9,7 @@ import {
 	type MessageLike,
 } from "../src/contracts.ts";
 import { buildAutoRecovery } from "../src/recovery.ts";
+import { FILE_TARGET } from "../src/core-tool-paths.ts";
 
 const cwd = process.cwd();
 
@@ -193,10 +193,8 @@ await test("a large working set fits only in spare handoff room without clipping
 	assert.ok(indexLines(tight).length < lines.length);
 });
 
-await test("the working set distinguishes literal @ paths from Pi's @ file references", () => {
+await test("historical @ references stay legacy even if a literal namesake exists today", () => {
 	const modules = join(cwd, "node_modules");
-	const scopedPackage = join(modules, "@types", "node", "package.json");
-	assert.ok(existsSync(scopedPackage));
 	const entries = [
 		...operation("plain", "read", { path: "package.json" }, { content: "first" }),
 		...operation(
@@ -207,6 +205,7 @@ await test("the working set distinguishes literal @ paths from Pi's @ file refer
 		),
 		...operation("edit", "edit", { path: "@package.json" }),
 		...operation("write", "write", { path: "@README.md" }),
+		...operation("unicode", "write", { path: "some\u3000file.md" }),
 		...operation("literal", "write_files", {
 			files: [{ path: "@literal.md", mode: "create" }],
 		}),
@@ -225,11 +224,78 @@ await test("the working set distinguishes literal @ paths from Pi's @ file refer
 		reply("answered"),
 	];
 	assert.deepEqual(indexLines(handoff(entries)), [
-		`${scopedPackage} (read L1)`,
+		`${join(modules, "types", "node", "package.json")} (read L1)`,
 		`${join(cwd, "@literal.md")} (edited)`,
+		`${join(cwd, "some file.md")} (edited)`,
 		`${join(cwd, "README.md")} (edited)`,
 		`${join(cwd, "package.json")} (read L1-2; edited)`,
 	]);
+});
+
+await test("deleted literal targets and alternate spellings agree across handoff and prepared file lists", () => {
+	const written = join(cwd, "@gone\u00a0file.md");
+	const read = join(cwd, "@gone file.md");
+	const edited = join(cwd, "@deleted.ts");
+	const entries: EntryLike[] = [
+		...operation(
+			"write",
+			"write",
+			{ path: "@gone\u00a0file.md" },
+			{ details: { workingTarget: written } },
+		),
+		...operation(
+			"read",
+			"read",
+			{ path: "@gone\u00a0file.md" },
+			{ content: "value", details: { workingPath: written, workingTarget: read } },
+		),
+		{
+			type: "custom",
+			customType: FILE_TARGET,
+			data: { version: 1, toolCallId: "script/1", path: edited },
+		},
+		...operation(
+			"script",
+			"codemode",
+			{},
+			{
+				nestedCalls: {
+					calls: [
+						{
+							id: "script/1",
+							name: "edit",
+							status: "ok",
+							arguments: { path: "@deleted.ts" },
+						},
+					],
+				},
+			},
+		),
+		reply("done"),
+	];
+	const result = buildAutoRecovery(
+		entries,
+		entries.map((sourceEntry) => ({
+			sourceEntry,
+			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+		})),
+		MAX_HANDOFF_CHARS,
+		{
+			ownerQuestionRegistered: false,
+			cwd,
+			fileOps: {
+				read: ["@gone\u00a0file.md"],
+				written: ["@gone\u00a0file.md"],
+				edited: ["@deleted.ts"],
+			},
+		},
+	);
+	assert.deepEqual(indexLines(result.handoff), [
+		`${edited} (edited)`,
+		`${read} (read L1)`,
+		`${written} (edited)`,
+	]);
+	assert.deepEqual(result.fileLists, { readFiles: [read], modifiedFiles: [edited, written] });
 });
 
 await test("nested file tools resolve against the directory at each call, not the final receipt", () => {

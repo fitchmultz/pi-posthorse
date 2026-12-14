@@ -91,6 +91,7 @@ import { fixtureDisplay, fixtureResult } from "./results.ts";
 import type { HistoryParams } from "../src/history-search.ts";
 import type { NotesParams } from "../src/notes.ts";
 import { createNotesStore } from "../src/note-store.ts";
+import { fileTargets, HOST_PATH_MODE } from "../src/core-tool-paths.ts";
 import { touchRecords } from "../src/note-scopes.ts";
 import { renderSessionNotes } from "../src/recovery-notes.ts";
 import { retainFile, retainSession } from "./fixture-files.ts";
@@ -3688,6 +3689,81 @@ function noteTouchEntries(manager: SessionManager): Array<Record<string, unknown
 		return Array.isArray(files) ? files.map(record) : [];
 	});
 }
+
+await test("native file paths, journal targets and private adoptions agree with the loaded Pi", async (t) => {
+	const parent = await fixture(t, { fileTools: true });
+	const raw = "@.pi/notes/new\u00a0file.md";
+	const literal = HOST_PATH_MODE === "literal";
+	const target = join(parent.cwd, literal ? raw : ".pi/notes/new file.md");
+	const write = fauxToolCall("write", { path: raw, content: "written" });
+	const written = await nativeCall(parent, write);
+	assert.equal(written.isError, false, textOf(written));
+	assert.equal(readFileSync(target, "utf8"), "written");
+	unlinkSync(target);
+	assert.deepEqual(
+		noteTouchEntries(parent.sessionManager).map((file) => file.path),
+		literal ? [] : ["new file.md"],
+	);
+	assert.equal(
+		fileTargets(parent.sessionManager.getBranch()).get(write.id),
+		literal ? target : undefined,
+	);
+
+	await notesCall(parent, { op: "write", path: "initial.md", content: "initial" });
+	const child = await forkFixture(t, parent, { fileTools: true });
+	const listing = await notesCall(child, { op: "list" });
+	const directory = requireValue(/^Notes directory: ([^\n]+)/u.exec(listing)?.[1]);
+	const exact = "parent\u3000plan.md";
+	const plain = "parent plan.md";
+	for (const path of [exact, plain, "only alternate.md"]) {
+		await notesCall(parent, { op: "write", path, content: "source" });
+	}
+	for (const [requested, expected] of [
+		[exact, literal ? exact : plain],
+		["only\u00a0alternate.md", "only alternate.md"],
+	] as const) {
+		const path = join(directory, requested);
+		const edit = await nativeCall(
+			child,
+			fauxToolCall("edit", { path, oldText: "source", newText: "private" }),
+		);
+		assert.equal(edit.isError, false, textOf(edit));
+		assert.equal(readFileSync(join(directory, expected), "utf8"), "private");
+		assert.equal(readFileSync(join(parent.cwd, ".pi", "notes", expected), "utf8"), "source");
+		const read = await nativeCall(child, fauxToolCall("read", { path }));
+		assert.equal(textOf(read), "private");
+		assert.deepEqual(
+			noteTouchEntries(child.sessionManager)
+				.slice(-3)
+				.map((file) => [file.path, file.kind]),
+			[
+				[expected, "adopt"],
+				[expected, "write"],
+				[expected, "read"],
+			],
+		);
+	}
+	assert.equal(existsSync(join(directory, literal ? plain : exact)), false);
+	await notesCall(parent, { op: "write", path: "later.md", content: "source" });
+	const privatePath = join(directory, "later.md");
+	const prefixed = `@${relative(child.cwd, privatePath)}`;
+	const outside = join(child.cwd, prefixed);
+	mkdirSync(dirname(outside), { recursive: true });
+	writeFileSync(outside, "source");
+	const edit = await nativeCall(
+		child,
+		fauxToolCall("edit", { path: prefixed, oldText: "source", newText: "edited" }),
+	);
+	assert.equal(edit.isError, false, textOf(edit));
+	assert.equal(readFileSync(outside, "utf8"), literal ? "edited" : "source");
+	assert.equal(existsSync(privatePath), !literal);
+	assert.deepEqual(
+		noteTouchEntries(child.sessionManager)
+			.filter((file) => file.path === "later.md")
+			.map((file) => file.kind),
+		literal ? [] : ["adopt", "write"],
+	);
+});
 
 await test("note guards resolve relative paths against active change_dir execution cwd, fall back to ctx.cwd, and surface removed-cwd errors", async (t) => {
 	const repo = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-cwd-notes-")));
