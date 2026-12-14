@@ -979,7 +979,11 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 				settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 },
 				tokensBefore: 200_000,
 				fileOps: {
-					edited: new Set(["/repo/src/patched.ts", "/repo/src/failed-core.ts"]),
+					edited: new Set([
+						"/repo/src/patched.ts",
+						"/repo/src/nbsp\u00A0file.ts",
+						"/repo/src/failed-core.ts",
+					]),
 					written: new Set(["/repo/src/created.ts"]),
 					read: new Set([
 						"/repo/src/inspected.ts",
@@ -1003,6 +1007,7 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 			),
 	);
 	assert.match(workingSetSection, /\/repo\/src\/patched\.ts \(read; edited\)/);
+	assert.match(workingSetSection, /\/repo\/src\/nbsp\u00A0file\.ts \(edited\)/);
 	assert.match(workingSetSection, /\/repo\/src\/created\.ts \(edited\)/);
 	assert.match(workingSetSection, /\/repo\/src\/inspected\.ts \(read\)/);
 	assert.match(
@@ -1018,6 +1023,10 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 	const details = record(compaction.details);
 	assert.equal(details.posthorse, 1);
 	assert.equal(details.reason, "threshold");
-	assert.deepEqual(details.modifiedFiles, ["/repo/src/patched.ts", "/repo/src/created.ts"]);
+	assert.deepEqual(details.modifiedFiles, [
+		"/repo/src/patched.ts",
+		"/repo/src/nbsp\u00A0file.ts",
+		"/repo/src/created.ts",
+	]);
 	assert.deepEqual(details.readFiles, ["/repo/src/inspected.ts", "/repo/src/failed-core.ts"]);
 });

@@ -20,7 +20,7 @@ import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { retainedSpan, type RetainedSpan } from "./retained-tail.ts";
 import {
-	workingSetWithFiles,
+	workingSet,
 	type PreparationFileOps,
 	type ReconciledFileLists,
 } from "./recovery-working-set.ts";
@@ -394,7 +394,7 @@ export function buildAutoRecovery(
 			? RAPID_ROLLOVER_ADVICE
 			: undefined;
 	room -= advisory === undefined ? 0 : advisory.length + 2;
-	const { index, fileLists } = workingSetWithFiles(toolEntries, renderedBatch.covered, room - 2, {
+	const { index, fileLists } = workingSet(toolEntries, renderedBatch.covered, room - 2, {
 		fileOps: options.fileOps,
 		cwd: options.cwd,
 	});

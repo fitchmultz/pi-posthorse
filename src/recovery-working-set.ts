@@ -275,12 +275,11 @@ type FailedCoreOps = {
 	readonly read: ReadonlySet<string>;
 	readonly write: ReadonlySet<string>;
 };
-function unnamespacedCoreCall(
+function unnamespacedCoreTool(
 	call: LinkedCall | undefined,
 	message: MessageLike,
-): { readonly name: string; readonly call: LinkedCall } | undefined {
+): string | undefined {
 	if (
-		message.isError !== true ||
 		call === undefined ||
 		call.block.namespace !== undefined ||
 		message.namespace !== undefined
@@ -288,24 +287,39 @@ function unnamespacedCoreCall(
 		return undefined;
 	}
 	const name = call.block.name;
-	return name !== undefined && isCoreFileTool(name) ? { name, call } : undefined;
+	return name !== undefined && isCoreFileTool(name) ? name : undefined;
 }
 
-function recordFailedCore(
+function coreCallPath(
+	call: LinkedCall | undefined,
+	message: MessageLike,
+): { readonly name: string; readonly rawPath: string; readonly resolved: string } | undefined {
+	const name = unnamespacedCoreTool(call, message);
+	if (name === undefined || call === undefined) {
+		return undefined;
+	}
+	const input = call.block.executionArguments ?? call.block.arguments;
+	const rawPath = isRecord(input) ? presentText(input.path) : undefined;
+	if (rawPath === undefined) {
+		return undefined;
+	}
+	const resolved = recordedTarget(name, message) ?? activityPath(name, rawPath, call.entry.cwd);
+	return resolved === undefined ? undefined : { name, rawPath, resolved };
+}
+
+function recordCoreMetadata(
+	targets: Map<string, string>,
 	failed: { readonly read: Set<string>; readonly write: Set<string> },
 	call: LinkedCall | undefined,
 	message: MessageLike,
 ): void {
-	const core = unnamespacedCoreCall(call, message);
+	const core = coreCallPath(call, message);
 	if (core === undefined) {
 		return;
 	}
-	const input = core.call.block.executionArguments ?? core.call.block.arguments;
-	const rawPath = isRecord(input) ? presentText(input.path) : undefined;
-	const resolved =
-		rawPath === undefined ? undefined : activityPath(core.name, rawPath, core.call.entry.cwd);
-	if (resolved !== undefined) {
-		(core.name === "read" ? failed.read : failed.write).add(pathComparisonKey(resolved));
+	targets.set(core.rawPath, core.resolved);
+	if (message.isError === true) {
+		(core.name === "read" ? failed.read : failed.write).add(pathComparisonKey(core.resolved));
 	}
 }
 
@@ -313,6 +327,7 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
+	const coreTargets = new Map<string, string>();
 	const failedCore = { read: new Set<string>(), write: new Set<string>() };
 	for (const entry of entries) {
 		const message = entry.message;
@@ -327,9 +342,9 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		for (const activity of nestedActivities(entry, call)) {
 			addActivity(hidden, activity);
 		}
-		recordFailedCore(failedCore, call, message);
+		recordCoreMetadata(coreTargets, failedCore, call, message);
 	}
-	return { hidden, visible, failedCore: failedCore satisfies FailedCoreOps };
+	return { hidden, visible, coreTargets, failedCore: failedCore satisfies FailedCoreOps };
 }
 
 function unconfirmedFailedKeys(
@@ -353,6 +368,7 @@ function addPreparedOps(
 	options: {
 		readonly edit: boolean;
 		readonly cwd: string | undefined;
+		readonly coreTargets: ReadonlyMap<string, string>;
 		readonly skipKeys: ReadonlySet<string>;
 	},
 ): Map<string, string> {
@@ -361,7 +377,9 @@ function addPreparedOps(
 		return accepted;
 	}
 	for (const rawPath of paths) {
-		const resolved = activityPath("read", rawPath, options.cwd);
+		// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames);
+		// apply core-call resolution only when the raw path matched a core tool call.
+		const resolved = options.coreTargets.get(rawPath) ?? pathKey(rawPath, options.cwd);
 		if (resolved === undefined) {
 			continue;
 		}
@@ -376,9 +394,12 @@ function addPreparedOps(
 }
 
 function mergePreparedFileOps(
-	hidden: Map<string, FileCoverage>,
-	visible: ReadonlyMap<string, FileCoverage>,
-	failedCore: FailedCoreOps,
+	collected: {
+		readonly hidden: Map<string, FileCoverage>;
+		readonly visible: ReadonlyMap<string, FileCoverage>;
+		readonly coreTargets: ReadonlyMap<string, string>;
+		readonly failedCore: FailedCoreOps;
+	},
 	options: {
 		readonly fileOps: PreparationFileOps | undefined;
 		readonly cwd: string | undefined;
@@ -387,6 +408,7 @@ function mergePreparedFileOps(
 	readonly files: Map<string, FileCoverage>;
 	readonly fileLists: ReconciledFileLists;
 } {
+	const { hidden, visible, coreTargets, failedCore } = collected;
 	if (options.fileOps === undefined) {
 		return { files: hidden, fileLists: { readFiles: [], modifiedFiles: [] } };
 	}
@@ -396,16 +418,19 @@ function mergePreparedFileOps(
 	const acceptedReads = addPreparedOps(merged, options.fileOps.read, {
 		edit: false,
 		cwd: options.cwd,
+		coreTargets,
 		skipKeys: skipRead,
 	});
 	const acceptedWrites = addPreparedOps(merged, options.fileOps.written, {
 		edit: true,
 		cwd: options.cwd,
+		coreTargets,
 		skipKeys: skipWrite,
 	});
 	const acceptedEdits = addPreparedOps(merged, options.fileOps.edited, {
 		edit: true,
 		cwd: options.cwd,
+		coreTargets,
 		skipKeys: skipWrite,
 	});
 	const modifiedByKey = new Map<string, string>([...acceptedEdits, ...acceptedWrites]);
@@ -435,7 +460,7 @@ function mergePreparedFileOps(
  * Reconcile prepared file operations once against projected tool receipts, returning both the
  * bounded working-set text and the confirmed read/modified file lists for compaction details.
  */
-export function workingSetWithFiles(
+export function workingSet(
 	entries: readonly RecoveryEntry[],
 	covered: ReadonlySet<RecoveryEntry>,
 	limit: number,
@@ -444,8 +469,8 @@ export function workingSetWithFiles(
 		readonly cwd?: string | undefined;
 	},
 ): { readonly index: string | undefined; readonly fileLists: ReconciledFileLists } {
-	const { hidden, visible, failedCore } = collectFiles(entries, covered);
-	const { files, fileLists } = mergePreparedFileOps(hidden, visible, failedCore, {
+	const collected = collectFiles(entries, covered);
+	const { files, fileLists } = mergePreparedFileOps(collected, {
 		fileOps: options?.fileOps,
 		cwd: options?.cwd,
 	});
@@ -455,24 +480,11 @@ export function workingSetWithFiles(
 	const lines = [HEADER];
 	let used = HEADER.length;
 	for (const [key, file] of [...files].toReversed()) {
-		const line = fileLine(file.displayPath, file, visible.get(key));
+		const line = fileLine(file.displayPath, file, collected.visible.get(key));
 		if (line !== undefined && used + line.length + 1 <= limit) {
 			lines.push(line);
 			used += line.length + 1;
 		}
 	}
 	return { index: lines.length > 1 ? lines.join("\n") : undefined, fileLists };
-}
-
-/** The index only spends room left over after the existing recovery sections. */
-export function workingSet(
-	entries: readonly RecoveryEntry[],
-	covered: ReadonlySet<RecoveryEntry>,
-	limit: number,
-	options?: {
-		readonly fileOps?: PreparationFileOps | undefined;
-		readonly cwd?: string | undefined;
-	},
-): string | undefined {
-	return workingSetWithFiles(entries, covered, limit, options).index;
 }
