@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.75 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: consolidate bounded and stat caches into shared helper (#283) ([7a95acc](https://github.com/fitchmultz/pi-posthorse/commit/7a95accaf36f2e5dd13b3de8866c92315ce56ae1))
+
+### What's Changed
+
+- refactor: consolidate bounded and stat caches into shared helper by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/283
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.74...v0.10.75
+
 ## 0.10.74 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
