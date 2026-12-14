@@ -4,7 +4,9 @@ import * as PiAi from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	SessionManager,
+	buildSessionProjection,
 	type ProjectedSessionEntry,
+	type SessionEntry,
 	type SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../index.ts";
@@ -588,6 +590,55 @@ await test("3C: automaticRecovery uses scaled cap above 20,000 on 464k contexts 
 // 3D: Root-mission anchor & model-tagged carried inputs
 // ============================================================================
 
+function tightRecovery(entries: SessionEntry[]) {
+	const projected = buildSessionProjection(entries).entries;
+	const host = policyHost({ contextWindow: 64_000, keepRecentTokens: 0 });
+	const capacity = freshPayloadChars(host, 0, {
+		cap: Number.MAX_SAFE_INTEGER,
+		guidance: "effective",
+	});
+	return (chars: number) =>
+		automaticRecovery(entries, projected, { host, toolTokens: (capacity - chars) / 2 }, false)
+			?.handoff;
+}
+
+await test("delegation preserves carry selection and rollover eligibility across the prior-input cutoff", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendModelChange("openai", "gpt-6.3-astra");
+	manager.appendMessage(userMessage("Root."));
+	manager.appendMessage(userMessage("No edits."));
+	manager.appendMessage({
+		role: "system",
+		content: "",
+		sections: { delegation_role: "Assigned by parent." },
+		timestamp: 2,
+	});
+	manager.appendMessage(userMessage("Continue.", 3));
+	manager.appendCompaction(AUTO_HANDOFF_PREFIX, null, 50_000, posthorseDetails("threshold"));
+	manager.appendMessage(userMessage("Go.", 4));
+	const entries = manager.getBranch();
+	const delegated = tightRecovery(entries);
+	const direct = tightRecovery(
+		entries.map((entry) =>
+			entry.type === "message" && entry.message.role === "system"
+				? Object.assign({}, entry, { message: { ...entry.message, sections: {} } })
+				: entry,
+		),
+	);
+	const summary = requireValue(delegated(1_156));
+	assert.match(summary, /\[parent task; carried/);
+	assert.ok(summary.length <= 1_156);
+	// Native capacity advances four characters at a time. Compare both sides of the cutoff,
+	// including budgets where neither record fits, without fixing the cutoff to today's wording.
+	for (let chars = 1_000; chars <= 1_240; chars += 4) {
+		assert.equal(
+			delegated(chars)?.replaceAll("[parent task", "[owner input"),
+			direct(chars),
+			`capacity ${chars}`,
+		);
+	}
+});
+
 await test("mixed delegation keeps the first owner constraint and latest task within a tight rollover budget", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendModelChange("faux", "test-model-0000");
@@ -604,26 +655,11 @@ await test("mixed delegation keeps the first owner constraint and latest task wi
 	});
 	manager.appendMessage(userMessage("Review.", 3));
 	manager.appendMessage(userMessage("Continue.", 4));
-	const entries = manager.getBranch();
-	const projected = manager.buildSessionProjection().entries;
-	const host = policyHost({ contextWindow: 64_000, keepRecentTokens: 0 });
-	const capacity = freshPayloadChars(host, 0, {
-		cap: Number.MAX_SAFE_INTEGER,
-		guidance: "effective",
-	});
-	const recover = (chars: number) =>
-		requireValue(
-			automaticRecovery(
-				entries,
-				projected,
-				{ host, toolTokens: (capacity - chars) / 2 },
-				false,
-			),
-		).handoff;
-	const summary = recover(1_800);
+	const recover = tightRecovery(manager.getBranch());
+	const summary = requireValue(recover(1_800));
 	assert.match(summary, /\[owner input [^\n]+\]\nNo edits\./);
-	assert.match(summary, /\[assignment [^\n]+\]\nContinue\./);
-	assert.ok(recover(1_080).length <= 1_080);
+	assert.match(summary, /\[parent task [^\n]+\]\nContinue\./);
+	assert.ok(requireValue(recover(1_080)).length <= 1_080);
 });
 
 await test("a fresh delegation keeps its origin through edits, unrelated section patches and rollover", () => {
@@ -657,8 +693,8 @@ await test("a fresh delegation keeps its origin through edits, unrelated section
 	const { handoff } = buildAutoRecovery(entries, [], MAX_HANDOFF_CHARS, {
 		ownerQuestionRegistered: false,
 	});
-	assert.match(handoff, /\[assignment; carried [^\n]+entry edit\]\nUpdated assignment\./);
-	assert.match(handoff, /\[assignment [^\n]+entry continued\]\nContinue\./);
+	assert.match(handoff, /\[parent task; carried [^\n]+entry edit\]\nUpdated assignment\./);
+	assert.match(handoff, /\[parent task [^\n]+entry continued\]\nContinue\./);
 	assert.doesNotMatch(handoff, /\[owner input|Discard this version/);
 });
 

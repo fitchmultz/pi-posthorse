@@ -42,8 +42,9 @@ function visibleCoordination(entry: EntryLike): boolean {
 }
 function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | undefined {
 	if (entry.type === "message" && entry.message?.role === "user") {
+		// Carry selection counts header characters. Equal-length labels keep the cutoff unchanged.
 		return origin.delegated
-			? { kind: "delegated", label: "assignment", content: entry.message.content }
+			? { kind: "delegated", label: "parent task", content: entry.message.content }
 			: { kind: "owner", label: "owner input", content: entry.message.content };
 	}
 	if (ownerAnswer(entry, origin.ownerQuestion)) {

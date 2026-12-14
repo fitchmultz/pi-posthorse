@@ -1175,8 +1175,8 @@ await test("rollover distinguishes inherited owner requests, delegated work and 
 	await h.session.prompt("Trigger recovery.");
 	const summary = requireValue(boundaries(h)[0]).summary;
 	assert.match(summary, /\[owner input [^\n]+\]\nOriginal request\./);
-	assert.match(summary, /\[assignment [^\n]+\] Initial assignment\./);
-	assert.match(summary, /\[assignment [^\n]+\] Follow-up assignment\./);
+	assert.match(summary, /\[parent task [^\n]+\] Initial assignment\./);
+	assert.match(summary, /\[parent task [^\n]+\] Follow-up assignment\./);
 	assert.match(summary, /\[owner input [^\n]+\]\s+Direct follow-up\./);
 });
 
@@ -2990,7 +2990,7 @@ for (const start of ["explicit", "automatic", "replaced owner", "omitted owner"]
 			const owner = h.sessionManager
 				.getBranch()
 				.find((entry) => entry.type === "message" && entry.message.role === "user");
-			assert.match(last, /Selected inputs \(chronological\):/);
+			assert.match(last, /Selected tasks and coordination inputs \(chronological\):/);
 			assert.match(
 				last,
 				/owner input; carried from an earlier window, possibly already handled; not current progress/,
