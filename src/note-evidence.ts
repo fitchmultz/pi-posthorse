@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { isRecord, optionalString, type EntryLike, type ProjectedEntry } from "./contracts.ts";
+import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import {
 	collectTouches,
@@ -150,7 +151,8 @@ export function sessionNoteTouches(evidence: NoteEvidence): {
 		...bindingsOf(evidence.allEntries).map(scopeDirectory),
 		...(evidence.directories ?? []),
 	]);
-	const legacy = collectTouches(visible, directories);
+	// Target markers describe visible receipts but need not project any messages themselves.
+	const legacy = collectTouches(visible, directories, fileTargets(evidence.branch));
 	const recorded = recordedTouches(evidence, visible);
 	const canonicalDir = evidence.sessionDir ?? legacy.defaultDir;
 	const inferredByCall = new Map(

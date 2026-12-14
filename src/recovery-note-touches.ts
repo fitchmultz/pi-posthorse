@@ -11,7 +11,7 @@ import {
 	type ToolCallLike,
 } from "./contracts.ts";
 import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
-import { fileTargets, isCoreFileTool, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
+import { isCoreFileTool, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
 import {
@@ -487,14 +487,14 @@ function mergeKnownDirectories(
 
 export function collectTouches(
 	entries: readonly ScannedNoteEntry[],
-	directories: ReadonlySet<string> = new Set(),
+	directories: ReadonlySet<string>,
+	targets: ReadonlyMap<string, string>,
 ): {
 	readonly touches: readonly NoteTouch[];
 	readonly defaultDir?: string | undefined;
 } {
 	const results = collectResultMap(entries);
 	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(entries, results));
-	const targets = fileTargets(entries.map(({ entry }) => entry));
 	const handledResultIds = new Set<string>();
 	const touches: NoteTouch[] = [];
 	for (const item of entries) {

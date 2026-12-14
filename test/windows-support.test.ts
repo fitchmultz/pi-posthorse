@@ -245,6 +245,7 @@ await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, a
 			{ entry: listResult, entryId: "r1", inRetained: false },
 		],
 		new Set(["C:\\Users\\ProWeb\\repo\\.pi\\notes"]),
+		new Map(),
 	);
 	assert.equal(collected.defaultDir, "C:\\Users\\ProWeb\\repo\\.pi\\notes");
 
