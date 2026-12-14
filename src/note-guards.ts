@@ -1,11 +1,23 @@
 import { homedir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	withFileMutationQueue,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { queryExecutionCwd } from "./host.ts";
+import { isRecord } from "./contracts.ts";
+import {
+	FILE_TARGET,
+	HOST_PATH_MODE,
+	corePathCandidates,
+	firstExisting,
+	isCoreFileTool,
+	legacyCorePath,
+	legacySpelling,
+	normalizeCoreToolPath,
+	recordedTarget,
+} from "./core-tool-paths.ts";
 import {
 	hasWindowsDrivePrefix,
 	isFullyQualifiedWindowsPath,
@@ -20,13 +32,7 @@ import {
 	type NoteTouchRecord,
 } from "./note-scopes.ts";
 import { mapBatch } from "./note-snapshots.ts";
-import {
-	isCoreFileTool,
-	normalizeCoreToolPath,
-	noteOperations,
-	verifiedNoteOperations,
-	type NoteOperation,
-} from "./note-tool-effects.ts";
+import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 
 function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
@@ -111,6 +117,7 @@ type CapturedCall = {
 	readonly call: NoteCall;
 	readonly resolveCwd: () => string;
 	readonly tool: string;
+	readonly coreTarget?: string | undefined;
 };
 function forkScopeDirectory(root: string, canonicalTarget: string): string | undefined {
 	const parts = relative(root, canonicalTarget).split(sep);
@@ -153,33 +160,55 @@ function existingEdit(tool: string, operation: NoteOperation): boolean {
 	);
 }
 /** An edit of an inherited note in this session's scope applies to its private copy. */
-async function prepareOperation(operation: NoteOperation, captured: CapturedCall): Promise<void> {
-	if (operation.action === "read") {
-		return;
-	}
-	const { session, call, tool, resolveCwd } = captured;
-	const path = resolveGuardedToolPath(tool, operation.path, resolveCwd);
+async function prepareOperation(
+	path: string,
+	operation: NoteOperation,
+	captured: CapturedCall,
+): Promise<boolean> {
+	const { session, call, tool } = captured;
 	const address = await noteAddress(path, session);
 	if (address === undefined || !sameScope(address, session.binding)) {
-		return;
+		return false;
 	}
 	if (existingEdit(tool, operation)) {
 		const access = await session.access(address.path, { includeDirectories: false });
 		if (access.kind === "inherited") {
 			await withFileMutationQueue(path, () => session.adopt(address.path, call));
+			await session.prepareWrite();
+			return true;
 		}
 	}
 	await session.prepareWrite();
+	return false;
+}
+async function prepareTarget(operation: NoteOperation, captured: CapturedCall): Promise<string> {
+	const { tool, resolveCwd } = captured;
+	const place = (path: string): string => resolveGuardedToolPath(tool, path, resolveCwd);
+	const candidates: readonly [string, ...string[]] = isCoreFileTool(tool)
+		? corePathCandidates(tool, operation.path, place, HOST_PATH_MODE)
+		: [place(operation.path)];
+	const existing = await firstExisting(candidates, HOST_PATH_MODE);
+	if (operation.action !== "read") {
+		// When no private spelling exists, try the same order against live inherited notes.
+		for (const candidate of existing === undefined ? candidates : [existing]) {
+			if (await prepareOperation(candidate, operation, captured)) {
+				return candidate;
+			}
+		}
+	}
+	return existing ?? candidates[0];
 }
 async function recordedFiles(
 	operations: readonly NoteOperation[],
 	captured: CapturedCall,
+	coreTarget: string | undefined,
 ): Promise<NoteTouchRecord["files"]> {
 	const files: NoteTouchRecord["files"][number][] = [];
 	const addressed = await mapBatch(operations, async (operation) => ({
 		operation,
 		address: await noteAddress(
-			resolveGuardedToolPath(captured.tool, operation.path, captured.resolveCwd),
+			coreTarget ??
+				resolveGuardedToolPath(captured.tool, operation.path, captured.resolveCwd),
 			captured.session,
 		),
 	}));
@@ -208,8 +237,22 @@ async function recordedFiles(
 	}
 	return files;
 }
+function legacyTarget(raw: string, captured: CapturedCall): string | undefined {
+	const path = legacyCorePath(raw);
+	if (path === undefined) {
+		return undefined;
+	}
+	return isAbsolute(path) ? resolve(path) : resolve(captured.resolveCwd(), path);
+}
 export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 	const calls = new Map<string, CapturedCall>();
+	const originalPaths = new Map<string, string>();
+	pi.on("tool_execution_start", (event) => {
+		const args: unknown = event.args;
+		if (isCoreFileTool(event.toolName) && isRecord(args) && typeof args.path === "string") {
+			originalPaths.set(event.toolCallId, args.path);
+		}
+	});
 	pi.on("tool_call", async (event, ctx) => {
 		const call = store.startCall(event.toolCallId, event.parentToolCallId);
 		const operations = noteOperations(event.toolName, event.input);
@@ -218,7 +261,13 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		}
 		const executionCwd = captureExecutionCwd(pi, ctx);
 		const cwd = operations.some(
-			(operation) => !isAbsoluteToolPath(event.toolName, operation.path),
+			(operation) =>
+				!isAbsoluteToolPath(
+					event.toolName,
+					isCoreFileTool(event.toolName) && HOST_PATH_MODE === "legacy"
+						? legacySpelling(operation.path)
+						: operation.path,
+				),
 		)
 			? executionCwd()
 			: undefined;
@@ -231,10 +280,14 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		}
 		const resolveCwd = cwd === undefined ? executionCwd : () => cwd;
 		const captured: CapturedCall = { session, call, resolveCwd, tool: event.toolName };
-		calls.set(event.toolCallId, captured);
+		let coreTarget: string | undefined;
 		for (const operation of operations) {
-			await prepareOperation(operation, captured);
+			const target = await prepareTarget(operation, captured);
+			if (isCoreFileTool(event.toolName)) {
+				coreTarget = target;
+			}
 		}
+		calls.set(event.toolCallId, { ...captured, coreTarget });
 	});
 	pi.on("tool_result", async (event) => {
 		const captured = calls.get(event.toolCallId);
@@ -246,9 +299,25 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 			details,
 			isError: event.isError,
 		});
-		captured.session.record(await recordedFiles(operations, captured), captured.call);
+		const hostTarget = isCoreFileTool(event.toolName) ? recordedTarget(details) : undefined;
+		const target = hostTarget ?? captured.coreTarget;
+		captured.session.record(await recordedFiles(operations, captured, target), captured.call);
+		// Nested calls keep only arguments and status; bare native tools omit the target too.
+		const operation = operations[0];
+		if (
+			target === undefined ||
+			operation === undefined ||
+			(hostTarget !== undefined && event.parentToolCallId === undefined)
+		) {
+			return;
+		}
+		const raw = originalPaths.get(event.toolCallId) ?? operation.path;
+		if (target !== legacyTarget(raw, captured)) {
+			pi.appendEntry(FILE_TARGET, { version: 1, toolCallId: event.toolCallId, path: target });
+		}
 	});
 	pi.on("tool_execution_end", (event) => {
+		originalPaths.delete(event.toolCallId);
 		store.finishCall(event.toolCallId);
 		calls.delete(event.toolCallId);
 	});

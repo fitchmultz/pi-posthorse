@@ -13,7 +13,7 @@ import {
 	ownedPaths,
 	type NoteBinding,
 } from "../src/note-scopes.ts";
-import { normalizeCoreToolPath } from "../src/note-tool-effects.ts";
+import { corePathCandidates, normalizeCoreToolPath } from "../src/core-tool-paths.ts";
 import {
 	isFullyQualifiedWindowsPath,
 	normalizeWindowsShellPath,
@@ -71,11 +71,11 @@ await test("normalizeCoreToolPath expands Windows tildes, shell drive paths, and
 		"C:\\Users\\proweb\\.pi\\notes\\task.md",
 	);
 	assert.equal(
-		normalizeCoreToolPath("@~/.pi/notes/task.md", "win32", home),
+		normalizeCoreToolPath("~/.pi/notes/task.md", "win32", home),
 		"C:\\Users\\proweb\\.pi\\notes\\task.md",
 	);
 	assert.equal(
-		normalizeCoreToolPath("@/c/Users/proweb/repo/.pi/notes/task.md", "win32", home),
+		normalizeCoreToolPath("/c/Users/proweb/repo/.pi/notes/task.md", "win32", home),
 		"C:\\Users\\proweb\\repo\\.pi\\notes\\task.md",
 	);
 	assert.equal(
@@ -90,6 +90,13 @@ await test("normalizeCoreToolPath expands Windows tildes, shell drive paths, and
 		normalizeCoreToolPath("file:///C:/Users/proweb/repo/.pi/notes/task.md", "win32", home),
 		"C:\\Users\\proweb\\repo\\.pi\\notes\\task.md",
 	);
+	const place = (path: string): string => normalizeCoreToolPath(path, "win32", home);
+	for (const path of ["@~/.pi/notes/task.md", "@/c/repo/a\u00A0b.md"]) {
+		assert.deepEqual(corePathCandidates("write", path, place, "literal"), [path]);
+	}
+	assert.deepEqual(corePathCandidates("write", "@/c/repo/a\u00A0b.md", place, "legacy"), [
+		"C:\\repo\\a b.md",
+	]);
 	assert.equal(normalizeWindowsShellPath("//server/share/file.md"), "//server/share/file.md");
 	assert.equal(isFullyQualifiedWindowsPath("C:\\repo\\file.md"), true);
 	assert.equal(isFullyQualifiedWindowsPath("\\\\server\\share\\file.md"), true);

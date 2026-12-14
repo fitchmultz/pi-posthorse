@@ -67,6 +67,42 @@ await test("note scopes follow the filesystem's case rules for existing and miss
 	}
 });
 
+await test("native note inference follows recorded targets rather than an aliased argument", () => {
+	const path = `${scope.root}/plain name.md`;
+	const exact = `${scope.root}/\u3000plain\u00a0name.md\u202f`;
+	const entries = [exact, "/workspace/@.pi/notes/plain name.md"].flatMap<EntryLike>(
+		(workingTarget, index) => {
+			const id = `write-${index}`;
+			const call = {
+				type: "toolCall",
+				id,
+				name: "write",
+				arguments: { path, content: "kept" },
+			};
+			return [
+				{ type: "message", id, message: { role: "assistant", content: [call] } },
+				{
+					type: "message",
+					id: `${id}-result`,
+					message: {
+						role: "toolResult",
+						toolCallId: id,
+						toolName: "write",
+						details: { workingPath: path, workingTarget },
+					},
+				},
+			];
+		},
+	);
+	assert.deepEqual(
+		sessionNoteTouches(evidence(entries)).touches.map((touch) => [
+			touch.absPath,
+			touch.notePath,
+		]),
+		[[exact, "\u3000plain\u00a0name.md\u202f"]],
+	);
+});
+
 await test("absolute write_files receipts prove retained full writes despite aliased inputs", () => {
 	const files = [
 		{ path: "~/.pi/notes/note-a.md", mode: "create", content: "home checkpoint" },

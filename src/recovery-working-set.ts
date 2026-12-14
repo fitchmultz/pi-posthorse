@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import { truncateHead } from "@earendil-works/pi-coding-agent";
@@ -6,9 +5,11 @@ import { isRecord, presentText, type MessageLike } from "./contracts.ts";
 import { imagesOf, nestedToolCalls, textOf } from "./message-text.ts";
 import {
 	isCoreFileTool,
-	normalizeCoreToolPath,
-	verifiedNoteOperations,
-} from "./note-tool-effects.ts";
+	legacyCorePath,
+	replayTarget,
+	type CoreFileTool as CoreOp,
+} from "./core-tool-paths.ts";
+import { verifiedNoteOperations } from "./note-tool-effects.ts";
 import { pathComparisonKey } from "./paths.ts";
 import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-results.ts";
 
@@ -47,18 +48,8 @@ function activityPath(tool: string, path: string, cwd: string | undefined): stri
 	if (!isCoreFileTool(tool)) {
 		return pathKey(path, cwd);
 	}
-	// Fitch Pi's working-directory wrapper gives an existing literal path priority over @ expansion.
-	if (path.startsWith("@") && cwd !== undefined) {
-		const literal = resolve(cwd, path);
-		if (existsSync(literal)) {
-			return literal;
-		}
-	}
-	try {
-		return pathKey(normalizeCoreToolPath(path), cwd);
-	} catch {
-		return undefined;
-	}
+	const legacy = legacyCorePath(path);
+	return legacy === undefined ? undefined : pathKey(legacy, cwd);
 }
 
 function lineNumber(value: unknown): number | undefined {
@@ -108,29 +99,23 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	);
 }
 
-function recordedTarget(tool: string, receipt: MessageLike): string | undefined {
-	if (!isCoreFileTool(tool) || !isRecord(receipt.details)) {
-		return undefined;
-	}
-	const target = receipt.details.workingTarget;
-	return typeof target === "string" && isAbsolute(target) ? normalize(target) : undefined;
-}
-
 function activities(
 	name: string | undefined,
 	input: unknown,
 	receipt: MessageLike,
-	cwd: string | undefined,
+	{ cwd, target }: { readonly cwd: string | undefined; readonly target: string | undefined },
 ): FileActivity[] {
 	if (name === undefined || !FILE_TOOLS.has(name)) {
 		return [];
 	}
-	const target = recordedTarget(name, receipt);
 	return verifiedNoteOperations(name, input, {
 		isError: receipt.isError === true,
 		details: receipt.details,
 	}).flatMap((op) => {
-		const path = target ?? activityPath(name, op.path, cwd);
+		const path =
+			isCoreFileTool(name) && target !== undefined
+				? target
+				: activityPath(name, op.path, cwd);
 		if (path === undefined) {
 			return [];
 		}
@@ -159,13 +144,16 @@ function addActivities(target: Map<string, FileCoverage>, list: readonly FileAct
 	}
 }
 
+type NestedCall = {
+	readonly name: string | undefined;
+	readonly args: unknown;
+	readonly ok: boolean;
+	readonly cwd: string | undefined;
+	readonly target: string | undefined;
+};
+
 function recordNestedCall(
-	call: {
-		readonly name: string | undefined;
-		readonly args: unknown;
-		readonly ok: boolean;
-		readonly cwd: string | undefined;
-	},
+	call: NestedCall,
 	targets: {
 		readonly activity: Map<string, FileCoverage>;
 		readonly prepared: Map<string, FileCoverage> | undefined;
@@ -180,7 +168,7 @@ function recordNestedCall(
 	}
 	// Current Fitch Pi persists status and arguments, but not nested output. Keep the
 	// path without claiming that the requested lines were returned or shown to the model.
-	const list = activities(call.name, call.args, {}, call.cwd);
+	const list = activities(call.name, call.args, {}, call);
 	addActivities(targets.activity, list);
 	if (targets.prepared !== undefined) {
 		addActivities(targets.prepared, list);
@@ -194,6 +182,7 @@ function collectNestedCalls(
 		readonly hidden: Map<string, FileCoverage>;
 		readonly visible: Map<string, FileCoverage>;
 		readonly prepared: Map<string, FileCoverage>;
+		readonly fileTargets: ReadonlyMap<string, string>;
 		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
 	},
 ): void {
@@ -203,17 +192,16 @@ function collectNestedCalls(
 		coreReceipts: targets.coreReceipts,
 	};
 	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
-	for (const call of nestedToolCalls(receipt.message?.nestedCalls) ?? []) {
-		if (!isRecord(call)) {
-			continue;
-		}
+	const calls = nestedToolCalls(receipt.message?.nestedCalls) ?? [];
+	for (const call of calls.filter(isRecord)) {
 		const name = presentText(call.name);
 		const ok = call.status === "ok";
 		if (name === "change_dir") {
 			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
 			continue;
 		}
-		recordNestedCall({ name, args: call.arguments, ok, cwd: nestedCwd }, nestedTargets);
+		const target = replayTarget(targets.fileTargets, call.id, call.details ?? call.result);
+		recordNestedCall({ name, args: call.arguments, ok, cwd: nestedCwd, target }, nestedTargets);
 	}
 }
 
@@ -298,7 +286,11 @@ function fileLine(
 	return `${label} (${tags.join("; ")})`;
 }
 
-function directActivities(call: LinkedCall | undefined, message: MessageLike): FileActivity[] {
+function directActivities(
+	call: LinkedCall | undefined,
+	message: MessageLike,
+	target: string | undefined,
+): FileActivity[] {
 	if (
 		call === undefined ||
 		call.block.namespace !== undefined ||
@@ -310,7 +302,7 @@ function directActivities(call: LinkedCall | undefined, message: MessageLike): F
 		call.block.name,
 		call.block.executionArguments ?? call.block.arguments,
 		message,
-		call.entry.cwd,
+		{ cwd: call.entry.cwd, target },
 	);
 }
 
@@ -318,13 +310,8 @@ export type ReconciledFileLists = {
 	readonly readFiles: readonly string[];
 	readonly modifiedFiles: readonly string[];
 };
-type CoreOp = "read" | "write" | "edit";
 type CoreReceipt = { readonly resolved: string | undefined; readonly ok: boolean };
 type CoreReceipts = Readonly<Record<CoreOp, ReadonlyMap<string, readonly CoreReceipt[]>>>;
-
-function isCoreOp(name: string | undefined): name is CoreOp {
-	return name === "read" || name === "write" || name === "edit";
-}
 
 function unnamespacedCoreOp(
 	call: LinkedCall | undefined,
@@ -337,23 +324,28 @@ function unnamespacedCoreOp(
 	) {
 		return undefined;
 	}
-	return isCoreOp(call.block.name) ? call.block.name : undefined;
+	return isCoreFileTool(call.block.name) ? call.block.name : undefined;
 }
 
 function coreCallReceipt(
 	call: LinkedCall | undefined,
 	message: MessageLike,
+	target: string | undefined,
 ): { readonly op: CoreOp; readonly rawPath: string; readonly receipt: CoreReceipt } | undefined {
 	const op = unnamespacedCoreOp(call, message);
 	if (op === undefined || call === undefined) {
 		return undefined;
 	}
 	const input = call.block.executionArguments ?? call.block.arguments;
-	const rawPath = isRecord(input) ? presentText(input.path) : undefined;
-	if (rawPath === undefined) {
+	const path = isRecord(input) ? presentText(input.path) : undefined;
+	if (path === undefined) {
 		return undefined;
 	}
-	const resolved = recordedTarget(op, message) ?? activityPath(op, rawPath, call.entry.cwd);
+	// Pi prepares fileOps from the original arguments, even after an execution rewrite.
+	const rawPath = isRecord(call.block.arguments)
+		? (presentText(call.block.arguments.path) ?? path)
+		: path;
+	const resolved = target ?? activityPath(op, path, call.entry.cwd);
 	return { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
 }
 
@@ -374,19 +366,14 @@ function pushCoreReceipt(
 
 function recordNestedCoreReceipt(
 	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
-	call: {
-		readonly name: string | undefined;
-		readonly args: unknown;
-		readonly ok: boolean;
-		readonly cwd: string | undefined;
-	},
+	call: NestedCall,
 ): void {
-	if (!isCoreOp(call.name)) {
+	if (!isCoreFileTool(call.name)) {
 		return;
 	}
 	const rawPath = isRecord(call.args) ? presentText(call.args.path) : undefined;
 	if (rawPath !== undefined) {
-		const resolved = activityPath(call.name, rawPath, call.cwd);
+		const resolved = call.target ?? activityPath(call.name, rawPath, call.cwd);
 		pushCoreReceipt(receipts, call.name, rawPath, { resolved, ok: call.ok });
 	}
 }
@@ -395,14 +382,19 @@ function recordCoreReceipt(
 	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
 	call: LinkedCall | undefined,
 	message: MessageLike,
+	target: string | undefined,
 ): void {
-	const entry = coreCallReceipt(call, message);
+	const entry = coreCallReceipt(call, message, target);
 	if (entry !== undefined) {
 		pushCoreReceipt(receipts, entry.op, entry.rawPath, entry.receipt);
 	}
 }
 
-function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<RecoveryEntry>) {
+function collectFiles(
+	entries: readonly RecoveryEntry[],
+	covered: ReadonlySet<RecoveryEntry>,
+	fileTargets: ReadonlyMap<string, string>,
+) {
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
@@ -420,13 +412,14 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		const call = calls.get(message.toolCallId ?? "");
 		const direct = entry.retained || covered.has(entry) ? visible : hidden;
 		const inPrepared = entry.prepared !== false || call?.entry.prepared === true;
-		const directList = directActivities(call, message);
+		const target = replayTarget(fileTargets, message.toolCallId, message.details);
+		const directList = directActivities(call, message, target);
 		addActivities(direct, directList);
 		if (inPrepared) {
 			addActivities(prepared, directList);
-			recordCoreReceipt(coreReceipts, call, message);
+			recordCoreReceipt(coreReceipts, call, message, target);
 		}
-		collectNestedCalls(entry, call, { hidden, visible, prepared, coreReceipts });
+		collectNestedCalls(entry, call, { hidden, visible, prepared, coreReceipts, fileTargets });
 	}
 	return { hidden, visible, prepared, coreReceipts: coreReceipts satisfies CoreReceipts };
 }
@@ -561,10 +554,11 @@ export function workingSet(
 	limit: number,
 	options?: {
 		readonly fileOps?: PreparationFileOps | undefined;
+		readonly fileTargets?: ReadonlyMap<string, string>;
 		readonly cwd?: string | undefined;
 	},
 ): { readonly index: string | undefined; readonly fileLists: ReconciledFileLists } {
-	const collected = collectFiles(entries, covered);
+	const collected = collectFiles(entries, covered, options?.fileTargets ?? new Map());
 	const { files, fileLists } = mergePreparedFileOps(collected, {
 		fileOps: options?.fileOps,
 		cwd: options?.cwd,

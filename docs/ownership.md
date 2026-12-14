@@ -159,10 +159,22 @@ Owner-answer recovery requires a successful result linked to a projected unnames
 `ask_question` call and an effective unnamespaced registration. A registration is a host trust
 decision, not cryptographic proof that a particular extension produced the answer.
 
-Note tracking adapts the host's file-tool path and receipt contracts. Native `read`, `write`, and
-`edit` path expansion differs from literal paths in the editing extension. Changes to either
-owner's receipt schema or path semantics require updating and qualifying that adapter together
-with its consumers. Unknown results cannot be treated as successful writes.
+Note tracking probes the loaded SDK's local `write` preflight with a leading `@` and a Unicode
+space. Official Pi 1.10.0 strips one leading `@` and folds Unicode spaces before expansion.
+Literal-path hosts keep both on writes. Reads and edits there try the exact name and its macOS
+variants before trying ordinary spaces. Only the argument varies, never the working directory
+or expanded home. If no private spelling exists, an edit tries inherited notes in the same
+order before copying one into the private scope. Batch editing tools keep their own literal
+path and committed-file receipt contracts.
+
+An absolute `workingTarget` on the receipt wins over `workingPath` and the preflight spelling.
+Bare native tools do not report their target; nested calls retain arguments and status but no
+result details. When a successful call would otherwise replay to a different file, Posthorse
+records its absolute path in a `posthorse-file-target` entry keyed by tool call ID. Only a
+matching receipt counts as evidence. Unmarked historical calls use the legacy spelling rules,
+regardless of the host replaying them. Recovery never tests which spelling exists today:
+deleting a file or creating a namesake cannot change the working set. Unknown results cannot
+be treated as successful writes.
 
 Optional SDK members are tested by capability presence. Missing fork enhancements must leave a
 complete official-Pi path; version equality is not proof of capability or runtime qualification.
