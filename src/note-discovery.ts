@@ -56,7 +56,10 @@ async function projectScopes(
 		}
 		throw error;
 	});
-	const candidates = entries.filter((entry) => !entry.name.startsWith(".staging-"));
+	const candidates = entries.filter(
+		(entry) =>
+			!entry.name.startsWith(".staging-") && !(entry.isFile() && entry.name === ".DS_Store"),
+	);
 	const manifests = await mapBatch(candidates, async (entry) => ({
 		entry,
 		manifest: entry.isDirectory()

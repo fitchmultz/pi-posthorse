@@ -195,9 +195,17 @@ function resultBody(facts: ResultFacts): string {
 
 function noteHeaderLength(facts: ResultFacts): number {
 	const { display } = facts;
-	return !facts.isError && (display?.kind === "note-read" || display?.kind === "notes-list")
-		? (display.headerLength ?? 0)
-		: 0;
+	if (facts.isError) {
+		return 0;
+	}
+	if (
+		display?.kind === "note-read" ||
+		display?.kind === "notes-list" ||
+		(display?.kind === "notes-search" && display.warningCount !== undefined)
+	) {
+		return display.headerLength ?? 0;
+	}
+	return 0;
 }
 
 function previewBody(facts: ResultFacts, sections: readonly HistorySection[] | undefined): string {

@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -416,6 +416,82 @@ await test("empty notes, no matches, actual errors, and submitted content stay d
 	write.updateResult(result("Wrote .pi/notes/draft.md"));
 	write.setExpanded(true);
 	assert.match(text(write), /SUBMITTED TEXT/);
+});
+
+await test("notes discovery warnings never replace empty results or count as rows on any page", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-notices-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const ctx = context(cwd);
+	const root = join(cwd, ".pi", "notes");
+	const forks = join(root, ".forks");
+	mkdirSync(forks, { recursive: true });
+	writeFileSync(join(forks, ".DS_Store"), "");
+	for (const name of ["one.md", "two.md"]) {
+		writeFileSync(join(root, name), "needle");
+	}
+	const page = async (args: Readonly<Record<string, unknown>>) => {
+		const output = await execute("notes", args, ctx);
+		const display = fixtureDisplay(output.details);
+		assert.ok(display.kind === "notes-list" || display.kind === "notes-search");
+		assert.ok(display.page);
+		const component = card("notes", args);
+		component.updateResult({ ...output, isError: false });
+		const compact = text(component);
+		component.setExpanded(true);
+		const full = text(component, 196);
+		assert.doesNotMatch(full, /\.DS_Store/);
+		return {
+			compact,
+			full,
+			count: display.count,
+			end: display.page.end,
+			total: display.page.total,
+		};
+	};
+	const missing = { op: "search", query: "absent" };
+	assert.equal((await page(missing)).count, 0);
+	const clean = await page({ op: "list" });
+	assert.equal(clean.count, 2);
+	mkdirSync(join(forks, "incomplete"));
+	const search = await page(missing);
+	assert.equal(search.count, 0);
+	assert.match(search.compact, /No matches · 1 warning/);
+	assert.match(search.full, /No notes match "absent"/);
+	const listing = await page({ op: "list", path: "missing" });
+	assert.equal(listing.count, 0);
+	assert.match(listing.compact, /No notes yet · 1 warning/);
+	assert.match(listing.full, /no notes in missing/);
+	for (const empty of [search, listing]) {
+		assert.match(empty.full, /Not indexed:[\s\S]*incomplete\./);
+		assert.doesNotMatch(empty.full, /continue with offset/);
+	}
+	for (const args of [{ op: "list" }, { op: "search", query: "needle" }]) {
+		const all = await page(args);
+		assert.equal(all.count, 2);
+		assert.equal(
+			all.total,
+			args.op === "list" ? clean.total : "one.md:1: needle\ntwo.md:1: needle".length,
+		);
+		const first = await page({ ...args, limit: 1 });
+		const last = await page({ ...args, limit: 1, offset: first.end });
+		for (const single of [first, last]) {
+			assert.equal(single.count, 1);
+			assert.match(single.full, /Not indexed:[\s\S]*incomplete\./);
+			assert.match(single.compact, /1 (?:note|match) returned · 1 warning/);
+			assert.doesNotMatch(single.compact, /Not indexed/);
+			assert.match(single.compact, /(?:one|two)\.md/);
+		}
+		assert.match(first.full, new RegExp(`continue with offset ${first.end}`));
+		assert.equal(last.end, all.total);
+		assert.doesNotMatch(last.full, /continue with offset/);
+	}
+	for (let i = 0; i < 20; i++) {
+		mkdirSync(join(forks, `unknown-${i}`));
+	}
+	const crowded = await page(missing);
+	assert.match(crowded.compact, /No matches · 21 warnings/);
+	assert.match(crowded.full, /Additional discovery warnings omitted: \d+/);
+	assert.equal(crowded.total, search.total);
 });
 
 await test("empty history has one compact summary and keeps the returned text on expansion", async () => {

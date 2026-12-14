@@ -27,6 +27,7 @@ export const displaySchema = Type.Union([
 	Type.Object({
 		kind: Type.Enum(["notes-list", "notes-search"]),
 		count: Type.Number(),
+		warningCount: Type.Optional(Type.Number()),
 		headerLength: Type.Optional(Type.Number()),
 		page: Type.Optional(pageRangeSchema),
 		more: Type.Optional(Type.Boolean()),
@@ -192,6 +193,23 @@ function historySearchSummary(
 	return `${display.entries.length > 0 ? `${formatCount(display.entries.length)} matches` : "No matches"} · ${all ? "all sessions" : "current branch"}${skipped > 0 ? ` · ${formatCount(skipped)} in context skipped` : ""}${more ? "\nMore results; continue with cursor" : ""}`;
 }
 
+function notesSummary(
+	display: Extract<PosthorseDisplay, { readonly kind: "notes-list" | "notes-search" }>,
+): string {
+	const { count, warningCount = 0 } = display;
+	const warning =
+		warningCount > 0
+			? ` · ${formatCount(warningCount)} warning${warningCount === 1 ? "" : "s"}`
+			: "";
+	const list = display.kind === "notes-list";
+	if (count === 0) {
+		return (list ? "No notes yet" : "No matches") + warning;
+	}
+	const singular = list ? "note" : "match";
+	const plural = list ? "notes" : "matches";
+	return `${formatCount(count)} ${count === 1 ? singular : plural} returned${warning}`;
+}
+
 export function displaySummary(
 	display: PosthorseDisplay | undefined,
 	args: Readonly<Record<string, unknown>>,
@@ -201,13 +219,8 @@ export function displaySummary(
 		case "context":
 			return contextSummary(display);
 		case "notes-list":
-			return display.count > 0
-				? `${formatCount(display.count)} note${display.count === 1 ? "" : "s"} returned`
-				: "No notes yet";
 		case "notes-search":
-			return display.count > 0
-				? `${formatCount(display.count)} matches returned`
-				: "No matches";
+			return notesSummary(display);
 		case "note-read":
 			return pageSummary(display);
 		case "note-write":
