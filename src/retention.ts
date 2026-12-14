@@ -287,6 +287,7 @@ export function automaticRecovery(
 	const { handoff, primaryNotePath, fileLists } = buildAutoRecovery(entries, projected, limit, {
 		ownerQuestionRegistered,
 		retainedEntryIds: retained.ids,
+		preparedFirstKeptEntryId: capacity.firstKeptEntryId,
 		notes: capacity.notes,
 		cwd: capacity.cwd,
 		fileOps: capacity.fileOps,

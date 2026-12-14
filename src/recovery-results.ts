@@ -11,6 +11,7 @@ import {
 
 export type RecoveryEntry = EntryLike & {
 	readonly retained: boolean;
+	readonly prepared?: boolean | undefined;
 	readonly cwd?: string | undefined;
 };
 const INCOMPLETE_STOPS = new Set(["error", "aborted", "length"]);

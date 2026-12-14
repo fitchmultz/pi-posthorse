@@ -1207,4 +1207,106 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 		"retained nested edit must not render in compacted Working set or resolve under session cwd",
 	);
 	assert.deepEqual(retainedRecovery.fileLists.modifiedFiles, ["/other/retained-rel.ts"]);
+
+	// A post-cut retained codemode success under /other must NOT confirm a pre-cut failed edit
+	// of the same relative path under /repo when reconciling Pi's prepared fileOps.
+	const splitCutBranch: EntryLike[] = [
+		{
+			type: "message",
+			id: "u-pre",
+			timestamp: "2026-12-13T12:00:00Z",
+			message: { role: "user", content: "Edit config.ts in /repo." },
+		},
+		{
+			type: "message",
+			id: "a-pre-cm",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "cm-pre", name: "codemode", arguments: {} }],
+			},
+		},
+		{
+			type: "message",
+			id: "r-pre-cm",
+			message: {
+				role: "toolResult",
+				toolCallId: "cm-pre",
+				toolName: "codemode",
+				isError: false,
+				content: [{ type: "text", text: "failed" }],
+				nestedCalls: {
+					calls: [
+						{
+							id: "ed-pre",
+							name: "edit",
+							arguments: { path: "config.ts" },
+							status: "error",
+						},
+					],
+				},
+			},
+		},
+		{
+			type: "message",
+			id: "u-cut",
+			timestamp: "2026-12-13T12:05:00Z",
+			message: { role: "user", content: "Now edit config.ts in /other." },
+		},
+		{
+			type: "message",
+			id: "a-post-cm",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "cm-post", name: "codemode", arguments: {} }],
+			},
+		},
+		{
+			type: "message",
+			id: "r-post-cm",
+			message: {
+				role: "toolResult",
+				toolCallId: "cm-post",
+				toolName: "codemode",
+				isError: false,
+				content: [{ type: "text", text: "ok" }],
+				nestedCalls: {
+					calls: [
+						{
+							id: "cd-post",
+							name: "change_dir",
+							arguments: { path: "/other" },
+							status: "ok",
+						},
+						{
+							id: "ed-post",
+							name: "edit",
+							arguments: { path: "config.ts" },
+							status: "ok",
+						},
+					],
+				},
+			},
+		},
+	];
+	const splitCutProjected = splitCutBranch.map((sourceEntry) => ({
+		sourceEntry,
+		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+	}));
+	const splitCutRecovery = buildAutoRecovery(
+		splitCutBranch,
+		splitCutProjected,
+		MAX_HANDOFF_CHARS,
+		{
+			ownerQuestionRegistered: false,
+			retainedEntryIds: new Set(["u-cut", "a-post-cm", "r-post-cm"]),
+			preparedFirstKeptEntryId: "u-cut",
+			cwd: "/repo",
+			fileOps: { edited: new Set(["config.ts"]) },
+		},
+	);
+	assert.deepEqual(
+		splitCutRecovery.fileLists.modifiedFiles,
+		[],
+		"post-cut retained success under /other must not confirm a pre-cut failed edit of config.ts",
+	);
 });

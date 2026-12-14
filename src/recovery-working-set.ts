@@ -158,16 +158,49 @@ function addActivities(target: Map<string, FileCoverage>, list: readonly FileAct
 	}
 }
 
+function recordNestedCall(
+	call: {
+		readonly name: string | undefined;
+		readonly args: unknown;
+		readonly ok: boolean;
+		readonly cwd: string | undefined;
+	},
+	targets: {
+		readonly activity: Map<string, FileCoverage>;
+		readonly prepared: Map<string, FileCoverage> | undefined;
+		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
+	},
+): void {
+	if (targets.prepared !== undefined) {
+		recordNestedCoreReceipt(targets.coreReceipts, call);
+	}
+	if (!call.ok) {
+		return;
+	}
+	// Current Fitch Pi persists status and arguments, but not nested output. Keep the
+	// path without claiming that the requested lines were returned or shown to the model.
+	const list = activities(call.name, call.args, {}, call.cwd);
+	addActivities(targets.activity, list);
+	if (targets.prepared !== undefined) {
+		addActivities(targets.prepared, list);
+	}
+}
+
 function collectNestedCalls(
 	receipt: RecoveryEntry,
 	outerCall: LinkedCall | undefined,
 	targets: {
 		readonly hidden: Map<string, FileCoverage>;
 		readonly visible: Map<string, FileCoverage>;
+		readonly prepared: Map<string, FileCoverage>;
 		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
 	},
 ): void {
-	const activityTarget = receipt.retained ? targets.visible : targets.hidden;
+	const nestedTargets = {
+		activity: receipt.retained ? targets.visible : targets.hidden,
+		prepared: receipt.prepared === false ? undefined : targets.prepared,
+		coreReceipts: targets.coreReceipts,
+	};
 	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
 	for (const call of nestedToolCalls(receipt.message?.nestedCalls) ?? []) {
 		if (!isRecord(call)) {
@@ -179,17 +212,7 @@ function collectNestedCalls(
 			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
 			continue;
 		}
-		recordNestedCoreReceipt(targets.coreReceipts, {
-			name,
-			args: call.arguments,
-			ok,
-			cwd: nestedCwd,
-		});
-		if (ok) {
-			// Current Fitch Pi persists status and arguments, but not nested output. Keep the
-			// path without claiming that the requested lines were returned or shown to the model.
-			addActivities(activityTarget, activities(name, call.arguments, {}, nestedCwd));
-		}
+		recordNestedCall({ name, args: call.arguments, ok, cwd: nestedCwd }, nestedTargets);
 	}
 }
 
@@ -382,6 +405,7 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
+	const prepared = new Map<string, FileCoverage>();
 	const coreReceipts = {
 		read: new Map<string, CoreReceipt[]>(),
 		write: new Map<string, CoreReceipt[]>(),
@@ -394,23 +418,24 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		}
 		const call = calls.get(message.toolCallId ?? "");
 		const direct = entry.retained || covered.has(entry) ? visible : hidden;
-		for (const activity of directActivities(call, message)) {
-			addActivity(direct, activity);
+		const inPrepared = entry.prepared !== false || call?.entry.prepared === true;
+		const directList = directActivities(call, message);
+		addActivities(direct, directList);
+		if (inPrepared) {
+			addActivities(prepared, directList);
+			recordCoreReceipt(coreReceipts, call, message);
 		}
-		collectNestedCalls(entry, call, { hidden, visible, coreReceipts });
-		recordCoreReceipt(coreReceipts, call, message);
+		collectNestedCalls(entry, call, { hidden, visible, prepared, coreReceipts });
 	}
-	return { hidden, visible, coreReceipts: coreReceipts satisfies CoreReceipts };
+	return { hidden, visible, prepared, coreReceipts: coreReceipts satisfies CoreReceipts };
 }
 
 function confirmedAt(
 	key: string,
-	hidden: ReadonlyMap<string, FileCoverage>,
-	visible: ReadonlyMap<string, FileCoverage>,
+	prepared: ReadonlyMap<string, FileCoverage>,
 	edit: boolean,
 ): boolean {
-	const field = edit ? "edited" : "read";
-	return hidden.get(key)?.[field] === true || visible.get(key)?.[field] === true;
+	return prepared.get(key)?.[edit ? "edited" : "read"] === true;
 }
 
 function resolvedPreparedTargets(
@@ -419,20 +444,14 @@ function resolvedPreparedTargets(
 	options: {
 		readonly edit: boolean;
 		readonly cwd: string | undefined;
-		readonly hidden: ReadonlyMap<string, FileCoverage>;
-		readonly visible: ReadonlyMap<string, FileCoverage>;
+		readonly prepared: ReadonlyMap<string, FileCoverage>;
 	},
 ): string[] {
 	if (matched !== undefined) {
 		return matched.flatMap((receipt) =>
 			receipt.resolved !== undefined &&
 			(receipt.ok ||
-				confirmedAt(
-					pathComparisonKey(receipt.resolved),
-					options.hidden,
-					options.visible,
-					options.edit,
-				))
+				confirmedAt(pathComparisonKey(receipt.resolved), options.prepared, options.edit))
 				? [receipt.resolved]
 				: [],
 		);
@@ -449,8 +468,7 @@ function addPreparedOps(
 		readonly op: CoreOp;
 		readonly cwd: string | undefined;
 		readonly collected: {
-			readonly hidden: ReadonlyMap<string, FileCoverage>;
-			readonly visible: ReadonlyMap<string, FileCoverage>;
+			readonly prepared: ReadonlyMap<string, FileCoverage>;
 			readonly coreReceipts: CoreReceipts;
 		};
 	},
@@ -465,8 +483,7 @@ function addPreparedOps(
 		const targets = resolvedPreparedTargets(rawPath, byRaw.get(rawPath), {
 			edit,
 			cwd: options.cwd,
-			hidden: options.collected.hidden,
-			visible: options.collected.visible,
+			prepared: options.collected.prepared,
 		});
 		for (const resolved of targets) {
 			accepted.set(pathComparisonKey(resolved), resolved);
@@ -479,7 +496,7 @@ function addPreparedOps(
 function mergePreparedFileOps(
 	collected: {
 		readonly hidden: Map<string, FileCoverage>;
-		readonly visible: ReadonlyMap<string, FileCoverage>;
+		readonly prepared: ReadonlyMap<string, FileCoverage>;
 		readonly coreReceipts: CoreReceipts;
 	},
 	options: {
