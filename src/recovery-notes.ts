@@ -1,17 +1,25 @@
 import { join, posix } from "node:path";
 import { contextStart } from "./boundary.ts";
-import type { EntryLike, ProjectedEntry } from "./contracts.ts";
+import {
+	noteReadHeader,
+	type EntryLike,
+	type MessageLike,
+	type ProjectedEntry,
+} from "./contracts.ts";
+import { textOf } from "./message-text.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
 import { scopeDirectory } from "./note-scopes.ts";
 import { hasWindowsDrivePrefix, toPosixSlashes } from "./paths.ts";
 import { noteTargetKey, type NoteTarget, type NoteTouch } from "./recovery-note-touches.ts";
 import type { RetainedSpan } from "./retained-tail.ts";
+import { displayOf } from "./ui/display.ts";
 
 const MAX_WRITTEN_NOTES = 4;
 const MAX_READ_NOTES = 3;
 
 type ContentProof =
 	| { readonly kind: "full"; readonly entryId: string; readonly updatedAt?: string }
+	| { readonly kind: "full-read"; readonly entryId: string }
 	| { readonly kind: "partial"; readonly entryId: string }
 	| { readonly kind: "compacted" }
 	| { readonly kind: "effect-only" };
@@ -25,19 +33,87 @@ type TrackedNote = NoteTarget & {
 type WrittenNote = Extract<TrackedNote, { readonly kind: "written" }>;
 type ReadNote = Extract<TrackedNote, { readonly kind: "read" }>;
 
+function completeReadHeader(
+	message: MessageLike,
+	shown: readonly MessageLike[],
+): string | undefined {
+	const page = displayOf(message.details);
+	if (
+		page?.kind !== "note-read" ||
+		page.offset !== 0 ||
+		page.end !== page.total ||
+		page.headerLength === undefined
+	) {
+		return undefined;
+	}
+	const text = textOf(message);
+	return text.length === page.headerLength + page.total &&
+		shown.some((item) => item.role === "toolResult" && textOf(item) === text)
+		? text.slice(0, page.headerLength)
+		: undefined;
+}
+
+/** A call or nested receipt alone cannot prove the note text reached the retained tail. */
+function retainedReadHeaders(
+	projected: readonly ProjectedEntry[],
+	retained: ReadonlySet<string>,
+): ReadonlyMap<string, string> {
+	const headers = new Map<string, string>();
+	for (const { sourceEntry, messages } of projected) {
+		const { id, message } = sourceEntry;
+		if (
+			id === undefined ||
+			!retained.has(id) ||
+			message?.role !== "toolResult" ||
+			message.toolName !== "notes" ||
+			message.namespace !== undefined ||
+			message.isError !== false
+		) {
+			continue;
+		}
+		const header = completeReadHeader(message, messages);
+		if (header !== undefined) {
+			headers.set(id, header);
+		}
+	}
+	return headers;
+}
+
+function fullReadId(touch: NoteTouch, headers: ReadonlyMap<string, string>): string | undefined {
+	const { receiptId, absPath } = touch;
+	return touch.inRetained &&
+		receiptId !== undefined &&
+		absPath !== undefined &&
+		headers.get(receiptId) === noteReadHeader(absPath)
+		? receiptId
+		: undefined;
+}
+
 function applyReadTouch(
 	previous: TrackedNote | undefined,
 	touch: NoteTouch,
 	order: number,
+	headers: ReadonlyMap<string, string>,
 ): TrackedNote {
 	const target: NoteTarget = {
 		notePath: touch.notePath,
 		absPath: touch.absPath ?? previous?.absPath,
 		referenceScope: touch.referenceScope ?? previous?.referenceScope,
 	};
-	return previous?.kind === "written"
-		? { ...previous, ...target }
-		: { ...target, kind: "read", entryId: touch.entryId, inRetained: touch.inRetained, order };
+	if (previous?.kind !== "written") {
+		return {
+			...target,
+			kind: "read",
+			entryId: touch.entryId,
+			inRetained: touch.inRetained,
+			order,
+		};
+	}
+	const readId = fullReadId(touch, headers);
+	if (previous.proof.kind !== "full" && readId !== undefined) {
+		return { ...previous, ...target, proof: { kind: "full-read", entryId: readId } };
+	}
+	return { ...previous, ...target };
 }
 function retainedEdit(previous: TrackedNote | undefined, entryId: string): ContentProof {
 	return previous?.kind === "written" && previous.proof.kind === "full"
@@ -48,13 +124,14 @@ function applyTouch(
 	previous: TrackedNote | undefined,
 	touch: NoteTouch,
 	order: number,
+	headers: ReadonlyMap<string, string>,
 ): TrackedNote | undefined {
 	let proof: ContentProof;
 	switch (touch.kind) {
 		case "clear":
 			return;
 		case "read":
-			return applyReadTouch(previous, touch, order);
+			return applyReadTouch(previous, touch, order, headers);
 		case "full-write":
 			proof = touch.inRetained
 				? { kind: "full", entryId: touch.entryId }
@@ -126,6 +203,8 @@ function formatPrimaryNoteProof(
 		return `[compacted at entry ${note.entryId} — read this note${how} now]`;
 	}
 	switch (proof.kind) {
+		case "full-read":
+			return `[full note is in the retained tail above at entry ${proof.entryId}]`;
 		case "full": {
 			const updated =
 				proof.updatedAt === undefined ? "" : `, updated at entry ${proof.updatedAt}`;
@@ -167,10 +246,8 @@ function formatSecondaryNoteProof(
 	if (span === undefined || proof.kind === "compacted") {
 		return formatSecondaryCompactedProof(note, span, inCurrentWindow, how);
 	}
-	if (proof.kind === "full") {
-		const updated =
-			proof.updatedAt === undefined ? "" : `, updated at entry ${proof.updatedAt}`;
-		return `[latest full write is in the retained tail above at entry ${proof.entryId}${updated}]`;
+	if (proof.kind === "full-read" || proof.kind === "full") {
+		return formatPrimaryNoteProof(note, span, how);
 	}
 	return `[only partial edits are in the retained tail above at entry ${proof.entryId} — read full note${how} only if still relevant]`;
 }
@@ -213,6 +290,9 @@ function formatNotesAction(
 	}
 	const elsewhere = pathElsewhere(primaryWritten, notesDirectory);
 	const target = elsewhere ?? primaryWritten.notePath;
+	if (span !== undefined && primaryWritten.proof.kind === "full-read") {
+		return `Use the retained text of ${target} and keep that note current as work progresses.`;
+	}
 	if (span !== undefined && primaryWritten.proof.kind === "full") {
 		return `Your latest full write to ${target} is already visible above at entry ${primaryWritten.proof.entryId}; do not rewrite it unless new findings after entry ${span.lastId} require it.`;
 	}
@@ -263,6 +343,7 @@ function resolvedTouchAbsPath(
 function trackedNotes(
 	touches: readonly NoteTouch[],
 	defaultDir: string | undefined,
+	headers: ReadonlyMap<string, string>,
 ): TrackedNote[] {
 	const uniqueAbs =
 		defaultDir === undefined ? uniqueAbsPathsByNotePath(touches) : new Map<string, string>();
@@ -271,7 +352,7 @@ function trackedNotes(
 		const absPath = resolvedTouchAbsPath(rawTouch, defaultDir, uniqueAbs);
 		const touch = absPath === rawTouch.absPath ? rawTouch : { ...rawTouch, absPath };
 		const key = noteTargetKey(touch, process.platform, defaultDir);
-		const next = applyTouch(tracked.get(key), touch, order);
+		const next = applyTouch(tracked.get(key), touch, order, headers);
 		if (next === undefined) {
 			tracked.delete(key);
 		} else {
@@ -302,7 +383,11 @@ function sessionNotes(
 	const touches = scopeRecoveryTouches(collected.touches, sources.notes);
 	const notesDirectory = bindingDirectory ?? collected.defaultDir;
 	return {
-		all: trackedNotes(touches, notesDirectory),
+		all: trackedNotes(
+			touches,
+			notesDirectory,
+			retainedReadHeaders(projected, sources.retained),
+		),
 		notesDirectory,
 	};
 }

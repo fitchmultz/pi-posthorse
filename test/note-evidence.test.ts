@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { EntryLike } from "../src/contracts.ts";
+import { noteReadHeader, type EntryLike, type MessageLike } from "../src/contracts.ts";
 import { sessionNoteTouches } from "../src/note-evidence.ts";
 import { verifiedNoteOperations } from "../src/note-tool-effects.ts";
 import {
@@ -238,6 +238,120 @@ await test("same-receipt calls replay a clear before a later write", () => {
 		}) ?? "",
 		/Active note \(written\): task\.md/u,
 	);
+});
+
+await test("only an intact retained read restores the full text of a previously written note", () => {
+	const path = "task.md";
+	const header = noteReadHeader(`${scope.root}/${path}`);
+	const body = "current state";
+	const write: EntryLike = {
+		type: "message",
+		id: "write",
+		message: {
+			role: "toolResult",
+			toolName: "codemode",
+			toolCallId: "batch",
+			nestedCalls: {
+				calls: [
+					{
+						name: "notes",
+						status: "ok",
+						arguments: { op: "write", path, content: body },
+						result: `Wrote ${scope.root}/${path}`,
+					},
+				],
+			},
+		},
+	};
+	const call: EntryLike = {
+		type: "message",
+		id: "call",
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "read", name: "notes", arguments: { op: "read", path } },
+			],
+		},
+	};
+	const details = {
+		kind: "note-read",
+		offset: 0,
+		end: body.length,
+		total: body.length,
+		headerLength: header.length,
+	};
+	const read: MessageLike = {
+		role: "toolResult",
+		toolName: "notes",
+		toolCallId: "read",
+		isError: false,
+		content: header + body,
+		details,
+	};
+	function render(
+		message: MessageLike,
+		shown = message,
+		later: readonly EntryLike[] = [],
+		kept = true,
+	): string {
+		const result = { type: "message", id: "result", message };
+		const entries = [write, call, result, ...later];
+		const projected = evidence(entries).projected.map((item) =>
+			item.sourceEntry === result ? { sourceEntry: result, messages: [shown] } : item,
+		);
+		return (
+			renderSessionNotes(entries, entries, projected, {
+				retained: new Set([
+					"call",
+					...(kept ? ["result"] : []),
+					...later.map((e) => e.id ?? ""),
+				]),
+				span: { firstId: "call", lastId: later.at(-1)?.id ?? "result" },
+				maxChars: 10_000,
+			}) ?? ""
+		);
+	}
+	const restored = render(read);
+	assert.match(restored, /full note.*entry result/u);
+	assert.doesNotMatch(restored, /read this note|Read task\.md|latest full write/u);
+	const append: EntryLike = {
+		type: "message",
+		id: "append",
+		message: {
+			role: "toolResult",
+			toolName: "notes",
+			toolCallId: "append",
+			content: `Appended to ${scope.root}/${path}`,
+		},
+	};
+	const edited = render(read, read, [append]);
+	assert.match(edited, /read full note now/u);
+	assert.match(edited, /Read task\.md /u);
+	const newer = render(read, read, [
+		{ ...append, message: { ...append.message, content: `Appended to ${scope.root}/next.md` } },
+	]);
+	assert.match(newer, /task\.md .*full note.*entry result/u);
+	assert.match(newer, /Read next\.md /u);
+	const other = noteReadHeader("/another/.pi/notes/task.md");
+	for (const missing of [
+		render({ ...read, details: { ...details, end: body.length - 1 } }),
+		render({ ...read, details: { ...details, offset: 1 } }),
+		render({ ...read, content: header + body.slice(1) }),
+		render({
+			...read,
+			content: other + body,
+			details: { ...details, headerLength: other.length },
+		}),
+		render({ ...read, isError: true }),
+		render({ ...read, namespace: "other" }),
+		render({ ...read, details: undefined }),
+		render(read, { ...read, content: header + "x".repeat(body.length) }),
+		render(read, read, [], false),
+		render(read, read, [{ ...write, id: "later-write" }]),
+	]) {
+		assert.match(missing, /read this note(?: on its path)? now/u);
+		assert.match(missing, /Read (?:\/workspace\/\.pi\/notes\/)?task\.md /u);
+	}
 });
 
 await test("rollover recovers notes written in a background codemode completion", () => {
