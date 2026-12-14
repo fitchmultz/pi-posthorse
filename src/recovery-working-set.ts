@@ -14,6 +14,11 @@ import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-resul
 const HEADER = "Working set (compacted window; verify live state if modified):";
 const FILE_TOOLS = new Set(["read", "apply_patch", "replace_text", "write_files", "edit", "write"]);
 
+export type PreparationFileOps = {
+	readonly read?: ReadonlySet<string> | readonly string[] | undefined;
+	readonly written?: ReadonlySet<string> | readonly string[] | undefined;
+	readonly edited?: ReadonlySet<string> | readonly string[] | undefined;
+};
 type LineRange = { readonly start: number; readonly end: number };
 type FileActivity = {
 	readonly path: string;
@@ -262,10 +267,29 @@ function directActivities(call: LinkedCall | undefined, message: MessageLike): F
 	);
 }
 
+function failedCorePath(call: LinkedCall | undefined, message: MessageLike): string | undefined {
+	if (
+		message.isError !== true ||
+		call === undefined ||
+		call.block.namespace !== undefined ||
+		message.namespace !== undefined
+	) {
+		return undefined;
+	}
+	const name = call.block.name;
+	if (name === undefined || !isCoreFileTool(name)) {
+		return undefined;
+	}
+	const input = call.block.executionArguments ?? call.block.arguments;
+	const rawPath = isRecord(input) ? presentText(input.path) : undefined;
+	return rawPath === undefined ? undefined : activityPath(name, rawPath, call.entry.cwd);
+}
+
 function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<RecoveryEntry>) {
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
+	const failedCore = new Set<string>();
 	for (const entry of entries) {
 		const message = entry.message;
 		if (message?.role !== "toolResult") {
@@ -279,8 +303,110 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		for (const activity of nestedActivities(entry, call)) {
 			addActivity(hidden, activity);
 		}
+		const failed = failedCorePath(call, message);
+		if (failed !== undefined) {
+			failedCore.add(pathComparisonKey(failed));
+		}
 	}
-	return { hidden, visible };
+	return { hidden, visible, failedCore };
+}
+
+function addPreparedOps(
+	target: Map<string, FileCoverage>,
+	paths: ReadonlySet<string> | readonly string[] | undefined,
+	options: {
+		readonly edit: boolean;
+		readonly cwd: string | undefined;
+		readonly skipKeys: ReadonlySet<string>;
+	},
+): void {
+	if (paths === undefined) {
+		return;
+	}
+	for (const rawPath of paths) {
+		const resolved = pathKey(rawPath, options.cwd);
+		if (resolved === undefined) {
+			continue;
+		}
+		const key = pathComparisonKey(resolved);
+		if (options.skipKeys.has(key)) {
+			continue;
+		}
+		addActivity(target, { path: resolved, edit: options.edit });
+	}
+}
+
+function mergePreparedFileOps(
+	hidden: Map<string, FileCoverage>,
+	visible: ReadonlyMap<string, FileCoverage>,
+	failedCore: ReadonlySet<string>,
+	options: {
+		readonly fileOps: PreparationFileOps | undefined;
+		readonly cwd: string | undefined;
+	},
+): Map<string, FileCoverage> {
+	if (options.fileOps === undefined) {
+		return hidden;
+	}
+	const skipKeys = new Set<string>();
+	for (const key of failedCore) {
+		if (!hidden.has(key) && !visible.has(key)) {
+			skipKeys.add(key);
+		}
+	}
+	const merged = new Map<string, FileCoverage>();
+	addPreparedOps(merged, options.fileOps.read, { edit: false, cwd: options.cwd, skipKeys });
+	addPreparedOps(merged, options.fileOps.written, { edit: true, cwd: options.cwd, skipKeys });
+	addPreparedOps(merged, options.fileOps.edited, { edit: true, cwd: options.cwd, skipKeys });
+	for (const [key, file] of hidden) {
+		const prior = merged.get(key);
+		merged.delete(key);
+		merged.set(key, {
+			displayPath: file.displayPath,
+			edited: file.edited || prior?.edited === true,
+			read: file.read || prior?.read === true,
+			ranges: [...file.ranges],
+		});
+	}
+	return merged;
+}
+
+function collectNormalizedPaths(
+	paths: readonly string[],
+	cwd: string | undefined,
+	exclude?: { readonly has: (key: string) => boolean },
+): Map<string, string> {
+	const collected = new Map<string, string>();
+	for (const rawPath of paths) {
+		const resolved = pathKey(rawPath, cwd) ?? (rawPath === "" ? undefined : rawPath);
+		if (resolved === undefined) {
+			continue;
+		}
+		const key = pathComparisonKey(resolved);
+		if (exclude?.has(key) !== true) {
+			collected.set(key, resolved);
+		}
+	}
+	return collected;
+}
+
+/** Extract normalized read/modified file lists from compaction preparation `fileOps`. */
+export function compactionFileLists(
+	fileOps: PreparationFileOps | undefined,
+	cwd?: string,
+): { readonly readFiles: readonly string[]; readonly modifiedFiles: readonly string[] } {
+	if (fileOps === undefined) {
+		return { readFiles: [], modifiedFiles: [] };
+	}
+	const modifiedByKey = collectNormalizedPaths(
+		[...(fileOps.edited ?? []), ...(fileOps.written ?? [])],
+		cwd,
+	);
+	const readByKey = collectNormalizedPaths([...(fileOps.read ?? [])], cwd, modifiedByKey);
+	return {
+		readFiles: [...readByKey.values()],
+		modifiedFiles: [...modifiedByKey.values()],
+	};
 }
 
 /** The index only spends room left over after the existing recovery sections. */
@@ -288,14 +414,22 @@ export function workingSet(
 	entries: readonly RecoveryEntry[],
 	covered: ReadonlySet<RecoveryEntry>,
 	limit: number,
+	options?: {
+		readonly fileOps?: PreparationFileOps | undefined;
+		readonly cwd?: string | undefined;
+	},
 ): string | undefined {
 	if (limit <= HEADER.length) {
 		return undefined;
 	}
-	const { hidden, visible } = collectFiles(entries, covered);
+	const { hidden, visible, failedCore } = collectFiles(entries, covered);
+	const files = mergePreparedFileOps(hidden, visible, failedCore, {
+		fileOps: options?.fileOps,
+		cwd: options?.cwd,
+	});
 	const lines = [HEADER];
 	let used = HEADER.length;
-	for (const [key, file] of [...hidden].toReversed()) {
+	for (const [key, file] of [...files].toReversed()) {
 		const line = fileLine(file.displayPath, file, visible.get(key));
 		if (line !== undefined && used + line.length + 1 <= limit) {
 			lines.push(line);

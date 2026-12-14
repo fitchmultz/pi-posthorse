@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
 	BoundaryResult,
 	ExtensionAPI,
@@ -12,7 +13,10 @@ import {
 	REMINDER_TYPE,
 	RESET_DEFERRED_TYPE,
 	RETAINED_TAIL_TYPE,
+	isRecord,
 	posthorseDetails,
+	presentText,
+	type MessageLike,
 	type PolicyContext,
 	type ProjectedEntry,
 	type SnapshotReader,
@@ -22,8 +26,13 @@ import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
 import { registerNewContextCommand } from "./new-context-command.ts";
-import { hostMakesProviderSummary, type ProviderSummaryRequest } from "./provider-summary.ts";
+import {
+	hostMakesProviderSummary,
+	messagesHeldByProviderSummary,
+	type ProviderSummaryRequest,
+} from "./provider-summary.ts";
 import { hasRetainedRolloverMarker } from "./recovery.ts";
+import { compactionFileLists, type PreparationFileOps } from "./recovery-working-set.ts";
 import { automaticRecovery } from "./retention.ts";
 import { ResetRequests, type ResetOutcome } from "./reset-requests.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
@@ -69,6 +78,113 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 		continue: true,
 	};
 }
+function stripAssistantThinkingSignatures(
+	message: Extract<AgentMessage, { role: "assistant" }>,
+): Extract<AgentMessage, { role: "assistant" }> {
+	type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
+	let changed = false;
+	const content: AssistantBlock[] = [];
+	for (const block of message.content) {
+		if (block.type !== "thinking") {
+			content.push(block);
+		} else if (block.redacted === true) {
+			changed = true;
+		} else if (block.thinkingSignature === undefined) {
+			content.push(block);
+		} else {
+			changed = true;
+			if (block.thinking !== "") {
+				content.push({ type: "thinking", thinking: block.thinking });
+			}
+		}
+	}
+	return changed ? { ...message, content } : message;
+}
+/**
+ * Without a valid provider summary block, pre-compaction encrypted reasoning signatures (`rs_...`)
+ * are bound to a discarded prefix and rejected on every subsequent turn. Strip them on replay.
+ */
+function stripRetainedThinkingSignatures(messages: readonly AgentMessage[]): AgentMessage[] {
+	return messages.map((message) =>
+		message.role === "assistant" ? stripAssistantThinkingSignatures(message) : message,
+	);
+}
+function isOAuthModel(ctx: {
+	readonly model?: unknown;
+	readonly modelRegistry?: unknown;
+}): boolean {
+	if (ctx.model === undefined || !isRecord(ctx.modelRegistry)) {
+		return false;
+	}
+	const probe: unknown = Reflect.get(ctx.modelRegistry, "isUsingOAuth");
+	return (
+		typeof probe === "function" && Reflect.apply(probe, ctx.modelRegistry, [ctx.model]) === true
+	);
+}
+function completedAssistantApi(
+	message: MessageLike,
+	provider: string | undefined,
+): string | undefined {
+	if (
+		message.role !== "assistant" ||
+		message.stopReason === "error" ||
+		message.stopReason === "aborted"
+	) {
+		return undefined;
+	}
+	if (provider !== undefined && message.provider !== provider) {
+		return undefined;
+	}
+	return presentText(message.api);
+}
+function lastAssistantApi(
+	projected: readonly ProjectedEntry[],
+	provider: string | undefined,
+): string | undefined {
+	for (let index = projected.length - 1; index >= 0; index--) {
+		const messages = projected[index]?.messages ?? [];
+		for (let m = messages.length - 1; m >= 0; m--) {
+			const message = messages[m];
+			const api =
+				message === undefined ? undefined : completedAssistantApi(message, provider);
+			if (api !== undefined) {
+				return api;
+			}
+		}
+	}
+	return undefined;
+}
+function preparationFileOps(preparation: {
+	readonly fileOps?: PreparationFileOps | undefined;
+}): PreparationFileOps | undefined {
+	return preparation.fileOps;
+}
+function reorderRetainedTail(
+	filtered: readonly AgentMessage[],
+	summaryIndex: number,
+	end: number,
+	summary: Extract<AgentMessage, { role: "compactionSummary" }>,
+): AgentMessage[] {
+	const prefix = filtered.slice(0, summaryIndex);
+	const rawRetained = filtered.slice(summaryIndex + 1, end);
+	const retained =
+		messagesHeldByProviderSummary(filtered) === 0
+			? stripRetainedThinkingSignatures(rawRetained)
+			: rawRetained;
+	const after = filtered.slice(end);
+	const startsWithAssistant =
+		retained.find((message) => message.role !== "system")?.role === "assistant";
+	if (startsWithAssistant) {
+		prefix.push({
+			role: "custom",
+			customType: RETAINED_TAIL_TYPE,
+			content: "[Retained pre-rollover tail]",
+			display: false,
+			timestamp: summary.timestamp,
+		});
+	}
+	return [...prefix, ...retained, summary, ...after];
+}
 function registerReminderFilter(
 	pi: ExtensionAPI,
 	policy: SnapshotReader,
@@ -99,21 +215,7 @@ function registerReminderFilter(
 		if (end === undefined) {
 			return filteredResult;
 		}
-		const prefix = filtered.slice(0, summaryIndex);
-		const retained = filtered.slice(summaryIndex + 1, end);
-		const after = filtered.slice(end);
-		const startsWithAssistant =
-			retained.find((message) => message.role !== "system")?.role === "assistant";
-		if (startsWithAssistant) {
-			prefix.push({
-				role: "custom",
-				customType: RETAINED_TAIL_TYPE,
-				content: "[Retained pre-rollover tail]",
-				display: false,
-				timestamp: summary.timestamp,
-			});
-		}
-		return { messages: [...prefix, ...retained, summary, ...after] };
+		return { messages: reorderRetainedTail(filtered, summaryIndex, end, summary) };
 	});
 }
 /** A host without the capability ignores the field; one that has it stores why no block was made. */
@@ -129,6 +231,7 @@ function rolloverDraft(
 		readonly reason: string;
 		readonly firstKeptEntryId?: string | undefined;
 		readonly providerSummary?: ProviderSummaryRequest | undefined;
+		readonly fileOps?: PreparationFileOps | undefined;
 	},
 ) {
 	let firstKeptEntryId = recovery.firstKeptEntryId;
@@ -142,12 +245,17 @@ function rolloverDraft(
 	if (firstKeptEntryId === undefined || firstKeptEntryId === "") {
 		throw new Error("Pi did not persist the context boundary.");
 	}
+	const { readFiles, modifiedFiles } = compactionFileLists(recovery.fileOps, ctx.cwd);
 	return {
 		compaction: {
 			summary: recovery.handoff,
 			firstKeptEntryId,
 			tokensBefore: recovery.tokensBefore,
-			details: posthorseDetails(recovery.reason),
+			details: {
+				...posthorseDetails(recovery.reason),
+				...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
+				...(readFiles.length > 0 ? { readFiles } : {}),
+			},
 			...providerSummaryField(recovery.providerSummary),
 		},
 	};
@@ -233,7 +341,10 @@ function thresholdFallback(
 			pendingMessages: event.context.pendingMessages,
 			notes: capacity.notes(ctx),
 			cwd: ctx.cwd,
-			providerSummary: hostMakesProviderSummary(ctx.model),
+			providerSummary: hostMakesProviderSummary(ctx.model, {
+				isUsingOAuth: isOAuthModel(ctx),
+				lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
+			}),
 		},
 		ownerQuestionRegistered,
 	);
@@ -284,17 +395,25 @@ function prepareAutomatic(
 		return { kind: "delegate" };
 	}
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
+	const projected = ctx.sessionManager.buildSessionProjection().entries;
+	const fileOps = preparationFileOps(event.preparation);
 	const recovery = automaticRecovery(
 		event.branchEntries,
-		ctx.sessionManager.buildSessionProjection().entries,
+		projected,
 		{
 			host,
 			toolTokens: capacity.toolTokens(),
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			notes: capacity.notes(ctx),
 			cwd: ctx.cwd,
+			fileOps,
 			// Pi makes no block at an overflow, so the tail keeps its usual start there.
-			providerSummary: event.reason !== "overflow" && hostMakesProviderSummary(ctx.model),
+			providerSummary:
+				event.reason !== "overflow" &&
+				hostMakesProviderSummary(ctx.model, {
+					isUsingOAuth: isOAuthModel(ctx),
+					lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
+				}),
 		},
 		ownerQuestionRegistered,
 	);
@@ -308,6 +427,7 @@ function prepareAutomatic(
 		kind: "draft",
 		value: {
 			...recovery,
+			fileOps,
 			tokensBefore: event.preparation.tokensBefore,
 			reason: event.reason,
 		},

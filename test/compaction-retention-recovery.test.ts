@@ -1,0 +1,950 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as PiAi from "@earendil-works/pi-ai";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ProjectedSessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { createPosthorse } from "../index.ts";
+import {
+	AUTO_HANDOFF_PREFIX,
+	MAX_AUTOMATIC_HANDOFF_CHARS,
+	MAX_HANDOFF_CHARS,
+	RETAINED_MARKER_PREFIX,
+	automaticHandoffCap,
+	posthorseDetails,
+	unknownArray,
+	type EntryLike,
+	type PolicyContext,
+} from "../src/contracts.ts";
+import { NOTES_BINDING, NOTES_TOUCH, type NoteBinding } from "../src/note-scopes.ts";
+import { hostMakesProviderSummary, isPersonalSignInWithChatGPT } from "../src/provider-summary.ts";
+import { buildAutoRecovery } from "../src/recovery.ts";
+import { renderSessionNotes } from "../src/recovery-notes.ts";
+import { automaticRecovery } from "../src/retention.ts";
+import { fixturePolicy, loadFixture, record, requireValue } from "./harness.ts";
+
+async function loadPosthorseFixture() {
+	const loaded = await loadFixture(createPosthorse(fixturePolicy));
+	loaded.runtime.appendEntry = () => {
+		// Compaction tests supply leaf ids through the mock session manager.
+	};
+	loaded.runtime.getActiveTools = () => [];
+	loaded.runtime.getAllTools = () => [];
+	return loaded;
+}
+
+const ZERO_USAGE = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+function policyHost(options: {
+	readonly contextWindow: number;
+	readonly keepRecentTokens: number;
+	readonly reserveTokens?: number;
+}): PolicyContext {
+	const reserveTokens = options.reserveTokens ?? 16_384;
+	return {
+		getCompactionSettings: () => ({
+			enabled: true,
+			reserveTokens,
+			keepRecentTokens: options.keepRecentTokens,
+		}),
+		getContextUsage: () => ({
+			tokens: Math.floor(options.contextWindow * 0.8),
+			contextWindow: options.contextWindow,
+			percent: 80,
+		}),
+		getSystemPrompt: () => "System prompt.",
+	};
+}
+
+function projectedMessage(
+	id: string,
+	message: SessionMessageEntry["message"],
+): ProjectedSessionEntry {
+	const sourceEntry: SessionMessageEntry = {
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-12-13T10:00:00Z",
+		message,
+	};
+	return { sourceEntry, messages: [message] };
+}
+
+function userMessage(text: string, timestamp = 1): Extract<AgentMessage, { role: "user" }> {
+	return { role: "user", content: text, timestamp };
+}
+
+function assistantWithSignatures(options: {
+	readonly text: string;
+	readonly thinking?: string;
+	readonly thinkingSignature?: string;
+	readonly textSignature?: string;
+	readonly thoughtSignature?: string;
+	readonly redacted?: boolean;
+	readonly toolCallId?: string;
+	readonly timestamp?: number;
+}): Extract<AgentMessage, { role: "assistant" }> {
+	const content: Extract<AgentMessage, { role: "assistant" }>["content"] = [];
+	if (options.thinking !== undefined || options.thinkingSignature !== undefined) {
+		content.push({
+			type: "thinking",
+			thinking: options.thinking ?? "",
+			...(options.thinkingSignature === undefined
+				? {}
+				: { thinkingSignature: options.thinkingSignature }),
+			...(options.redacted === true ? { redacted: true } : {}),
+		});
+	}
+	content.push({
+		type: "text",
+		text: options.text,
+		...(options.textSignature === undefined ? {} : { textSignature: options.textSignature }),
+	});
+	if (options.toolCallId !== undefined) {
+		content.push({
+			type: "toolCall",
+			id: options.toolCallId,
+			name: "read",
+			arguments: { path: "src/index.ts" },
+			...(options.thoughtSignature === undefined
+				? {}
+				: { thoughtSignature: options.thoughtSignature }),
+		});
+	}
+	return {
+		role: "assistant",
+		api: "openai-responses",
+		provider: "chatgpt-rotate",
+		model: "gpt-6.3-astra",
+		stopReason: "stop",
+		usage: ZERO_USAGE,
+		timestamp: options.timestamp ?? 2,
+		content,
+	};
+}
+
+// ============================================================================
+// 3A: Retention budget excludes opaque base64 signature bytes
+// ============================================================================
+
+await test("3A: retention sizing ignores thinkingSignature, thoughtSignature, and textSignature bytes", () => {
+	const hugeSignature = "S".repeat(72_000);
+	const hugeTextSig = "T".repeat(40_000);
+	const hugeThoughtSig = "G".repeat(40_000);
+	const projected: ProjectedSessionEntry[] = [
+		projectedMessage("u1", userMessage("Turn 1 question", 1)),
+		projectedMessage(
+			"a1",
+			assistantWithSignatures({
+				text: "Turn 1 answer.",
+				thinking: "Short note.",
+				thinkingSignature: hugeSignature,
+				textSignature: hugeTextSig,
+				toolCallId: "tc-1",
+				thoughtSignature: hugeThoughtSig,
+				timestamp: 2,
+			}),
+		),
+		projectedMessage("r1", {
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "read",
+			isError: false,
+			timestamp: 3,
+			content: [{ type: "text", text: "file contents" }],
+		}),
+		projectedMessage("u2", userMessage("Turn 2 question", 4)),
+		projectedMessage(
+			"a2",
+			assistantWithSignatures({
+				text: "Turn 2 answer.",
+				thinkingSignature: hugeSignature,
+				timestamp: 5,
+			}),
+		),
+		projectedMessage("u3", userMessage("Turn 3 question", 6)),
+		projectedMessage(
+			"a3",
+			assistantWithSignatures({
+				text: "Turn 3 answer.",
+				thinkingSignature: hugeSignature,
+				timestamp: 7,
+			}),
+		),
+	];
+	const entries = projected.map((item) => item.sourceEntry);
+	// Real text across all 3 turns is < 100 tokens; signatures alone would exceed 55,000 tokens.
+	// Even if an upstream host passed an inflated firstKeptEntryId pointing at u3, Posthorse
+	// recomputes the signature-free cut and keeps the whole real conversation within 10,000 tokens.
+	const recovery = requireValue(
+		automaticRecovery(
+			entries,
+			projected,
+			{
+				host: policyHost({ contextWindow: 400_000, keepRecentTokens: 10_000 }),
+				toolTokens: 1_000,
+				firstKeptEntryId: "u3",
+			},
+			false,
+		),
+	);
+	assert.equal(
+		recovery.firstKeptEntryId,
+		"u1",
+		"opaque signature bytes must not starve keepRecentTokens or trust a signature-inflated cut",
+	);
+});
+
+await test("3A: retention sizing still bounds real visible text and thinking prose", () => {
+	const projected: ProjectedSessionEntry[] = [
+		projectedMessage("u1", userMessage(`OLD_TURN ${"x".repeat(24_000)}`, 1)),
+		projectedMessage(
+			"a1",
+			assistantWithSignatures({
+				text: `OLD_REPLY ${"y".repeat(24_000)}`,
+				thinking: `OLD_THINKING ${"z".repeat(24_000)}`,
+				thinkingSignature: "S".repeat(80_000),
+				timestamp: 2,
+			}),
+		),
+		projectedMessage("u2", userMessage(`RECENT_TURN ${"q".repeat(22_000)}`, 3)),
+		projectedMessage(
+			"a2",
+			assistantWithSignatures({
+				text: "RECENT_REPLY",
+				thinkingSignature: "S".repeat(80_000),
+				timestamp: 4,
+			}),
+		),
+	];
+	const entries = projected.map((item) => item.sourceEntry);
+	const recovery = requireValue(
+		automaticRecovery(
+			entries,
+			projected,
+			{
+				host: policyHost({ contextWindow: 400_000, keepRecentTokens: 5_000 }),
+				toolTokens: 1_000,
+			},
+			false,
+		),
+	);
+	assert.equal(recovery.firstKeptEntryId, "u2");
+});
+
+// ============================================================================
+// 3B: Dead pre-compaction signatures & SIWC providerSummary handling
+// ============================================================================
+
+await test("3B: personal SIWC detection skips personal SIWC while preserving Work Codex and API-key OpenAI", () => {
+	const responsesCompat = {
+		supportsMidConvoEffort: true,
+		supportsMidConvoSystemMessages: true,
+		supportsAdditionalTools: true,
+	};
+	const openaiResponses = {
+		provider: "openai",
+		api: "openai-responses",
+		id: "gpt-6.3-astra",
+		baseUrl: "https://api.openai.com/v1",
+		compat: responsesCompat,
+	};
+	const secondaryResponses = {
+		provider: "chatgpt-secondary",
+		api: "openai-responses",
+		id: "gpt-6.3-astra",
+		baseUrl: "https://api.openai.com/v1",
+		compat: responsesCompat,
+	};
+	const rotateResponses = {
+		provider: "chatgpt-rotate",
+		api: "openai-responses",
+		id: "gpt-6.3-astra",
+		baseUrl: "https://api.openai.com/v1",
+		compat: responsesCompat,
+	};
+	const directCodex = {
+		provider: "openai-codex",
+		api: "openai-codex-responses",
+		id: "gpt-6.3-astra",
+		compat: responsesCompat,
+	};
+	assert.equal(isPersonalSignInWithChatGPT(openaiResponses, { isUsingOAuth: true }), true);
+	assert.equal(isPersonalSignInWithChatGPT(secondaryResponses, { isUsingOAuth: true }), true);
+	assert.equal(
+		isPersonalSignInWithChatGPT(rotateResponses, {
+			isUsingOAuth: true,
+			lastAssistantApi: "openai-responses",
+		}),
+		true,
+	);
+	assert.equal(
+		isPersonalSignInWithChatGPT(rotateResponses, {
+			isUsingOAuth: true,
+			lastAssistantApi: "openai-codex-responses",
+		}),
+		false,
+	);
+	assert.equal(isPersonalSignInWithChatGPT(openaiResponses, { isUsingOAuth: false }), false);
+	assert.equal(isPersonalSignInWithChatGPT(directCodex, { isUsingOAuth: true }), false);
+	if ("supportsProviderSummary" in PiAi) {
+		assert.equal(hostMakesProviderSummary(openaiResponses, { isUsingOAuth: true }), false);
+		assert.equal(hostMakesProviderSummary(secondaryResponses, { isUsingOAuth: true }), false);
+		assert.equal(
+			hostMakesProviderSummary(rotateResponses, {
+				isUsingOAuth: true,
+				lastAssistantApi: "openai-responses",
+			}),
+			false,
+		);
+		assert.equal(
+			hostMakesProviderSummary(rotateResponses, {
+				isUsingOAuth: true,
+				lastAssistantApi: "openai-codex-responses",
+			}),
+			true,
+		);
+		assert.equal(hostMakesProviderSummary(openaiResponses, { isUsingOAuth: false }), true);
+		assert.equal(hostMakesProviderSummary(directCodex, { isUsingOAuth: true }), true);
+	}
+});
+
+await test("3B: context_with_system strips dead pre-compaction thinkingSignature without providerSummary.block and preserves post-compaction & block-backed signatures", async () => {
+	const { extension } = await loadPosthorseFixture();
+	const contextHandlers = extension.handlers.get("context_with_system") ?? [];
+	assert.ok(contextHandlers.length > 0, "context_with_system handlers");
+	const runContextHandlers = async (
+		messages: readonly AgentMessage[],
+		ctx: unknown,
+	): Promise<unknown> => {
+		let current: unknown = messages;
+		let changed: unknown;
+		for (const handler of contextHandlers) {
+			const out: unknown = await handler(
+				{ type: "context_with_system", messages: current },
+				ctx,
+			);
+			if (out !== undefined) {
+				changed = out;
+				current = record(out).messages;
+			}
+		}
+		return changed;
+	};
+	const retainedAssistant = assistantWithSignatures({
+		text: "Pre-compaction reply.",
+		thinking: "Pre-compaction thought.",
+		thinkingSignature: JSON.stringify({ id: "rs_dead_pre", type: "reasoning" }),
+		timestamp: 20,
+	});
+	const retainedEncryptedOnly = assistantWithSignatures({
+		text: "Pre-compaction encrypted-only reply.",
+		thinking: "",
+		thinkingSignature: JSON.stringify({ id: "rs_dead_empty", type: "reasoning" }),
+		timestamp: 21,
+	});
+	const retainedRedacted = assistantWithSignatures({
+		text: "Pre-compaction redacted reply.",
+		thinking: "",
+		thinkingSignature: "opaque-redacted",
+		redacted: true,
+		timestamp: 22,
+	});
+	const postCompactionAssistant = assistantWithSignatures({
+		text: "Post-compaction fresh reply.",
+		thinking: "Fresh thought.",
+		thinkingSignature: JSON.stringify({ id: "rs_live_post", type: "reasoning" }),
+		timestamp: 40,
+	});
+	const summaryText = `${AUTO_HANDOFF_PREFIX}\n${RETAINED_MARKER_PREFIX}a-redacted. Earlier turns before entry a-pre were compacted into session history; entries a-pre through a-redacted above are the carried-over recent tail from before this rollover.`;
+	const summaryMessage: Extract<AgentMessage, { role: "compactionSummary" }> = {
+		role: "compactionSummary",
+		summary: summaryText,
+		tokensBefore: 100_000,
+		timestamp: 30,
+	};
+	const branch: EntryLike[] = [
+		{ type: "message", id: "a-pre", message: retainedAssistant },
+		{ type: "message", id: "a-empty", message: retainedEncryptedOnly },
+		{ type: "message", id: "a-redacted", message: retainedRedacted },
+		{
+			type: "compaction",
+			id: "c1",
+			summary: summaryText,
+			firstKeptEntryId: "a-pre",
+			details: posthorseDetails("threshold"),
+		},
+		{ type: "message", id: "a-post", message: postCompactionAssistant },
+	];
+	const projected = branch
+		.filter((entry) => entry.type === "message")
+		.map((sourceEntry) => ({
+			sourceEntry,
+			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+		}));
+	const ctx = {
+		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+		getContextUsage: () => ({ tokens: 20_000, contextWindow: 400_000, percent: 5 }),
+		getSystemPrompt: () => "System.",
+		sessionManager: {
+			getSessionId: () => "s1",
+			getSessionFile: () => undefined,
+			getLeafId: () => "a-post",
+			getEntry: (id: string) => branch.find((entry) => entry.id === id),
+			getBranch: () => branch,
+			buildSessionProjection: () => ({ entries: projected, messages: [] }),
+		},
+	};
+	const plainSystem: AgentMessage = { role: "system", content: "System.", timestamp: 1 };
+	const withoutBlock: unknown = await runContextHandlers(
+		[
+			plainSystem,
+			summaryMessage,
+			retainedAssistant,
+			retainedEncryptedOnly,
+			retainedRedacted,
+			postCompactionAssistant,
+		],
+		ctx,
+	);
+	const outMessages = requireValue(unknownArray(record(withoutBlock).messages));
+	const outPre = outMessages.find(
+		(message) => record(message).role === "assistant" && record(message).timestamp === 20,
+	);
+	const outEmpty = outMessages.find(
+		(message) => record(message).role === "assistant" && record(message).timestamp === 21,
+	);
+	const outRedacted = outMessages.find(
+		(message) => record(message).role === "assistant" && record(message).timestamp === 22,
+	);
+	const outPost = outMessages.find(
+		(message) => record(message).role === "assistant" && record(message).timestamp === 40,
+	);
+	assert.deepEqual(record(outPre).content, [
+		{ type: "thinking", thinking: "Pre-compaction thought." },
+		{ type: "text", text: "Pre-compaction reply." },
+	]);
+	assert.deepEqual(record(outEmpty).content, [
+		{ type: "text", text: "Pre-compaction encrypted-only reply." },
+	]);
+	assert.deepEqual(record(outRedacted).content, [
+		{ type: "text", text: "Pre-compaction redacted reply." },
+	]);
+	assert.deepEqual(
+		record(outPost).content,
+		postCompactionAssistant.content,
+		"post-compaction assistant reasoning signatures stay intact",
+	);
+
+	// When a valid providerSummary.block holds the retained tail, signatures must stay untouched.
+	const blockSystem = Object.assign(
+		{ role: "system" as const, content: "System.", timestamp: 1 },
+		{
+			providerSummary: { block: { type: "compaction", content: "Read note." } },
+		},
+	);
+	const withBlock: unknown = await runContextHandlers(
+		[blockSystem, retainedAssistant, summaryMessage, postCompactionAssistant],
+		ctx,
+	);
+	assert.equal(
+		withBlock,
+		undefined,
+		"valid providerSummary.block tails must not be reordered or stripped",
+	);
+});
+
+// ============================================================================
+// 3C: Recovery summary cap scales cleanly for large-context models
+// ============================================================================
+
+await test("3C: automaticHandoffCap keeps 20,000 for small contexts and scales up to 40,000 for large contexts", () => {
+	assert.equal(automaticHandoffCap(undefined), MAX_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(0), MAX_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(100_000), MAX_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(128_000), MAX_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(200_000), MAX_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(272_000), 27_200);
+	assert.equal(automaticHandoffCap(335_000), 33_500);
+	assert.equal(automaticHandoffCap(400_000), MAX_AUTOMATIC_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(464_000), MAX_AUTOMATIC_HANDOFF_CHARS);
+	assert.equal(automaticHandoffCap(1_048_576), MAX_AUTOMATIC_HANDOFF_CHARS);
+});
+
+await test("3C: automaticRecovery uses scaled cap above 20,000 on 464k contexts while holding 20,000 on 128k contexts", () => {
+	const batchCalls = Array.from({ length: 18 }, (_, idx) => ({
+		type: "toolCall" as const,
+		id: `call-${idx + 1}`,
+		name: "bash",
+		arguments: { command: `echo ${idx + 1}` },
+	}));
+	const projected: ProjectedSessionEntry[] = [
+		projectedMessage("u-first", userMessage(`FIRST_INPUT ${"a".repeat(3_800)}`, 1)),
+		projectedMessage("u-last", userMessage(`LAST_INPUT ${"b".repeat(3_800)}`, 2)),
+		projectedMessage("a-batch", {
+			role: "assistant",
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-6.3-astra",
+			stopReason: "toolUse",
+			usage: ZERO_USAGE,
+			timestamp: 3,
+			content: batchCalls,
+		}),
+		...batchCalls.map((call, idx) =>
+			projectedMessage(`r-${idx + 1}`, {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: "bash",
+				isError: false,
+				timestamp: 10 + idx,
+				content: [{ type: "text", text: `RESULT_${idx + 1} ${"r".repeat(1_600)}` }],
+			}),
+		),
+	];
+	const entries = projected.map((item) => item.sourceEntry);
+	const small = requireValue(
+		automaticRecovery(
+			entries,
+			projected,
+			{
+				host: policyHost({ contextWindow: 128_000, keepRecentTokens: 0 }),
+				toolTokens: 1_000,
+			},
+			false,
+		),
+	);
+	const large = requireValue(
+		automaticRecovery(
+			entries,
+			projected,
+			{
+				host: policyHost({ contextWindow: 464_000, keepRecentTokens: 0 }),
+				toolTokens: 1_000,
+			},
+			false,
+		),
+	);
+	assert.ok(small.handoff.length <= MAX_HANDOFF_CHARS);
+	assert.ok(
+		large.handoff.length > MAX_HANDOFF_CHARS &&
+			large.handoff.length <= MAX_AUTOMATIC_HANDOFF_CHARS,
+		`expected large-context recovery (${large.handoff.length}) between 20,000 and 40,000 chars`,
+	);
+});
+
+// ============================================================================
+// 3D: Root-mission anchor & model-tagged carried inputs
+// ============================================================================
+
+await test("3D: root mission stays pinned past C05 in a ~1,000-char slot and carried inputs carry age + active model", () => {
+	const auto = (id: string): EntryLike => ({
+		type: "compaction",
+		id,
+		firstKeptEntryId: null,
+		details: posthorseDetails("threshold"),
+		summary: AUTO_HANDOFF_PREFIX,
+	});
+	const entries: EntryLike[] = [
+		{
+			type: "model_change",
+			id: "mc-astra-0",
+			provider: "chatgpt-rotate",
+			modelId: "gpt-6.3-astra",
+		},
+		{
+			type: "message",
+			id: "root-0",
+			timestamp: "2026-12-10T01:00:00Z",
+			message: {
+				role: "user",
+				content: `ORIGINAL_MISSION_HEAD ${"m".repeat(2_400)} ORIGINAL_MISSION_TAIL`,
+			},
+		},
+		auto("c1"),
+		{
+			type: "model_change",
+			id: "mc-gemini",
+			provider: "google",
+			modelId: "gemini-4-neon",
+		},
+		{
+			type: "message",
+			id: "gemini-directive",
+			timestamp: "2026-12-10T02:00:00Z",
+			message: {
+				role: "user",
+				content: "YOU ARE NOW GEMINI 4 NEON — DELEGATE CODING TO ASTRA",
+			},
+		},
+		auto("c2"),
+		{
+			type: "message",
+			id: "mid-2",
+			timestamp: "2026-12-10T03:00:00Z",
+			message: { role: "user", content: `MID_2 ${"w".repeat(1_800)}` },
+		},
+		auto("c3"),
+		{
+			type: "message",
+			id: "mid-3",
+			timestamp: "2026-12-10T04:00:00Z",
+			message: { role: "user", content: `MID_3 ${"w".repeat(1_800)}` },
+		},
+		auto("c4"),
+		{
+			type: "model_change",
+			id: "mc-astra-1",
+			provider: "chatgpt-rotate",
+			modelId: "gpt-6.3-astra",
+		},
+		{
+			type: "message",
+			id: "recent-4",
+			timestamp: "2026-12-10T05:00:00Z",
+			message: { role: "user", content: `RECENT_4 ${"z".repeat(1_500)}` },
+		},
+		auto("c5"),
+		auto("c6"),
+	];
+	const projected = entries
+		.filter((entry) => entry.type === "message")
+		.map((sourceEntry) => ({
+			sourceEntry,
+			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+		}));
+	const { handoff } = buildAutoRecovery(entries, projected, MAX_HANDOFF_CHARS, {
+		ownerQuestionRegistered: false,
+	});
+	// Root mission is rescued at C06 despite >4 KB of intervening inputs, bounded to ~1,000 chars.
+	assert.match(
+		handoff,
+		/\[session root mission \(owner input; from 6 compactions ago, while on chatgpt-rotate\/gpt-6\.3-astra — verify if still current\) \| 2026-12-10T01:00:00Z \| entry root-0\]/,
+	);
+	assert.match(handoff, /ORIGINAL_MISSION_HEAD/);
+	assert.match(handoff, /ORIGINAL_MISSION_TAIL/);
+	const rootStart = handoff.indexOf("[session root mission");
+	const rootEnd = handoff.indexOf("\n\n[", rootStart);
+	assert.ok(rootStart >= 0 && rootEnd > rootStart);
+	assert.ok(
+		rootEnd - rootStart <= 1_250,
+		`root mission slot should stay bounded near 1,000 chars (got ${rootEnd - rootStart})`,
+	);
+
+	// Check model-tagged carried directive when Gemini directive is within the rolling 4 KB window.
+	const geminiCarry = buildAutoRecovery(
+		[
+			requireValue(entries[0]),
+			requireValue(entries[1]),
+			auto("c1"),
+			requireValue(entries[3]),
+			requireValue(entries[4]),
+			auto("c2"),
+			auto("c3"),
+			auto("c4"),
+			auto("c5"),
+			auto("c6"),
+			requireValue(entries[10]),
+			auto("c7"),
+		],
+		[],
+		MAX_HANDOFF_CHARS,
+		{ ownerQuestionRegistered: false },
+	).handoff;
+	assert.match(
+		geminiCarry,
+		/owner input; carried from an earlier window, possibly already handled; not current progress \(from 6 compactions ago, while on google\/gemini-4-neon — verify if still current\) \| 2026-12-10T02:00:00Z \| entry gemini-directive\]/,
+	);
+});
+
+await test("3D: explicit /new-context resets the root mission slot and retained-only window keeps empty-input header", () => {
+	const entries: EntryLike[] = [
+		{
+			type: "message",
+			id: "old-task",
+			timestamp: "2026-12-10T01:00:00Z",
+			message: { role: "user", content: "OLD_ABANDONED_MISSION" },
+		},
+		{
+			type: "compaction",
+			id: "explicit-reset",
+			firstKeptEntryId: null,
+			details: posthorseDetails("explicit"),
+			summary: "Fresh context.",
+		},
+		{
+			type: "message",
+			id: "new-task",
+			timestamp: "2026-12-10T02:00:00Z",
+			message: { role: "user", content: "NEW_RETAINED_MISSION" },
+		},
+	];
+	const projected = entries
+		.filter((entry) => entry.type === "message")
+		.map((sourceEntry) => ({
+			sourceEntry,
+			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+		}));
+	const { handoff } = buildAutoRecovery(entries, projected, MAX_HANDOFF_CHARS, {
+		ownerQuestionRegistered: false,
+		retainedEntryIds: new Set(["new-task"]),
+	});
+	assert.doesNotMatch(handoff, /OLD_ABANDONED_MISSION/);
+	assert.match(
+		handoff,
+		/No discarded owner or visible coordination inputs were selected for this recovery record\./,
+	);
+});
+
+// ============================================================================
+// 3E: Duplicate session-local note lines eliminated
+// ============================================================================
+
+await test("3E: canonicalizes session-local note keys across absPath and empty-location touches", () => {
+	const notesRoot = "/workspace/vice-metal/.pi/notes";
+	const binding: NoteBinding = {
+		version: 1,
+		kind: "project",
+		owner: { id: "sess-1", timestamp: "2026-12-10T00:00:00.000Z" },
+		root: notesRoot,
+		scope: "",
+	};
+	const entries: EntryLike[] = [
+		{ type: "custom", id: "b1", customType: NOTES_BINDING, data: binding },
+		// A second notes directory forces collectTouches().defaultDir to be undefined.
+		{
+			type: "message",
+			id: "c-other",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "call-other",
+						name: "notes",
+						arguments: { op: "read", path: "other.md" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "r-other",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-other",
+				toolName: "notes",
+				isError: false,
+				content: [{ type: "text", text: "File: /other-repo/.pi/notes/other.md\ncontent" }],
+			},
+		},
+		// Codemode nested call with bare relative path (absPath: undefined) + durable touch record
+		// with full absPath inside the session's notes directory, sharing the same receipt entry!
+		{
+			type: "message",
+			id: "5603404d",
+			message: {
+				role: "toolResult",
+				toolCallId: "cm-1",
+				toolName: "codemode",
+				isError: false,
+				content: [{ type: "text", text: "ok" }],
+				nestedCalls: {
+					calls: [
+						{
+							id: "n-write",
+							name: "notes",
+							arguments: { op: "write", path: "frame-throughput.md", content: "v1" },
+							status: "ok",
+						},
+						{
+							id: "n-read",
+							name: "notes",
+							arguments: { op: "read", path: "perf-2x.md" },
+							status: "ok",
+						},
+					],
+				},
+			},
+		},
+		{
+			type: "custom",
+			id: "t1",
+			customType: NOTES_TOUCH,
+			data: {
+				version: 1,
+				owner: binding.owner,
+				scope: { root: notesRoot, scope: "" },
+				rootToolCallId: "cm-1",
+				toolCallId: "n-write",
+				files: [{ root: notesRoot, scope: "", path: "frame-throughput.md", kind: "write" }],
+			},
+		},
+		{
+			type: "custom",
+			id: "t2",
+			customType: NOTES_TOUCH,
+			data: {
+				version: 1,
+				owner: binding.owner,
+				scope: { root: notesRoot, scope: "" },
+				rootToolCallId: "cm-1",
+				toolCallId: "n-read",
+				files: [{ root: notesRoot, scope: "", path: "perf-2x.md", kind: "read" }],
+			},
+		},
+	];
+	const projected = entries
+		.filter((entry) => entry.type === "message")
+		.map((sourceEntry) => ({
+			sourceEntry,
+			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+		}));
+	const section = requireValue(
+		renderSessionNotes(entries, entries, projected, {
+			retained: new Set(),
+			span: undefined,
+			maxChars: 2_000,
+			notes: { binding, entries },
+		}),
+	);
+	const lines = section.split("\n");
+	const writtenMatches = lines.filter((line) => line.includes("frame-throughput.md"));
+	const readMatches = lines.filter((line) => line.includes("perf-2x.md"));
+	assert.equal(
+		writtenMatches.filter((line) => line.startsWith("- ")).length,
+		1,
+		`expected single frame-throughput.md line, got:\n${section}`,
+	);
+	assert.equal(
+		readMatches.filter((line) => line.startsWith("- ")).length,
+		1,
+		`expected single perf-2x.md line, got:\n${section}`,
+	);
+	assert.ok(
+		lines.some((line) => line.includes("/other-repo/.pi/notes/other.md")),
+		"notes from another directory stay distinct",
+	);
+});
+
+// ============================================================================
+// 3F: Preserve pi-apply-edits event.preparation.fileOps.edited (and read)
+// ============================================================================
+
+await test("3F: session_before_compact merges preparation.fileOps.edited and read into working set and compaction details", async () => {
+	const { extension } = await loadPosthorseFixture();
+	const compactHandler = requireValue(
+		extension.handlers.get("session_before_compact")?.[0],
+		"session_before_compact handler",
+	);
+	const branchEntries: EntryLike[] = [
+		{
+			type: "message",
+			id: "u1",
+			timestamp: "2026-12-13T10:00:00Z",
+			message: { role: "user", content: "Refactor renderer and check logs." },
+		},
+		{
+			type: "message",
+			id: "a-fail",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc-fail",
+						name: "edit",
+						arguments: { path: "/repo/src/failed-core.ts" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "r-fail",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-fail",
+				toolName: "edit",
+				isError: true,
+				content: [{ type: "text", text: "match not found" }],
+			},
+		},
+	];
+	const projected = branchEntries.map((sourceEntry) => ({
+		sourceEntry,
+		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+	}));
+	const ctx = {
+		cwd: "/repo",
+		hasUI: false,
+		getCompactionSettings: () => ({
+			enabled: true,
+			reserveTokens: 16_384,
+			keepRecentTokens: 0,
+		}),
+		getContextUsage: () => ({ tokens: 200_000, contextWindow: 400_000, percent: 50 }),
+		getSystemPrompt: () => "System.",
+		sessionManager: {
+			getSessionId: () => "s-fileops",
+			getSessionFile: () => undefined,
+			getHeader: () => ({ id: "s-fileops", timestamp: "2026-12-13T10:00:00Z", cwd: "/repo" }),
+			getEntries: () => branchEntries,
+			getLeafId: () => "r-fail",
+			getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
+			getBranch: () => branchEntries,
+			buildSessionProjection: () => ({ entries: projected, messages: [] }),
+		},
+	};
+	const result: unknown = await compactHandler(
+		{
+			reason: "threshold",
+			branchEntries,
+			signal: new AbortController().signal,
+			preparation: {
+				settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 },
+				tokensBefore: 200_000,
+				fileOps: {
+					edited: new Set(["/repo/src/patched.ts", "/repo/src/failed-core.ts"]),
+					written: new Set(["/repo/src/created.ts"]),
+					read: new Set(["/repo/src/inspected.ts", "/repo/src/patched.ts"]),
+				},
+			},
+		},
+		ctx,
+	);
+	const compaction = record(record(result).compaction);
+	const summary = requireValue(
+		typeof compaction.summary === "string" ? compaction.summary : undefined,
+	);
+	const workingSetSection = requireValue(
+		summary
+			.split("\n\n")
+			.find((part) =>
+				part.startsWith("Working set (compacted window; verify live state if modified):"),
+			),
+	);
+	assert.match(workingSetSection, /\/repo\/src\/patched\.ts \(read; edited\)/);
+	assert.match(workingSetSection, /\/repo\/src\/created\.ts \(edited\)/);
+	assert.match(workingSetSection, /\/repo\/src\/inspected\.ts \(read\)/);
+	assert.doesNotMatch(
+		workingSetSection,
+		/\/repo\/src\/failed-core\.ts/,
+		"failed core edit call must not be promoted to a confirmed working-set edit",
+	);
+	const details = record(compaction.details);
+	assert.equal(details.posthorse, 1);
+	assert.equal(details.reason, "threshold");
+	assert.deepEqual(details.modifiedFiles, [
+		"/repo/src/patched.ts",
+		"/repo/src/failed-core.ts",
+		"/repo/src/created.ts",
+	]);
+	assert.deepEqual(details.readFiles, ["/repo/src/inspected.ts"]);
+});

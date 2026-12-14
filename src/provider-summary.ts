@@ -1,4 +1,5 @@
 import * as host from "@earendil-works/pi-ai";
+import { isRecord, optionalString } from "./contracts.ts";
 
 /**
  * A one-line summary block written by the provider at an automatic rollover.
@@ -12,10 +13,45 @@ type SupportProbe = (model: unknown) => unknown;
 function isProbe(value: unknown): value is SupportProbe {
 	return typeof value === "function";
 }
+export type ProviderSummarySupportOptions = {
+	readonly isUsingOAuth?: boolean | undefined;
+	readonly lastAssistantApi?: string | undefined;
+};
+const OPENAI_PUBLIC_BASE_URL = "https://api.openai.com/v1";
+/**
+ * Sign in with ChatGPT (personal OAuth on OpenAI Responses) unconditionally rejects OpenAI
+ * `compaction_trigger`. Work Codex (`openai-codex-responses`) and API-key OpenAI still support it.
+ */
+export function isPersonalSignInWithChatGPT(
+	model: unknown,
+	options?: ProviderSummarySupportOptions,
+): boolean {
+	if (!isRecord(model) || options?.isUsingOAuth !== true) {
+		return false;
+	}
+	const provider = optionalString(model.provider);
+	const api = optionalString(model.api);
+	const baseUrl = optionalString(model.baseUrl);
+	if (provider === "openai" && api === "openai-responses") {
+		return baseUrl === undefined || baseUrl === OPENAI_PUBLIC_BASE_URL;
+	}
+	if (provider === "chatgpt-secondary" && api === "openai-responses") {
+		return true;
+	}
+	return provider === "chatgpt-rotate" && options.lastAssistantApi === "openai-responses";
+}
 /** Exported by a host that can make the block; it knows which models return one. */
 const hostSupport: unknown = Reflect.get(host, "supportsProviderSummary");
-export function hostMakesProviderSummary(model: unknown): boolean {
-	return isProbe(hostSupport) && model !== undefined && hostSupport(model) === true;
+export function hostMakesProviderSummary(
+	model: unknown,
+	options?: ProviderSummarySupportOptions,
+): boolean {
+	return (
+		isProbe(hostSupport) &&
+		model !== undefined &&
+		hostSupport(model) === true &&
+		!isPersonalSignInWithChatGPT(model, options)
+	);
 }
 /** Measured size of a one-line block is 59 to 77 tokens; Pi's estimate does not count it. */
 export const PROVIDER_SUMMARY_TOKENS = 100;

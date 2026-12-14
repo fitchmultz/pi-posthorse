@@ -33,6 +33,7 @@ export type NoteEvidence = {
 	readonly projected: readonly ProjectedEntry[];
 	readonly retained: ReadonlySet<string>;
 	readonly directories?: ReadonlySet<string>;
+	readonly sessionDir?: string | undefined;
 };
 /** Compaction removes context, not provenance. Only active-branch edits suppress old receipts. */
 function projectedNotes(evidence: NoteEvidence): ScannedNoteEntry[] {
@@ -117,11 +118,11 @@ function recordedTouches(
 	}
 	return [...latest.values()];
 }
-function touchKey(touch: NoteTouch): string {
+function touchKey(touch: NoteTouch, sessionDir?: string): string {
 	return JSON.stringify([
 		touch.receiptId ?? touch.entryId,
 		touch.toolCallId,
-		noteTargetKey(touch),
+		noteTargetKey(touch, process.platform, sessionDir),
 	]);
 }
 function reconcileTouch(recorded: NoteTouch, inferred: NoteTouch | undefined): NoteTouch {
@@ -131,7 +132,11 @@ function reconcileTouch(recorded: NoteTouch, inferred: NoteTouch | undefined): N
 			(recorded.kind === "observed-write" &&
 				(inferred.kind === "full-write" || inferred.kind === "partial-write")))
 	) {
-		return { ...inferred, owner: recorded.owner };
+		return {
+			...inferred,
+			absPath: inferred.absPath ?? recorded.absPath,
+			owner: recorded.owner,
+		};
 	}
 	return recorded;
 }
@@ -147,11 +152,16 @@ export function sessionNoteTouches(evidence: NoteEvidence): {
 	]);
 	const legacy = collectTouches(visible, directories);
 	const recorded = recordedTouches(evidence, visible);
-	const inferredByCall = new Map(legacy.touches.map((touch) => [touchKey(touch), touch]));
-	const covered = new Set(recorded.map(touchKey));
+	const canonicalDir = evidence.sessionDir ?? legacy.defaultDir;
+	const inferredByCall = new Map(
+		legacy.touches.map((touch) => [touchKey(touch, canonicalDir), touch]),
+	);
+	const covered = new Set(recorded.map((touch) => touchKey(touch, canonicalDir)));
 	const touches = [
-		...legacy.touches.filter((touch) => !covered.has(touchKey(touch))),
-		...recorded.map((touch) => reconcileTouch(touch, inferredByCall.get(touchKey(touch)))),
+		...legacy.touches.filter((touch) => !covered.has(touchKey(touch, canonicalDir))),
+		...recorded.map((touch) =>
+			reconcileTouch(touch, inferredByCall.get(touchKey(touch, canonicalDir))),
+		),
 	];
 	const order = new Map(visible.map((entry, index) => [entry.entry.id ?? entry.entryId, index]));
 	touches.sort(

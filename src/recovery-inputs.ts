@@ -1,4 +1,9 @@
-import { OWNER_QUESTION_TOOL, type EntryLike, type ProjectedEntry } from "./contracts.ts";
+import {
+	OWNER_QUESTION_TOOL,
+	presentText,
+	type EntryLike,
+	type ProjectedEntry,
+} from "./contracts.ts";
 import { chainsAncestry, contextStart } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
 import { toolCalls } from "./message-text.ts";
@@ -12,6 +17,99 @@ import {
 
 /** One input's room as a share of the whole record: 4,000 of the 20,000 characters a record may have. */
 const RECORD_SHARE = 5;
+/** Dedicated budget for pinning the chain's initial user mission once it rolls out of the 4 KB buffer. */
+const MAX_ROOT_MISSION_CHARS = 1_000;
+
+function formatModelRef(
+	provider: string | undefined,
+	model: string | undefined,
+): string | undefined {
+	const modelId = presentText(model);
+	if (modelId === undefined) {
+		return undefined;
+	}
+	const providerId = presentText(provider);
+	return providerId === undefined ? modelId : `${providerId}/${modelId}`;
+}
+function entryModelFrom(entry: EntryLike):
+	| {
+			readonly kind: "change" | "assistant";
+			readonly ref: string;
+	  }
+	| undefined {
+	if (entry.type === "model_change") {
+		const ref = formatModelRef(entry.provider, entry.modelId);
+		return ref === undefined ? undefined : { kind: "change", ref };
+	}
+	if (entry.type === "message" && entry.message?.role === "assistant") {
+		const ref = formatModelRef(entry.message.provider, entry.message.model);
+		return ref === undefined ? undefined : { kind: "assistant", ref };
+	}
+	return undefined;
+}
+function backfillPendingModels(
+	models: Map<string, string>,
+	pendingLeading: readonly string[],
+	ref: string,
+): void {
+	for (const pendingId of pendingLeading) {
+		models.set(pendingId, ref);
+	}
+}
+function resolvedEntryModel(
+	entry: EntryLike,
+	models: ReadonlyMap<string, string>,
+	active: string | undefined,
+): string | undefined {
+	if (entry.type === "context_edit" && entry.targetId !== undefined) {
+		return models.get(entry.targetId) ?? active;
+	}
+	return active;
+}
+/** Map each branch entry id to the model active when it was recorded. */
+function entryModels(entries: readonly EntryLike[]): ReadonlyMap<string, string> {
+	const models = new Map<string, string>();
+	const pendingLeading: string[] = [];
+	let active: string | undefined;
+	for (const entry of entries) {
+		const observed = entryModelFrom(entry);
+		if (observed !== undefined) {
+			if (observed.kind === "assistant" && active === undefined) {
+				backfillPendingModels(models, pendingLeading, observed.ref);
+			}
+			pendingLeading.length = 0;
+			active = observed.ref;
+		}
+		const id = presentText(entry.id);
+		if (id === undefined) {
+			continue;
+		}
+		const resolved = resolvedEntryModel(entry, models, active);
+		if (resolved !== undefined) {
+			models.set(id, resolved);
+		} else {
+			pendingLeading.push(id);
+		}
+	}
+	return models;
+}
+function carriedAgeTag(compactionsAgo: number, model: string | undefined): string {
+	const age =
+		compactionsAgo === 1 ? "from 1 compaction ago" : `from ${compactionsAgo} compactions ago`;
+	return model === undefined
+		? `${age} — verify if still current`
+		: `${age}, while on ${model} — verify if still current`;
+}
+function carriedLabel(label: string, compactionsAgo: number, model: string | undefined): string {
+	return `${label}; carried from an earlier window, possibly already handled; not current progress (${carriedAgeTag(compactionsAgo, model)})`;
+}
+function rootMissionLabel(
+	label: string,
+	compactionsAgo: number,
+	model: string | undefined,
+): string {
+	return `session root mission (${label}; ${carriedAgeTag(compactionsAgo, model)})`;
+}
 
 function projectedCurrent(
 	entries: readonly EntryLike[],
@@ -119,30 +217,40 @@ function windowOwners(
 		(record) => record.kind === "owner",
 	);
 }
-/** The windows before the current one, newest first, as far back as automatic boundaries reach. */
-function* earlierWindows(entries: readonly EntryLike[]): Generator<{
+type EarlierWindow = {
 	readonly closedBy: EntryLike;
 	readonly entries: readonly EntryLike[];
 	readonly openedBy: EntryLike | undefined;
-}> {
+	readonly compactionsAgo: number;
+};
+/** The windows before the current one, newest first, as far back as automatic boundaries reach. */
+function collectEarlierWindows(entries: readonly EntryLike[]): EarlierWindow[] {
+	const windows: EarlierWindow[] = [];
 	let prefix = entries;
 	let boundary = contextStart(prefix).boundary;
 	while (boundary !== undefined && chainsAncestry(boundary)) {
 		prefix = prefix.slice(0, prefix.indexOf(boundary));
 		const window = contextStart(prefix);
-		yield {
+		windows.push({
 			closedBy: boundary,
 			entries: prefix.slice(window.start),
 			openedBy: window.boundary,
-		};
+			compactionsAgo: windows.length + 1,
+		});
 		boundary = window.boundary;
 	}
+	return windows;
 }
+type CarryContext = {
+	readonly compactionsAgo: number;
+	readonly models: ReadonlyMap<string, string>;
+	readonly seen: Set<string>;
+};
 /** A window's owner inputs that still fit the room, taken newest first and returned oldest first. */
 function newestThatFit(
 	owners: readonly RecoveryRecord[],
 	room: number,
-	seen: Set<string>,
+	context: CarryContext,
 ): { readonly records: readonly RecoveryRecord[]; readonly used: number } {
 	const records: RecoveryRecord[] = [];
 	let used = 0;
@@ -150,29 +258,59 @@ function newestThatFit(
 		if (used >= room) {
 			break;
 		}
-		if (seen.has(owner.id)) {
+		if (context.seen.has(owner.id)) {
 			continue;
 		}
-		const record = {
+		const record: RecoveryRecord = {
 			...owner,
-			label: `${owner.label}; carried from an earlier window, possibly already handled; not current progress`,
+			label: carriedLabel(owner.label, context.compactionsAgo, context.models.get(owner.id)),
 		};
-		seen.add(owner.id);
+		context.seen.add(owner.id);
 		records.unshift(record);
 		used += formatRecord(record, Number.MAX_SAFE_INTEGER).length;
 	}
 	return { records, used };
 }
+function findRootMission(
+	windows: readonly EarlierWindow[],
+	ownersAt: (index: number) => readonly RecoveryRecord[],
+	models: ReadonlyMap<string, string>,
+	seen: ReadonlySet<string>,
+): RecoveryRecord | undefined {
+	for (let index = windows.length - 1; index >= 0; index--) {
+		const window = windows[index];
+		const owners = ownersAt(index);
+		const root = owners.find((record) => record.label === "owner input") ?? owners[0];
+		if (root === undefined || window === undefined) {
+			continue;
+		}
+		if (seen.has(root.id)) {
+			return undefined;
+		}
+		return {
+			...root,
+			label: rootMissionLabel(root.label, window.compactionsAgo, models.get(root.id)),
+			maxChars: MAX_ROOT_MISSION_CHARS,
+		};
+	}
+	return undefined;
+}
 /**
  * Earlier windows give a record the owner's most recent inputs, newest first, until they fill the
  * room of one input. Owner text the current window already holds counts against that room, so a
- * short follow-up keeps the task before it and a long new request stands alone.
+ * short follow-up keeps the task before it and a long new request stands alone. When the chain's
+ * initial user mission rolls out of that buffer, a dedicated 1,000-char slot keeps it anchored
+ * until an explicit reset starts a new chain.
  */
 function recoveryAncestry(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	ownerQuestionRegistered: boolean,
-	options: { readonly current: readonly RecoveryRecord[]; readonly maxChars: number },
+	options: {
+		readonly current: readonly RecoveryRecord[];
+		readonly retained: ReadonlySet<string>;
+		readonly maxChars: number;
+	},
 ): {
 	readonly checkpoint?: EntryLike | undefined;
 	readonly carried: readonly RecoveryRecord[];
@@ -183,24 +321,48 @@ function recoveryAncestry(
 		.reduce((chars, record) => chars + record.text.length, 0);
 	let room =
 		Math.min(MAX_RECOVERY_RECORD_CHARS, Math.floor(options.maxChars / RECORD_SHARE)) - held;
-	const seen = new Set(options.current.map((record) => record.id));
+	const seen = new Set([...options.current.map((record) => record.id), ...options.retained]);
+	const models = entryModels(entries);
+	const windows = collectEarlierWindows(entries);
+	const ownerCache = new Map<number, readonly RecoveryRecord[]>();
+	const ownersAt = (index: number): readonly RecoveryRecord[] => {
+		const cached = ownerCache.get(index);
+		if (cached !== undefined) {
+			return cached;
+		}
+		const window = windows[index];
+		const owners =
+			window === undefined
+				? []
+				: windowOwners(entries, projected, window.entries, ownerQuestionRegistered);
+		ownerCache.set(index, owners);
+		return owners;
+	};
 	const carried: RecoveryRecord[] = [];
 	const skipped: EntryLike[] = [];
 	let ownerWindowFound = false;
 	let reached = contextStart(entries).boundary;
-	for (const window of earlierWindows(entries)) {
+	for (const [index, window] of windows.entries()) {
 		if (ownerWindowFound && room <= 0) {
 			break;
 		}
 		if (!ownerWindowFound) {
 			skipped.push(window.closedBy);
 		}
-		const owners = windowOwners(entries, projected, window.entries, ownerQuestionRegistered);
+		const owners = ownersAt(index);
 		ownerWindowFound ||= owners.length > 0;
-		const fit = newestThatFit(owners, room, seen);
+		const fit = newestThatFit(owners, room, {
+			compactionsAgo: window.compactionsAgo,
+			models,
+			seen,
+		});
 		carried.unshift(...fit.records);
 		room -= fit.used;
 		reached = window.openedBy;
+	}
+	const rootMission = findRootMission(windows, ownersAt, models, seen);
+	if (rootMission !== undefined) {
+		carried.unshift(rootMission);
 	}
 	return {
 		checkpoint: chainsAncestry(reached) ? undefined : reached,
@@ -237,6 +399,7 @@ export function recoveryInputs(
 				projected,
 				ownerQuestionRegistered,
 			),
+			retained,
 			maxChars,
 		},
 	);

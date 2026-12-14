@@ -63,6 +63,9 @@ export type ToolCallLike = {
 };
 export type MessageLike = {
 	readonly role?: string | undefined;
+	readonly api?: string | undefined;
+	readonly provider?: string | undefined;
+	readonly model?: string | undefined;
 	readonly timestamp?: number | undefined;
 	readonly sections?: unknown;
 	readonly stopReason?: string | undefined;
@@ -99,6 +102,8 @@ export type EntryLike = {
 	readonly providerSummary?: unknown;
 	readonly targetId?: string | undefined;
 	readonly replacement?: { readonly content: unknown } | null | undefined;
+	readonly provider?: string | undefined;
+	readonly modelId?: string | undefined;
 };
 export type WindowedEntry = {
 	readonly entry: EntryLike;
@@ -123,7 +128,22 @@ export type ReminderFingerprint = {
 };
 
 export const MAX_HANDOFF_CHARS = 20_000;
+export const MAX_AUTOMATIC_HANDOFF_CHARS = 40_000;
 export const MAX_PAGE_CHARS = 40_000;
+
+/**
+ * Automatic recovery records stay at 20,000 chars on small-to-medium contexts (<= 200k) and
+ * scale conservatively with larger context windows (10% in chars = 2.5% in tokens, capped at 40,000).
+ */
+export function automaticHandoffCap(contextWindow: number | undefined): number {
+	if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return MAX_HANDOFF_CHARS;
+	}
+	return Math.min(
+		MAX_AUTOMATIC_HANDOFF_CHARS,
+		Math.max(MAX_HANDOFF_CHARS, Math.floor(contextWindow / 10)),
+	);
+}
 export const MIN_PAGE_CHARS = 1_000;
 export const PAGE_MARGIN_TOKENS = 1_000;
 export const ESTIMATED_IMAGE_CHARS = 4_800;

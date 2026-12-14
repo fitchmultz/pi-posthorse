@@ -19,7 +19,7 @@ import {
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { retainedSpan, type RetainedSpan } from "./retained-tail.ts";
-import { workingSet } from "./recovery-working-set.ts";
+import { workingSet, type PreparationFileOps } from "./recovery-working-set.ts";
 import {
 	recoverableToolResults,
 	type RecoveryBatch,
@@ -303,6 +303,7 @@ export function buildAutoRecovery(
 		readonly retainedEntryIds?: ReadonlySet<string>;
 		readonly notes?: NotesRecovery | undefined;
 		readonly cwd?: string | undefined;
+		readonly fileOps?: PreparationFileOps | undefined;
 	},
 ): { readonly handoff: string; readonly primaryNotePath: string | undefined } {
 	const { ownerQuestionRegistered, retainedEntryIds: retained = new Set<string>() } = options;
@@ -379,7 +380,10 @@ export function buildAutoRecovery(
 			? RAPID_ROLLOVER_ADVICE
 			: undefined;
 	room -= advisory === undefined ? 0 : advisory.length + 2;
-	const index = workingSet(toolEntries, renderedBatch.covered, room - 2);
+	const index = workingSet(toolEntries, renderedBatch.covered, room - 2, {
+		fileOps: options.fileOps,
+		cwd: options.cwd,
+	});
 	return {
 		handoff: joined([preamble, advisory, body, index]),
 		primaryNotePath: notes.primaryNotePath,
@@ -393,6 +397,8 @@ export function buildAutoHandoff(
 		readonly ownerQuestionRegistered: boolean;
 		readonly retainedEntryIds?: ReadonlySet<string>;
 		readonly notes?: NotesRecovery | undefined;
+		readonly cwd?: string | undefined;
+		readonly fileOps?: PreparationFileOps | undefined;
 	},
 ): string {
 	return buildAutoRecovery(entries, projected, maxChars, options).handoff;

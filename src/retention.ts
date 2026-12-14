@@ -9,8 +9,8 @@ import {
 import { activeBoundaryIndex } from "./boundary.ts";
 import { freshPayloadChars } from "./budget.ts";
 import {
-	MAX_HANDOFF_CHARS,
 	MIN_PAGE_CHARS,
+	automaticHandoffCap,
 	type EntryLike,
 	type Immutable,
 	type MessageLike,
@@ -23,6 +23,7 @@ import {
 	type ProviderSummaryRequest,
 } from "./provider-summary.ts";
 import { buildAutoRecovery } from "./recovery.ts";
+import type { PreparationFileOps } from "./recovery-working-set.ts";
 import type { RetainedTail } from "./retained-tail.ts";
 
 type RecoveryCapacity = {
@@ -32,6 +33,7 @@ type RecoveryCapacity = {
 	readonly firstKeptEntryId?: string | undefined;
 	readonly notes?: NotesRecovery | undefined;
 	readonly cwd?: string | undefined;
+	readonly fileOps?: PreparationFileOps | undefined;
 	/** The host will ask the provider for a summary block, which needs an assistant message first in the tail. */
 	readonly providerSummary?: boolean | undefined;
 };
@@ -66,6 +68,54 @@ function assistantStart(entry: ProjectionEntry): boolean {
 		first.stopReason !== "aborted"
 	);
 }
+type ProjectedAssistantContent = Extract<
+	ProjectionEntry["messages"][number],
+	{ readonly role: "assistant" }
+>["content"][number];
+type NativeAssistantContent = Extract<
+	SessionMessageEntry["message"],
+	{ readonly role: "assistant" }
+>["content"][number];
+
+function blockHasOpaqueSignature(block: ProjectedAssistantContent): boolean {
+	switch (block.type) {
+		case "thinking":
+			return block.thinkingSignature !== undefined && block.thinkingSignature !== "";
+		case "text":
+			return block.textSignature !== undefined && block.textSignature !== "";
+		case "toolCall":
+			return block.thoughtSignature !== undefined && block.thoughtSignature !== "";
+	}
+}
+function hasOpaqueSignatures(entries: readonly ProjectionEntry[]): boolean {
+	return entries.some(
+		(entry) =>
+			entry.sourceEntry.type !== "compaction" &&
+			visibleMessages(entry).some(
+				(message) =>
+					message.role === "assistant" && message.content.some(blockHasOpaqueSignature),
+			),
+	);
+}
+/**
+ * Strip opaque signature bytes (base64 encrypted reasoning, thought signatures, text signatures)
+ * before estimating retention size so keepRecentTokens budgets real conversation, not opaque blobs.
+ */
+function sizingAssistantBlock(block: ProjectedAssistantContent): NativeAssistantContent {
+	switch (block.type) {
+		case "thinking":
+			return { type: "thinking", thinking: block.thinking };
+		case "text":
+			return { type: "text", text: block.text };
+		case "toolCall":
+			return {
+				type: "toolCall",
+				id: block.id,
+				name: block.name,
+				arguments: { ...block.arguments },
+			};
+	}
+}
 function nativeMessage(
 	message: ProjectionEntry["messages"][number],
 ): SessionMessageEntry["message"] {
@@ -79,7 +129,7 @@ function nativeMessage(
 				stopReason: message.stopReason,
 				usage: message.usage,
 				timestamp: message.timestamp,
-				content: [...message.content],
+				content: message.content.map(sizingAssistantBlock),
 			};
 		case "toolResult":
 			return {
@@ -197,7 +247,10 @@ function retainedTail(
 	const prepared = entries.findIndex(
 		(entry) => entry.sourceEntry.id === capacity.firstKeptEntryId,
 	);
-	const start = prepared >= 0 ? prepared : projectedCut(entries, keep);
+	// Recompute the cut without opaque signature bytes whenever signatures are present so an
+	// upstream cut inflated by thinkingSignature blobs cannot starve keepRecentTokens.
+	const start =
+		prepared >= 0 && !hasOpaqueSignatures(entries) ? prepared : projectedCut(entries, keep);
 	return start < 0 ? empty : boundedTail(entries, start, maxTokens, requiresAssistantStart);
 }
 /** Recent messages and recovery share half the fresh operational budget, leaving work headroom. */
@@ -218,7 +271,8 @@ export function automaticRecovery(
 		cap: Number.MAX_SAFE_INTEGER,
 		guidance: "effective",
 	});
-	const limit = Math.min(MAX_HANDOFF_CHARS, payload);
+	const cap = automaticHandoffCap(capacity.host.getContextUsage()?.contextWindow);
+	const limit = Math.min(cap, payload);
 	if (limit < MIN_PAGE_CHARS) {
 		return undefined;
 	}
@@ -234,6 +288,7 @@ export function automaticRecovery(
 		retainedEntryIds: retained.ids,
 		notes: capacity.notes,
 		cwd: capacity.cwd,
+		fileOps: capacity.fileOps,
 	});
 	if (handoff.length > limit) {
 		return undefined;

@@ -31,12 +31,20 @@ export type NoteTarget = {
 	readonly absPath?: string | undefined;
 	readonly referenceScope?: string | undefined;
 };
+function joinSessionNotePath(sessionDir: string, notePath: string): string {
+	const dir = toPosixSlashes(sessionDir).replace(/\/+$/u, "");
+	return `${dir}/${toPosixSlashes(notePath)}`;
+}
 /** Normalize journal path spelling without resolving archived evidence against today's filesystem. */
 export function noteTargetKey(
 	target: NoteTarget,
 	platform: NodeJS.Platform = process.platform,
+	sessionDir?: string,
 ): string {
-	const location = target.referenceScope ?? target.absPath ?? "";
+	const location =
+		target.referenceScope ??
+		target.absPath ??
+		(sessionDir === undefined ? "" : joinSessionNotePath(sessionDir, target.notePath));
 	const normalizedLocation = posix.normalize(toPosixSlashes(location));
 	const normalizedPath = posix.normalize(toPosixSlashes(target.notePath));
 	const caseFold = platform === "win32" || hasWindowsDrivePrefix(normalizedLocation);
