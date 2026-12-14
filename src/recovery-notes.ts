@@ -1,14 +1,15 @@
 import { join, posix } from "node:path";
 import { contextStart } from "./boundary.ts";
 import {
+	isRecord,
 	noteReadHeader,
 	type EntryLike,
 	type MessageLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
-import { textOf } from "./message-text.ts";
+import { textOf, toolCalls } from "./message-text.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
-import { scopeDirectory } from "./note-scopes.ts";
+import { scopeDirectory, touchRecords } from "./note-scopes.ts";
 import { hasWindowsDrivePrefix, toPosixSlashes } from "./paths.ts";
 import { noteTargetKey, type NoteTarget, type NoteTouch } from "./recovery-note-touches.ts";
 import type { RetainedSpan } from "./retained-tail.ts";
@@ -28,7 +29,7 @@ type TrackedNote = NoteTarget & {
 	readonly order: number;
 } & (
 		| { readonly kind: "read"; readonly inRetained: boolean }
-		| { readonly kind: "written"; readonly proof: ContentProof }
+		| { readonly kind: "written"; readonly proof: ContentProof; readonly lastRead?: NoteTouch }
 	);
 type WrittenNote = Extract<TrackedNote, { readonly kind: "written" }>;
 type ReadNote = Extract<TrackedNote, { readonly kind: "read" }>;
@@ -53,67 +54,102 @@ function completeReadHeader(
 		: undefined;
 }
 
-/** A call or nested receipt alone cannot prove the note text reached the retained tail. */
-function retainedReadHeaders(
-	projected: readonly ProjectedEntry[],
-	retained: ReadonlySet<string>,
-): ReadonlyMap<string, string> {
-	const headers = new Map<string, string>();
-	for (const { sourceEntry, messages } of projected) {
-		const { id, message } = sourceEntry;
-		if (
-			id === undefined ||
-			!retained.has(id) ||
-			message?.role !== "toolResult" ||
-			message.toolName !== "notes" ||
-			message.namespace !== undefined ||
-			message.isError !== false
-		) {
-			continue;
-		}
-		const header = completeReadHeader(message, messages);
-		if (header !== undefined) {
-			headers.set(id, header);
-		}
+type ReadEvidence = {
+	readonly entries: readonly EntryLike[];
+	readonly projected: readonly ProjectedEntry[];
+	readonly retained: ReadonlySet<string>;
+};
+
+/** Pi publishes parallel results in call order. Demand a single recorded effect on this
+ * file since the call was issued, including effects whose messages were later omitted. */
+function onlyRecordedRead(entries: readonly EntryLike[], read: NoteTouch, path: string): boolean {
+	const start = entries.findIndex((entry) => entry.id === read.entryId);
+	if (start < 0) {
+		return false;
 	}
-	return headers;
+	const effects = touchRecords(entries.slice(start + 1)).flatMap((record) =>
+		record.files
+			.filter((file) => sameArchivedNotePath(join(scopeDirectory(file), file.path), path))
+			.map((file) => ({ kind: file.kind, record })),
+	);
+	const [effect] = effects;
+	return (
+		effects.length === 1 &&
+		effect?.kind === "read" &&
+		effect.record.rootToolCallId === read.toolCallId &&
+		effect.record.toolCallId === read.toolCallId
+	);
 }
 
-function fullReadId(touch: NoteTouch, headers: ReadonlyMap<string, string>): string | undefined {
-	const { receiptId, absPath } = touch;
-	return touch.inRetained &&
-		receiptId !== undefined &&
-		absPath !== undefined &&
-		headers.get(receiptId) === noteReadHeader(absPath)
-		? receiptId
-		: undefined;
+function matchingReadCall(projected: readonly ProjectedEntry[], read: NoteTouch): boolean {
+	const caller = projected.find(({ sourceEntry }) => sourceEntry.id === read.entryId);
+	return (
+		caller?.messages.some(
+			(message) =>
+				message.role === "assistant" &&
+				toolCalls(message.content).some(
+					(call) =>
+						call.id === read.toolCallId &&
+						call.name === "notes" &&
+						call.namespace === undefined &&
+						isRecord(call.arguments) &&
+						call.arguments.op === "read",
+				),
+		) === true
+	);
+}
+
+function matchingReadResult(
+	evidence: ReadEvidence,
+	receiptId: string,
+	callId: string | undefined,
+	path: string,
+): boolean {
+	const result = evidence.projected.find(({ sourceEntry }) => sourceEntry.id === receiptId);
+	const message = result?.sourceEntry.message;
+	return (
+		result !== undefined &&
+		evidence.retained.has(receiptId) &&
+		message?.role === "toolResult" &&
+		message.toolName === "notes" &&
+		message.toolCallId === callId &&
+		message.namespace === undefined &&
+		message.isError === false &&
+		completeReadHeader(message, result.messages) === noteReadHeader(path)
+	);
+}
+
+function withRetainedRead(note: WrittenNote, evidence: ReadEvidence): WrittenNote {
+	const { lastRead, absPath } = note;
+	if (
+		note.proof.kind === "full" ||
+		lastRead?.inRetained !== true ||
+		lastRead.receiptId === undefined ||
+		absPath === undefined ||
+		note.entryId === lastRead.entryId
+	) {
+		return note;
+	}
+	return matchingReadCall(evidence.projected, lastRead) &&
+		matchingReadResult(evidence, lastRead.receiptId, lastRead.toolCallId, absPath) &&
+		onlyRecordedRead(evidence.entries, lastRead, absPath)
+		? { ...note, proof: { kind: "full-read", entryId: lastRead.receiptId } }
+		: note;
 }
 
 function applyReadTouch(
 	previous: TrackedNote | undefined,
 	touch: NoteTouch,
 	order: number,
-	headers: ReadonlyMap<string, string>,
 ): TrackedNote {
 	const target: NoteTarget = {
 		notePath: touch.notePath,
 		absPath: touch.absPath ?? previous?.absPath,
 		referenceScope: touch.referenceScope ?? previous?.referenceScope,
 	};
-	if (previous?.kind !== "written") {
-		return {
-			...target,
-			kind: "read",
-			entryId: touch.entryId,
-			inRetained: touch.inRetained,
-			order,
-		};
-	}
-	const readId = fullReadId(touch, headers);
-	if (previous.proof.kind !== "full" && readId !== undefined) {
-		return { ...previous, ...target, proof: { kind: "full-read", entryId: readId } };
-	}
-	return { ...previous, ...target };
+	return previous?.kind === "written"
+		? { ...previous, ...target, lastRead: touch }
+		: { ...target, kind: "read", entryId: touch.entryId, inRetained: touch.inRetained, order };
 }
 function retainedEdit(previous: TrackedNote | undefined, entryId: string): ContentProof {
 	return previous?.kind === "written" && previous.proof.kind === "full"
@@ -124,14 +160,13 @@ function applyTouch(
 	previous: TrackedNote | undefined,
 	touch: NoteTouch,
 	order: number,
-	headers: ReadonlyMap<string, string>,
 ): TrackedNote | undefined {
 	let proof: ContentProof;
 	switch (touch.kind) {
 		case "clear":
 			return;
 		case "read":
-			return applyReadTouch(previous, touch, order, headers);
+			return applyReadTouch(previous, touch, order);
 		case "full-write":
 			proof = touch.inRetained
 				? { kind: "full", entryId: touch.entryId }
@@ -343,7 +378,6 @@ function resolvedTouchAbsPath(
 function trackedNotes(
 	touches: readonly NoteTouch[],
 	defaultDir: string | undefined,
-	headers: ReadonlyMap<string, string>,
 ): TrackedNote[] {
 	const uniqueAbs =
 		defaultDir === undefined ? uniqueAbsPathsByNotePath(touches) : new Map<string, string>();
@@ -352,7 +386,7 @@ function trackedNotes(
 		const absPath = resolvedTouchAbsPath(rawTouch, defaultDir, uniqueAbs);
 		const touch = absPath === rawTouch.absPath ? rawTouch : { ...rawTouch, absPath };
 		const key = noteTargetKey(touch, process.platform, defaultDir);
-		const next = applyTouch(tracked.get(key), touch, order, headers);
+		const next = applyTouch(tracked.get(key), touch, order);
 		if (next === undefined) {
 			tracked.delete(key);
 		} else {
@@ -383,11 +417,7 @@ function sessionNotes(
 	const touches = scopeRecoveryTouches(collected.touches, sources.notes);
 	const notesDirectory = bindingDirectory ?? collected.defaultDir;
 	return {
-		all: trackedNotes(
-			touches,
-			notesDirectory,
-			retainedReadHeaders(projected, sources.retained),
-		),
+		all: trackedNotes(touches, notesDirectory),
 		notesDirectory,
 	};
 }
@@ -407,7 +437,16 @@ export function sessionNotesEvidence(
 } {
 	const { span } = options;
 	const { all, notesDirectory } = sessionNotes(chainEntries, allEntries, projected, options);
-	const written = all.filter((note) => note.kind === "written").slice(0, MAX_WRITTEN_NOTES);
+	const written = all
+		.filter((note) => note.kind === "written")
+		.slice(0, MAX_WRITTEN_NOTES)
+		.map((note) =>
+			withRetainedRead(note, {
+				entries: options.notes?.entries ?? allEntries,
+				projected,
+				retained: options.retained,
+			}),
+		);
 	const primary = written[0];
 	const readOnly = all.filter((note) => note.kind === "read").slice(0, MAX_READ_NOTES);
 	const currentWindowIds = new Set(

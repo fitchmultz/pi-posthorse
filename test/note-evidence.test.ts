@@ -16,12 +16,17 @@ import { renderSessionNotes } from "../src/recovery-notes.ts";
 
 const scope = { root: "/workspace/.pi/notes", scope: "" };
 const owner = { id: "child", timestamp: "2026-11-12T00:00:00Z" };
-function record(id: string, toolCallId: string, files: NoteTouchRecord["files"]): EntryLike {
+function record(
+	id: string,
+	toolCallId: string,
+	files: NoteTouchRecord["files"],
+	rootToolCallId = "batch",
+): EntryLike {
 	return {
 		type: "custom",
 		id,
 		customType: NOTES_TOUCH,
-		data: { version: 1, owner, scope, rootToolCallId: "batch", toolCallId, files },
+		data: { version: 1, owner, scope, rootToolCallId, toolCallId, files },
 	};
 }
 function evidence(entries: readonly EntryLike[]) {
@@ -263,15 +268,17 @@ await test("only an intact retained read restores the full text of a previously 
 			},
 		},
 	};
+	const readCall = {
+		type: "toolCall",
+		id: "read",
+		name: "notes",
+		arguments: { op: "read", path },
+	};
+	const readRecord = record("read-record", "read", [{ ...scope, path, kind: "read" }], "read");
 	const call: EntryLike = {
 		type: "message",
 		id: "call",
-		message: {
-			role: "assistant",
-			content: [
-				{ type: "toolCall", id: "read", name: "notes", arguments: { op: "read", path } },
-			],
-		},
+		message: { role: "assistant", content: [readCall] },
 	};
 	const details = {
 		kind: "note-read",
@@ -288,14 +295,21 @@ await test("only an intact retained read restores the full text of a previously 
 		content: header + body,
 		details,
 	};
-	function render(
-		message: MessageLike,
+	function render({
+		message = read,
 		shown = message,
-		later: readonly EntryLike[] = [],
+		later = [],
 		kept = true,
-	): string {
+		before = [call, readRecord],
+	}: {
+		message?: MessageLike;
+		shown?: MessageLike;
+		later?: readonly EntryLike[];
+		kept?: boolean;
+		before?: readonly EntryLike[];
+	} = {}): string {
 		const result = { type: "message", id: "result", message };
-		const entries = [write, call, result, ...later];
+		const entries = [write, ...before, result, ...later];
 		const projected = evidence(entries).projected.map((item) =>
 			item.sourceEntry === result ? { sourceEntry: result, messages: [shown] } : item,
 		);
@@ -311,7 +325,7 @@ await test("only an intact retained read restores the full text of a previously 
 			}) ?? ""
 		);
 	}
-	const restored = render(read);
+	const restored = render();
 	assert.match(restored, /full note.*entry result/u);
 	assert.doesNotMatch(restored, /read this note|Read task\.md|latest full write/u);
 	const append: EntryLike = {
@@ -324,32 +338,90 @@ await test("only an intact retained read restores the full text of a previously 
 			content: `Appended to ${scope.root}/${path}`,
 		},
 	};
-	const edited = render(read, read, [append]);
+	const edited = render({ later: [append] });
 	assert.match(edited, /read full note now/u);
 	assert.match(edited, /Read task\.md /u);
-	const newer = render(read, read, [
-		{ ...append, message: { ...append.message, content: `Appended to ${scope.root}/next.md` } },
-	]);
+	const newer = render({
+		later: [
+			{
+				...append,
+				message: { ...append.message, content: `Appended to ${scope.root}/next.md` },
+			},
+		],
+	});
 	assert.match(newer, /task\.md .*full note.*entry result/u);
 	assert.match(newer, /Read next\.md /u);
 	const other = noteReadHeader("/another/.pi/notes/task.md");
-	for (const missing of [
-		render({ ...read, details: { ...details, end: body.length - 1 } }),
-		render({ ...read, details: { ...details, offset: 1 } }),
-		render({ ...read, content: header + body.slice(1) }),
-		render({
+	const appendCall = {
+		...readCall,
+		id: "append",
+		arguments: { op: "append", path, content: " more" },
+	};
+	const mutation = record("mutation", "append", [{ ...scope, path, kind: "write" }], "append");
+	const omitted = [
+		{ ...call, id: "change", message: { role: "assistant", content: [appendCall] } },
+		mutation,
+		append,
+		{ type: "context_edit", targetId: "change", replacement: null },
+		{ type: "context_edit", targetId: "append", replacement: null },
+	];
+	const parallel = [
+		{ ...call, message: { role: "assistant", content: [appendCall, readCall] } },
+		readRecord,
+		mutation,
+		append,
+	];
+	const namespaced = {
+		...call,
+		message: { role: "assistant", content: [{ ...readCall, namespace: "other" }] },
+	};
+	const partial = {
+		type: "message",
+		id: "page",
+		message: {
 			...read,
-			content: other + body,
-			details: { ...details, headerLength: other.length },
+			toolCallId: "next",
+			content: header + "new",
+			details: { ...details, end: 3, total: 25 },
+		},
+	};
+	const laterRead = {
+		...call,
+		id: "next-call",
+		message: { role: "assistant", content: [{ ...readCall, id: "next" }] },
+	};
+	const laterRecord = record("next-record", "next", [{ ...scope, path, kind: "read" }], "next");
+	const hidden = render({ later: omitted });
+	assert.doesNotMatch(hidden, / more|mutation|entry append/u);
+	const sameLength = {
+		...partial,
+		message: { ...partial.message, details: { ...details, end: 3 } },
+	};
+	for (const missing of [
+		hidden,
+		render({ before: parallel }),
+		render({ later: [laterRead, laterRecord, partial] }),
+		render({ later: [laterRead, laterRecord, sameLength] }),
+		render({ before: [namespaced, readRecord] }),
+		render({ before: [call] }),
+		render({ message: { ...read, details: { ...details, end: body.length - 1 } } }),
+		render({ message: { ...read, details: { ...details, offset: 1 } } }),
+		render({ message: { ...read, content: header + body.slice(1) } }),
+		render({
+			message: {
+				...read,
+				content: other + body,
+				details: { ...details, headerLength: other.length },
+			},
 		}),
-		render({ ...read, isError: true }),
-		render({ ...read, namespace: "other" }),
-		render({ ...read, details: undefined }),
-		render(read, { ...read, content: header + "x".repeat(body.length) }),
-		render(read, read, [], false),
-		render(read, read, [{ ...write, id: "later-write" }]),
+		render({ message: { ...read, isError: true } }),
+		render({ message: { ...read, namespace: "other" } }),
+		render({ message: { ...read, details: undefined } }),
+		render({ shown: { ...read, content: header + "x".repeat(body.length) } }),
+		render({ kept: false }),
+		render({ later: [{ ...write, id: "later-write" }] }),
 	]) {
-		assert.match(missing, /read this note(?: on its path)? now/u);
+		assert.match(missing, /read (?:this|full) note(?: on its path)? now/u);
 		assert.match(missing, /Read (?:\/workspace\/\.pi\/notes\/)?task\.md /u);
 	}
 });
