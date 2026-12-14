@@ -22,6 +22,7 @@ import {
 	type SnapshotReader,
 } from "./contracts.ts";
 import { registerContextTools } from "./context-tools.ts";
+import type { ProjectionCache } from "./epoch-cache.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
@@ -40,6 +41,7 @@ type RolloverResources = {
 	readonly resetPages: () => void;
 	readonly notes: (ctx: ExtensionContext) => NotesRecovery | undefined;
 	readonly guidance: WindowGuidance;
+	readonly projection?: ProjectionCache | undefined;
 };
 import {
 	createReminderLookup,
@@ -48,7 +50,7 @@ import {
 	reminderFilter,
 	type ReminderLookup,
 } from "./reminders.ts";
-import { findRetainedTailEnd } from "./retained-tail.ts";
+import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-tail.ts";
 
 function explicitReset(event: TurnEndEvent, summary: string, limit: () => number): BoundaryResult {
 	if (summary.length > limit()) {
@@ -194,9 +196,10 @@ function registerReminderFilter(
 	pi: ExtensionAPI,
 	policy: SnapshotReader,
 	reminders: ReminderLookup,
+	retainedTail: RetainedTailLookup,
 ): void {
 	pi.on("context_with_system", (event, ctx) => {
-		const { stale, removable, newlySuppressedIds } = reminderFilter(
+		const { stale, staleKey, removable, newlySuppressedIds } = reminderFilter(
 			event.messages,
 			ctx,
 			policy(ctx),
@@ -216,7 +219,7 @@ function registerReminderFilter(
 		}
 		// Earlier handlers can insert a system message or use one to present a retained
 		// message. Match the journal projection before reordering when the host supplies it.
-		const end = findRetainedTailEnd(filtered, summaryIndex, ctx, stale);
+		const end = retainedTail.find(filtered, summaryIndex, ctx, { stale, staleKey });
 		if (end === undefined) {
 			return filteredResult;
 		}
@@ -502,25 +505,30 @@ export function registerRollover(
 	resources: RolloverResources,
 ): void {
 	const resetRequests = new ResetRequests(pi);
-	const reminders = createReminderLookup();
+	const reminders = createReminderLookup(resources.projection);
+	const retainedTail = createRetainedTailLookup(resources.projection);
 	const resetTurn = () => {
 		resetRequests.clear();
 		resources.resetPages();
 	};
+	const resetSession = () => {
+		resetTurn();
+		reminders.reset();
+		retainedTail.reset();
+		resources.guidance.reset();
+		resources.projection?.reset();
+	};
 	pi.on("turn_start", resetTurn);
-	pi.on("session_start", () => {
-		resetTurn();
-		reminders.reset();
-		resources.guidance.reset();
-	});
-	pi.on("session_tree", () => {
-		resetTurn();
-		reminders.reset();
-		resources.guidance.reset();
-	});
-	registerReminderFilter(pi, policy, reminders);
-	registerGuidance(pi, policy, resources.guidance);
-	const capacity = { policy, toolTokens: activeToolTokens, notes: resources.notes };
+	pi.on("session_start", resetSession);
+	pi.on("session_tree", resetSession);
+	pi.on("session_shutdown", resetSession);
+	registerReminderFilter(pi, policy, reminders, retainedTail);
+	registerGuidance(pi, policy, resources.guidance, resources.projection);
+	const capacity = {
+		policy,
+		toolTokens: activeToolTokens,
+		notes: resources.notes,
+	};
 	registerAutomaticRollover(pi, capacity, registerNewContextCommand(pi, capacity));
 	pi.on("turn_end", (event, ctx) => {
 		const reset = resetRequests.settle(event.toolResults, {

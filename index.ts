@@ -15,6 +15,7 @@ import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import { registerPosthorseMessages } from "./ui.ts";
 import { policySnapshot } from "./src/budget.ts";
 import type { CompactionPolicy, PolicyReader } from "./src/contracts.ts";
+import { createProjectionCache } from "./src/epoch-cache.ts";
 import { activeGuidanceTools, createWindowGuidance } from "./src/guidance.ts";
 import { registerHistory } from "./src/history.ts";
 import { allowsCaller, type ToolInfo } from "./src/host.ts";
@@ -24,29 +25,69 @@ import { registerNoteGuards } from "./src/note-guards.ts";
 import { PageReservations } from "./src/paging.ts";
 import { registerRollover } from "./src/rollover.ts";
 
+type RegisteredToolEntry = ToolInfo & { readonly description: string };
+
+function sameToolList(
+	previous: readonly RegisteredToolEntry[],
+	current: readonly RegisteredToolEntry[],
+): boolean {
+	if (previous === current) {
+		return true;
+	}
+	if (previous.length !== current.length) {
+		return false;
+	}
+	for (let index = 0; index < previous.length; index++) {
+		if (previous[index] !== current[index]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function createRegisteredToolMap(pi: ExtensionAPI): () => ReadonlyMap<string, RegisteredToolEntry> {
+	let cachedTools: readonly RegisteredToolEntry[] | undefined;
+	let cachedMap: ReadonlyMap<string, RegisteredToolEntry> | undefined;
+	return () => {
+		const tools = pi.getAllTools();
+		if (
+			cachedTools !== undefined &&
+			cachedMap !== undefined &&
+			sameToolList(cachedTools, tools)
+		) {
+			return cachedMap;
+		}
+		cachedTools = tools;
+		cachedMap = new Map<string, RegisteredToolEntry>(tools.map((tool) => [tool.name, tool]));
+		return cachedMap;
+	};
+}
+
 function codemodeModelTools(
-	pi: ExtensionAPI,
+	registeredTools: () => ReadonlyMap<string, RegisteredToolEntry>,
 	tools: readonly Tool[],
 	hiddenAtRunStart: readonly string[],
 	hasCodemodeSection: boolean,
 ): Tool[] {
-	const registered = new Map<string, ToolInfo & { readonly description: string }>(
-		pi.getAllTools().map((tool) => [tool.name, tool]),
-	);
-	const preparedCodemode = tools.find((tool) => tool.name === "codemode");
-	const registeredCodemode = registered.get("codemode");
+	const hidden = hiddenAtRunStart.length === 0 ? undefined : new Set(hiddenAtRunStart);
+	const preparedCodemode = hasCodemodeSection
+		? undefined
+		: tools.find((tool) => tool.name === "codemode");
 	// Pre-section hosts embed listed declarations in the codemode tool description and hide
 	// every active callable direct tool in "only" mode (including mid-run activations) without
 	// annotating them, while "on" mode annotates every callable direct tool. Prompt-section
 	// hosts keep codemode's description fixed, only hide run-start listed tools (already in
 	// hiddenAtRunStart), and leave plain-text tools unannotated in "on" mode.
+	if (preparedCodemode === undefined) {
+		return hidden === undefined ? [...tools] : tools.filter((tool) => !hidden.has(tool.name));
+	}
+	const registered = registeredTools();
+	const registeredCodemode = registered.get("codemode");
 	const hidesUnannotatedDirect =
-		!hasCodemodeSection &&
-		preparedCodemode !== undefined &&
 		registeredCodemode !== undefined &&
 		preparedCodemode.description !== registeredCodemode.description;
 	return tools.filter((tool) => {
-		if (hiddenAtRunStart.includes(tool.name)) {
+		if (hidden?.has(tool.name) === true) {
 			return false;
 		}
 		if (!hidesUnannotatedDirect) {
@@ -59,6 +100,26 @@ function codemodeModelTools(
 			tool.description === original.description
 		);
 	});
+}
+
+function createCompactionPolicyReader(pi: ExtensionAPI): PolicyReader {
+	let defaultManager: SettingsManager | undefined;
+	let cachedCompactionJson: string | undefined;
+	let cachedCompactionManager: SettingsManager | undefined;
+	return (ctx) => {
+		const settings = pi.getSettings();
+		const compaction = settings.compaction;
+		if (compaction === undefined) {
+			defaultManager ??= SettingsManager.inMemory();
+			return defaultManager.getCompactionSettings(ctx.model);
+		}
+		const key = JSON.stringify(compaction);
+		if (cachedCompactionManager === undefined || cachedCompactionJson !== key) {
+			cachedCompactionManager = SettingsManager.inMemory({ compaction });
+			cachedCompactionJson = key;
+		}
+		return cachedCompactionManager.getCompactionSettings(ctx.model);
+	};
 }
 
 function activeToolTokens(pi: ExtensionAPI, prepared: Tool[] | undefined): number {
@@ -81,10 +142,10 @@ function activeToolTokens(pi: ExtensionAPI, prepared: Tool[] | undefined): numbe
 /** Use Pi's live effective settings by default; SDK hosts can inject a policy reader. */
 export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) => void {
 	return (pi) => {
-		const readPolicy: PolicyReader =
-			getPolicy ??
-			((ctx) => SettingsManager.inMemory(pi.getSettings()).getCompactionSettings(ctx.model));
+		const readPolicy: PolicyReader = getPolicy ?? createCompactionPolicyReader(pi);
 		const guidance = createWindowGuidance(pi);
+		const projection = createProjectionCache();
+		const registeredTools = createRegisteredToolMap(pi);
 		const policy = (ctx: ExtensionContext, livePolicy?: CompactionPolicy) =>
 			policySnapshot(ctx, readPolicy, livePolicy, {
 				guidance: (target, host) => guidance.resolve(target, host),
@@ -99,7 +160,7 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 			// Pi prepares descriptions before this hook, then removes hidden declarations after it.
 			preparedTools = pi.getActiveTools().includes("codemode")
 				? codemodeModelTools(
-						pi,
+						registeredTools,
 						getCurrentTools(messages),
 						promptOptions?.hiddenTools ?? [],
 						promptOptions?.sections.codemode !== undefined,
@@ -116,12 +177,16 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 			},
 			notes: (ctx) => notes.recovery(ctx),
 			guidance,
+			projection,
 		});
 		pi.on("session_start", async (_event, ctx) => {
 			preparedTools = undefined;
 			await notes.get(ctx);
 		});
 		pi.on("session_tree", () => {
+			preparedTools = undefined;
+		});
+		pi.on("session_shutdown", () => {
 			preparedTools = undefined;
 		});
 		registerNoteGuards(pi, notes);

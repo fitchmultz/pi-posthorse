@@ -10,6 +10,14 @@ export type EpochCache<Value> = {
 	readonly reset: () => void;
 };
 export type SessionContext = { readonly sessionManager: SessionHost };
+export type SessionProjection = ReturnType<SessionHost["buildSessionProjection"]>;
+export type ProjectionCache = EpochCache<SessionProjection>;
+
+export function createProjectionCache(): ProjectionCache {
+	return createEpochCache<SessionProjection>((ctx) =>
+		ctx.sessionManager.buildSessionProjection(),
+	);
+}
 
 function sameSession(left: SessionIdentity, right: SessionIdentity): boolean {
 	return left.sessionId === right.sessionId && left.file === right.file;

@@ -1,7 +1,7 @@
 import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 import type { SystemMessage } from "@earendil-works/pi-ai";
 import type { MessageLike, ProjectedEntry } from "./contracts.ts";
-import type { SessionContext } from "./epoch-cache.ts";
+import type { ProjectionCache, SessionContext } from "./epoch-cache.ts";
 import { sessionProjection } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
 import { projectedMessageMatcher, type ProjectedMessageMatcher } from "./retained-tail.ts";
@@ -239,11 +239,15 @@ export function resolveGuidancePlacement(
 	messages: ContextWithSystemEvent["messages"],
 	ctx: SessionContext,
 	plan: GuidancePlan,
+	projectionCache?: ProjectionCache,
 ): GuidancePlacement {
 	if (plan.updates.length === 0 && plan.leading === plan.current) {
 		return { leading: plan.leading, insertions: [] };
 	}
-	const projection = sessionProjection(ctx.sessionManager);
+	const projection =
+		projectionCache === undefined
+			? sessionProjection(ctx.sessionManager)
+			: projectionCache.read(ctx).entries;
 	if (projection.length > 0) {
 		const insertions = collectUpdateInsertions(messages, projection, plan);
 		if (insertions.length > 0) {

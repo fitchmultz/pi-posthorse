@@ -26,6 +26,7 @@ import {
 } from "./paths.ts";
 import {
 	addressOf,
+	addressOfResolved,
 	canonicalPath,
 	sameScope,
 	type NoteAddress,
@@ -132,22 +133,28 @@ function forkScopeDirectory(root: string, canonicalTarget: string): string | und
 		: undefined;
 }
 async function noteAddress(path: string, session: SessionNotes): Promise<NoteAddress | undefined> {
-	const known = addressOf(path, session.scopes);
+	const canonicalTarget = canonicalPath(path);
+	const known = addressOfResolved(path, session.resolvedScopes, canonicalTarget);
 	if (known !== undefined) {
 		return known;
 	}
+	if (!session.couldMatchPath(resolve(path)) && !session.couldMatchPath(canonicalTarget)) {
+		return undefined;
+	}
 	// An unavailable ancestor cannot identify additional notes; ordinary file tools still run.
-	const scopes = await session.ancestorScopes().catch(() => []);
-	const ancestor = scopes.length === 0 ? undefined : addressOf(path, scopes);
+	const resolvedAncestors = await session.resolvedAncestorScopes().catch(() => []);
+	const ancestor =
+		resolvedAncestors.length === 0
+			? undefined
+			: addressOfResolved(path, resolvedAncestors, canonicalTarget);
 	if (ancestor !== undefined) {
 		return ancestor;
 	}
-	const canonicalTarget = canonicalPath(path);
-	for (const { root } of [...session.scopes, ...scopes]) {
-		const selector = forkScopeDirectory(root, canonicalTarget);
+	for (const { scope } of [...session.resolvedScopes, ...resolvedAncestors]) {
+		const selector = forkScopeDirectory(scope.root, canonicalTarget);
 		if (selector !== undefined) {
-			const scope = await session.selectScope(selector);
-			return addressOf(path, [scope]);
+			const selected = await session.selectScope(selector);
+			return addressOf(path, [selected]);
 		}
 	}
 	return;
@@ -244,13 +251,24 @@ function legacyTarget(raw: string, captured: CapturedCall): string | undefined {
 	}
 	return isAbsolute(path) ? resolve(path) : resolve(captured.resolveCwd(), path);
 }
+const MAX_TRACKED_CALLS = 1_024;
+function setBounded<Value>(map: Map<string, Value>, key: string, value: Value): void {
+	map.delete(key);
+	if (map.size >= MAX_TRACKED_CALLS) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) {
+			map.delete(oldest);
+		}
+	}
+	map.set(key, value);
+}
 export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 	const calls = new Map<string, CapturedCall>();
 	const originalPaths = new Map<string, string>();
 	pi.on("tool_execution_start", (event) => {
 		const args: unknown = event.args;
 		if (isCoreFileTool(event.toolName) && isRecord(args) && typeof args.path === "string") {
-			originalPaths.set(event.toolCallId, args.path);
+			setBounded(originalPaths, event.toolCallId, args.path);
 		}
 	});
 	pi.on("tool_call", async (event, ctx) => {
@@ -287,7 +305,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 				coreTarget = target;
 			}
 		}
-		calls.set(event.toolCallId, { ...captured, coreTarget });
+		setBounded(calls, event.toolCallId, { ...captured, coreTarget });
 	});
 	pi.on("tool_result", async (event) => {
 		const captured = calls.get(event.toolCallId);
@@ -320,5 +338,12 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		originalPaths.delete(event.toolCallId);
 		store.finishCall(event.toolCallId);
 		calls.delete(event.toolCallId);
+	});
+	// Preserve in-flight captures across session_shutdown so a final receipt still records;
+	// clear leaked blocked-call entries on session_start and bound maps per session.
+	pi.on("session_start", () => {
+		calls.clear();
+		originalPaths.clear();
+		store.clearCalls();
 	});
 }

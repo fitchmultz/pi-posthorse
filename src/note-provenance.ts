@@ -1,15 +1,17 @@
-import { statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { statSync, type Stats } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
-import { noteLookupKey, toPosixSlashes } from "./paths.ts";
+import { noteLookupKey, pathComparisonKey, toPosixSlashes } from "./paths.ts";
 import { sessionLines } from "./session-lines.ts";
 import { parseSessionLine } from "./session-files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
 import {
+	NOTES_BINDING,
+	NOTES_TOUCH,
 	addressIn,
 	addressOf,
 	bindingsOf,
@@ -38,32 +40,117 @@ export type SourceScan = {
 	readonly missing: readonly string[];
 };
 type Candidate = SnapshotNote & { readonly cleared: boolean };
-function includedJournalType(type: string | undefined, legacy: boolean): boolean {
-	return legacy || type === undefined || type === "session" || type === "custom";
+type CachedJournalMetadata = {
+	readonly dev: number;
+	readonly ino: number;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly ctimeMs: number;
+	readonly entries: readonly EntryLike[];
+};
+const MAX_CACHED_JOURNAL_METADATA = 128;
+const journalMetadataCache = new Map<string, CachedJournalMetadata>();
+
+function matchingJournalCache(key: string, info: Stats): readonly EntryLike[] | undefined {
+	const cached = journalMetadataCache.get(key);
+	if (cached === undefined) {
+		return undefined;
+	}
+	if (
+		cached.dev === info.dev &&
+		cached.ino === info.ino &&
+		cached.size === info.size &&
+		cached.mtimeMs === info.mtimeMs &&
+		cached.ctimeMs === info.ctimeMs
+	) {
+		journalMetadataCache.delete(key);
+		journalMetadataCache.set(key, cached);
+		return cached.entries;
+	}
+	journalMetadataCache.delete(key);
+	return undefined;
+}
+function rememberJournalCache(key: string, info: Stats, entries: readonly EntryLike[]): void {
+	journalMetadataCache.delete(key);
+	if (journalMetadataCache.size >= MAX_CACHED_JOURNAL_METADATA) {
+		const oldest = journalMetadataCache.keys().next().value;
+		if (oldest !== undefined) {
+			journalMetadataCache.delete(oldest);
+		}
+	}
+	journalMetadataCache.set(key, {
+		dev: info.dev,
+		ino: info.ino,
+		size: info.size,
+		mtimeMs: info.mtimeMs,
+		ctimeMs: info.ctimeMs,
+		entries,
+	});
+}
+function isNoteCustomType(customType: string | undefined): boolean {
+	return customType === NOTES_BINDING || customType === NOTES_TOUCH;
+}
+function includedJournalHead(head: string, legacy: boolean): boolean {
+	if (legacy) {
+		return true;
+	}
+	const type = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/u.exec(head)?.[1];
+	if (type === undefined || type === "session") {
+		return true;
+	}
+	if (type !== "custom") {
+		return false;
+	}
+	const customType = /"customType"\s*:\s*"([^"]+)"/u.exec(head)?.[1];
+	return customType === undefined || isNoteCustomType(customType);
+}
+function includedJournalEntry(entry: EntryLike, legacy: boolean): boolean {
+	if (legacy || entry.type === "session") {
+		return true;
+	}
+	return entry.type === "custom" && isNoteCustomType(entry.customType);
+}
+async function readJournalMetadataEntries(
+	file: string,
+	legacy: boolean,
+	signal?: AbortSignal,
+): Promise<readonly EntryLike[]> {
+	const entries: EntryLike[] = [];
+	for await (const line of sessionLines(file, signal)) {
+		if (!includedJournalHead(line.head, legacy)) {
+			continue;
+		}
+		const entry = parseSessionLine(await line.text());
+		if (entry !== undefined && includedJournalEntry(entry, legacy)) {
+			entries.push(entry);
+		}
+	}
+	return entries;
 }
 async function journalMetadata(
 	file: string,
 	legacy: boolean,
 	signal?: AbortSignal,
 ): Promise<{ readonly entries: readonly EntryLike[]; readonly found: boolean }> {
-	const entries: EntryLike[] = [];
+	const key = pathComparisonKey(resolve(file));
 	try {
-		for await (const line of sessionLines(file, signal)) {
-			const type = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/u.exec(line.head)?.[1];
-			if (!includedJournalType(type, legacy)) {
-				continue;
+		if (!legacy) {
+			const info = await stat(file);
+			const cached = matchingJournalCache(key, info);
+			if (cached !== undefined) {
+				return { entries: cached, found: true };
 			}
-			const entry = parseSessionLine(await line.text());
-			if (entry !== undefined && includedJournalType(entry.type, legacy)) {
-				entries.push(entry);
-			}
+			const entries = await readJournalMetadataEntries(file, false, signal);
+			rememberJournalCache(key, info, entries);
+			return { entries, found: true };
 		}
-		return { entries, found: true };
+		return { entries: await readJournalMetadataEntries(file, true, signal), found: true };
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
 			throw error;
 		}
-		return { entries, found: false };
+		journalMetadataCache.delete(key);
+		return { entries: [], found: false };
 	}
 }
 /** Read only; opening a SessionManager here could migrate or create an archived source. */
@@ -338,10 +425,10 @@ export async function loadNotesBinding(
 			created: false,
 		};
 	}
-	const [scan, readOnly] = await Promise.all([
-		scanSourceEntries(header.parentSession),
-		isReadOnlySubagent(manager, owner.id),
-	]);
+	const scan =
+		header.parentSession === undefined
+			? { entries: [], missing: [] }
+			: await scanSourceEntries(header.parentSession);
 	const source: NoteSource = {
 		entries: scan.entries,
 		file: header.parentSession,
@@ -365,7 +452,7 @@ export async function loadNotesBinding(
 					absent: [],
 				},
 				source,
-				readOnly,
+				await isReadOnlySubagent(manager, owner.id),
 			)
 		: { version: 1, kind: "project", owner, root, scope: "" };
 	return { binding, source, created: true };

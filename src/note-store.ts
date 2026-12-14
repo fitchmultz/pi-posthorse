@@ -2,12 +2,15 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
+import { createEpochCache, type EpochValue } from "./epoch-cache.ts";
 import { notesDir } from "./files.ts";
 import {
 	queryExecutionCwd,
 	sessionBranchMetadata,
 	sessionEntriesMetadata,
+	sessionEntry,
 	type EventHost,
+	type SessionHost,
 } from "./host.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
@@ -27,6 +30,8 @@ import {
 	notePath,
 	noteRelative,
 	ownedPaths,
+	parseBinding,
+	resolveNoteScopes,
 	sameOwner,
 	sameScope,
 	scopeDirectory,
@@ -34,10 +39,12 @@ import {
 	scopesOf,
 	type NoteAddress,
 	type NoteBinding,
+	type NoteOwner,
 	type NoteScope,
 	type NoteTouchRecord,
+	type ResolvedNoteScope,
 } from "./note-scopes.ts";
-import { noteLookupKey } from "./paths.ts";
+import { noteLookupKey, toPosixSlashes } from "./paths.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
@@ -49,8 +56,62 @@ export type NoteCall = { readonly id: string; readonly rootId: string };
 type Adoption = "owned" | "adopted";
 type AncestorScan = {
 	readonly scopes: readonly NoteScope[];
+	readonly resolvedScopes: readonly ResolvedNoteScope[];
+	readonly lexicalRoots: readonly string[];
 	readonly missing: readonly string[];
 };
+function collectLexicalRoots(
+	resolvedScopes: readonly ResolvedNoteScope[],
+	extraRoots: readonly string[] = [],
+): readonly string[] {
+	const roots = new Set<string>();
+	for (const item of resolvedScopes) {
+		roots.add(item.scope.root);
+		roots.add(item.canonicalRoot);
+	}
+	for (const root of extraRoots) {
+		roots.add(root);
+	}
+	return [...roots];
+}
+function matchesAnyRoot(resolvedPath: string, roots: readonly string[]): boolean {
+	for (const root of roots) {
+		if (inside(root, resolvedPath)) {
+			return true;
+		}
+	}
+	return false;
+}
+function insideAnyRoot(resolvedPath: string, roots: readonly string[]): boolean {
+	if (matchesAnyRoot(resolvedPath, roots)) {
+		return true;
+	}
+	if (process.platform === "darwin") {
+		const alternate = darwinAlternatePath(resolvedPath);
+		if (alternate !== undefined) {
+			return matchesAnyRoot(alternate, roots);
+		}
+	}
+	return false;
+}
+function darwinAlternatePath(resolvedPath: string): string | undefined {
+	if (resolvedPath.startsWith("/var/") || resolvedPath.startsWith("/tmp/")) {
+		return `/private${resolvedPath}`;
+	}
+	if (resolvedPath.startsWith("/private/var/") || resolvedPath.startsWith("/private/tmp/")) {
+		return resolvedPath.slice("/private".length);
+	}
+	return undefined;
+}
+function hasNotesPathSegment(resolvedPath: string): boolean {
+	const slash = toPosixSlashes(resolvedPath);
+	const text = process.platform === "win32" ? slash.toLowerCase() : slash;
+	return (
+		text.includes("/.pi/notes/") ||
+		text.includes("/.forks/") ||
+		text.includes("/.pi/package-notes/")
+	);
+}
 /**
  * One note path as this session may use it: a private copy it can write (own scope, whether or not
  * the file exists yet), or an inherited file it reads in place and copies on first edit.
@@ -65,8 +126,10 @@ export class SessionNotes {
 	readonly #source: NoteSource;
 	readonly #owned: Set<string>;
 	readonly scopes: readonly NoteScope[];
+	readonly resolvedScopes: readonly ResolvedNoteScope[];
+	readonly #lexicalRoots: readonly string[];
 	#ancestorScan: AncestorScan | undefined;
-	#ancestorScanPending: Promise<readonly NoteScope[]> | undefined;
+	#ancestorScanPending: Promise<AncestorScan> | undefined;
 	readonly #revisions = new Map<string, number>();
 	constructor(pi: NotesApi, binding: NoteBinding, manager: NotesManager, source: NoteSource) {
 		this.#pi = pi;
@@ -81,8 +144,15 @@ export class SessionNotes {
 			...(binding.kind === "fork" && binding.source !== null ? [binding.source] : []),
 			...scopesOf([...entries, ...source.entries]),
 		];
+		this.resolvedScopes = resolveNoteScopes(this.scopes);
+		this.#lexicalRoots = collectLexicalRoots(this.resolvedScopes);
 		if (source.file === undefined || source.entries.length > 0 || source.missing.length > 0) {
-			this.#ancestorScan = { scopes: [], missing: source.missing };
+			this.#ancestorScan = {
+				scopes: [],
+				resolvedScopes: [],
+				lexicalRoots: [],
+				missing: source.missing,
+			};
 		}
 	}
 	get directory(): string {
@@ -93,6 +163,14 @@ export class SessionNotes {
 	}
 	get projection(): readonly ProjectedEntry[] {
 		return this.#manager.buildSessionProjection().entries;
+	}
+	couldMatchPath(resolvedPath: string): boolean {
+		return (
+			insideAnyRoot(resolvedPath, this.#lexicalRoots) ||
+			(this.#ancestorScan !== undefined &&
+				insideAnyRoot(resolvedPath, this.#ancestorScan.lexicalRoots)) ||
+			hasNotesPathSegment(resolvedPath)
+		);
 	}
 	revision(path: string): number {
 		return this.#revisions.get(canonicalPath(path)) ?? 0;
@@ -129,17 +207,24 @@ export class SessionNotes {
 			files: normalized,
 		} satisfies NoteTouchRecord);
 	}
-	async #scanAncestors(): Promise<readonly NoteScope[]> {
+	async #scanAncestors(): Promise<AncestorScan> {
 		const file = this.#source.file;
 		if (file === undefined) {
-			return [];
+			return { scopes: [], resolvedScopes: [], lexicalRoots: [], missing: [] };
 		}
 		if (this.#ancestorScanPending === undefined) {
 			const pending = scanSourceEntries(file)
 				.then(({ entries, missing }) => {
 					const scopes = scopesOf(entries);
-					this.#ancestorScan = { scopes, missing };
-					return scopes;
+					const resolvedScopes = resolveNoteScopes(scopes);
+					const scan: AncestorScan = {
+						scopes,
+						resolvedScopes,
+						lexicalRoots: collectLexicalRoots(resolvedScopes),
+						missing,
+					};
+					this.#ancestorScan = scan;
+					return scan;
 				})
 				.finally(() => {
 					if (this.#ancestorScanPending === pending) {
@@ -151,29 +236,32 @@ export class SessionNotes {
 		return this.#ancestorScanPending;
 	}
 	async #loadAncestorScopes(): Promise<{
-		readonly scopes: readonly NoteScope[];
+		readonly scan: AncestorScan;
 		readonly cached: boolean;
 	}> {
 		if (this.#ancestorScanPending !== undefined) {
-			return { scopes: await this.#ancestorScanPending, cached: false };
+			return { scan: await this.#ancestorScanPending, cached: false };
 		}
 		if (
 			this.#ancestorScan !== undefined &&
 			!this.#ancestorScan.missing.some((path) => existsSync(path))
 		) {
-			return { scopes: this.#ancestorScan.scopes, cached: true };
+			return { scan: this.#ancestorScan, cached: true };
 		}
-		return { scopes: await this.#scanAncestors(), cached: false };
+		return { scan: await this.#scanAncestors(), cached: false };
 	}
 	async ancestorScopes(): Promise<readonly NoteScope[]> {
-		return (await this.#loadAncestorScopes()).scopes;
+		return (await this.#loadAncestorScopes()).scan.scopes;
+	}
+	async resolvedAncestorScopes(): Promise<readonly ResolvedNoteScope[]> {
+		return (await this.#loadAncestorScopes()).scan.resolvedScopes;
 	}
 	async selectScope(selector: string): Promise<NoteScope> {
 		const directory = canonicalPath(selector);
-		const matches = (scope: NoteScope) => canonicalPath(scopeDirectory(scope)) === directory;
-		const known = this.scopes.find(matches);
+		const matchesResolved = (item: ResolvedNoteScope) => item.canonicalDirectory === directory;
+		const known = this.resolvedScopes.find(matchesResolved);
 		if (known !== undefined) {
-			return known;
+			return known.scope;
 		}
 		const manifest = await readManifest(directory);
 		if (
@@ -183,15 +271,15 @@ export class SessionNotes {
 		) {
 			return manifest;
 		}
-		const { scopes, cached } = await this.#loadAncestorScopes();
-		const ancestor = scopes.find(matches);
+		const { scan, cached } = await this.#loadAncestorScopes();
+		const ancestor = scan.resolvedScopes.find(matchesResolved);
 		if (ancestor !== undefined) {
-			return ancestor;
+			return ancestor.scope;
 		}
 		if (cached && this.#source.file !== undefined) {
-			const refreshed = (await this.#scanAncestors()).find(matches);
+			const refreshed = (await this.#scanAncestors()).resolvedScopes.find(matchesResolved);
 			if (refreshed !== undefined) {
-				return refreshed;
+				return refreshed.scope;
 			}
 		}
 		throw new Error(
@@ -319,22 +407,101 @@ export type NotesStore = {
 	readonly recovery: (ctx: ExtensionContext) => NotesRecovery | undefined;
 	readonly startCall: (id: string, parent: string | undefined) => NoteCall;
 	readonly finishCall: (id: string) => void;
+	readonly clearCalls: () => void;
 	readonly call: (id: string) => NoteCall;
 };
 type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
-function targetNotesRoot(pi: NotesApi, ctx: ExtensionContext): string {
-	const queried = queryExecutionCwd(pi.events, ctx);
-	if (queried.active) {
-		return canonicalPath(notesDir(queried.resolve()));
+type CanonicalDirCacheEntry = {
+	readonly canonical: string;
+	readonly expiresAt: number;
+};
+const CANONICAL_DIR_TTL_MS = 2_000;
+const CANONICAL_DIR_MAX = 64;
+function createCanonicalNotesDirCache(): (cwd: string) => string {
+	const cache = new Map<string, CanonicalDirCacheEntry>();
+	return (cwd) => {
+		const raw = notesDir(cwd);
+		const now = performance.now();
+		const cached = cache.get(raw);
+		if (cached !== undefined && cached.expiresAt > now) {
+			return cached.canonical;
+		}
+		const canonical = canonicalPath(raw);
+		cache.delete(raw);
+		if (cache.size >= CANONICAL_DIR_MAX) {
+			const oldest = cache.keys().next().value;
+			if (oldest !== undefined) {
+				cache.delete(oldest);
+			}
+		}
+		cache.set(raw, { canonical, expiresAt: now + CANONICAL_DIR_TTL_MS });
+		return canonical;
+	};
+}
+function bindingRootInTail(
+	manager: SessionHost,
+	leaf: EntryLike | undefined,
+	previous: EpochValue<string | undefined>,
+	owner: NoteOwner,
+): { readonly extended: boolean; readonly root: string | undefined } {
+	for (let entry = leaf; entry !== undefined; entry = sessionEntry(manager, entry.parentId)) {
+		if (entry === previous.identity.leaf) {
+			return { extended: true, root: previous.value };
+		}
+		if (entry.type === "custom" && entry.customType === NOTES_BINDING) {
+			const parsed = parseBinding(entry.data);
+			if (parsed !== undefined && sameOwner(parsed.owner, owner)) {
+				return { extended: true, root: parsed.root };
+			}
+		}
 	}
-	const bindings = bindingsOf(sessionEntriesMetadata(ctx.sessionManager));
-	const header = ctx.sessionManager.getHeader();
-	return (
-		bindings.findLast((binding) => header !== null && sameOwner(binding.owner, header))?.root ??
-		canonicalPath(notesDir(ctx.cwd))
-	);
+	return { extended: false, root: undefined };
+}
+function ownerBindingRoot(manager: NotesManager, owner: NoteOwner): string | undefined {
+	const bindings = bindingsOf(sessionEntriesMetadata(manager));
+	return bindings.findLast((binding) => sameOwner(binding.owner, owner))?.root;
+}
+function createBoundRootReader(): {
+	readonly read: (ctx: ExtensionContext) => string | undefined;
+	readonly reset: () => void;
+} {
+	let currentManager: NotesManager | undefined;
+	const cache = createEpochCache<string | undefined>((ctx, identity, previous) => {
+		const manager = currentManager;
+		if (manager === undefined) {
+			return;
+		}
+		const header = manager.getHeader();
+		if (header === null) {
+			return;
+		}
+		if (previous !== undefined && previous.identity.leaf !== undefined) {
+			const tail = bindingRootInTail(ctx.sessionManager, identity.leaf, previous, header);
+			if (tail.extended) {
+				return tail.root;
+			}
+		}
+		return ownerBindingRoot(manager, header);
+	});
+	return {
+		read: (ctx) => {
+			if (ctx.sessionManager.getLeafId() === null) {
+				const header = ctx.sessionManager.getHeader();
+				return header === null ? undefined : ownerBindingRoot(ctx.sessionManager, header);
+			}
+			currentManager = ctx.sessionManager;
+			try {
+				return cache.read(ctx);
+			} finally {
+				currentManager = undefined;
+			}
+		},
+		reset: () => {
+			cache.reset();
+		},
+	};
 }
 function pruneForeignSessionEntries(
 	sessions: Map<string, SessionState>,
@@ -361,12 +528,21 @@ function latestReadyRecovery(
 export function createNotesStore(pi: NotesApi): NotesStore {
 	const sessions = new Map<string, SessionState>();
 	const calls = new Map<string, string>();
+	const canonicalNotesDir = createCanonicalNotesDirCache();
+	const boundRoot = createBoundRootReader();
+	const targetNotesRoot = (ctx: ExtensionContext): string => {
+		const queried = queryExecutionCwd(pi.events, ctx);
+		if (queried.active) {
+			return canonicalNotesDir(queried.resolve());
+		}
+		return boundRoot.read(ctx) ?? canonicalNotesDir(ctx.cwd);
+	};
 
 	const get = (ctx: ExtensionContext): Promise<SessionNotes> => {
 		const ownerKey = sessionKey(ctx);
 		let root: string;
 		try {
-			root = targetNotesRoot(pi, ctx);
+			root = targetNotesRoot(ctx);
 		} catch (error) {
 			return Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}
@@ -383,6 +559,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 				if (sessions.get(key)?.value === initialized) {
 					if (created) {
 						pi.appendEntry(NOTES_BINDING, binding);
+						boundRoot.reset();
 					}
 					sessions.set(key, { kind: "ready", value: session });
 				}
@@ -402,17 +579,28 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		get,
 		startCall(id, parent) {
 			const rootId = parent === undefined ? id : (calls.get(parent) ?? parent);
+			calls.delete(id);
+			if (calls.size >= 1_024) {
+				const oldest = calls.keys().next().value;
+				if (oldest !== undefined) {
+					calls.delete(oldest);
+				}
+			}
 			calls.set(id, rootId);
 			return { id, rootId };
 		},
 		finishCall(id) {
 			calls.delete(id);
 		},
+		clearCalls() {
+			calls.clear();
+			boundRoot.reset();
+		},
 		call: (id) => ({ id, rootId: calls.get(id) ?? id }),
 		recovery: (ctx: ExtensionContext) => {
 			const ownerKey = sessionKey(ctx);
 			try {
-				const root = targetNotesRoot(pi, ctx);
+				const root = targetNotesRoot(ctx);
 				const state = sessions.get(`${ownerKey}\0${root}`);
 				if (state?.kind === "ready") {
 					return state.value.recovery;

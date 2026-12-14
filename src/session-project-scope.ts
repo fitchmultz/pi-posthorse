@@ -9,7 +9,8 @@ import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
 
 const HEADER_CHUNK_BYTES = 4 * 1024;
 const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
-const MAX_CACHED_HEADERS = 65_536;
+const MAX_CACHED_HEADERS = 4_096;
+const MAX_SIBLING_LAYOUTS = 256;
 
 export type SessionFile = {
 	readonly file: string;
@@ -420,6 +421,17 @@ type CachedSiblingLayout = {
 };
 const resolvedSiblingLayouts = new Map<string, CachedSiblingLayout>();
 
+function rememberSiblingLayout(key: string, value: CachedSiblingLayout): void {
+	resolvedSiblingLayouts.delete(key);
+	if (resolvedSiblingLayouts.size >= MAX_SIBLING_LAYOUTS) {
+		const oldest = resolvedSiblingLayouts.keys().next().value;
+		if (oldest !== undefined) {
+			resolvedSiblingLayouts.delete(oldest);
+		}
+	}
+	resolvedSiblingLayouts.set(key, value);
+}
+
 function isValidCachedLayout(cached: CachedSiblingLayout): boolean {
 	if (cached.anchorFile !== undefined && !existsSync(cached.anchorFile)) {
 		return false;
@@ -455,12 +467,17 @@ export function isSubagentFile(file: string, layout: ProjectLayout): boolean {
 	return siblingDir !== undefined && !samePath(dirname(resolved), siblingDir);
 }
 
-async function listSiblingSessionFiles(sessionsRoot: string): Promise<string[]> {
+async function listSiblingSessionFiles(
+	sessionsRoot: string,
+	excludedDir?: string,
+): Promise<string[]> {
+	const excludedKey = excludedDir === undefined ? undefined : pathComparisonKey(excludedDir);
 	try {
 		const entries = await readdir(sessionsRoot, { withFileTypes: true });
 		const siblingDirs = entries
 			.filter((entry) => entry.isDirectory() && !isSubagentRunsDir(entry.name))
-			.map((entry) => join(sessionsRoot, entry.name));
+			.map((entry) => join(sessionsRoot, entry.name))
+			.filter((dir) => excludedKey === undefined || pathComparisonKey(dir) !== excludedKey);
 		return (await mapBatch(siblingDirs, sessionFiles)).flat();
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
@@ -588,6 +605,47 @@ async function matchFallbackCwdLayout(
 	};
 }
 
+async function findSiblingProjectLayout(
+	cwd: string,
+	runCtx: AgentRunContext,
+	readHeader: HeaderReader,
+): Promise<CachedSiblingLayout | undefined> {
+	const expectedDir = join(runCtx.sessionsRoot, encodedCwd(cwd));
+	const expectedFiles = existsSync(expectedDir) ? await sessionFiles(expectedDir) : [];
+	if (expectedFiles.length > 0) {
+		const ownerInExpected = await matchOwnerSiblingLayout({
+			cwd,
+			runCtx,
+			siblingFiles: expectedFiles,
+			readHeader,
+		});
+		if (ownerInExpected !== undefined) {
+			return ownerInExpected;
+		}
+	}
+	const remainingFiles = await listSiblingSessionFiles(
+		runCtx.sessionsRoot,
+		expectedFiles.length > 0 ? expectedDir : undefined,
+	);
+	const allFiles = [...expectedFiles, ...remainingFiles];
+	if (allFiles.length === 0) {
+		return undefined;
+	}
+	const ownerInRemaining =
+		remainingFiles.length > 0
+			? await matchOwnerSiblingLayout({
+					cwd,
+					runCtx,
+					siblingFiles: remainingFiles,
+					readHeader,
+				})
+			: undefined;
+	return (
+		ownerInRemaining ??
+		matchFallbackCwdLayout({ cwd, runCtx, siblingFiles: allFiles, readHeader })
+	);
+}
+
 async function discoverSiblingProjectLayout(
 	cwd: string,
 	runCtx: AgentRunContext,
@@ -596,21 +654,12 @@ async function discoverSiblingProjectLayout(
 	const cacheKey = `${pathComparisonKey(runCtx.sessionsRoot)}\0${runCtx.ownerId}\0${pathComparisonKey(cwd)}`;
 	const cached = resolvedSiblingLayouts.get(cacheKey);
 	if (cached !== undefined && isValidCachedLayout(cached)) {
+		rememberSiblingLayout(cacheKey, cached);
 		return cached.layout;
 	}
-	const siblingFiles = await listSiblingSessionFiles(runCtx.sessionsRoot);
-	if (siblingFiles.length === 0) {
-		return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };
-	}
-	const lookup: SiblingLookup = {
-		cwd,
-		runCtx,
-		siblingFiles,
-		readHeader,
-	};
-	const match = (await matchOwnerSiblingLayout(lookup)) ?? (await matchFallbackCwdLayout(lookup));
+	const match = await findSiblingProjectLayout(cwd, runCtx, readHeader);
 	if (match !== undefined) {
-		resolvedSiblingLayouts.set(cacheKey, match);
+		rememberSiblingLayout(cacheKey, match);
 		return match.layout;
 	}
 	return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };
@@ -781,78 +830,4 @@ export function searchRootFor(layout: ProjectLayout, files: readonly string[]): 
 	return files.every((file) => insideDir(sessionsRoot, file))
 		? sessionsRoot
 		: (presentText(parse(resolve(first)).root) ?? resolve("/"));
-}
-
-type RunOwner =
-	| { readonly kind: "file"; readonly file: string }
-	| { readonly kind: "current" }
-	| undefined;
-
-export type MembershipConfig = {
-	readonly cwd: string;
-	readonly localCwd?: string | undefined;
-	readonly currentFile?: string | undefined;
-	readonly ancestorFiles?: readonly string[] | undefined;
-	readonly readHeader: HeaderReader;
-	readonly ownerOf: (file: string) => RunOwner;
-};
-
-function matchesProjectCwd(headerCwd: string | undefined, config: MembershipConfig): boolean {
-	const cwd = presentText(headerCwd);
-	if (cwd === undefined) {
-		return false;
-	}
-	return (
-		samePath(cwd, config.cwd) ||
-		(config.localCwd !== undefined && samePath(cwd, config.localCwd))
-	);
-}
-
-/** Scope memoization is owned by one enumeration; forked and subagent runs inherit their parent's project. */
-export function membership(config: MembershipConfig): (file: string) => Promise<boolean> {
-	const visible = new Map<string, boolean>();
-	const rawCurrent = presentText(config.currentFile);
-	const currentKey = rawCurrent === undefined ? undefined : pathComparisonKey(rawCurrent);
-	const ancestors = new Set((config.ancestorFiles ?? []).map((file) => pathComparisonKey(file)));
-	const fileBelongs = async (
-		resolvedFile: string,
-		key: string,
-		header: SessionHeaderInfo,
-	): Promise<boolean> => {
-		if (key === currentKey || ancestors.has(key)) {
-			return true;
-		}
-		const parent = presentText(header.parentSession);
-		if (parent !== undefined) {
-			const resolvedParent = resolve(parent);
-			if ((await config.readHeader(resolvedParent)) !== undefined) {
-				return belongs(resolvedParent);
-			}
-		}
-		const owner = config.ownerOf(resolvedFile);
-		if (owner?.kind === "current") {
-			return true;
-		}
-		if (owner !== undefined) {
-			return belongs(owner.file);
-		}
-		return matchesProjectCwd(header.cwd, config);
-	};
-	const belongs = async (file: string): Promise<boolean> => {
-		const resolved = resolve(file);
-		const key = pathComparisonKey(resolved);
-		const known = visible.get(key);
-		if (known !== undefined) {
-			return known;
-		}
-		visible.set(key, false);
-		const header = await config.readHeader(resolved);
-		if (header === undefined) {
-			return false;
-		}
-		const allowed = await fileBelongs(resolved, key, header);
-		visible.set(key, allowed);
-		return allowed;
-	};
-	return belongs;
 }

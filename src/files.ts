@@ -300,35 +300,71 @@ function migrationTarget(moved: string): string {
 	}
 	return target;
 }
+type NotesDirCacheEntry = {
+	readonly local: string;
+	readonly moved: string | undefined;
+	readonly expiresAt: number;
+};
+const NOTES_DIR_CACHE_TTL_MS = 2_000;
+const NOTES_DIR_CACHE_MAX = 64;
+const notesDirCache = new Map<string, NotesDirCacheEntry>();
+
+export function clearNotesDirCache(): void {
+	notesDirCache.clear();
+}
+function migrateCheckoutNotes(local: string, moved: string): void {
+	if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() !== true) {
+		return;
+	}
+	mkdirSync(dirname(moved), { recursive: true });
+	// Notes an older Posthorse wrote here after an earlier move keep a folder of their own.
+	const target = migrationTarget(moved);
+	try {
+		renameSync(local, target);
+	} catch (error) {
+		if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
+			throw error;
+		}
+		return;
+	}
+	try {
+		// Sessions still running an older Posthorse keep reaching the notes until they reload.
+		symlinkSync(moved, local, "junction");
+	} catch (error) {
+		if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
+			throw error;
+		}
+		// Notes are already outside the checkout; the compatibility link is optional.
+	}
+}
+function rememberNotesDir(key: string, entry: NotesDirCacheEntry): void {
+	notesDirCache.delete(key);
+	if (notesDirCache.size >= NOTES_DIR_CACHE_MAX) {
+		const oldest = notesDirCache.keys().next().value;
+		if (oldest !== undefined) {
+			notesDirCache.delete(oldest);
+		}
+	}
+	notesDirCache.set(key, entry);
+}
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
+	const key = `${cwd}\0${getAgentDir()}`;
+	const now = performance.now();
+	const cached = notesDirCache.get(key);
+	if (cached !== undefined && cached.expiresAt > now) {
+		if (cached.moved !== undefined) {
+			migrateCheckoutNotes(cached.local, cached.moved);
+			return cached.moved;
+		}
+		return cached.local;
+	}
 	const root = notesRoot(cwd);
 	const local = join(root, CONFIG_DIR_NAME, "notes");
 	const moved = packageNotes(root, cwd);
-	if (moved === undefined) {
-		return local;
+	if (moved !== undefined) {
+		migrateCheckoutNotes(local, moved);
 	}
-	if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
-		mkdirSync(dirname(moved), { recursive: true });
-		// Notes an older Posthorse wrote here after an earlier move keep a folder of their own.
-		const target = migrationTarget(moved);
-		try {
-			renameSync(local, target);
-		} catch (error) {
-			if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
-				throw error;
-			}
-			return moved;
-		}
-		try {
-			// Sessions still running an older Posthorse keep reaching the notes until they reload.
-			symlinkSync(moved, local, "junction");
-		} catch (error) {
-			if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
-				throw error;
-			}
-			// Notes are already outside the checkout; the compatibility link is optional.
-		}
-	}
-	return moved;
+	rememberNotesDir(key, { local, moved, expiresAt: now + NOTES_DIR_CACHE_TTL_MS });
+	return moved ?? local;
 }
