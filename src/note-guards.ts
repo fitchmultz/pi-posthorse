@@ -133,21 +133,23 @@ function forkScopeDirectory(root: string, canonicalTarget: string): string | und
 		: undefined;
 }
 async function noteAddress(path: string, session: SessionNotes): Promise<NoteAddress | undefined> {
-	if (!session.couldMatchPath(resolve(path))) {
-		return undefined;
-	}
-	const known = addressOfResolved(path, session.resolvedScopes);
+	const canonicalTarget = canonicalPath(path);
+	const known = addressOfResolved(path, session.resolvedScopes, canonicalTarget);
 	if (known !== undefined) {
 		return known;
+	}
+	if (!session.couldMatchPath(resolve(path)) && !session.couldMatchPath(canonicalTarget)) {
+		return undefined;
 	}
 	// An unavailable ancestor cannot identify additional notes; ordinary file tools still run.
 	const resolvedAncestors = await session.resolvedAncestorScopes().catch(() => []);
 	const ancestor =
-		resolvedAncestors.length === 0 ? undefined : addressOfResolved(path, resolvedAncestors);
+		resolvedAncestors.length === 0
+			? undefined
+			: addressOfResolved(path, resolvedAncestors, canonicalTarget);
 	if (ancestor !== undefined) {
 		return ancestor;
 	}
-	const canonicalTarget = canonicalPath(path);
 	for (const { scope } of [...session.resolvedScopes, ...resolvedAncestors]) {
 		const selector = forkScopeDirectory(scope.root, canonicalTarget);
 		if (selector !== undefined) {

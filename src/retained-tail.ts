@@ -141,18 +141,15 @@ export function findRetainedTailEnd(
 			);
 }
 
-type CachedRetainedTail = {
+type CachedJournalTail = {
 	readonly manager: object;
 	readonly sessionId: string;
 	readonly file: string | undefined;
 	readonly leaf: EntryLike | undefined;
-	readonly summaryIndex: number;
-	readonly length: number;
-	readonly first: MessageLike | undefined;
-	readonly summary: MessageLike | undefined;
-	readonly last: MessageLike | undefined;
 	readonly staleKey: string;
-	readonly end: number | undefined;
+	readonly retained: readonly MessageLike[];
+	readonly projection: readonly ProjectedEntry[];
+	projected?: readonly MessageLike[] | undefined;
 };
 export type RetainedTailLookup = {
 	readonly find: (
@@ -163,64 +160,55 @@ export type RetainedTailLookup = {
 	) => number | undefined;
 	readonly reset: () => void;
 };
-function matchesTailCache(
-	cached: CachedRetainedTail,
-	current: Omit<CachedRetainedTail, "end">,
+function matchesJournalTailCache(
+	cached: CachedJournalTail,
+	current: Pick<CachedJournalTail, "manager" | "sessionId" | "file" | "leaf" | "staleKey">,
 ): boolean {
 	return (
 		cached.manager === current.manager &&
 		cached.sessionId === current.sessionId &&
 		cached.file === current.file &&
 		cached.leaf === current.leaf &&
-		cached.summaryIndex === current.summaryIndex &&
-		cached.length === current.length &&
-		cached.first === current.first &&
-		cached.summary === current.summary &&
-		cached.last === current.last &&
 		cached.staleKey === current.staleKey
 	);
 }
 export function createRetainedTailLookup(projectionCache?: ProjectionCache): RetainedTailLookup {
-	let cached: CachedRetainedTail | undefined;
+	let cached: CachedJournalTail | undefined;
 	return {
 		reset: () => {
 			cached = undefined;
 		},
 		find: (messages, summaryIndex, ctx, { stale, staleKey }) => {
 			const identity = sessionIdentity(ctx.sessionManager);
-			const key: Omit<CachedRetainedTail, "end"> = {
+			const key = {
 				manager: ctx.sessionManager,
 				sessionId: identity.sessionId,
 				file: identity.file,
 				leaf: identity.leaf,
-				summaryIndex,
-				length: messages.length,
-				first: messages[0],
-				summary: messages[summaryIndex],
-				last: messages.at(-1),
 				staleKey,
 			};
-			if (cached !== undefined && matchesTailCache(cached, key)) {
-				return cached.end;
+			if (cached === undefined || !matchesJournalTailCache(cached, key)) {
+				const branch = sessionBranchMetadata(ctx.sessionManager);
+				const retainedIds = journalRetainedIds(branch);
+				let retained: readonly MessageLike[] = [];
+				let projection: readonly ProjectedEntry[] = [];
+				if (retainedIds !== undefined && retainedIds.size > 0) {
+					projection =
+						projectionCache === undefined
+							? sessionProjection(ctx.sessionManager)
+							: projectionCache.read(ctx).entries;
+					retained = retainedProjectedMessages(projection, retainedIds, stale);
+				}
+				cached = { ...key, retained, projection };
 			}
-			const branch = sessionBranchMetadata(ctx.sessionManager);
-			const retainedIds = journalRetainedIds(branch);
-			let end: number | undefined;
-			if (retainedIds !== undefined && retainedIds.size > 0) {
-				const projection =
-					projectionCache === undefined
-						? sessionProjection(ctx.sessionManager)
-						: projectionCache.read(ctx).entries;
-				const retained = retainedProjectedMessages(projection, retainedIds, stale);
-				end =
-					retained.length === 0
-						? undefined
-						: retainedTailEnd(messages, summaryIndex, retained, () =>
-								projection.flatMap((item) => item.messages),
-							);
+			const active = cached;
+			if (active.retained.length === 0) {
+				return;
 			}
-			cached = { ...key, end };
-			return end;
+			return retainedTailEnd(messages, summaryIndex, active.retained, () => {
+				active.projected ??= active.projection.flatMap((item) => item.messages);
+				return active.projected;
+			});
 		},
 	};
 }

@@ -52,7 +52,7 @@ await test("notesDir caches git root lookups for repeated calls on the same cwd"
 	}
 });
 
-await test("ordinary file tool calls skip realpathSync and ancestor scans while still tracking notes", async (t) => {
+await test("ordinary file tool calls skip ancestor scans and git walks while still tracking notes and directory aliases", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-guard-fastpath-")));
 	t.after(() => {
 		clearNotesDirCache();
@@ -66,6 +66,8 @@ await test("ordinary file tool calls skip realpathSync and ancestor scans while 
 	mkdirSync(notesRoot, { recursive: true });
 	const noteFile = join(notesRoot, "task.md");
 	writeFileSync(noteFile, "initial note");
+	const notesAlias = join(cwd, "notes-alias");
+	symlinkSync(notesRoot, notesAlias, "dir");
 
 	const parentFile = join(cwd, "parent.jsonl");
 	symlinkSync(parentFile, parentFile);
@@ -87,9 +89,9 @@ await test("ordinary file tool calls skip realpathSync and ancestor scans while 
 	const { extension, runtime } = await loadFixture(
 		createPosthorse(() => ({ enabled: true, reserveTokens: 16_384 })),
 	);
-	const appended: string[] = [];
+	const appended: { readonly type: string; readonly data: unknown }[] = [];
 	runtime.appendEntry = (customType, data) => {
-		appended.push(customType);
+		appended.push({ type: customType, data });
 		manager.appendCustomEntry(customType, data);
 	};
 	const ctx = {
@@ -106,6 +108,8 @@ await test("ordinary file tool calls skip realpathSync and ancestor scans while 
 	const toolEnds = requireValue(extension.handlers.get("tool_execution_end"));
 
 	const realpathNativeSpy = t.mock.method(fs.realpathSync, "native");
+	const existsSpy = t.mock.method(fs, "existsSync");
+	syncBuiltinESMExports();
 	try {
 		for (let i = 0; i < 10; i++) {
 			const toolCallId = `read-${i}`;
@@ -124,27 +128,47 @@ await test("ordinary file tool calls skip realpathSync and ancestor scans while 
 		}
 		assert.equal(
 			realpathNativeSpy.mock.callCount(),
-			0,
-			"non-note file reads must not call realpathSync.native",
+			10,
+			"non-note file reads should only canonicalize the target path once, never scopes or git roots",
 		);
+		assert.equal(existsSpy.mock.callCount(), 0, "non-note file reads must not walk git roots");
 	} finally {
 		realpathNativeSpy.mock.restore();
+		existsSpy.mock.restore();
+		syncBuiltinESMExports();
 	}
 
-	const noteCallId = "read-note";
-	for (const handler of toolCalls) {
-		await handler({ toolName: "read", toolCallId: noteCallId, input: { path: noteFile } }, ctx);
+	// Reading and writing through a directory symlink alias still tracks the note and prepares writes.
+	const aliasNote = join(notesAlias, "task.md");
+	const forkDir = join(notesRoot, scope);
+	const aliasDir = join(cwd, "fork-alias");
+	mkdirSync(forkDir, { recursive: true });
+	symlinkSync(forkDir, aliasDir, "dir");
+	const aliasForkNote = join(aliasDir, "task.md");
+	for (const [toolCallId, toolName, path] of [
+		["read-note", "read", noteFile],
+		["read-alias", "read", aliasNote],
+		["write-alias", "write", aliasForkNote],
+	] as const) {
+		for (const handler of toolCalls) {
+			await handler({ toolName, toolCallId, input: { path } }, ctx);
+		}
+		for (const handler of toolResults) {
+			await handler({ toolName, toolCallId, input: { path }, isError: false }, ctx);
+		}
+		for (const handler of toolEnds) {
+			await handler({ toolName, toolCallId }, ctx);
+		}
 	}
-	for (const handler of toolResults) {
-		await handler(
-			{ toolName: "read", toolCallId: noteCallId, input: { path: noteFile }, isError: false },
-			ctx,
-		);
-	}
-	for (const handler of toolEnds) {
-		await handler({ toolName: "read", toolCallId: noteCallId }, ctx);
-	}
-	assert.ok(appended.includes("posthorse-note-touch"));
+	const touches = appended.filter((entry) => entry.type === "posthorse-note-touch");
+	assert.ok(
+		touches.some((entry) => JSON.stringify(entry.data).includes('"toolCallId":"read-alias"')),
+		"reads through a symlinked notes directory alias must record a note touch",
+	);
+	assert.ok(
+		touches.some((entry) => JSON.stringify(entry.data).includes('"toolCallId":"write-alias"')),
+		"writes through a symlinked fork notes directory alias must record a note touch",
+	);
 });
 
 await test("LLM turn hooks reuse buildSessionProjection, SettingsManager, and skip getAllTools when codemode section exists", async (t) => {
@@ -306,10 +330,25 @@ await test("sameRetainedMessage avoids JSON.stringify on large text messages and
 			},
 		},
 	};
-	const messages = [{ role: "compactionSummary", summary: "record" }, event];
+	const summary = { role: "compactionSummary", summary: "record" };
+	const interleaved = { role: "system", content: "interleaved" };
+	const trailingUser = { role: "user", content: "next" };
 	const lookup = createRetainedTailLookup();
-	assert.equal(lookup.find(messages, 0, ctx, { stale: () => false, staleKey: "none" }), 2);
-	assert.equal(lookup.find(messages, 0, ctx, { stale: () => false, staleKey: "none" }), 2);
+	assert.equal(
+		lookup.find([summary, event, interleaved, trailingUser], 0, ctx, {
+			stale: () => false,
+			staleKey: "none",
+		}),
+		2,
+	);
+	assert.equal(
+		lookup.find([summary, interleaved, event, trailingUser], 0, ctx, {
+			stale: () => false,
+			staleKey: "none",
+		}),
+		3,
+		"reordered middle messages on the same leaf must recompute the retained-tail boundary",
+	);
 	assert.equal(projectionCalls, 1);
 });
 

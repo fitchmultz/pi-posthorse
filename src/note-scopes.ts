@@ -398,12 +398,13 @@ function matchResolvedTarget(
 export function addressOfResolved(
 	path: string,
 	resolvedScopes: readonly ResolvedNoteScope[],
+	canonicalTarget?: string,
 ): NoteAddress | undefined {
 	if (resolvedScopes.length === 0) {
 		return undefined;
 	}
 	const directories = resolvedScopes.map((item) => item.canonicalDirectory);
-	for (const target of [canonicalPath(path), resolve(path)]) {
+	for (const target of [canonicalTarget ?? canonicalPath(path), resolve(path)]) {
 		const matched = matchResolvedTarget(target, resolvedScopes, directories);
 		if (matched !== undefined) {
 			return matched ?? undefined;
