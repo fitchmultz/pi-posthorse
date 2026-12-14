@@ -222,25 +222,21 @@ function inputRecords(
 		return record === undefined ? [] : [record];
 	});
 }
+function isRequest(record: RecoveryRecord): boolean {
+	return record.label === "owner input" || record.kind === "delegated";
+}
 function anchors(records: readonly RecoveryRecord[]): {
 	fixed: RecoveryRecord[];
 	others: RecoveryRecord[];
 } {
-	const firstAssignment = records.find((record) => record.kind === "delegated");
+	// Origin changes the label, not the number of anchors competing for the recovery budget.
 	const firstRequest =
-		records.find((record) => record.label === "owner input") ??
-		firstAssignment ??
+		records.find(isRequest) ??
 		records.find((record) => record.supersededBy === undefined) ??
 		records[0];
-	const latestOwner = records.findLast((record) => record.kind === "owner");
+	const latestDirective = records.findLast((record) => record.kind !== "coordination");
 	const latestOverall = records.findLast((record) => record.supersededBy === undefined);
-	const selected = new Set([
-		firstRequest,
-		latestOwner,
-		firstAssignment,
-		records.findLast((record) => record.kind === "delegated"),
-		latestOverall,
-	]);
+	const selected = new Set([firstRequest, latestDirective, latestOverall]);
 	return {
 		fixed: records.filter((record) => selected.has(record)),
 		others: records.filter((record) => !selected.has(record)),
@@ -342,10 +338,7 @@ function findRootMission(
 	for (let index = windows.length - 1; index >= 0; index--) {
 		const window = windows[index];
 		const directives = directivesAt(index);
-		const root =
-			directives.find(
-				(record) => record.label === "owner input" || record.kind === "delegated",
-			) ?? directives[0];
+		const root = directives.find(isRequest) ?? directives[0];
 		if (root === undefined || window === undefined) {
 			continue;
 		}

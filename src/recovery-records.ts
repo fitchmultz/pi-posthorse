@@ -43,7 +43,7 @@ function visibleCoordination(entry: EntryLike): boolean {
 function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | undefined {
 	if (entry.type === "message" && entry.message?.role === "user") {
 		return origin.delegated
-			? { kind: "delegated", label: "delegated assignment", content: entry.message.content }
+			? { kind: "delegated", label: "assignment", content: entry.message.content }
 			: { kind: "owner", label: "owner input", content: entry.message.content };
 	}
 	if (ownerAnswer(entry, origin.ownerQuestion)) {

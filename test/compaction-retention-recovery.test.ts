@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as PiAi from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ProjectedSessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import {
+	SessionManager,
+	type ProjectedSessionEntry,
+	type SessionMessageEntry,
+} from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../index.ts";
+import { freshPayloadChars } from "../src/budget.ts";
 import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_AUTOMATIC_HANDOFF_CHARS,
@@ -583,6 +588,44 @@ await test("3C: automaticRecovery uses scaled cap above 20,000 on 464k contexts 
 // 3D: Root-mission anchor & model-tagged carried inputs
 // ============================================================================
 
+await test("mixed delegation keeps the first owner constraint and latest task within a tight rollover budget", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendModelChange("faux", "test-model-0000");
+	manager.appendMessage(userMessage("Past request."));
+	manager.appendCompaction(AUTO_HANDOFF_PREFIX, null, 50_000, posthorseDetails("threshold"));
+	manager.appendMessage(userMessage("No edits."));
+	manager.appendMessage(userMessage("Watch only."));
+	manager.appendMessage(userMessage("Report."));
+	manager.appendMessage({
+		role: "system",
+		content: "",
+		sections: { delegation_role: "Assigned by parent." },
+		timestamp: 2,
+	});
+	manager.appendMessage(userMessage("Review.", 3));
+	manager.appendMessage(userMessage("Continue.", 4));
+	const entries = manager.getBranch();
+	const projected = manager.buildSessionProjection().entries;
+	const host = policyHost({ contextWindow: 64_000, keepRecentTokens: 0 });
+	const capacity = freshPayloadChars(host, 0, {
+		cap: Number.MAX_SAFE_INTEGER,
+		guidance: "effective",
+	});
+	const recover = (chars: number) =>
+		requireValue(
+			automaticRecovery(
+				entries,
+				projected,
+				{ host, toolTokens: (capacity - chars) / 2 },
+				false,
+			),
+		).handoff;
+	const summary = recover(1_800);
+	assert.match(summary, /\[owner input [^\n]+\]\nNo edits\./);
+	assert.match(summary, /\[assignment [^\n]+\]\nContinue\./);
+	assert.ok(recover(1_080).length <= 1_080);
+});
+
 await test("a fresh delegation keeps its origin through edits, unrelated section patches and rollover", () => {
 	const entries: EntryLike[] = [
 		{
@@ -614,11 +657,8 @@ await test("a fresh delegation keeps its origin through edits, unrelated section
 	const { handoff } = buildAutoRecovery(entries, [], MAX_HANDOFF_CHARS, {
 		ownerQuestionRegistered: false,
 	});
-	assert.match(
-		handoff,
-		/\[delegated assignment; carried [^\n]+entry edit\]\nUpdated assignment\./,
-	);
-	assert.match(handoff, /\[delegated assignment [^\n]+entry continued\]\nContinue\./);
+	assert.match(handoff, /\[assignment; carried [^\n]+entry edit\]\nUpdated assignment\./);
+	assert.match(handoff, /\[assignment [^\n]+entry continued\]\nContinue\./);
 	assert.doesNotMatch(handoff, /\[owner input|Discard this version/);
 });
 
