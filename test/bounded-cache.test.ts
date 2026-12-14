@@ -32,6 +32,13 @@ await test("BoundedCache enforces FIFO and LRU eviction caps", () => {
 	assert.equal(lru.get("b"), undefined, "LRU evicts least recently used entry");
 	assert.equal(lru.get("c"), 3);
 	assert.equal(lru.size, 2);
+
+	const nullableKeys = new BoundedCache<string | undefined, number>({ maxEntries: 1 });
+	nullableKeys.set(undefined, 10);
+	nullableKeys.set("next", 20);
+	assert.equal(nullableKeys.size, 1);
+	assert.equal(nullableKeys.get(undefined), undefined);
+	assert.equal(nullableKeys.get("next"), 20);
 });
 
 await test("BoundedCache expires entries using injected monotonic clock", () => {

@@ -53,9 +53,9 @@ export class BoundedCache<Key, Value> {
 	set(key: Key, value: Value): void {
 		this.#entries.delete(key);
 		if (this.#entries.size >= this.#maxEntries) {
-			const oldest = this.#entries.keys().next().value;
-			if (oldest !== undefined) {
-				this.#entries.delete(oldest);
+			const oldest = this.#entries.keys().next();
+			if (oldest.done !== true) {
+				this.#entries.delete(oldest.value);
 			}
 		}
 		this.#entries.set(key, {
