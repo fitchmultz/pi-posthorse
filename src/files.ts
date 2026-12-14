@@ -26,6 +26,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { BoundedCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
 import { samePath } from "./paths.ts";
 
@@ -303,11 +304,13 @@ function migrationTarget(moved: string): string {
 type NotesDirCacheEntry = {
 	readonly local: string;
 	readonly moved: string | undefined;
-	readonly expiresAt: number;
 };
 const NOTES_DIR_CACHE_TTL_MS = 2_000;
 const NOTES_DIR_CACHE_MAX = 64;
-const notesDirCache = new Map<string, NotesDirCacheEntry>();
+const notesDirCache = new BoundedCache<string, NotesDirCacheEntry>({
+	maxEntries: NOTES_DIR_CACHE_MAX,
+	ttlMs: NOTES_DIR_CACHE_TTL_MS,
+});
 
 export function clearNotesDirCache(): void {
 	notesDirCache.clear();
@@ -337,22 +340,11 @@ function migrateCheckoutNotes(local: string, moved: string): void {
 		// Notes are already outside the checkout; the compatibility link is optional.
 	}
 }
-function rememberNotesDir(key: string, entry: NotesDirCacheEntry): void {
-	notesDirCache.delete(key);
-	if (notesDirCache.size >= NOTES_DIR_CACHE_MAX) {
-		const oldest = notesDirCache.keys().next().value;
-		if (oldest !== undefined) {
-			notesDirCache.delete(oldest);
-		}
-	}
-	notesDirCache.set(key, entry);
-}
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
 	const key = `${cwd}\0${getAgentDir()}`;
-	const now = performance.now();
 	const cached = notesDirCache.get(key);
-	if (cached !== undefined && cached.expiresAt > now) {
+	if (cached !== undefined) {
 		if (cached.moved !== undefined) {
 			migrateCheckoutNotes(cached.local, cached.moved);
 			return cached.moved;
@@ -365,6 +357,6 @@ export function notesDir(cwd: string): string {
 	if (moved !== undefined) {
 		migrateCheckoutNotes(local, moved);
 	}
-	rememberNotesDir(key, { local, moved, expiresAt: now + NOTES_DIR_CACHE_TTL_MS });
+	notesDirCache.set(key, { local, moved });
 	return moved ?? local;
 }

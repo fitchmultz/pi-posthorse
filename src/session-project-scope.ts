@@ -1,7 +1,8 @@
-import { type Dirent, existsSync, type Stats } from "node:fs";
+import { type Dirent, existsSync } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
+import { BoundedCache, StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
 import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
@@ -160,53 +161,7 @@ function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
 	}
 }
 
-type CachedHeader = {
-	readonly dev: number;
-	readonly ino: number;
-	readonly size: number;
-	readonly mtimeMs: number;
-	readonly ctimeMs: number;
-	readonly header: SessionHeaderInfo | undefined;
-};
-const cachedHeaders = new Map<string, CachedHeader>();
-
-function matchingCachedHeader(key: string, info: Stats): CachedHeader | undefined {
-	const cached = cachedHeaders.get(key);
-	if (cached === undefined) {
-		return undefined;
-	}
-	if (
-		cached.dev === info.dev &&
-		cached.ino === info.ino &&
-		cached.size === info.size &&
-		cached.mtimeMs === info.mtimeMs &&
-		cached.ctimeMs === info.ctimeMs
-	) {
-		cachedHeaders.delete(key);
-		cachedHeaders.set(key, cached);
-		return cached;
-	}
-	cachedHeaders.delete(key);
-	return undefined;
-}
-
-function rememberHeader(key: string, info: Stats, header: SessionHeaderInfo | undefined): void {
-	cachedHeaders.delete(key);
-	if (cachedHeaders.size >= MAX_CACHED_HEADERS) {
-		const oldest = cachedHeaders.keys().next().value;
-		if (oldest !== undefined) {
-			cachedHeaders.delete(oldest);
-		}
-	}
-	cachedHeaders.set(key, {
-		dev: info.dev,
-		ino: info.ino,
-		size: info.size,
-		mtimeMs: info.mtimeMs,
-		ctimeMs: info.ctimeMs,
-		header,
-	});
-}
+const cachedHeaders = new StatCache<SessionHeaderInfo | undefined>(MAX_CACHED_HEADERS);
 
 type HeaderChunkStep =
 	| { readonly done: true; readonly header: SessionHeaderInfo | undefined }
@@ -287,12 +242,12 @@ async function readSessionHeader(
 		if (!info.isFile()) {
 			return undefined;
 		}
-		const cached = matchingCachedHeader(key, info);
+		const cached = cachedHeaders.get(key, info);
 		if (cached !== undefined) {
-			return cached.header;
+			return cached.value;
 		}
 		const header = await scanSessionHeader(file, signal);
-		rememberHeader(key, info, header);
+		cachedHeaders.set(key, info, header);
 		return header;
 	} catch (error) {
 		signal?.throwIfAborted();
@@ -419,18 +374,10 @@ type CachedSiblingLayout = {
 	readonly anchorFile?: string | undefined;
 	readonly layout: DiscoveredLayout;
 };
-const resolvedSiblingLayouts = new Map<string, CachedSiblingLayout>();
-
-function rememberSiblingLayout(key: string, value: CachedSiblingLayout): void {
-	resolvedSiblingLayouts.delete(key);
-	if (resolvedSiblingLayouts.size >= MAX_SIBLING_LAYOUTS) {
-		const oldest = resolvedSiblingLayouts.keys().next().value;
-		if (oldest !== undefined) {
-			resolvedSiblingLayouts.delete(oldest);
-		}
-	}
-	resolvedSiblingLayouts.set(key, value);
-}
+const resolvedSiblingLayouts = new BoundedCache<string, CachedSiblingLayout>({
+	maxEntries: MAX_SIBLING_LAYOUTS,
+	touchOnGet: true,
+});
 
 function isValidCachedLayout(cached: CachedSiblingLayout): boolean {
 	if (cached.anchorFile !== undefined && !existsSync(cached.anchorFile)) {
@@ -653,13 +600,15 @@ async function discoverSiblingProjectLayout(
 ): Promise<DiscoveredLayout> {
 	const cacheKey = `${pathComparisonKey(runCtx.sessionsRoot)}\0${runCtx.ownerId}\0${pathComparisonKey(cwd)}`;
 	const cached = resolvedSiblingLayouts.get(cacheKey);
-	if (cached !== undefined && isValidCachedLayout(cached)) {
-		rememberSiblingLayout(cacheKey, cached);
-		return cached.layout;
+	if (cached !== undefined) {
+		if (isValidCachedLayout(cached)) {
+			return cached.layout;
+		}
+		resolvedSiblingLayouts.delete(cacheKey);
 	}
 	const match = await findSiblingProjectLayout(cwd, runCtx, readHeader);
 	if (match !== undefined) {
-		rememberSiblingLayout(cacheKey, match);
+		resolvedSiblingLayouts.set(cacheKey, match);
 		return match.layout;
 	}
 	return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };

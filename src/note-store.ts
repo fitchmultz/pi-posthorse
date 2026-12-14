@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { BoundedCache } from "./bounded-cache.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { createEpochCache, type EpochValue } from "./epoch-cache.ts";
 import { notesDir } from "./files.ts";
@@ -413,30 +414,22 @@ export type NotesStore = {
 type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
-type CanonicalDirCacheEntry = {
-	readonly canonical: string;
-	readonly expiresAt: number;
-};
 const CANONICAL_DIR_TTL_MS = 2_000;
 const CANONICAL_DIR_MAX = 64;
+const MAX_TRACKED_CALLS = 1_024;
 function createCanonicalNotesDirCache(): (cwd: string) => string {
-	const cache = new Map<string, CanonicalDirCacheEntry>();
+	const cache = new BoundedCache<string, string>({
+		maxEntries: CANONICAL_DIR_MAX,
+		ttlMs: CANONICAL_DIR_TTL_MS,
+	});
 	return (cwd) => {
 		const raw = notesDir(cwd);
-		const now = performance.now();
 		const cached = cache.get(raw);
-		if (cached !== undefined && cached.expiresAt > now) {
-			return cached.canonical;
+		if (cached !== undefined) {
+			return cached;
 		}
 		const canonical = canonicalPath(raw);
-		cache.delete(raw);
-		if (cache.size >= CANONICAL_DIR_MAX) {
-			const oldest = cache.keys().next().value;
-			if (oldest !== undefined) {
-				cache.delete(oldest);
-			}
-		}
-		cache.set(raw, { canonical, expiresAt: now + CANONICAL_DIR_TTL_MS });
+		cache.set(raw, canonical);
 		return canonical;
 	};
 }
@@ -527,7 +520,7 @@ function latestReadyRecovery(
 }
 export function createNotesStore(pi: NotesApi): NotesStore {
 	const sessions = new Map<string, SessionState>();
-	const calls = new Map<string, string>();
+	const calls = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
 	const canonicalNotesDir = createCanonicalNotesDirCache();
 	const boundRoot = createBoundRootReader();
 	const targetNotesRoot = (ctx: ExtensionContext): string => {
@@ -579,13 +572,6 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		get,
 		startCall(id, parent) {
 			const rootId = parent === undefined ? id : (calls.get(parent) ?? parent);
-			calls.delete(id);
-			if (calls.size >= 1_024) {
-				const oldest = calls.keys().next().value;
-				if (oldest !== undefined) {
-					calls.delete(oldest);
-				}
-			}
 			calls.set(id, rootId);
 			return { id, rootId };
 		},

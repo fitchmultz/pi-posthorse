@@ -5,6 +5,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { BoundedCache } from "./bounded-cache.ts";
 import { queryExecutionCwd } from "./host.ts";
 import { isRecord } from "./contracts.ts";
 import {
@@ -252,23 +253,13 @@ function legacyTarget(raw: string, captured: CapturedCall): string | undefined {
 	return isAbsolute(path) ? resolve(path) : resolve(captured.resolveCwd(), path);
 }
 const MAX_TRACKED_CALLS = 1_024;
-function setBounded<Value>(map: Map<string, Value>, key: string, value: Value): void {
-	map.delete(key);
-	if (map.size >= MAX_TRACKED_CALLS) {
-		const oldest = map.keys().next().value;
-		if (oldest !== undefined) {
-			map.delete(oldest);
-		}
-	}
-	map.set(key, value);
-}
 export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
-	const calls = new Map<string, CapturedCall>();
-	const originalPaths = new Map<string, string>();
+	const calls = new BoundedCache<string, CapturedCall>({ maxEntries: MAX_TRACKED_CALLS });
+	const originalPaths = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
 	pi.on("tool_execution_start", (event) => {
 		const args: unknown = event.args;
 		if (isCoreFileTool(event.toolName) && isRecord(args) && typeof args.path === "string") {
-			setBounded(originalPaths, event.toolCallId, args.path);
+			originalPaths.set(event.toolCallId, args.path);
 		}
 	});
 	pi.on("tool_call", async (event, ctx) => {
@@ -305,7 +296,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 				coreTarget = target;
 			}
 		}
-		setBounded(calls, event.toolCallId, { ...captured, coreTarget });
+		calls.set(event.toolCallId, { ...captured, coreTarget });
 	});
 	pi.on("tool_result", async (event) => {
 		const captured = calls.get(event.toolCallId);

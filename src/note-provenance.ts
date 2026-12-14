@@ -1,7 +1,8 @@
-import { statSync, type Stats } from "node:fs";
+import { statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
 import { noteLookupKey, pathComparisonKey, toPosixSlashes } from "./paths.ts";
@@ -40,53 +41,8 @@ export type SourceScan = {
 	readonly missing: readonly string[];
 };
 type Candidate = SnapshotNote & { readonly cleared: boolean };
-type CachedJournalMetadata = {
-	readonly dev: number;
-	readonly ino: number;
-	readonly size: number;
-	readonly mtimeMs: number;
-	readonly ctimeMs: number;
-	readonly entries: readonly EntryLike[];
-};
 const MAX_CACHED_JOURNAL_METADATA = 128;
-const journalMetadataCache = new Map<string, CachedJournalMetadata>();
-
-function matchingJournalCache(key: string, info: Stats): readonly EntryLike[] | undefined {
-	const cached = journalMetadataCache.get(key);
-	if (cached === undefined) {
-		return undefined;
-	}
-	if (
-		cached.dev === info.dev &&
-		cached.ino === info.ino &&
-		cached.size === info.size &&
-		cached.mtimeMs === info.mtimeMs &&
-		cached.ctimeMs === info.ctimeMs
-	) {
-		journalMetadataCache.delete(key);
-		journalMetadataCache.set(key, cached);
-		return cached.entries;
-	}
-	journalMetadataCache.delete(key);
-	return undefined;
-}
-function rememberJournalCache(key: string, info: Stats, entries: readonly EntryLike[]): void {
-	journalMetadataCache.delete(key);
-	if (journalMetadataCache.size >= MAX_CACHED_JOURNAL_METADATA) {
-		const oldest = journalMetadataCache.keys().next().value;
-		if (oldest !== undefined) {
-			journalMetadataCache.delete(oldest);
-		}
-	}
-	journalMetadataCache.set(key, {
-		dev: info.dev,
-		ino: info.ino,
-		size: info.size,
-		mtimeMs: info.mtimeMs,
-		ctimeMs: info.ctimeMs,
-		entries,
-	});
-}
+const journalMetadataCache = new StatCache<readonly EntryLike[]>(MAX_CACHED_JOURNAL_METADATA);
 function isNoteCustomType(customType: string | undefined): boolean {
 	return customType === NOTES_BINDING || customType === NOTES_TOUCH;
 }
@@ -136,12 +92,12 @@ async function journalMetadata(
 	try {
 		if (!legacy) {
 			const info = await stat(file);
-			const cached = matchingJournalCache(key, info);
+			const cached = journalMetadataCache.get(key, info);
 			if (cached !== undefined) {
-				return { entries: cached, found: true };
+				return { entries: cached.value, found: true };
 			}
 			const entries = await readJournalMetadataEntries(file, false, signal);
-			rememberJournalCache(key, info, entries);
+			journalMetadataCache.set(key, info, entries);
 			return { entries, found: true };
 		}
 		return { entries: await readJournalMetadataEntries(file, true, signal), found: true };
