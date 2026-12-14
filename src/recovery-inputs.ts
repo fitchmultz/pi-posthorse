@@ -4,7 +4,7 @@ import {
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
-import { chainsAncestry, classifyBoundary } from "./boundary.ts";
+import { chainsAncestry, contextStartBefore } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
 import { toolCalls } from "./message-text.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
@@ -36,25 +36,6 @@ function createBranchLookup(
 			.map(({ sourceEntry }) => sourceEntry.id),
 	);
 	return { edits: contextEdits(entries), omittedIds, indexById: indexEntriesById(entries) };
-}
-
-function windowBoundsBefore(
-	entries: readonly EntryLike[],
-	end: number,
-	indexById: ReadonlyMap<string, number>,
-): { readonly start: number; readonly boundaryIndex: number; readonly boundary?: EntryLike } {
-	for (let index = end - 1; index >= 0; index--) {
-		const boundary = entries[index];
-		if (boundary === undefined || classifyBoundary(boundary) === undefined) {
-			continue;
-		}
-		const firstKeptId =
-			boundary.type === "compaction" ? presentText(boundary.firstKeptEntryId) : undefined;
-		const kept = firstKeptId === undefined ? undefined : indexById.get(firstKeptId);
-		const start = kept !== undefined && kept < end ? kept : index + 1;
-		return { start, boundaryIndex: index, boundary };
-	}
-	return { start: 0, boundaryIndex: -1 };
 }
 
 function formatModelRef(
@@ -232,14 +213,6 @@ function indexEntriesById(entries: readonly EntryLike[]): ReadonlyMap<string, nu
 	}
 	return indexById;
 }
-export function automaticChainStart(entries: readonly EntryLike[]): number {
-	const indexById = indexEntriesById(entries);
-	let window = windowBoundsBefore(entries, entries.length, indexById);
-	while (chainsAncestry(window.boundary) && window.boundaryIndex >= 0) {
-		window = windowBoundsBefore(entries, window.boundaryIndex, indexById);
-	}
-	return window.start;
-}
 function windowOwners(
 	entries: readonly EntryLike[],
 	bounds: { readonly start: number; readonly end: number },
@@ -272,13 +245,13 @@ function earlierWindowSlices(
 	readonly chainStart: number;
 	readonly windows: readonly EarlierWindow[];
 } {
-	const current = windowBoundsBefore(entries, entries.length, indexById);
+	const current = contextStartBefore(entries, entries.length, indexById);
 	const windows: EarlierWindow[] = [];
 	let window = current;
 	while (window.boundary !== undefined && chainsAncestry(window.boundary)) {
 		const closedBy = window.boundary;
 		const end = window.boundaryIndex;
-		window = windowBoundsBefore(entries, end, indexById);
+		window = contextStartBefore(entries, end, indexById);
 		windows.push({
 			closedBy,
 			start: window.start,

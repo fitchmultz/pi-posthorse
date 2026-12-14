@@ -98,21 +98,48 @@ export function activeBoundaryIndex(projected: readonly ProjectedEntry[]): numbe
 		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
 	);
 }
+function keptIndexBefore(
+	entries: readonly EntryLike[],
+	end: number,
+	firstKeptId: string,
+	indexById: ReadonlyMap<string, number> | undefined,
+): number {
+	if (indexById !== undefined) {
+		const indexed = indexById.get(firstKeptId);
+		return indexed !== undefined && indexed < end ? indexed : -1;
+	}
+	return entries.findIndex(
+		(candidate, candidateIndex) => candidateIndex < end && candidate.id === firstKeptId,
+	);
+}
+/** First active branch entry in `entries.slice(0, end)`, using an optional id index for multi-window walks. */
+export function contextStartBefore(
+	entries: readonly EntryLike[],
+	end: number,
+	indexById?: ReadonlyMap<string, number>,
+): {
+	readonly start: number;
+	readonly boundaryIndex: number;
+	readonly boundary?: EntryLike;
+} {
+	for (let index = end - 1; index >= 0; index--) {
+		const boundary = entries[index];
+		if (boundary === undefined || classifyBoundary(boundary) === undefined) {
+			continue;
+		}
+		const firstKeptId =
+			boundary.type === "compaction" ? presentText(boundary.firstKeptEntryId) : undefined;
+		const kept =
+			firstKeptId === undefined ? -1 : keptIndexBefore(entries, end, firstKeptId, indexById);
+		return { start: kept >= 0 ? kept : index + 1, boundaryIndex: index, boundary };
+	}
+	return { start: 0, boundaryIndex: -1 };
+}
 /** First active branch entry, including tails retained by Pi's own /compact. */
 export function contextStart(entries: readonly EntryLike[]): {
 	start: number;
 	boundary?: EntryLike;
 } {
-	const index = entries.findLastIndex((entry) => classifyBoundary(entry) !== undefined);
-	const boundary = entries[index];
-	if (boundary === undefined) {
-		return { start: 0 };
-	}
-	const firstKeptId =
-		boundary.type === "compaction" ? presentText(boundary.firstKeptEntryId) : undefined;
-	const kept =
-		firstKeptId === undefined
-			? -1
-			: entries.findIndex((candidate) => candidate.id === firstKeptId);
-	return { start: kept >= 0 ? kept : index + 1, boundary };
+	const { start, boundary } = contextStartBefore(entries, entries.length);
+	return boundary === undefined ? { start } : { start, boundary };
 }
