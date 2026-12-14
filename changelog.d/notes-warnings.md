@@ -1,1 +1,0 @@
-- Notes lists and searches count only results, show discovery warnings separately, and ignore Finder’s `.DS_Store` file in `.forks/`.

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.10.70 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
+- Notes lists and searches count only results, show discovery warnings separately, and ignore Finder’s `.DS_Store` file in `.forks/`.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep discovery warnings out of note counts and search results (#277) ([0bb782b](https://github.com/fitchmultz/pi-posthorse/commit/0bb782be5174fac24b046305a8de7030bb3c0e0b))
+
+### What's Changed
+
+- Keep discovery warnings out of note counts and search results by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/277
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.69...v0.10.70
+
 ## 0.10.69 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
