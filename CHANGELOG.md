@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.73 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: track literal Pi file targets without reinterpreting historical paths (#281) ([245e76a](https://github.com/fitchmultz/pi-posthorse/commit/245e76a4f44039df65bb16e7754cc7ab72fbea35))
+
+### What's Changed
+
+- fix: track literal Pi file targets without reinterpreting historical paths by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/281
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.72...v0.10.73
+
 ## 0.10.72 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
