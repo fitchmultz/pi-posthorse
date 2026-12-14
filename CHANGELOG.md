@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+## 0.10.72 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Rollover points to a complete task note already visible in a retained read instead of asking the agent to read it again.
 - Rollover reports the last line actually read, without counting a final newline as an extra line.
+
+<!-- npm-release:unreleased:end -->
+
+- Use retained note text and report exact read ranges at rollover (PIF-360) (#280) ([1558341](https://github.com/fitchmultz/pi-posthorse/commit/1558341e35bf0d7fcea83345ee3127d524d2acbe))
+
+### What's Changed
+
+- Use retained note text and report exact read ranges at rollover (PIF-360) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/280
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.71...v0.10.72
 
 ## 0.10.71 - 2026-12-14
 
