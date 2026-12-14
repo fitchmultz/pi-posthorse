@@ -8,10 +8,16 @@ import {
 	isReminderType,
 	type EntryLike,
 	type PolicyContext,
+	type ProjectedEntry,
 	type ReminderFingerprint,
 } from "./contracts.ts";
 import { contextStart, isWindow } from "./boundary.ts";
-import { createEpochCache, type EpochValue, type SessionContext } from "./epoch-cache.ts";
+import {
+	createEpochCache,
+	type EpochValue,
+	type ProjectionCache,
+	type SessionContext,
+} from "./epoch-cache.ts";
 import { sessionEntry, sessionProjection, type SessionHost } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
 
@@ -30,6 +36,7 @@ type ReminderFacts = {
 export type ReminderLookup = {
 	readonly reset: () => void;
 	readonly read: (ctx: SessionContext) => ReminderFacts;
+	readonly projectionEntries?: ((ctx: SessionContext) => readonly ProjectedEntry[]) | undefined;
 };
 export type ContextMessage = {
 	readonly role: string;
@@ -104,9 +111,16 @@ export function reminderFingerprint(
 	return typeof windowId === "string" ? fingerprintOf(windowId, host) : undefined;
 }
 type JournalReminder = { readonly id: string; readonly key: string };
-function activeJournalReminders(ctx: SessionContext): readonly JournalReminder[] {
+function activeJournalReminders(
+	ctx: SessionContext,
+	reminders: ReminderLookup,
+): readonly JournalReminder[] {
 	const projected: JournalReminder[] = [];
-	for (const item of sessionProjection(ctx.sessionManager)) {
+	const entries =
+		reminders.projectionEntries === undefined
+			? sessionProjection(ctx.sessionManager)
+			: reminders.projectionEntries(ctx);
+	for (const item of entries) {
 		const id = item.sourceEntry.id;
 		const first = item.messages[0];
 		if (
@@ -150,6 +164,7 @@ function matchReminderEntryIds(
 export type RemovableReminderPredicate = (message: ContextMessage, index: number) => boolean;
 export type ReminderFilterResult = {
 	readonly stale: StaleReminderPredicate;
+	readonly staleKey: string;
 	readonly removable: RemovableReminderPredicate;
 	readonly newlySuppressedIds: readonly string[];
 };
@@ -194,6 +209,11 @@ function collectNewlySuppressedIds(
  * its journal entry id is marked suppressed so later assistant replies or setting reversals never
  * re-insert it mid-history.
  */
+function staleKeyOf(compactionDisabled: boolean, fingerprint: ReminderFingerprint): string {
+	return compactionDisabled
+		? "disabled"
+		: `${fingerprint.windowId}\0${fingerprint.contextWindow ?? ""}\0${fingerprint.reserveTokens ?? ""}`;
+}
 export function reminderFilter(
 	messages: readonly ContextMessage[],
 	ctx: SessionContext,
@@ -202,15 +222,16 @@ export function reminderFilter(
 ): ReminderFilterResult {
 	const never = () => false;
 	if (!messages.some(isReminderMessage)) {
-		return { stale: never, removable: never, newlySuppressedIds: [] };
+		return { stale: never, staleKey: "none", removable: never, newlySuppressedIds: [] };
 	}
 	const budget = budgetFor(host);
 	const compactionDisabled =
 		budget === undefined ? !host.getCompactionSettings().enabled : budget.state === "disabled";
 	const fingerprint = reminderFingerprint(ctx, host, reminders, messages);
 	if (fingerprint === undefined) {
-		return { stale: never, removable: never, newlySuppressedIds: [] };
+		return { stale: never, staleKey: "none", removable: never, newlySuppressedIds: [] };
 	}
+	const staleKey = staleKeyOf(compactionDisabled, fingerprint);
 	const stale: StaleReminderPredicate = (message) =>
 		isReminderMessage(message) &&
 		(compactionDisabled || !reminderMatches(message.details, fingerprint));
@@ -224,7 +245,7 @@ export function reminderFilter(
 	const entryIds =
 		facts === undefined
 			? new Map<number, string>()
-			: matchReminderEntryIds(messages, activeJournalReminders(ctx));
+			: matchReminderEntryIds(messages, activeJournalReminders(ctx, reminders));
 	const held = messagesHeldByProviderSummary(messages);
 	const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
 	const removable: RemovableReminderPredicate = (message, index) => {
@@ -248,7 +269,7 @@ export function reminderFilter(
 		suppressedIds,
 		entryIds,
 	});
-	return { stale, removable, newlySuppressedIds };
+	return { stale, staleKey, removable, newlySuppressedIds };
 }
 /** Persist filtered trailing current-window reminder IDs so subsequent turns never re-insert them. */
 export function persistSuppressedReminders(
@@ -417,8 +438,14 @@ function scanAncestry(
 		suppressedIds: collectSuppressedIds(active),
 	};
 }
-export function createReminderLookup(): ReminderLookup {
-	return createEpochCache<ReminderFacts>((ctx, identity, previous) =>
+export function createReminderLookup(projection?: ProjectionCache): ReminderLookup {
+	const cache = createEpochCache<ReminderFacts>((ctx, identity, previous) =>
 		scanAncestry(ctx.sessionManager, identity.leaf, previous),
 	);
+	return {
+		...cache,
+		...(projection === undefined
+			? {}
+			: { projectionEntries: (ctx: SessionContext) => projection.read(ctx).entries }),
+	};
 }

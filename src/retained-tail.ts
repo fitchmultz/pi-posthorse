@@ -1,5 +1,11 @@
 import { isRecord, type EntryLike, type MessageLike, type ProjectedEntry } from "./contracts.ts";
-import { sessionBranchMetadata, sessionProjection, type SessionHost } from "./host.ts";
+import type { ProjectionCache } from "./epoch-cache.ts";
+import {
+	sessionBranchMetadata,
+	sessionIdentity,
+	sessionProjection,
+	type SessionHost,
+} from "./host.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
@@ -135,6 +141,90 @@ export function findRetainedTailEnd(
 			);
 }
 
+type CachedRetainedTail = {
+	readonly manager: object;
+	readonly sessionId: string;
+	readonly file: string | undefined;
+	readonly leaf: EntryLike | undefined;
+	readonly summaryIndex: number;
+	readonly length: number;
+	readonly first: MessageLike | undefined;
+	readonly summary: MessageLike | undefined;
+	readonly last: MessageLike | undefined;
+	readonly staleKey: string;
+	readonly end: number | undefined;
+};
+export type RetainedTailLookup = {
+	readonly find: (
+		messages: readonly MessageLike[],
+		summaryIndex: number,
+		ctx: { readonly sessionManager: SessionHost },
+		options: { readonly stale: StaleReminderPredicate; readonly staleKey: string },
+	) => number | undefined;
+	readonly reset: () => void;
+};
+function matchesTailCache(
+	cached: CachedRetainedTail,
+	current: Omit<CachedRetainedTail, "end">,
+): boolean {
+	return (
+		cached.manager === current.manager &&
+		cached.sessionId === current.sessionId &&
+		cached.file === current.file &&
+		cached.leaf === current.leaf &&
+		cached.summaryIndex === current.summaryIndex &&
+		cached.length === current.length &&
+		cached.first === current.first &&
+		cached.summary === current.summary &&
+		cached.last === current.last &&
+		cached.staleKey === current.staleKey
+	);
+}
+export function createRetainedTailLookup(projectionCache?: ProjectionCache): RetainedTailLookup {
+	let cached: CachedRetainedTail | undefined;
+	return {
+		reset: () => {
+			cached = undefined;
+		},
+		find: (messages, summaryIndex, ctx, { stale, staleKey }) => {
+			const identity = sessionIdentity(ctx.sessionManager);
+			const key: Omit<CachedRetainedTail, "end"> = {
+				manager: ctx.sessionManager,
+				sessionId: identity.sessionId,
+				file: identity.file,
+				leaf: identity.leaf,
+				summaryIndex,
+				length: messages.length,
+				first: messages[0],
+				summary: messages[summaryIndex],
+				last: messages.at(-1),
+				staleKey,
+			};
+			if (cached !== undefined && matchesTailCache(cached, key)) {
+				return cached.end;
+			}
+			const branch = sessionBranchMetadata(ctx.sessionManager);
+			const retainedIds = journalRetainedIds(branch);
+			let end: number | undefined;
+			if (retainedIds !== undefined && retainedIds.size > 0) {
+				const projection =
+					projectionCache === undefined
+						? sessionProjection(ctx.sessionManager)
+						: projectionCache.read(ctx).entries;
+				const retained = retainedProjectedMessages(projection, retainedIds, stale);
+				end =
+					retained.length === 0
+						? undefined
+						: retainedTailEnd(messages, summaryIndex, retained, () =>
+								projection.flatMap((item) => item.messages),
+							);
+			}
+			cached = { ...key, end };
+			return end;
+		},
+	};
+}
+
 /**
  * Presenters such as pi-change-working-dir replace a custom message's content and details with
  * system sections but preserve its timestamp. Timestamp/order correlation is their integration
@@ -155,6 +245,18 @@ function isOpaquePresentation(journal: MessageLike, event: MessageLike): boolean
 export type ProjectedMessageMatcher = (journal: MessageLike, event: MessageLike) => boolean;
 type EnvelopeCollision = (journal: MessageLike, envelope: string) => boolean;
 
+const envelopeIdentityCache = new WeakMap<object, string>();
+
+function cachedEnvelopeIdentity(message: MessageLike): string {
+	const cached = envelopeIdentityCache.get(message);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const computed = envelopeIdentity(message);
+	envelopeIdentityCache.set(message, computed);
+	return computed;
+}
+
 /** Queued messages can share a timestamp. Do not infer a rewrite when the journal is ambiguous. */
 export function projectedMessageMatcher(
 	projected: () => readonly MessageLike[],
@@ -164,12 +266,179 @@ export function projectedMessageMatcher(
 		byTimestamp ??= Map.groupBy(projected(), (message) => message.timestamp);
 		return (
 			(byTimestamp.get(journal.timestamp) ?? []).filter(
-				(other) => other.role === journal.role && envelopeIdentity(other) === envelope,
+				(other) =>
+					other.role === journal.role && cachedEnvelopeIdentity(other) === envelope,
 			).length > 1
 		);
 	};
 	return (journal, event) =>
 		sameRetainedMessage(journal, event, hasCollision) || isOpaquePresentation(journal, event);
+}
+
+function sameOptionalScalar(left: unknown, right: unknown): boolean {
+	if (left === right) {
+		return true;
+	}
+	return (left === undefined || left === null) && (right === undefined || right === null);
+}
+
+function isJsonNull(value: unknown): boolean {
+	return value === null || (typeof value === "number" && !Number.isFinite(value));
+}
+
+function isJsonArrayNull(value: unknown): boolean {
+	return (
+		value === undefined ||
+		isJsonNull(value) ||
+		typeof value === "function" ||
+		typeof value === "symbol"
+	);
+}
+
+function isOmittedObjectProp(value: unknown): boolean {
+	return value === undefined || typeof value === "function" || typeof value === "symbol";
+}
+
+function isPlainJsonObject(value: object): value is Record<string, unknown> {
+	const proto: unknown = Object.getPrototypeOf(value);
+	return (proto === Object.prototype || proto === null) && !("toJSON" in value);
+}
+
+function fastJsonArrayEqual(left: readonly unknown[], right: readonly unknown[]): boolean {
+	if (left.length !== right.length) {
+		return false;
+	}
+	for (let index = 0; index < left.length; index++) {
+		const a = left[index];
+		const b = right[index];
+		if (a === b) {
+			continue;
+		}
+		if (isJsonArrayNull(a) || isJsonArrayNull(b)) {
+			if (!isJsonArrayNull(a) || !isJsonArrayNull(b)) {
+				return false;
+			}
+			continue;
+		}
+		if (!fastJsonEqual(a, b)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function definedObjectKeys(record: Readonly<Record<string, unknown>>): string[] {
+	const keys: string[] = [];
+	for (const key of Object.keys(record)) {
+		if (!isOmittedObjectProp(record[key])) {
+			keys.push(key);
+		}
+	}
+	return keys;
+}
+
+function fastJsonObjectEqual(
+	left: Readonly<Record<string, unknown>>,
+	right: Readonly<Record<string, unknown>>,
+): boolean {
+	const leftKeys = definedObjectKeys(left);
+	const rightKeys = definedObjectKeys(right);
+	if (leftKeys.length !== rightKeys.length) {
+		return false;
+	}
+	for (let index = 0; index < leftKeys.length; index++) {
+		const key = leftKeys[index];
+		if (key === undefined || key !== rightKeys[index]) {
+			return false;
+		}
+		if (!fastJsonEqual(left[key], right[key])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isNonJsonPrimitive(value: unknown): boolean {
+	return typeof value === "function" || typeof value === "symbol" || typeof value === "bigint";
+}
+
+function fastJsonCompositeEqual(left: object, right: object): boolean {
+	if (Array.isArray(left) && Array.isArray(right)) {
+		return fastJsonArrayEqual(left, right);
+	}
+	if (isPlainJsonObject(left) && isPlainJsonObject(right)) {
+		return fastJsonObjectEqual(left, right);
+	}
+	return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function isNonNullObject(value: unknown): value is object {
+	return typeof value === "object" && value !== null;
+}
+
+function fastJsonEqual(left: unknown, right: unknown): boolean {
+	if (left === right) {
+		return true;
+	}
+	if (isJsonNull(left) || isJsonNull(right)) {
+		return isJsonNull(left) && isJsonNull(right);
+	}
+	if (!isNonNullObject(left) || !isNonNullObject(right)) {
+		return isNonJsonPrimitive(left) || isNonJsonPrimitive(right)
+			? JSON.stringify(left) === JSON.stringify(right)
+			: false;
+	}
+	return fastJsonCompositeEqual(left, right);
+}
+
+function sameOptionalJsonField(left: unknown, right: unknown): boolean {
+	if (sameOptionalScalar(left, right)) {
+		return true;
+	}
+	return fastJsonEqual(left, right);
+}
+
+function sameToolResultIdentity(journal: MessageLike, event: MessageLike): boolean {
+	return (
+		sameOptionalScalar(journal.timestamp, event.timestamp) &&
+		sameOptionalScalar(journal.toolCallId, event.toolCallId) &&
+		sameOptionalScalar(journal.toolName, event.toolName) &&
+		sameOptionalScalar(journal.namespace, event.namespace) &&
+		sameOptionalScalar(journal.isError, event.isError) &&
+		sameOptionalScalar(journal.excludeFromContext, event.excludeFromContext) &&
+		sameOptionalJsonField(journal.nestedCalls, event.nestedCalls)
+	);
+}
+
+function sameEnvelopeToolScalars(journal: MessageLike, event: MessageLike): boolean {
+	return (
+		sameOptionalScalar(journal.timestamp, event.timestamp) &&
+		sameOptionalScalar(journal.customType, event.customType) &&
+		sameOptionalScalar(journal.toolCallId, event.toolCallId) &&
+		sameOptionalScalar(journal.toolName, event.toolName) &&
+		sameOptionalScalar(journal.namespace, event.namespace) &&
+		sameOptionalScalar(journal.isError, event.isError)
+	);
+}
+
+function sameEnvelopeOutcomeScalars(journal: MessageLike, event: MessageLike): boolean {
+	return (
+		sameOptionalScalar(journal.summary, event.summary) &&
+		sameOptionalScalar(journal.command, event.command) &&
+		sameOptionalScalar(journal.output, event.output) &&
+		sameOptionalScalar(journal.stopReason, event.stopReason) &&
+		sameOptionalScalar(journal.errorMessage, event.errorMessage) &&
+		sameOptionalScalar(journal.excludeFromContext, event.excludeFromContext)
+	);
+}
+
+function sameEnvelope(journal: MessageLike, event: MessageLike): boolean {
+	return (
+		sameEnvelopeToolScalars(journal, event) &&
+		sameEnvelopeOutcomeScalars(journal, event) &&
+		sameOptionalJsonField(journal.details, event.details) &&
+		sameOptionalJsonField(journal.nestedCalls, event.nestedCalls)
+	);
 }
 
 /**
@@ -187,12 +456,15 @@ export function sameRetainedMessage(
 		return false;
 	}
 	if (hasToolResultIdentity(journal)) {
-		return toolResultIdentity(journal) === toolResultIdentity(event);
+		return sameToolResultIdentity(journal, event);
 	}
-	const envelope = envelopeIdentity(journal);
-	return (
-		envelope === envelopeIdentity(event) &&
-		sameMessageContent(journal, event, () => hasCollision?.(journal, envelope) === true)
+	if (!sameEnvelope(journal, event)) {
+		return false;
+	}
+	return sameMessageContent(
+		journal,
+		event,
+		() => hasCollision?.(journal, cachedEnvelopeIdentity(journal)) === true,
 	);
 }
 
@@ -202,18 +474,6 @@ function hasToolResultIdentity(message: MessageLike): boolean {
 		typeof message.toolCallId === "string" &&
 		message.toolCallId !== ""
 	);
-}
-
-function toolResultIdentity(message: MessageLike): string {
-	return JSON.stringify([
-		message.timestamp,
-		message.toolCallId,
-		message.toolName,
-		message.namespace,
-		message.isError,
-		message.nestedCalls,
-		message.excludeFromContext,
-	]);
 }
 
 function envelopeIdentity(message: MessageLike): string {
@@ -285,6 +545,9 @@ function sameMessageContent(
 	event: MessageLike,
 	hasCollision: () => boolean,
 ): boolean {
+	if (journal.content === event.content) {
+		return true;
+	}
 	if (
 		journal.timestamp !== undefined &&
 		Array.isArray(journal.content) &&
@@ -295,8 +558,5 @@ function sameMessageContent(
 	) {
 		return true;
 	}
-	return (
-		journal.content === event.content ||
-		JSON.stringify(journal.content) === JSON.stringify(event.content)
-	);
+	return fastJsonEqual(journal.content, event.content);
 }

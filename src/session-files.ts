@@ -25,6 +25,7 @@ import {
 	uniquePaths,
 } from "./paths.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
+import { membership } from "./session-membership.ts";
 import {
 	destinationHistoryDir,
 	fileSource,
@@ -32,7 +33,6 @@ import {
 	isEncodedSessionDir,
 	isSubagentFile,
 	isSubagentRunsDir,
-	membership,
 	newestFirst,
 	resolveProjectLayout,
 	searchRootFor,
@@ -617,6 +617,12 @@ async function hasEligibleCandidate(
 
 async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise<string[]> {
 	const baseFiles = await collectBaseProjectFiles(input.layout, input.currentFile);
+	if (input.fileKeyMatch !== undefined) {
+		const directBase = baseFiles.filter(input.fileKeyMatch);
+		if (await hasEligibleCandidate(directBase, input.belongs)) {
+			return uniquePaths(directBase);
+		}
+	}
 	const siblingDirs = await siblingSessionDirs(input.layout);
 	const siblingFiles = (await mapBatch(siblingDirs, sessionFiles)).flat();
 	if (input.fileKeyMatch !== undefined) {

@@ -351,31 +351,66 @@ export function matchNoteDirectory(
 	}
 	return;
 }
-export function addressOf(path: string, scopes: readonly NoteScope[]): NoteAddress | undefined {
-	const candidates = scopes.map((scope) => ({
-		scope,
-		directory: canonicalPath(scopeDirectory(scope)),
-	}));
+export type ResolvedNoteScope = {
+	readonly scope: NoteScope;
+	readonly directory: string;
+	readonly canonicalDirectory: string;
+	readonly canonicalRoot: string;
+	readonly canonicalForksDir: string | undefined;
+};
+export function resolveNoteScopes(scopes: readonly NoteScope[]): readonly ResolvedNoteScope[] {
+	return scopes.map((scope) => {
+		const directory = scopeDirectory(scope);
+		const canonicalRoot = canonicalPath(scope.root);
+		return {
+			scope,
+			directory,
+			canonicalDirectory: scope.scope === "" ? canonicalRoot : canonicalPath(directory),
+			canonicalRoot,
+			canonicalForksDir:
+				scope.scope === "" ? canonicalPath(join(scope.root, ".forks")) : undefined,
+		};
+	});
+}
+function matchResolvedTarget(
+	target: string,
+	resolvedScopes: readonly ResolvedNoteScope[],
+	directories: readonly string[],
+): NoteAddress | null | undefined {
+	const match = matchNoteDirectory(target, directories);
+	const candidate =
+		match === undefined
+			? undefined
+			: resolvedScopes.find((item) => item.canonicalDirectory === match.directory);
+	if (match !== undefined && candidate !== undefined) {
+		return addressIn(candidate.scope, match.path);
+	}
+	if (
+		resolvedScopes.some(
+			(item) =>
+				item.canonicalForksDir !== undefined && inside(item.canonicalForksDir, target),
+		)
+	) {
+		return null;
+	}
+	return undefined;
+}
+export function addressOfResolved(
+	path: string,
+	resolvedScopes: readonly ResolvedNoteScope[],
+): NoteAddress | undefined {
+	if (resolvedScopes.length === 0) {
+		return undefined;
+	}
+	const directories = resolvedScopes.map((item) => item.canonicalDirectory);
 	for (const target of [canonicalPath(path), resolve(path)]) {
-		const match = matchNoteDirectory(
-			target,
-			candidates.map((candidate) => candidate.directory),
-		);
-		const candidate =
-			match === undefined
-				? undefined
-				: candidates.find((item) => item.directory === match.directory);
-		if (match !== undefined && candidate !== undefined) {
-			return addressIn(candidate.scope, match.path);
-		}
-		if (
-			scopes.some(
-				(scope) =>
-					scope.scope === "" && inside(canonicalPath(join(scope.root, ".forks")), target),
-			)
-		) {
-			return;
+		const matched = matchResolvedTarget(target, resolvedScopes, directories);
+		if (matched !== undefined) {
+			return matched ?? undefined;
 		}
 	}
-	return;
+	return undefined;
+}
+export function addressOf(path: string, scopes: readonly NoteScope[]): NoteAddress | undefined {
+	return addressOfResolved(path, resolveNoteScopes(scopes));
 }
