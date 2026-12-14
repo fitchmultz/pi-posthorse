@@ -271,14 +271,18 @@ export type ReconciledFileLists = {
 	readonly readFiles: readonly string[];
 	readonly modifiedFiles: readonly string[];
 };
-type FailedCoreOps = {
-	readonly read: ReadonlySet<string>;
-	readonly write: ReadonlySet<string>;
-};
-function unnamespacedCoreTool(
+type CoreOp = "read" | "write" | "edit";
+type CoreReceipt = { readonly resolved: string; readonly ok: boolean };
+type CoreReceipts = Readonly<Record<CoreOp, ReadonlyMap<string, readonly CoreReceipt[]>>>;
+
+function isCoreOp(name: string | undefined): name is CoreOp {
+	return name === "read" || name === "write" || name === "edit";
+}
+
+function unnamespacedCoreOp(
 	call: LinkedCall | undefined,
 	message: MessageLike,
-): string | undefined {
+): CoreOp | undefined {
 	if (
 		call === undefined ||
 		call.block.namespace !== undefined ||
@@ -286,16 +290,15 @@ function unnamespacedCoreTool(
 	) {
 		return undefined;
 	}
-	const name = call.block.name;
-	return name !== undefined && isCoreFileTool(name) ? name : undefined;
+	return isCoreOp(call.block.name) ? call.block.name : undefined;
 }
 
-function coreCallPath(
+function coreCallReceipt(
 	call: LinkedCall | undefined,
 	message: MessageLike,
-): { readonly name: string; readonly rawPath: string; readonly resolved: string } | undefined {
-	const name = unnamespacedCoreTool(call, message);
-	if (name === undefined || call === undefined) {
+): { readonly op: CoreOp; readonly rawPath: string; readonly receipt: CoreReceipt } | undefined {
+	const op = unnamespacedCoreOp(call, message);
+	if (op === undefined || call === undefined) {
 		return undefined;
 	}
 	const input = call.block.executionArguments ?? call.block.arguments;
@@ -303,23 +306,27 @@ function coreCallPath(
 	if (rawPath === undefined) {
 		return undefined;
 	}
-	const resolved = recordedTarget(name, message) ?? activityPath(name, rawPath, call.entry.cwd);
-	return resolved === undefined ? undefined : { name, rawPath, resolved };
+	const resolved = recordedTarget(op, message) ?? activityPath(op, rawPath, call.entry.cwd);
+	return resolved === undefined
+		? undefined
+		: { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
 }
 
-function recordCoreMetadata(
-	targets: Map<string, string>,
-	failed: { readonly read: Set<string>; readonly write: Set<string> },
+function recordCoreReceipt(
+	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
 	call: LinkedCall | undefined,
 	message: MessageLike,
 ): void {
-	const core = coreCallPath(call, message);
-	if (core === undefined) {
+	const entry = coreCallReceipt(call, message);
+	if (entry === undefined) {
 		return;
 	}
-	targets.set(core.rawPath, core.resolved);
-	if (message.isError === true) {
-		(core.name === "read" ? failed.read : failed.write).add(pathComparisonKey(core.resolved));
+	const bucket = receipts[entry.op];
+	const list = bucket.get(entry.rawPath);
+	if (list === undefined) {
+		bucket.set(entry.rawPath, [entry.receipt]);
+	} else {
+		list.push(entry.receipt);
 	}
 }
 
@@ -327,8 +334,11 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
-	const coreTargets = new Map<string, string>();
-	const failedCore = { read: new Set<string>(), write: new Set<string>() };
+	const coreReceipts = {
+		read: new Map<string, CoreReceipt[]>(),
+		write: new Map<string, CoreReceipt[]>(),
+		edit: new Map<string, CoreReceipt[]>(),
+	};
 	for (const entry of entries) {
 		const message = entry.message;
 		if (message?.role !== "toolResult") {
@@ -342,53 +352,79 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		for (const activity of nestedActivities(entry, call)) {
 			addActivity(hidden, activity);
 		}
-		recordCoreMetadata(coreTargets, failedCore, call, message);
+		recordCoreReceipt(coreReceipts, call, message);
 	}
-	return { hidden, visible, coreTargets, failedCore: failedCore satisfies FailedCoreOps };
+	return { hidden, visible, coreReceipts: coreReceipts satisfies CoreReceipts };
 }
 
-function unconfirmedFailedKeys(
-	failed: ReadonlySet<string>,
+function confirmedAt(
+	key: string,
 	hidden: ReadonlyMap<string, FileCoverage>,
 	visible: ReadonlyMap<string, FileCoverage>,
-	operation: "read" | "edited",
-): ReadonlySet<string> {
-	const vetoed = new Set<string>();
-	for (const key of failed) {
-		if (hidden.get(key)?.[operation] !== true && visible.get(key)?.[operation] !== true) {
-			vetoed.add(key);
-		}
+	edit: boolean,
+): boolean {
+	const field = edit ? "edited" : "read";
+	return hidden.get(key)?.[field] === true || visible.get(key)?.[field] === true;
+}
+
+function resolvedPreparedTargets(
+	rawPath: string,
+	matched: readonly CoreReceipt[] | undefined,
+	options: {
+		readonly edit: boolean;
+		readonly cwd: string | undefined;
+		readonly hidden: ReadonlyMap<string, FileCoverage>;
+		readonly visible: ReadonlyMap<string, FileCoverage>;
+	},
+): string[] {
+	if (matched !== undefined) {
+		return matched.flatMap((receipt) =>
+			receipt.ok ||
+			confirmedAt(
+				pathComparisonKey(receipt.resolved),
+				options.hidden,
+				options.visible,
+				options.edit,
+			)
+				? [receipt.resolved]
+				: [],
+		);
 	}
-	return vetoed;
+	// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames).
+	const resolved = pathKey(rawPath, options.cwd);
+	return resolved === undefined ? [] : [resolved];
 }
 
 function addPreparedOps(
 	target: Map<string, FileCoverage>,
 	paths: ReadonlySet<string> | readonly string[] | undefined,
 	options: {
-		readonly edit: boolean;
+		readonly op: CoreOp;
 		readonly cwd: string | undefined;
-		readonly coreTargets: ReadonlyMap<string, string>;
-		readonly skipKeys: ReadonlySet<string>;
+		readonly collected: {
+			readonly hidden: ReadonlyMap<string, FileCoverage>;
+			readonly visible: ReadonlyMap<string, FileCoverage>;
+			readonly coreReceipts: CoreReceipts;
+		};
 	},
 ): Map<string, string> {
 	const accepted = new Map<string, string>();
 	if (paths === undefined) {
 		return accepted;
 	}
+	const edit = options.op !== "read";
+	const byRaw = options.collected.coreReceipts[options.op];
 	for (const rawPath of paths) {
-		// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames);
-		// apply core-call resolution only when the raw path matched a core tool call.
-		const resolved = options.coreTargets.get(rawPath) ?? pathKey(rawPath, options.cwd);
-		if (resolved === undefined) {
-			continue;
+		const targets = resolvedPreparedTargets(rawPath, byRaw.get(rawPath), {
+			edit,
+			cwd: options.cwd,
+			hidden: options.collected.hidden,
+			visible: options.collected.visible,
+		});
+		for (const resolved of targets) {
+			accepted.set(pathComparisonKey(resolved), resolved);
+			addActivity(target, { path: resolved, edit });
 		}
-		const key = pathComparisonKey(resolved);
-		if (options.skipKeys.has(key)) {
-			continue;
-		}
-		accepted.set(key, resolved);
-		addActivity(target, { path: resolved, edit: options.edit });
 	}
 	return accepted;
 }
@@ -397,8 +433,7 @@ function mergePreparedFileOps(
 	collected: {
 		readonly hidden: Map<string, FileCoverage>;
 		readonly visible: ReadonlyMap<string, FileCoverage>;
-		readonly coreTargets: ReadonlyMap<string, string>;
-		readonly failedCore: FailedCoreOps;
+		readonly coreReceipts: CoreReceipts;
 	},
 	options: {
 		readonly fileOps: PreparationFileOps | undefined;
@@ -408,30 +443,25 @@ function mergePreparedFileOps(
 	readonly files: Map<string, FileCoverage>;
 	readonly fileLists: ReconciledFileLists;
 } {
-	const { hidden, visible, coreTargets, failedCore } = collected;
+	const { hidden } = collected;
 	if (options.fileOps === undefined) {
 		return { files: hidden, fileLists: { readFiles: [], modifiedFiles: [] } };
 	}
-	const skipRead = unconfirmedFailedKeys(failedCore.read, hidden, visible, "read");
-	const skipWrite = unconfirmedFailedKeys(failedCore.write, hidden, visible, "edited");
 	const merged = new Map<string, FileCoverage>();
 	const acceptedReads = addPreparedOps(merged, options.fileOps.read, {
-		edit: false,
+		op: "read",
 		cwd: options.cwd,
-		coreTargets,
-		skipKeys: skipRead,
+		collected,
 	});
 	const acceptedWrites = addPreparedOps(merged, options.fileOps.written, {
-		edit: true,
+		op: "write",
 		cwd: options.cwd,
-		coreTargets,
-		skipKeys: skipWrite,
+		collected,
 	});
 	const acceptedEdits = addPreparedOps(merged, options.fileOps.edited, {
-		edit: true,
+		op: "edit",
 		cwd: options.cwd,
-		coreTargets,
-		skipKeys: skipWrite,
+		collected,
 	});
 	const modifiedByKey = new Map<string, string>([...acceptedEdits, ...acceptedWrites]);
 	const readFiles: string[] = [];

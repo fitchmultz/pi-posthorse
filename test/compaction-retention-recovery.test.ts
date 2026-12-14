@@ -918,6 +918,68 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 				content: [{ type: "text", text: "line 1\nline 2" }],
 			},
 		},
+		// Failed relative edit in /repo followed by successful relative read of the same relative
+		// name after switching to /other must NOT mark /other/config.ts as edited.
+		{
+			type: "message",
+			id: "a-rel-fail",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc-rel-fail",
+						name: "edit",
+						arguments: { path: "config.ts" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "r-rel-fail",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-rel-fail",
+				toolName: "edit",
+				isError: true,
+				content: [{ type: "text", text: "match not found" }],
+			},
+		},
+		{
+			type: "custom_message",
+			id: "cd-other",
+			customType: "change-working-dir:context",
+			display: false,
+			content: "",
+			details: { cwd: "/other" },
+		},
+		{
+			type: "message",
+			id: "a-rel-read",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc-rel-read",
+						name: "read",
+						arguments: { path: "config.ts" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "r-rel-read",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-rel-read",
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: "export const ok = true;" }],
+			},
+		},
 		{
 			type: "message",
 			id: "a-fail",
@@ -945,10 +1007,12 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 			},
 		},
 	];
-	const projected = branchEntries.map((sourceEntry) => ({
-		sourceEntry,
-		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
-	}));
+	const projected = branchEntries
+		.filter((entry) => entry.type === "message")
+		.map((sourceEntry) => ({
+			sourceEntry,
+			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+		}));
 	const ctx = {
 		cwd: "/repo",
 		hasUI: false,
@@ -964,7 +1028,7 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 			getSessionFile: () => undefined,
 			getHeader: () => ({ id: "s-fileops", timestamp: "2026-12-13T10:00:00Z", cwd: "/repo" }),
 			getEntries: () => branchEntries,
-			getLeafId: () => "r-fail",
+			getLeafId: () => "r-rel-read",
 			getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
 			getBranch: () => branchEntries,
 			buildSessionProjection: () => ({ entries: projected, messages: [] }),
@@ -983,12 +1047,14 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 						"/repo/src/patched.ts",
 						"/repo/src/nbsp\u00A0file.ts",
 						"/repo/src/failed-core.ts",
+						"config.ts",
 					]),
 					written: new Set(["/repo/src/created.ts"]),
 					read: new Set([
 						"/repo/src/inspected.ts",
 						"/repo/src/patched.ts",
 						"/repo/src/failed-core.ts",
+						"config.ts",
 					]),
 				},
 			},
@@ -1010,6 +1076,12 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 	assert.match(workingSetSection, /\/repo\/src\/nbsp\u00A0file\.ts \(edited\)/);
 	assert.match(workingSetSection, /\/repo\/src\/created\.ts \(edited\)/);
 	assert.match(workingSetSection, /\/repo\/src\/inspected\.ts \(read\)/);
+	assert.match(workingSetSection, /\/other\/config\.ts \(read L1\)/);
+	assert.doesNotMatch(
+		workingSetSection,
+		/\/other\/config\.ts \([^)]*edited/,
+		"later read in /other must not bypass failed edit veto for config.ts in /repo",
+	);
 	assert.match(
 		workingSetSection,
 		/\/repo\/src\/failed-core\.ts \(read L1-2\)/,
@@ -1028,5 +1100,9 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 		"/repo/src/nbsp\u00A0file.ts",
 		"/repo/src/created.ts",
 	]);
-	assert.deepEqual(details.readFiles, ["/repo/src/inspected.ts", "/repo/src/failed-core.ts"]);
+	assert.deepEqual(details.readFiles, [
+		"/repo/src/inspected.ts",
+		"/repo/src/failed-core.ts",
+		"/other/config.ts",
+	]);
 });
