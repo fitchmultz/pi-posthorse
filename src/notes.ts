@@ -296,16 +296,12 @@ async function searchNotes(
 		{ offset, maxRows, scope: params.scope },
 		access,
 	);
-	const skipped = hits.skipped === 1 ? "1 note" : `${hits.skipped} notes`;
 	return pages.notes(host(), {
-		rows: hits.rows,
-		notices: hits.notices,
-		more: hits.more,
+		...hits,
 		maxRows,
 		offset,
 		kind: "notes-search",
 		empty: `No notes match "${excerpt(query, 200)}".`,
-		header: hits.skipped > 0 ? `[Not searched: ${skipped} over 1 MiB.]\n` : "",
 	});
 }
 function requireNotePath({ path, op }: NotesParams): string {

@@ -485,11 +485,20 @@ await test("notes discovery warnings never replace empty results or count as row
 		assert.equal(last.end, all.total);
 		assert.doesNotMatch(last.full, /continue with offset/);
 	}
+	writeFileSync(join(root, "large.log"), "x".repeat(1024 * 1024 + 1));
+	const mixed = await page({ op: "search", query: "needle" });
+	assert.match(mixed.compact, /2 matches returned · 1 warning/);
+	assert.match(mixed.compact, /Not searched: 1 note over 1 MiB/);
+	assert.match(mixed.compact, /(?:one|two)\.md/);
+	assert.doesNotMatch(mixed.compact, /Not indexed/);
+	assert.match(mixed.full, /Not searched: 1 note over 1 MiB/);
+	assert.match(mixed.full, /Not indexed:[\s\S]*incomplete\./);
 	for (let i = 0; i < 20; i++) {
 		mkdirSync(join(forks, `unknown-${i}`));
 	}
 	const crowded = await page(missing);
 	assert.match(crowded.compact, /No matches · 21 warnings/);
+	assert.match(crowded.compact, /Not searched: 1 note over 1 MiB/);
 	assert.match(crowded.full, /Additional discovery warnings omitted: \d+/);
 	assert.equal(crowded.total, search.total);
 });

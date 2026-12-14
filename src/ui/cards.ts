@@ -195,13 +195,14 @@ function resultBody(facts: ResultFacts): string {
 
 function noteHeaderLength(facts: ResultFacts): number {
 	const { display } = facts;
-	if (facts.isError) {
+	if (facts.isError || display === undefined) {
 		return 0;
 	}
 	if (
-		display?.kind === "note-read" ||
-		display?.kind === "notes-list" ||
-		(display?.kind === "notes-search" && display.warningCount !== undefined)
+		display.kind === "note-read" ||
+		display.kind === "notes-list" ||
+		(display.kind === "notes-search" &&
+			(display.warningCount !== undefined || display.skipped !== undefined))
 	) {
 		return display.headerLength ?? 0;
 	}
