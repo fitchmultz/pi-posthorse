@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.71 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep delegated assignments distinct from direct user intent at rollover (PIF-358) (#278) ([f50ed8f](https://github.com/fitchmultz/pi-posthorse/commit/f50ed8f3c005b95e3c228f8992aadbc654fc4174))
+
+### What's Changed
+
+- Keep delegated assignments distinct from direct user intent at rollover (PIF-358) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/278
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.70...v0.10.71
+
 ## 0.10.70 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
