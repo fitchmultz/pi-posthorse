@@ -53,7 +53,11 @@ function activityPath(tool: string, path: string, cwd: string | undefined): stri
 			return literal;
 		}
 	}
-	return pathKey(normalizeCoreToolPath(path), cwd);
+	try {
+		return pathKey(normalizeCoreToolPath(path), cwd);
+	} catch {
+		return undefined;
+	}
 }
 
 function lineNumber(value: unknown): number | undefined {
@@ -157,12 +161,13 @@ function addActivities(target: Map<string, FileCoverage>, list: readonly FileAct
 function collectNestedCalls(
 	receipt: RecoveryEntry,
 	outerCall: LinkedCall | undefined,
-	hidden: Map<string, FileCoverage>,
-	coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+	targets: {
+		readonly hidden: Map<string, FileCoverage>;
+		readonly visible: Map<string, FileCoverage>;
+		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
+	},
 ): void {
-	if (receipt.retained) {
-		return;
-	}
+	const activityTarget = receipt.retained ? targets.visible : targets.hidden;
 	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
 	for (const call of nestedToolCalls(receipt.message?.nestedCalls) ?? []) {
 		if (!isRecord(call)) {
@@ -174,11 +179,16 @@ function collectNestedCalls(
 			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
 			continue;
 		}
-		recordNestedCoreReceipt(coreReceipts, { name, args: call.arguments, ok, cwd: nestedCwd });
+		recordNestedCoreReceipt(targets.coreReceipts, {
+			name,
+			args: call.arguments,
+			ok,
+			cwd: nestedCwd,
+		});
 		if (ok) {
 			// Current Fitch Pi persists status and arguments, but not nested output. Keep the
 			// path without claiming that the requested lines were returned or shown to the model.
-			addActivities(hidden, activities(name, call.arguments, {}, nestedCwd));
+			addActivities(activityTarget, activities(name, call.arguments, {}, nestedCwd));
 		}
 	}
 }
@@ -285,7 +295,7 @@ export type ReconciledFileLists = {
 	readonly modifiedFiles: readonly string[];
 };
 type CoreOp = "read" | "write" | "edit";
-type CoreReceipt = { readonly resolved: string; readonly ok: boolean };
+type CoreReceipt = { readonly resolved: string | undefined; readonly ok: boolean };
 type CoreReceipts = Readonly<Record<CoreOp, ReadonlyMap<string, readonly CoreReceipt[]>>>;
 
 function isCoreOp(name: string | undefined): name is CoreOp {
@@ -320,9 +330,7 @@ function coreCallReceipt(
 		return undefined;
 	}
 	const resolved = recordedTarget(op, message) ?? activityPath(op, rawPath, call.entry.cwd);
-	return resolved === undefined
-		? undefined
-		: { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
+	return { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
 }
 
 function pushCoreReceipt(
@@ -353,8 +361,8 @@ function recordNestedCoreReceipt(
 		return;
 	}
 	const rawPath = isRecord(call.args) ? presentText(call.args.path) : undefined;
-	const resolved = rawPath === undefined ? undefined : activityPath(call.name, rawPath, call.cwd);
-	if (rawPath !== undefined && resolved !== undefined) {
+	if (rawPath !== undefined) {
+		const resolved = activityPath(call.name, rawPath, call.cwd);
 		pushCoreReceipt(receipts, call.name, rawPath, { resolved, ok: call.ok });
 	}
 }
@@ -389,7 +397,7 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		for (const activity of directActivities(call, message)) {
 			addActivity(direct, activity);
 		}
-		collectNestedCalls(entry, call, hidden, coreReceipts);
+		collectNestedCalls(entry, call, { hidden, visible, coreReceipts });
 		recordCoreReceipt(coreReceipts, call, message);
 	}
 	return { hidden, visible, coreReceipts: coreReceipts satisfies CoreReceipts };
@@ -417,13 +425,14 @@ function resolvedPreparedTargets(
 ): string[] {
 	if (matched !== undefined) {
 		return matched.flatMap((receipt) =>
-			receipt.ok ||
-			confirmedAt(
-				pathComparisonKey(receipt.resolved),
-				options.hidden,
-				options.visible,
-				options.edit,
-			)
+			receipt.resolved !== undefined &&
+			(receipt.ok ||
+				confirmedAt(
+					pathComparisonKey(receipt.resolved),
+					options.hidden,
+					options.visible,
+					options.edit,
+				))
 				? [receipt.resolved]
 				: [],
 		);

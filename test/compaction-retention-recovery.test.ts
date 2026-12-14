@@ -998,6 +998,12 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 							arguments: { path: "nested-fail.ts" },
 							status: "error",
 						},
+						{
+							id: "nested-bad-url",
+							name: "edit",
+							arguments: { path: "file://invalid-host/bad%zz" },
+							status: "error",
+						},
 					],
 				},
 			},
@@ -1071,6 +1077,7 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 						"/repo/src/failed-core.ts",
 						"config.ts",
 						"nested-fail.ts",
+						"file://invalid-host/bad%zz",
 					]),
 					written: new Set(["/repo/src/created.ts"]),
 					read: new Set([
@@ -1117,8 +1124,8 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 	);
 	assert.doesNotMatch(
 		workingSetSection,
-		/nested-fail\.ts/,
-		"failed nested codemode core edit must not leak into Working set",
+		/nested-fail\.ts|invalid-host/,
+		"failed nested codemode core edits (including malformed file:// URLs) must not leak into Working set",
 	);
 	const details = record(compaction.details);
 	assert.equal(details.posthorse, 1);
@@ -1133,4 +1140,71 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 		"/repo/src/failed-core.ts",
 		"/other/config.ts",
 	]);
+
+	// Retained nested codemode result with change_dir + edit resolves prepared relative path
+	// against the nested directory and suppresses rendering since the edit is already retained.
+	const retainedBranch: EntryLike[] = [
+		{
+			type: "message",
+			id: "u-ret",
+			timestamp: "2026-12-13T11:00:00Z",
+			message: { role: "user", content: "Edit inside /other via codemode." },
+		},
+		{
+			type: "message",
+			id: "a-ret-cm",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "cm-ret", name: "codemode", arguments: {} }],
+			},
+		},
+		{
+			type: "message",
+			id: "r-ret-cm",
+			message: {
+				role: "toolResult",
+				toolCallId: "cm-ret",
+				toolName: "codemode",
+				isError: false,
+				content: [{ type: "text", text: "ok" }],
+				nestedCalls: {
+					calls: [
+						{
+							id: "cd-1",
+							name: "change_dir",
+							arguments: { path: "/other" },
+							status: "ok",
+						},
+						{
+							id: "ed-1",
+							name: "edit",
+							arguments: { path: "retained-rel.ts" },
+							status: "ok",
+						},
+					],
+				},
+			},
+		},
+	];
+	const retainedProjected = retainedBranch.map((sourceEntry) => ({
+		sourceEntry,
+		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
+	}));
+	const retainedRecovery = buildAutoRecovery(
+		retainedBranch,
+		retainedProjected,
+		MAX_HANDOFF_CHARS,
+		{
+			ownerQuestionRegistered: false,
+			retainedEntryIds: new Set(["a-ret-cm", "r-ret-cm"]),
+			cwd: "/repo",
+			fileOps: { edited: new Set(["retained-rel.ts"]) },
+		},
+	);
+	assert.doesNotMatch(
+		retainedRecovery.handoff,
+		/Working set \(/,
+		"retained nested edit must not render in compacted Working set or resolve under session cwd",
+	);
+	assert.deepEqual(retainedRecovery.fileLists.modifiedFiles, ["/other/retained-rel.ts"]);
 });
