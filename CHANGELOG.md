@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.10.69 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
+- History and notes searches no longer split a Unicode code point at either edge of a result preview.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep Unicode code points intact in history and notes search excerpts (PIF-358) (#279) ([2f63a2c](https://github.com/fitchmultz/pi-posthorse/commit/2f63a2ca26ddf49cb3527589191df3e7f5cac897))
+
+### What's Changed
+
+- Keep Unicode characters intact in search excerpts (PIF-358) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/279
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.68...v0.10.69
+
 ## 0.10.68 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
