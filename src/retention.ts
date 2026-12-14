@@ -23,7 +23,7 @@ import {
 	type ProviderSummaryRequest,
 } from "./provider-summary.ts";
 import { buildAutoRecovery } from "./recovery.ts";
-import type { PreparationFileOps } from "./recovery-working-set.ts";
+import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working-set.ts";
 import type { RetainedTail } from "./retained-tail.ts";
 
 type RecoveryCapacity = {
@@ -264,6 +264,7 @@ export function automaticRecovery(
 			readonly handoff: string;
 			readonly firstKeptEntryId?: string | undefined;
 			readonly providerSummary?: ProviderSummaryRequest | undefined;
+			readonly fileLists: ReconciledFileLists;
 	  }
 	| undefined {
 	const payload = freshPayloadChars(capacity.host, capacity.toolTokens, {
@@ -283,7 +284,7 @@ export function automaticRecovery(
 		capacity,
 		Math.floor((payload - limit) / 4) - (asksProvider ? PROVIDER_SUMMARY_TOKENS : 0),
 	);
-	const { handoff, primaryNotePath } = buildAutoRecovery(entries, projected, limit, {
+	const { handoff, primaryNotePath, fileLists } = buildAutoRecovery(entries, projected, limit, {
 		ownerQuestionRegistered,
 		retainedEntryIds: retained.ids,
 		notes: capacity.notes,
@@ -296,6 +297,7 @@ export function automaticRecovery(
 	return {
 		handoff,
 		firstKeptEntryId: retained.firstKeptEntryId,
+		fileLists,
 		// Without a tail there is no reasoning to keep, so the host is not asked for a block.
 		providerSummary:
 			!asksProvider || retained.firstKeptEntryId === undefined

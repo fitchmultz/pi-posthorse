@@ -88,6 +88,9 @@ function assistantWithSignatures(options: {
 	readonly thoughtSignature?: string;
 	readonly redacted?: boolean;
 	readonly toolCallId?: string;
+	readonly api?: "openai-responses" | "openai-codex-responses" | "anthropic-messages";
+	readonly provider?: string;
+	readonly model?: string;
 	readonly timestamp?: number;
 }): Extract<AgentMessage, { role: "assistant" }> {
 	const content: Extract<AgentMessage, { role: "assistant" }>["content"] = [];
@@ -119,9 +122,9 @@ function assistantWithSignatures(options: {
 	}
 	return {
 		role: "assistant",
-		api: "openai-responses",
-		provider: "chatgpt-rotate",
-		model: "gpt-6.3-astra",
+		api: options.api ?? "openai-responses",
+		provider: options.provider ?? "chatgpt-rotate",
+		model: options.model ?? "gpt-6.3-astra",
 		stopReason: "stop",
 		usage: ZERO_USAGE,
 		timestamp: options.timestamp ?? 2,
@@ -349,20 +352,40 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 		thinkingSignature: JSON.stringify({ id: "rs_dead_empty", type: "reasoning" }),
 		timestamp: 21,
 	});
-	const retainedRedacted = assistantWithSignatures({
-		text: "Pre-compaction redacted reply.",
-		thinking: "",
-		thinkingSignature: "opaque-redacted",
-		redacted: true,
+	const retainedAnthropic = assistantWithSignatures({
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-5-5",
+		text: "Anthropic retained reply.",
+		thinking: "Anthropic signed thought.",
+		thinkingSignature: "claude-sig-123",
 		timestamp: 22,
 	});
+	const retainedAnthropicRedacted: Extract<AgentMessage, { role: "assistant" }> = {
+		role: "assistant",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-5-5",
+		stopReason: "stop",
+		usage: ZERO_USAGE,
+		timestamp: 23,
+		content: [
+			{
+				type: "thinking",
+				thinking: "",
+				thinkingSignature: "opaque-redacted",
+				redacted: true,
+			},
+			{ type: "text", text: "Anthropic redacted reply." },
+		],
+	};
 	const postCompactionAssistant = assistantWithSignatures({
 		text: "Post-compaction fresh reply.",
 		thinking: "Fresh thought.",
 		thinkingSignature: JSON.stringify({ id: "rs_live_post", type: "reasoning" }),
 		timestamp: 40,
 	});
-	const summaryText = `${AUTO_HANDOFF_PREFIX}\n${RETAINED_MARKER_PREFIX}a-redacted. Earlier turns before entry a-pre were compacted into session history; entries a-pre through a-redacted above are the carried-over recent tail from before this rollover.`;
+	const summaryText = `${AUTO_HANDOFF_PREFIX}\n${RETAINED_MARKER_PREFIX}a-claude-redacted. Earlier turns before entry a-pre were compacted into session history; entries a-pre through a-claude-redacted above are the carried-over recent tail from before this rollover.`;
 	const summaryMessage: Extract<AgentMessage, { role: "compactionSummary" }> = {
 		role: "compactionSummary",
 		summary: summaryText,
@@ -372,7 +395,8 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 	const branch: EntryLike[] = [
 		{ type: "message", id: "a-pre", message: retainedAssistant },
 		{ type: "message", id: "a-empty", message: retainedEncryptedOnly },
-		{ type: "message", id: "a-redacted", message: retainedRedacted },
+		{ type: "message", id: "a-claude", message: retainedAnthropic },
+		{ type: "message", id: "a-claude-redacted", message: retainedAnthropicRedacted },
 		{
 			type: "compaction",
 			id: "c1",
@@ -408,7 +432,8 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 			summaryMessage,
 			retainedAssistant,
 			retainedEncryptedOnly,
-			retainedRedacted,
+			retainedAnthropic,
+			retainedAnthropicRedacted,
 			postCompactionAssistant,
 		],
 		ctx,
@@ -420,8 +445,11 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 	const outEmpty = outMessages.find(
 		(message) => record(message).role === "assistant" && record(message).timestamp === 21,
 	);
-	const outRedacted = outMessages.find(
+	const outClaude = outMessages.find(
 		(message) => record(message).role === "assistant" && record(message).timestamp === 22,
+	);
+	const outClaudeRedacted = outMessages.find(
+		(message) => record(message).role === "assistant" && record(message).timestamp === 23,
 	);
 	const outPost = outMessages.find(
 		(message) => record(message).role === "assistant" && record(message).timestamp === 40,
@@ -433,9 +461,16 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 	assert.deepEqual(record(outEmpty).content, [
 		{ type: "text", text: "Pre-compaction encrypted-only reply." },
 	]);
-	assert.deepEqual(record(outRedacted).content, [
-		{ type: "text", text: "Pre-compaction redacted reply." },
-	]);
+	assert.deepEqual(
+		record(outClaude).content,
+		retainedAnthropic.content,
+		"Anthropic signed thinking must stay intact without a providerSummary block",
+	);
+	assert.deepEqual(
+		record(outClaudeRedacted).content,
+		retainedAnthropicRedacted.content,
+		"Anthropic redacted thinking must stay intact without a providerSummary block",
+	);
 	assert.deepEqual(
 		record(outPost).content,
 		postCompactionAssistant.content,
@@ -446,7 +481,12 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 	const blockSystem = Object.assign(
 		{ role: "system" as const, content: "System.", timestamp: 1 },
 		{
-			providerSummary: { block: { type: "compaction", content: "Read note." } },
+			providerSummary: {
+				provider: "openai-codex",
+				api: "openai-codex-responses",
+				model: "gpt-6.3-astra",
+				block: { type: "compaction", content: "Read note." },
+			},
 		},
 	);
 	const withBlock: unknown = await runContextHandlers(
@@ -850,6 +890,34 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 			timestamp: "2026-12-13T10:00:00Z",
 			message: { role: "user", content: "Refactor renderer and check logs." },
 		},
+		// Successful read followed by a failed core edit on the same file: the read must NOT
+		// confirm the failed edit in either Working set or compaction details.modifiedFiles.
+		{
+			type: "message",
+			id: "a-read",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc-read",
+						name: "read",
+						arguments: { path: "/repo/src/failed-core.ts" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "r-read",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-read",
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: "line 1\nline 2" }],
+			},
+		},
 		{
 			type: "message",
 			id: "a-fail",
@@ -913,7 +981,11 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 				fileOps: {
 					edited: new Set(["/repo/src/patched.ts", "/repo/src/failed-core.ts"]),
 					written: new Set(["/repo/src/created.ts"]),
-					read: new Set(["/repo/src/inspected.ts", "/repo/src/patched.ts"]),
+					read: new Set([
+						"/repo/src/inspected.ts",
+						"/repo/src/patched.ts",
+						"/repo/src/failed-core.ts",
+					]),
 				},
 			},
 		},
@@ -933,18 +1005,19 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 	assert.match(workingSetSection, /\/repo\/src\/patched\.ts \(read; edited\)/);
 	assert.match(workingSetSection, /\/repo\/src\/created\.ts \(edited\)/);
 	assert.match(workingSetSection, /\/repo\/src\/inspected\.ts \(read\)/);
+	assert.match(
+		workingSetSection,
+		/\/repo\/src\/failed-core\.ts \(read L1-2\)/,
+		"successful read stays read-only and must not confirm the failed core edit",
+	);
 	assert.doesNotMatch(
 		workingSetSection,
-		/\/repo\/src\/failed-core\.ts/,
-		"failed core edit call must not be promoted to a confirmed working-set edit",
+		/\/repo\/src\/failed-core\.ts \([^)]*edited/,
+		"failed core edit must not be promoted to edited even after a successful read",
 	);
 	const details = record(compaction.details);
 	assert.equal(details.posthorse, 1);
 	assert.equal(details.reason, "threshold");
-	assert.deepEqual(details.modifiedFiles, [
-		"/repo/src/patched.ts",
-		"/repo/src/failed-core.ts",
-		"/repo/src/created.ts",
-	]);
-	assert.deepEqual(details.readFiles, ["/repo/src/inspected.ts"]);
+	assert.deepEqual(details.modifiedFiles, ["/repo/src/patched.ts", "/repo/src/created.ts"]);
+	assert.deepEqual(details.readFiles, ["/repo/src/inspected.ts", "/repo/src/failed-core.ts"]);
 });

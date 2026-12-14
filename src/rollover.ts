@@ -32,7 +32,7 @@ import {
 	type ProviderSummaryRequest,
 } from "./provider-summary.ts";
 import { hasRetainedRolloverMarker } from "./recovery.ts";
-import { compactionFileLists, type PreparationFileOps } from "./recovery-working-set.ts";
+import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working-set.ts";
 import { automaticRecovery } from "./retention.ts";
 import { ResetRequests, type ResetOutcome } from "./reset-requests.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
@@ -78,18 +78,22 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 		continue: true,
 	};
 }
-function stripAssistantThinkingSignatures(
+const OPENAI_RESPONSES_APIS = new Set([
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+]);
+function stripResponsesThinkingSignatures(
 	message: Extract<AgentMessage, { role: "assistant" }>,
 ): Extract<AgentMessage, { role: "assistant" }> {
+	if (!OPENAI_RESPONSES_APIS.has(message.api)) {
+		return message;
+	}
 	type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
 	let changed = false;
 	const content: AssistantBlock[] = [];
 	for (const block of message.content) {
-		if (block.type !== "thinking") {
-			content.push(block);
-		} else if (block.redacted === true) {
-			changed = true;
-		} else if (block.thinkingSignature === undefined) {
+		if (block.type !== "thinking" || block.thinkingSignature === undefined) {
 			content.push(block);
 		} else {
 			changed = true;
@@ -101,12 +105,13 @@ function stripAssistantThinkingSignatures(
 	return changed ? { ...message, content } : message;
 }
 /**
- * Without a valid provider summary block, pre-compaction encrypted reasoning signatures (`rs_...`)
- * are bound to a discarded prefix and rejected on every subsequent turn. Strip them on replay.
+ * Without a valid provider summary block, pre-compaction OpenAI Responses reasoning signatures
+ * (`rs_...`) are bound to a discarded prefix and rejected on every subsequent turn. Strip only
+ * those Responses signatures on replay, leaving Anthropic and other providers' thinking intact.
  */
 function stripRetainedThinkingSignatures(messages: readonly AgentMessage[]): AgentMessage[] {
 	return messages.map((message) =>
-		message.role === "assistant" ? stripAssistantThinkingSignatures(message) : message,
+		message.role === "assistant" ? stripResponsesThinkingSignatures(message) : message,
 	);
 }
 function isOAuthModel(ctx: {
@@ -222,6 +227,15 @@ function registerReminderFilter(
 function providerSummaryField(request: ProviderSummaryRequest | undefined) {
 	return request === undefined ? {} : { providerSummary: request };
 }
+function compactionDetails(reason: string, fileLists: ReconciledFileLists | undefined) {
+	const readFiles = fileLists?.readFiles ?? [];
+	const modifiedFiles = fileLists?.modifiedFiles ?? [];
+	return {
+		...posthorseDetails(reason),
+		...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
+		...(readFiles.length > 0 ? { readFiles } : {}),
+	};
+}
 function rolloverDraft(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -231,7 +245,7 @@ function rolloverDraft(
 		readonly reason: string;
 		readonly firstKeptEntryId?: string | undefined;
 		readonly providerSummary?: ProviderSummaryRequest | undefined;
-		readonly fileOps?: PreparationFileOps | undefined;
+		readonly fileLists?: ReconciledFileLists | undefined;
 	},
 ) {
 	let firstKeptEntryId = recovery.firstKeptEntryId;
@@ -245,17 +259,12 @@ function rolloverDraft(
 	if (firstKeptEntryId === undefined || firstKeptEntryId === "") {
 		throw new Error("Pi did not persist the context boundary.");
 	}
-	const { readFiles, modifiedFiles } = compactionFileLists(recovery.fileOps, ctx.cwd);
 	return {
 		compaction: {
 			summary: recovery.handoff,
 			firstKeptEntryId,
 			tokensBefore: recovery.tokensBefore,
-			details: {
-				...posthorseDetails(recovery.reason),
-				...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
-				...(readFiles.length > 0 ? { readFiles } : {}),
-			},
+			details: compactionDetails(recovery.reason, recovery.fileLists),
 			...providerSummaryField(recovery.providerSummary),
 		},
 	};
@@ -427,7 +436,6 @@ function prepareAutomatic(
 		kind: "draft",
 		value: {
 			...recovery,
-			fileOps,
 			tokensBefore: event.preparation.tokensBefore,
 			reason: event.reason,
 		},

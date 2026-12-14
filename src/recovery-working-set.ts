@@ -267,7 +267,18 @@ function directActivities(call: LinkedCall | undefined, message: MessageLike): F
 	);
 }
 
-function failedCorePath(call: LinkedCall | undefined, message: MessageLike): string | undefined {
+export type ReconciledFileLists = {
+	readonly readFiles: readonly string[];
+	readonly modifiedFiles: readonly string[];
+};
+type FailedCoreOps = {
+	readonly read: ReadonlySet<string>;
+	readonly write: ReadonlySet<string>;
+};
+function unnamespacedCoreCall(
+	call: LinkedCall | undefined,
+	message: MessageLike,
+): { readonly name: string; readonly call: LinkedCall } | undefined {
 	if (
 		message.isError !== true ||
 		call === undefined ||
@@ -277,19 +288,32 @@ function failedCorePath(call: LinkedCall | undefined, message: MessageLike): str
 		return undefined;
 	}
 	const name = call.block.name;
-	if (name === undefined || !isCoreFileTool(name)) {
-		return undefined;
+	return name !== undefined && isCoreFileTool(name) ? { name, call } : undefined;
+}
+
+function recordFailedCore(
+	failed: { readonly read: Set<string>; readonly write: Set<string> },
+	call: LinkedCall | undefined,
+	message: MessageLike,
+): void {
+	const core = unnamespacedCoreCall(call, message);
+	if (core === undefined) {
+		return;
 	}
-	const input = call.block.executionArguments ?? call.block.arguments;
+	const input = core.call.block.executionArguments ?? core.call.block.arguments;
 	const rawPath = isRecord(input) ? presentText(input.path) : undefined;
-	return rawPath === undefined ? undefined : activityPath(name, rawPath, call.entry.cwd);
+	const resolved =
+		rawPath === undefined ? undefined : activityPath(core.name, rawPath, core.call.entry.cwd);
+	if (resolved !== undefined) {
+		(core.name === "read" ? failed.read : failed.write).add(pathComparisonKey(resolved));
+	}
 }
 
 function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<RecoveryEntry>) {
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
-	const failedCore = new Set<string>();
+	const failedCore = { read: new Set<string>(), write: new Set<string>() };
 	for (const entry of entries) {
 		const message = entry.message;
 		if (message?.role !== "toolResult") {
@@ -303,12 +327,24 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		for (const activity of nestedActivities(entry, call)) {
 			addActivity(hidden, activity);
 		}
-		const failed = failedCorePath(call, message);
-		if (failed !== undefined) {
-			failedCore.add(pathComparisonKey(failed));
+		recordFailedCore(failedCore, call, message);
+	}
+	return { hidden, visible, failedCore: failedCore satisfies FailedCoreOps };
+}
+
+function unconfirmedFailedKeys(
+	failed: ReadonlySet<string>,
+	hidden: ReadonlyMap<string, FileCoverage>,
+	visible: ReadonlyMap<string, FileCoverage>,
+	operation: "read" | "edited",
+): ReadonlySet<string> {
+	const vetoed = new Set<string>();
+	for (const key of failed) {
+		if (hidden.get(key)?.[operation] !== true && visible.get(key)?.[operation] !== true) {
+			vetoed.add(key);
 		}
 	}
-	return { hidden, visible, failedCore };
+	return vetoed;
 }
 
 function addPreparedOps(
@@ -319,12 +355,13 @@ function addPreparedOps(
 		readonly cwd: string | undefined;
 		readonly skipKeys: ReadonlySet<string>;
 	},
-): void {
+): Map<string, string> {
+	const accepted = new Map<string, string>();
 	if (paths === undefined) {
-		return;
+		return accepted;
 	}
 	for (const rawPath of paths) {
-		const resolved = pathKey(rawPath, options.cwd);
+		const resolved = activityPath("read", rawPath, options.cwd);
 		if (resolved === undefined) {
 			continue;
 		}
@@ -332,32 +369,52 @@ function addPreparedOps(
 		if (options.skipKeys.has(key)) {
 			continue;
 		}
+		accepted.set(key, resolved);
 		addActivity(target, { path: resolved, edit: options.edit });
 	}
+	return accepted;
 }
 
 function mergePreparedFileOps(
 	hidden: Map<string, FileCoverage>,
 	visible: ReadonlyMap<string, FileCoverage>,
-	failedCore: ReadonlySet<string>,
+	failedCore: FailedCoreOps,
 	options: {
 		readonly fileOps: PreparationFileOps | undefined;
 		readonly cwd: string | undefined;
 	},
-): Map<string, FileCoverage> {
+): {
+	readonly files: Map<string, FileCoverage>;
+	readonly fileLists: ReconciledFileLists;
+} {
 	if (options.fileOps === undefined) {
-		return hidden;
+		return { files: hidden, fileLists: { readFiles: [], modifiedFiles: [] } };
 	}
-	const skipKeys = new Set<string>();
-	for (const key of failedCore) {
-		if (!hidden.has(key) && !visible.has(key)) {
-			skipKeys.add(key);
+	const skipRead = unconfirmedFailedKeys(failedCore.read, hidden, visible, "read");
+	const skipWrite = unconfirmedFailedKeys(failedCore.write, hidden, visible, "edited");
+	const merged = new Map<string, FileCoverage>();
+	const acceptedReads = addPreparedOps(merged, options.fileOps.read, {
+		edit: false,
+		cwd: options.cwd,
+		skipKeys: skipRead,
+	});
+	const acceptedWrites = addPreparedOps(merged, options.fileOps.written, {
+		edit: true,
+		cwd: options.cwd,
+		skipKeys: skipWrite,
+	});
+	const acceptedEdits = addPreparedOps(merged, options.fileOps.edited, {
+		edit: true,
+		cwd: options.cwd,
+		skipKeys: skipWrite,
+	});
+	const modifiedByKey = new Map<string, string>([...acceptedEdits, ...acceptedWrites]);
+	const readFiles: string[] = [];
+	for (const [key, path] of acceptedReads) {
+		if (!modifiedByKey.has(key)) {
+			readFiles.push(path);
 		}
 	}
-	const merged = new Map<string, FileCoverage>();
-	addPreparedOps(merged, options.fileOps.read, { edit: false, cwd: options.cwd, skipKeys });
-	addPreparedOps(merged, options.fileOps.written, { edit: true, cwd: options.cwd, skipKeys });
-	addPreparedOps(merged, options.fileOps.edited, { edit: true, cwd: options.cwd, skipKeys });
 	for (const [key, file] of hidden) {
 		const prior = merged.get(key);
 		merged.delete(key);
@@ -368,45 +425,43 @@ function mergePreparedFileOps(
 			ranges: [...file.ranges],
 		});
 	}
-	return merged;
-}
-
-function collectNormalizedPaths(
-	paths: readonly string[],
-	cwd: string | undefined,
-	exclude?: { readonly has: (key: string) => boolean },
-): Map<string, string> {
-	const collected = new Map<string, string>();
-	for (const rawPath of paths) {
-		const resolved = pathKey(rawPath, cwd) ?? (rawPath === "" ? undefined : rawPath);
-		if (resolved === undefined) {
-			continue;
-		}
-		const key = pathComparisonKey(resolved);
-		if (exclude?.has(key) !== true) {
-			collected.set(key, resolved);
-		}
-	}
-	return collected;
-}
-
-/** Extract normalized read/modified file lists from compaction preparation `fileOps`. */
-export function compactionFileLists(
-	fileOps: PreparationFileOps | undefined,
-	cwd?: string,
-): { readonly readFiles: readonly string[]; readonly modifiedFiles: readonly string[] } {
-	if (fileOps === undefined) {
-		return { readFiles: [], modifiedFiles: [] };
-	}
-	const modifiedByKey = collectNormalizedPaths(
-		[...(fileOps.edited ?? []), ...(fileOps.written ?? [])],
-		cwd,
-	);
-	const readByKey = collectNormalizedPaths([...(fileOps.read ?? [])], cwd, modifiedByKey);
 	return {
-		readFiles: [...readByKey.values()],
-		modifiedFiles: [...modifiedByKey.values()],
+		files: merged,
+		fileLists: { readFiles, modifiedFiles: [...modifiedByKey.values()] },
 	};
+}
+
+/**
+ * Reconcile prepared file operations once against projected tool receipts, returning both the
+ * bounded working-set text and the confirmed read/modified file lists for compaction details.
+ */
+export function workingSetWithFiles(
+	entries: readonly RecoveryEntry[],
+	covered: ReadonlySet<RecoveryEntry>,
+	limit: number,
+	options?: {
+		readonly fileOps?: PreparationFileOps | undefined;
+		readonly cwd?: string | undefined;
+	},
+): { readonly index: string | undefined; readonly fileLists: ReconciledFileLists } {
+	const { hidden, visible, failedCore } = collectFiles(entries, covered);
+	const { files, fileLists } = mergePreparedFileOps(hidden, visible, failedCore, {
+		fileOps: options?.fileOps,
+		cwd: options?.cwd,
+	});
+	if (limit <= HEADER.length) {
+		return { index: undefined, fileLists };
+	}
+	const lines = [HEADER];
+	let used = HEADER.length;
+	for (const [key, file] of [...files].toReversed()) {
+		const line = fileLine(file.displayPath, file, visible.get(key));
+		if (line !== undefined && used + line.length + 1 <= limit) {
+			lines.push(line);
+			used += line.length + 1;
+		}
+	}
+	return { index: lines.length > 1 ? lines.join("\n") : undefined, fileLists };
 }
 
 /** The index only spends room left over after the existing recovery sections. */
@@ -419,22 +474,5 @@ export function workingSet(
 		readonly cwd?: string | undefined;
 	},
 ): string | undefined {
-	if (limit <= HEADER.length) {
-		return undefined;
-	}
-	const { hidden, visible, failedCore } = collectFiles(entries, covered);
-	const files = mergePreparedFileOps(hidden, visible, failedCore, {
-		fileOps: options?.fileOps,
-		cwd: options?.cwd,
-	});
-	const lines = [HEADER];
-	let used = HEADER.length;
-	for (const [key, file] of [...files].toReversed()) {
-		const line = fileLine(file.displayPath, file, visible.get(key));
-		if (line !== undefined && used + line.length + 1 <= limit) {
-			lines.push(line);
-			used += line.length + 1;
-		}
-	}
-	return lines.length > 1 ? lines.join("\n") : undefined;
+	return workingSetWithFiles(entries, covered, limit, options).index;
 }
