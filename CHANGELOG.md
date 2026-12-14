@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.68 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: compaction retention sizing, dead signature stripping, and recovery fidelity (#275) ([70c75cf](https://github.com/fitchmultz/pi-posthorse/commit/70c75cf15671a11794e9d4cf57fd95b15fc6d1f3))
+
+### What's Changed
+
+- fix: compaction retention sizing, dead signature stripping, and recovery fidelity by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/275
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.67...v0.10.68
+
 ## 0.10.67 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
