@@ -148,25 +148,38 @@ function changedDirectory(args: unknown, cwd: string | undefined): string | unde
 	return pathKey(expanded, cwd);
 }
 
-function* nestedActivities(
+function addActivities(target: Map<string, FileCoverage>, list: readonly FileActivity[]): void {
+	for (const activity of list) {
+		addActivity(target, activity);
+	}
+}
+
+function collectNestedCalls(
 	receipt: RecoveryEntry,
 	outerCall: LinkedCall | undefined,
-): Generator<FileActivity> {
+	hidden: Map<string, FileCoverage>,
+	coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+): void {
 	if (receipt.retained) {
 		return;
 	}
 	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
 	for (const call of nestedToolCalls(receipt.message?.nestedCalls) ?? []) {
-		if (!isRecord(call) || call.status !== "ok") {
+		if (!isRecord(call)) {
 			continue;
 		}
-		if (call.name === "change_dir") {
-			nestedCwd = changedDirectory(call.arguments, nestedCwd);
+		const name = presentText(call.name);
+		const ok = call.status === "ok";
+		if (name === "change_dir") {
+			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
 			continue;
 		}
-		// Current Fitch Pi persists status and arguments, but not nested output. Keep the
-		// path without claiming that the requested lines were returned or shown to the model.
-		yield* activities(presentText(call.name), call.arguments, {}, nestedCwd);
+		recordNestedCoreReceipt(coreReceipts, { name, args: call.arguments, ok, cwd: nestedCwd });
+		if (ok) {
+			// Current Fitch Pi persists status and arguments, but not nested output. Keep the
+			// path without claiming that the requested lines were returned or shown to the model.
+			addActivities(hidden, activities(name, call.arguments, {}, nestedCwd));
+		}
 	}
 }
 
@@ -312,21 +325,48 @@ function coreCallReceipt(
 		: { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
 }
 
+function pushCoreReceipt(
+	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+	op: CoreOp,
+	rawPath: string,
+	receipt: CoreReceipt,
+): void {
+	const bucket = receipts[op];
+	const list = bucket.get(rawPath);
+	if (list === undefined) {
+		bucket.set(rawPath, [receipt]);
+	} else {
+		list.push(receipt);
+	}
+}
+
+function recordNestedCoreReceipt(
+	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+	call: {
+		readonly name: string | undefined;
+		readonly args: unknown;
+		readonly ok: boolean;
+		readonly cwd: string | undefined;
+	},
+): void {
+	if (!isCoreOp(call.name)) {
+		return;
+	}
+	const rawPath = isRecord(call.args) ? presentText(call.args.path) : undefined;
+	const resolved = rawPath === undefined ? undefined : activityPath(call.name, rawPath, call.cwd);
+	if (rawPath !== undefined && resolved !== undefined) {
+		pushCoreReceipt(receipts, call.name, rawPath, { resolved, ok: call.ok });
+	}
+}
+
 function recordCoreReceipt(
 	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
 	call: LinkedCall | undefined,
 	message: MessageLike,
 ): void {
 	const entry = coreCallReceipt(call, message);
-	if (entry === undefined) {
-		return;
-	}
-	const bucket = receipts[entry.op];
-	const list = bucket.get(entry.rawPath);
-	if (list === undefined) {
-		bucket.set(entry.rawPath, [entry.receipt]);
-	} else {
-		list.push(entry.receipt);
+	if (entry !== undefined) {
+		pushCoreReceipt(receipts, entry.op, entry.rawPath, entry.receipt);
 	}
 }
 
@@ -349,9 +389,7 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		for (const activity of directActivities(call, message)) {
 			addActivity(direct, activity);
 		}
-		for (const activity of nestedActivities(entry, call)) {
-			addActivity(hidden, activity);
-		}
+		collectNestedCalls(entry, call, hidden, coreReceipts);
 		recordCoreReceipt(coreReceipts, call, message);
 	}
 	return { hidden, visible, coreReceipts: coreReceipts satisfies CoreReceipts };

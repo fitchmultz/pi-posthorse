@@ -980,6 +980,28 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 				content: [{ type: "text", text: "export const ok = true;" }],
 			},
 		},
+		// Failed nested core edit inside a codemode script result must also be vetoed.
+		{
+			type: "message",
+			id: "r-nested-fail",
+			message: {
+				role: "toolResult",
+				toolCallId: "cm-nested",
+				toolName: "codemode",
+				isError: false,
+				content: [{ type: "text", text: "script done" }],
+				nestedCalls: {
+					calls: [
+						{
+							id: "nested-1",
+							name: "edit",
+							arguments: { path: "nested-fail.ts" },
+							status: "error",
+						},
+					],
+				},
+			},
+		},
 		{
 			type: "message",
 			id: "a-fail",
@@ -1048,6 +1070,7 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 						"/repo/src/nbsp\u00A0file.ts",
 						"/repo/src/failed-core.ts",
 						"config.ts",
+						"nested-fail.ts",
 					]),
 					written: new Set(["/repo/src/created.ts"]),
 					read: new Set([
@@ -1091,6 +1114,11 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 		workingSetSection,
 		/\/repo\/src\/failed-core\.ts \([^)]*edited/,
 		"failed core edit must not be promoted to edited even after a successful read",
+	);
+	assert.doesNotMatch(
+		workingSetSection,
+		/nested-fail\.ts/,
+		"failed nested codemode core edit must not leak into Working set",
 	);
 	const details = record(compaction.details);
 	assert.equal(details.posthorse, 1);
