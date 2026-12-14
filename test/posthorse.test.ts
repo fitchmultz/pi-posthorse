@@ -4211,9 +4211,14 @@ await test("notes search stops reading at the requested page, skips notes over 1
 		const header = "[Not searched: 1 note over 1 MiB.]\n";
 		const { tools, handlers, context: base } = await setup();
 		const context = { ...base, cwd: dir };
-		const search = (query: string, offset: number) => {
+		const search = (query: string, offset: number, limit?: number) => {
 			requireValue(handlers.get("turn_start"))({}, context);
-			return run(tools, "notes", { op: "search", query, offset }, context);
+			return run(
+				tools,
+				"notes",
+				{ op: "search", query, offset, ...(limit === undefined ? {} : { limit }) },
+				context,
+			);
 		};
 
 		// Root reads mode-000 files, so only an unprivileged run shows that a full scan fails here.
@@ -4225,6 +4230,8 @@ await test("notes search stops reading at the requested page, skips notes over 1
 				"a full scan reaches the oldest note",
 			);
 		}
+		const single = await search("needle 1", 0, 1);
+		assert.ok(toolText(single).includes("note-001.md"));
 		const first = await search("needle", 0);
 		const display = first.details;
 		assert.ok(display?.kind === "notes-search" && display.page);

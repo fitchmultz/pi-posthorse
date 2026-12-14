@@ -221,11 +221,15 @@ function matchingLines(name: string, text: string, query: string): string[] {
 			: [`${name}:${index + 1}: ${excerptAround(trimmed, match, 50, 200)}`];
 	});
 }
-/** Matches in newest-first note order, stopping once they pass `limit` characters. */
+/** Keep one extra match to prove the page has a continuation. */
 async function noteHits(
 	session: SessionNotes,
 	query: string,
-	options: { readonly limit: number; readonly scope: string | undefined },
+	options: {
+		readonly offset: number;
+		readonly maxRows: number;
+		readonly scope: string | undefined;
+	},
 	access: NotesAccess,
 ): Promise<NoteHits> {
 	const { signal } = access;
@@ -233,6 +237,7 @@ async function noteHits(
 	const notes = inventory.files;
 	const rows: string[] = [];
 	let length = -1;
+	let pageRows = 0;
 	let skipped = 0;
 	for (let start = 0; start < notes.length; start += SEARCH_BATCH) {
 		// A batch of notes over 1 MiB reads nothing that would notice cancellation.
@@ -255,7 +260,10 @@ async function noteHits(
 		for (const row of batch.flatMap((found) => found ?? [])) {
 			rows.push(row);
 			length += row.length + 1;
-			if (length > options.limit) {
+			if (length > options.offset) {
+				pageRows++;
+			}
+			if (pageRows > options.maxRows || length > options.offset + MAX_PAGE_CHARS) {
 				return { rows, more: true, skipped };
 			}
 		}
@@ -276,17 +284,18 @@ async function searchNotes(
 			`Notes search pages end before offset ${SEARCH_OFFSET_LIMIT}; search for something more specific.`,
 		);
 	}
+	const maxRows = params.limit ?? 20;
 	const hits = await noteHits(
 		session,
 		query.toLowerCase(),
-		{ limit: offset + MAX_PAGE_CHARS, scope: params.scope },
+		{ offset, maxRows, scope: params.scope },
 		access,
 	);
 	const skipped = hits.skipped === 1 ? "1 note" : `${hits.skipped} notes`;
 	return pages.notes(host(), {
 		rows: hits.rows,
 		more: hits.more,
-		maxRows: params.limit ?? 20,
+		maxRows,
 		offset,
 		kind: "notes-search",
 		empty: `No notes match "${excerpt(query, 200)}".`,
