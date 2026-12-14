@@ -4,7 +4,7 @@ import {
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
-import { chainsAncestry, contextStart } from "./boundary.ts";
+import { chainsAncestry, classifyBoundary } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
 import { toolCalls } from "./message-text.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
@@ -19,6 +19,43 @@ import {
 const RECORD_SHARE = 5;
 /** Dedicated budget for pinning the chain's initial user mission once it rolls out of the 4 KB buffer. */
 const MAX_ROOT_MISSION_CHARS = 1_000;
+
+type BranchLookup = {
+	readonly edits: ReturnType<typeof contextEdits>;
+	readonly omittedIds: ReadonlySet<string | undefined>;
+	readonly indexById: ReadonlyMap<string, number>;
+};
+
+function createBranchLookup(
+	entries: readonly EntryLike[],
+	projected: readonly ProjectedEntry[],
+): BranchLookup {
+	const omittedIds = new Set(
+		projected
+			.filter(({ messages }) => messages.length === 0)
+			.map(({ sourceEntry }) => sourceEntry.id),
+	);
+	return { edits: contextEdits(entries), omittedIds, indexById: indexEntriesById(entries) };
+}
+
+function windowBoundsBefore(
+	entries: readonly EntryLike[],
+	end: number,
+	indexById: ReadonlyMap<string, number>,
+): { readonly start: number; readonly boundaryIndex: number; readonly boundary?: EntryLike } {
+	for (let index = end - 1; index >= 0; index--) {
+		const boundary = entries[index];
+		if (boundary === undefined || classifyBoundary(boundary) === undefined) {
+			continue;
+		}
+		const firstKeptId =
+			boundary.type === "compaction" ? presentText(boundary.firstKeptEntryId) : undefined;
+		const kept = firstKeptId === undefined ? undefined : indexById.get(firstKeptId);
+		const start = kept !== undefined && kept < end ? kept : index + 1;
+		return { start, boundaryIndex: index, boundary };
+	}
+	return { start: 0, boundaryIndex: -1 };
+}
 
 function formatModelRef(
 	provider: string | undefined,
@@ -111,24 +148,17 @@ function rootMissionLabel(
 	return `session root mission (${label}; ${carriedAgeTag(compactionsAgo, model)})`;
 }
 
-function projectedCurrent(
-	entries: readonly EntryLike[],
-	projected: readonly ProjectedEntry[],
-	current: readonly EntryLike[] = entries.slice(contextStart(entries).start),
+function projectedSlice(
+	slice: readonly EntryLike[],
+	lookup: BranchLookup,
 	retained: ReadonlySet<string> = new Set(),
 ): EntryLike[] {
-	const edits = contextEdits(entries);
-	const omittedIds = new Set(
-		projected
-			.filter(({ messages }) => messages.length === 0)
-			.map(({ sourceEntry }) => sourceEntry.id),
-	);
-	return current.flatMap((entry) => {
+	return slice.flatMap((entry) => {
 		const id = entry.id ?? "";
-		if (retained.has(id) || omittedIds.has(id)) {
+		if (retained.has(id) || lookup.omittedIds.has(id)) {
 			return [];
 		}
-		const edit = edits.get(id);
+		const edit = lookup.edits.get(id);
 		if (edit?.replacement === null) {
 			return [];
 		}
@@ -193,22 +223,30 @@ function anchors(records: readonly RecoveryRecord[]): {
 		others: records.filter((record) => !selected.has(record)),
 	};
 }
+function indexEntriesById(entries: readonly EntryLike[]): ReadonlyMap<string, number> {
+	const indexById = new Map<string, number>();
+	for (const [index, entry] of entries.entries()) {
+		if (entry.id !== undefined && entry.id !== "" && !indexById.has(entry.id)) {
+			indexById.set(entry.id, index);
+		}
+	}
+	return indexById;
+}
 export function automaticChainStart(entries: readonly EntryLike[]): number {
-	let prefix = entries;
-	let window = contextStart(prefix);
-	while (chainsAncestry(window.boundary) && window.boundary !== undefined) {
-		prefix = prefix.slice(0, prefix.indexOf(window.boundary));
-		window = contextStart(prefix);
+	const indexById = indexEntriesById(entries);
+	let window = windowBoundsBefore(entries, entries.length, indexById);
+	while (chainsAncestry(window.boundary) && window.boundaryIndex >= 0) {
+		window = windowBoundsBefore(entries, window.boundaryIndex, indexById);
 	}
 	return window.start;
 }
 function windowOwners(
 	entries: readonly EntryLike[],
-	projected: readonly ProjectedEntry[],
-	window: readonly EntryLike[],
+	bounds: { readonly start: number; readonly end: number },
+	lookup: BranchLookup,
 	ownerQuestionRegistered: boolean,
 ): RecoveryRecord[] {
-	const restored = projectedCurrent(entries, projected, window);
+	const restored = projectedSlice(entries.slice(bounds.start, bounds.end), lookup);
 	const historical = restored.map((sourceEntry) => ({
 		sourceEntry,
 		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
@@ -219,27 +257,42 @@ function windowOwners(
 }
 type EarlierWindow = {
 	readonly closedBy: EntryLike;
-	readonly entries: readonly EntryLike[];
+	readonly start: number;
+	readonly end: number;
 	readonly openedBy: EntryLike | undefined;
 	readonly compactionsAgo: number;
 };
-/** The windows before the current one, newest first, as far back as automatic boundaries reach. */
-function collectEarlierWindows(entries: readonly EntryLike[]): EarlierWindow[] {
+/** Walk automatic boundaries once without copying journal prefixes, returning window bounds and chain start. */
+function earlierWindowSlices(
+	entries: readonly EntryLike[],
+	indexById: ReadonlyMap<string, number>,
+): {
+	readonly currentStart: number;
+	readonly currentBoundary: EntryLike | undefined;
+	readonly chainStart: number;
+	readonly windows: readonly EarlierWindow[];
+} {
+	const current = windowBoundsBefore(entries, entries.length, indexById);
 	const windows: EarlierWindow[] = [];
-	let prefix = entries;
-	let boundary = contextStart(prefix).boundary;
-	while (boundary !== undefined && chainsAncestry(boundary)) {
-		prefix = prefix.slice(0, prefix.indexOf(boundary));
-		const window = contextStart(prefix);
+	let window = current;
+	while (window.boundary !== undefined && chainsAncestry(window.boundary)) {
+		const closedBy = window.boundary;
+		const end = window.boundaryIndex;
+		window = windowBoundsBefore(entries, end, indexById);
 		windows.push({
-			closedBy: boundary,
-			entries: prefix.slice(window.start),
+			closedBy,
+			start: window.start,
+			end,
 			openedBy: window.boundary,
 			compactionsAgo: windows.length + 1,
 		});
-		boundary = window.boundary;
 	}
-	return windows;
+	return {
+		currentStart: current.start,
+		currentBoundary: current.boundary,
+		chainStart: window.start,
+		windows,
+	};
 }
 type CarryContext = {
 	readonly compactionsAgo: number;
@@ -304,10 +357,12 @@ function findRootMission(
  */
 function recoveryAncestry(
 	entries: readonly EntryLike[],
-	projected: readonly ProjectedEntry[],
+	lookup: BranchLookup,
 	ownerQuestionRegistered: boolean,
 	options: {
 		readonly current: readonly RecoveryRecord[];
+		readonly currentBoundary: EntryLike | undefined;
+		readonly windows: readonly EarlierWindow[];
 		readonly retained: ReadonlySet<string>;
 		readonly maxChars: number;
 	},
@@ -323,7 +378,7 @@ function recoveryAncestry(
 		Math.min(MAX_RECOVERY_RECORD_CHARS, Math.floor(options.maxChars / RECORD_SHARE)) - held;
 	const seen = new Set([...options.current.map((record) => record.id), ...options.retained]);
 	const models = entryModels(entries);
-	const windows = collectEarlierWindows(entries);
+	const { windows } = options;
 	const ownerCache = new Map<number, readonly RecoveryRecord[]>();
 	const ownersAt = (index: number): readonly RecoveryRecord[] => {
 		const cached = ownerCache.get(index);
@@ -334,14 +389,14 @@ function recoveryAncestry(
 		const owners =
 			window === undefined
 				? []
-				: windowOwners(entries, projected, window.entries, ownerQuestionRegistered);
+				: windowOwners(entries, window, lookup, ownerQuestionRegistered);
 		ownerCache.set(index, owners);
 		return owners;
 	};
 	const carried: RecoveryRecord[] = [];
 	const skipped: EntryLike[] = [];
 	let ownerWindowFound = false;
-	let reached = contextStart(entries).boundary;
+	let reached = options.currentBoundary;
 	for (const [index, window] of windows.entries()) {
 		if (ownerWindowFound && room <= 0) {
 			break;
@@ -387,18 +442,27 @@ export function recoveryInputs(
 	readonly others: readonly RecoveryRecord[];
 	readonly checkpoint?: EntryLike | undefined;
 	readonly skipped: readonly string[];
+	readonly chainStart: number;
 } {
 	const { ownerQuestionRegistered, retained, maxChars } = options;
+	const lookup = createBranchLookup(entries, projected);
+	const { currentStart, currentBoundary, chainStart, windows } = earlierWindowSlices(
+		entries,
+		lookup.indexById,
+	);
+	const currentSlice = entries.slice(currentStart);
 	const { carried, checkpoint, skipped } = recoveryAncestry(
 		entries,
-		projected,
+		lookup,
 		ownerQuestionRegistered,
 		{
 			current: ownerRecords(
-				projectedCurrent(entries, projected),
+				projectedSlice(currentSlice, lookup),
 				projected,
 				ownerQuestionRegistered,
 			),
+			currentBoundary,
+			windows,
 			retained,
 			maxChars,
 		},
@@ -406,11 +470,11 @@ export function recoveryInputs(
 	const superseded = supersededCoordinationMap(entries, projected, { retained });
 	const { fixed, others } = anchors(
 		ownerRecords(
-			projectedCurrent(entries, projected, undefined, retained),
+			projectedSlice(currentSlice, lookup, retained),
 			projected,
 			ownerQuestionRegistered,
 			superseded,
 		),
 	);
-	return { fixed: [...carried, ...fixed], others, checkpoint, skipped };
+	return { fixed: [...carried, ...fixed], others, checkpoint, skipped, chainStart };
 }

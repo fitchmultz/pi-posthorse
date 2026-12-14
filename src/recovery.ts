@@ -9,7 +9,7 @@ import {
 import { contextStart, rapidAutomaticRollover, windowHandoff } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
 import { boundedBlock, excerpt } from "./message-text.ts";
-import { automaticChainStart, recoveryInputs } from "./recovery-inputs.ts";
+import { recoveryInputs } from "./recovery-inputs.ts";
 import {
 	formatRecord,
 	indexLine,
@@ -257,6 +257,7 @@ function chainNotes(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	sources: {
+		readonly chainStart: number;
 		readonly retained: ReadonlySet<string>;
 		readonly notes?: NotesRecovery | undefined;
 	},
@@ -264,8 +265,9 @@ function chainNotes(
 	const span = retainedSpan(entries.slice(contextStart(entries).start), sources.retained);
 	return {
 		span,
-		...sessionNotesEvidence(entries.slice(automaticChainStart(entries)), entries, projected, {
-			...sources,
+		...sessionNotesEvidence(entries.slice(sources.chainStart), entries, projected, {
+			retained: sources.retained,
+			notes: sources.notes,
 			span,
 		}),
 	};
@@ -337,7 +339,11 @@ export function buildAutoRecovery(
 		header,
 		skippedRecords(history.skipped, 0),
 	];
-	const notes = chainNotes(entries, projected, { retained, notes: options.notes });
+	const notes = chainNotes(entries, projected, {
+		chainStart: history.chainStart,
+		retained,
+		notes: options.notes,
+	});
 	const { preamble, checkpoint: priorWindow } = rolloverPreamble(
 		notes,
 		reserveParts,
