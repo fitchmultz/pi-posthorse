@@ -219,22 +219,58 @@ function formatNotesAction(
 	const how = elsewhere === undefined ? "notes read or read on its path" : "read on its path";
 	return `Read ${target} (${how}) before continuing to restore the saved goal, progress, decisions, and next steps, then keep that note current as work progresses.`;
 }
+function notePathIdentity(notePath: string): string {
+	const normalized = posix.normalize(toPosixSlashes(notePath));
+	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+function uniqueAbsPathsByNotePath(touches: readonly NoteTouch[]): ReadonlyMap<string, string> {
+	const seen = new Map<string, string | null>();
+	for (const touch of touches) {
+		if (touch.referenceScope !== undefined || touch.absPath === undefined) {
+			continue;
+		}
+		const key = notePathIdentity(touch.notePath);
+		const existing = seen.get(key);
+		if (existing === undefined) {
+			seen.set(key, touch.absPath);
+		} else if (existing !== null && !sameArchivedNotePath(existing, touch.absPath)) {
+			seen.set(key, null);
+		}
+	}
+	const unique = new Map<string, string>();
+	for (const [key, absPath] of seen) {
+		if (absPath !== null) {
+			unique.set(key, absPath);
+		}
+	}
+	return unique;
+}
+function resolvedTouchAbsPath(
+	touch: NoteTouch,
+	defaultDir: string | undefined,
+	uniqueAbs: ReadonlyMap<string, string>,
+): string | undefined {
+	if (touch.absPath !== undefined || touch.referenceScope !== undefined) {
+		return touch.absPath;
+	}
+	if (defaultDir !== undefined) {
+		return hasWindowsDrivePrefix(defaultDir)
+			? `${defaultDir}/${touch.notePath}`.replaceAll("/", "\\")
+			: join(defaultDir, touch.notePath);
+	}
+	return uniqueAbs.get(notePathIdentity(touch.notePath));
+}
 function trackedNotes(
 	touches: readonly NoteTouch[],
 	defaultDir: string | undefined,
 ): TrackedNote[] {
+	const uniqueAbs =
+		defaultDir === undefined ? uniqueAbsPathsByNotePath(touches) : new Map<string, string>();
 	const tracked = new Map<string, TrackedNote>();
 	for (const [order, rawTouch] of touches.entries()) {
-		const touch =
-			rawTouch.absPath === undefined && defaultDir !== undefined
-				? {
-						...rawTouch,
-						absPath: hasWindowsDrivePrefix(defaultDir)
-							? `${defaultDir}/${rawTouch.notePath}`.replaceAll("/", "\\")
-							: join(defaultDir, rawTouch.notePath),
-					}
-				: rawTouch;
-		const key = noteTargetKey(touch);
+		const absPath = resolvedTouchAbsPath(rawTouch, defaultDir, uniqueAbs);
+		const touch = absPath === rawTouch.absPath ? rawTouch : { ...rawTouch, absPath };
+		const key = noteTargetKey(touch, process.platform, defaultDir);
 		const next = applyTouch(tracked.get(key), touch, order);
 		if (next === undefined) {
 			tracked.delete(key);
@@ -254,18 +290,20 @@ function sessionNotes(
 	projected: readonly ProjectedEntry[],
 	sources: NoteSources,
 ): { readonly all: readonly TrackedNote[]; readonly notesDirectory: string | undefined } {
+	const bindingDirectory =
+		sources.notes === undefined ? undefined : scopeDirectory(sources.notes.binding);
 	const collected = sessionNoteTouches({
 		branch: chainEntries,
 		allEntries: sources.notes?.entries ?? allEntries,
 		projected,
 		retained: sources.retained,
+		sessionDir: bindingDirectory,
 	});
 	const touches = scopeRecoveryTouches(collected.touches, sources.notes);
-	const { defaultDir } = collected;
+	const notesDirectory = bindingDirectory ?? collected.defaultDir;
 	return {
-		all: trackedNotes(touches, defaultDir),
-		notesDirectory:
-			sources.notes === undefined ? defaultDir : scopeDirectory(sources.notes.binding),
+		all: trackedNotes(touches, notesDirectory),
+		notesDirectory,
 	};
 }
 /**

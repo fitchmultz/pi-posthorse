@@ -492,7 +492,7 @@ await test("a minimum-budget automatic record keeps a complete history pointer w
 	}
 });
 
-await test("automatic ancestry stops at the nearest owner window without resurrecting superseded intent", async () => {
+await test("automatic ancestry pins the chain root mission without resurrecting intermediate or pre-reset intent", async () => {
 	const { handlers, context } = await setup();
 	const automatic = (id: string) => ({
 		type: "compaction",
@@ -501,11 +501,31 @@ await test("automatic ancestry stops at the nearest owner window without resurre
 		details: { posthorse: 1, reason: "threshold" },
 		summary: "Automatic context rollover recovery record.\nSECRET_NESTED_TOOL_EVIDENCE",
 	});
+	const explicit = (id: string) => ({
+		type: "compaction",
+		id,
+		firstKeptEntryId: null,
+		details: { posthorse: 1, reason: "explicit" },
+		summary: "Fresh context for new task.",
+	});
 	const branch = [
 		{
 			type: "message",
-			id: "superseded",
-			message: { role: "user", content: "SUPERSEDED_OWNER_INTENT" },
+			id: "pre-reset",
+			message: { role: "user", content: "PRE_RESET_OWNER_INTENT" },
+		},
+		explicit("reset-1"),
+		{
+			type: "message",
+			id: "root-mission",
+			timestamp: "2026-10-10T16:00:00Z",
+			message: { role: "user", content: "ROOT_CHAIN_MISSION" },
+		},
+		{
+			type: "message",
+			id: "intermediate",
+			timestamp: "2026-10-10T16:20:00Z",
+			message: { role: "user", content: "INTERMEDIATE_OWNER_INTENT" },
 		},
 		automatic("auto-1"),
 		{
@@ -522,12 +542,23 @@ await test("automatic ancestry stops at the nearest owner window without resurre
 	];
 	const handoff = automaticHandoff(handlers, context, branch);
 	assert.ok(handoff.length <= 20_000);
+	assert.match(handoff, /ROOT_CHAIN_MISSION/);
+	assert.match(
+		handoff,
+		/session root mission \(owner input; from 3 compactions ago — verify if still current\) \| 2026-10-10T16:00:00Z \| entry root-mission\]/,
+	);
 	assert.match(handoff, /CURRENT_OWNER_START/);
 	assert.match(handoff, /CURRENT_OWNER_TAIL/);
-	assert.match(handoff, /owner input; carried from an earlier window/);
+	assert.match(
+		handoff,
+		/owner input; carried from an earlier window, possibly already handled; not current progress \(from 2 compactions ago — verify if still current\)/,
+	);
 	assert.match(handoff, /2026-10-10T16:40:00Z \| entry nearest-owner/);
 	assert.match(handoff, /auto-3, auto-2/);
-	assert.doesNotMatch(handoff, /SUPERSEDED_OWNER_INTENT|SECRET_NESTED_TOOL_EVIDENCE|auto-1/);
+	assert.doesNotMatch(
+		handoff,
+		/PRE_RESET_OWNER_INTENT|INTERMEDIATE_OWNER_INTENT|SECRET_NESTED_TOOL_EVIDENCE|auto-1/,
+	);
 });
 
 await test("a short owner follow-up keeps the earlier task in later recovery records", async () => {
@@ -551,12 +582,12 @@ await test("a short owner follow-up keeps the earlier task in later recovery rec
 		timestamp: "2026-11-10T22:00:50Z",
 		message: { role: "user", content: "Continue." },
 	};
-	const carried = (id: string) =>
+	const carried = (id: string, compactionsAgo: number) =>
 		new RegExp(
-			`owner input; carried from an earlier window, possibly already handled; not current progress \\| [^|]+ \\| entry ${id}\\]`,
+			`owner input; carried from an earlier window, possibly already handled; not current progress \\(from ${compactionsAgo} ${compactionsAgo === 1 ? "compaction" : "compactions"} ago — verify if still current\\) \\| [^|]+ \\| entry ${id}\\]`,
 		);
 	const inItsWindow = automaticHandoff(handlers, context, [task, automatic("auto-1"), followUp]);
-	assert.match(inItsWindow, carried("task"));
+	assert.match(inItsWindow, carried("task", 1));
 	assert.match(inItsWindow, /TASK_START x+ TASK_RULES/);
 	assert.match(
 		inItsWindow,
@@ -570,9 +601,9 @@ await test("a short owner follow-up keeps the earlier task in later recovery rec
 		automatic("auto-2"),
 		automatic("auto-3"),
 	]);
-	assert.match(later, carried("task"));
+	assert.match(later, carried("task", 3));
 	assert.match(later, /TASK_START x+ TASK_RULES/);
-	assert.match(later, carried("follow-up"));
+	assert.match(later, carried("follow-up", 2));
 	assert.ok(later.indexOf("entry task]") < later.indexOf("entry follow-up]"), "oldest first");
 	assert.match(later, /auto-3, auto-2/);
 	assert.doesNotMatch(later, /auto-1/);

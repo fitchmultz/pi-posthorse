@@ -1294,8 +1294,9 @@ for (const { reason, asynchronous } of [
 		);
 		assert.match(
 			requireValue(boundaries(h)[1]).summary,
-			/No discarded owner or visible coordination inputs were selected for this recovery record\./,
+			/session root mission \(owner input; from 1 compaction ago, while on faux\/faux-1 — verify if still current\)/,
 		);
+		assert.match(requireValue(boundaries(h)[1]).summary, /DISCARDED_OWNER/);
 		assert.doesNotMatch(
 			requireValue(boundaries(h)[1]).summary,
 			/No selected current-window owner/,

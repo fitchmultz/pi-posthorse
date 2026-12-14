@@ -14,6 +14,11 @@ import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-resul
 const HEADER = "Working set (compacted window; verify live state if modified):";
 const FILE_TOOLS = new Set(["read", "apply_patch", "replace_text", "write_files", "edit", "write"]);
 
+export type PreparationFileOps = {
+	readonly read?: ReadonlySet<string> | readonly string[] | undefined;
+	readonly written?: ReadonlySet<string> | readonly string[] | undefined;
+	readonly edited?: ReadonlySet<string> | readonly string[] | undefined;
+};
 type LineRange = { readonly start: number; readonly end: number };
 type FileActivity = {
 	readonly path: string;
@@ -48,7 +53,11 @@ function activityPath(tool: string, path: string, cwd: string | undefined): stri
 			return literal;
 		}
 	}
-	return pathKey(normalizeCoreToolPath(path), cwd);
+	try {
+		return pathKey(normalizeCoreToolPath(path), cwd);
+	} catch {
+		return undefined;
+	}
 }
 
 function lineNumber(value: unknown): number | undefined {
@@ -143,25 +152,67 @@ function changedDirectory(args: unknown, cwd: string | undefined): string | unde
 	return pathKey(expanded, cwd);
 }
 
-function* nestedActivities(
-	receipt: RecoveryEntry,
-	outerCall: LinkedCall | undefined,
-): Generator<FileActivity> {
-	if (receipt.retained) {
+function addActivities(target: Map<string, FileCoverage>, list: readonly FileActivity[]): void {
+	for (const activity of list) {
+		addActivity(target, activity);
+	}
+}
+
+function recordNestedCall(
+	call: {
+		readonly name: string | undefined;
+		readonly args: unknown;
+		readonly ok: boolean;
+		readonly cwd: string | undefined;
+	},
+	targets: {
+		readonly activity: Map<string, FileCoverage>;
+		readonly prepared: Map<string, FileCoverage> | undefined;
+		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
+	},
+): void {
+	if (targets.prepared !== undefined) {
+		recordNestedCoreReceipt(targets.coreReceipts, call);
+	}
+	if (!call.ok) {
 		return;
 	}
+	// Current Fitch Pi persists status and arguments, but not nested output. Keep the
+	// path without claiming that the requested lines were returned or shown to the model.
+	const list = activities(call.name, call.args, {}, call.cwd);
+	addActivities(targets.activity, list);
+	if (targets.prepared !== undefined) {
+		addActivities(targets.prepared, list);
+	}
+}
+
+function collectNestedCalls(
+	receipt: RecoveryEntry,
+	outerCall: LinkedCall | undefined,
+	targets: {
+		readonly hidden: Map<string, FileCoverage>;
+		readonly visible: Map<string, FileCoverage>;
+		readonly prepared: Map<string, FileCoverage>;
+		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
+	},
+): void {
+	const nestedTargets = {
+		activity: receipt.retained ? targets.visible : targets.hidden,
+		prepared: receipt.prepared === false ? undefined : targets.prepared,
+		coreReceipts: targets.coreReceipts,
+	};
 	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
 	for (const call of nestedToolCalls(receipt.message?.nestedCalls) ?? []) {
-		if (!isRecord(call) || call.status !== "ok") {
+		if (!isRecord(call)) {
 			continue;
 		}
-		if (call.name === "change_dir") {
-			nestedCwd = changedDirectory(call.arguments, nestedCwd);
+		const name = presentText(call.name);
+		const ok = call.status === "ok";
+		if (name === "change_dir") {
+			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
 			continue;
 		}
-		// Current Fitch Pi persists status and arguments, but not nested output. Keep the
-		// path without claiming that the requested lines were returned or shown to the model.
-		yield* activities(presentText(call.name), call.arguments, {}, nestedCwd);
+		recordNestedCall({ name, args: call.arguments, ok, cwd: nestedCwd }, nestedTargets);
 	}
 }
 
@@ -262,10 +313,104 @@ function directActivities(call: LinkedCall | undefined, message: MessageLike): F
 	);
 }
 
+export type ReconciledFileLists = {
+	readonly readFiles: readonly string[];
+	readonly modifiedFiles: readonly string[];
+};
+type CoreOp = "read" | "write" | "edit";
+type CoreReceipt = { readonly resolved: string | undefined; readonly ok: boolean };
+type CoreReceipts = Readonly<Record<CoreOp, ReadonlyMap<string, readonly CoreReceipt[]>>>;
+
+function isCoreOp(name: string | undefined): name is CoreOp {
+	return name === "read" || name === "write" || name === "edit";
+}
+
+function unnamespacedCoreOp(
+	call: LinkedCall | undefined,
+	message: MessageLike,
+): CoreOp | undefined {
+	if (
+		call === undefined ||
+		call.block.namespace !== undefined ||
+		message.namespace !== undefined
+	) {
+		return undefined;
+	}
+	return isCoreOp(call.block.name) ? call.block.name : undefined;
+}
+
+function coreCallReceipt(
+	call: LinkedCall | undefined,
+	message: MessageLike,
+): { readonly op: CoreOp; readonly rawPath: string; readonly receipt: CoreReceipt } | undefined {
+	const op = unnamespacedCoreOp(call, message);
+	if (op === undefined || call === undefined) {
+		return undefined;
+	}
+	const input = call.block.executionArguments ?? call.block.arguments;
+	const rawPath = isRecord(input) ? presentText(input.path) : undefined;
+	if (rawPath === undefined) {
+		return undefined;
+	}
+	const resolved = recordedTarget(op, message) ?? activityPath(op, rawPath, call.entry.cwd);
+	return { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
+}
+
+function pushCoreReceipt(
+	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+	op: CoreOp,
+	rawPath: string,
+	receipt: CoreReceipt,
+): void {
+	const bucket = receipts[op];
+	const list = bucket.get(rawPath);
+	if (list === undefined) {
+		bucket.set(rawPath, [receipt]);
+	} else {
+		list.push(receipt);
+	}
+}
+
+function recordNestedCoreReceipt(
+	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+	call: {
+		readonly name: string | undefined;
+		readonly args: unknown;
+		readonly ok: boolean;
+		readonly cwd: string | undefined;
+	},
+): void {
+	if (!isCoreOp(call.name)) {
+		return;
+	}
+	const rawPath = isRecord(call.args) ? presentText(call.args.path) : undefined;
+	if (rawPath !== undefined) {
+		const resolved = activityPath(call.name, rawPath, call.cwd);
+		pushCoreReceipt(receipts, call.name, rawPath, { resolved, ok: call.ok });
+	}
+}
+
+function recordCoreReceipt(
+	receipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>,
+	call: LinkedCall | undefined,
+	message: MessageLike,
+): void {
+	const entry = coreCallReceipt(call, message);
+	if (entry !== undefined) {
+		pushCoreReceipt(receipts, entry.op, entry.rawPath, entry.receipt);
+	}
+}
+
 function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<RecoveryEntry>) {
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
+	const prepared = new Map<string, FileCoverage>();
+	const coreReceipts = {
+		read: new Map<string, CoreReceipt[]>(),
+		write: new Map<string, CoreReceipt[]>(),
+		edit: new Map<string, CoreReceipt[]>(),
+	};
 	for (const entry of entries) {
 		const message = entry.message;
 		if (message?.role !== "toolResult") {
@@ -273,34 +418,167 @@ function collectFiles(entries: readonly RecoveryEntry[], covered: ReadonlySet<Re
 		}
 		const call = calls.get(message.toolCallId ?? "");
 		const direct = entry.retained || covered.has(entry) ? visible : hidden;
-		for (const activity of directActivities(call, message)) {
-			addActivity(direct, activity);
+		const inPrepared = entry.prepared !== false || call?.entry.prepared === true;
+		const directList = directActivities(call, message);
+		addActivities(direct, directList);
+		if (inPrepared) {
+			addActivities(prepared, directList);
+			recordCoreReceipt(coreReceipts, call, message);
 		}
-		for (const activity of nestedActivities(entry, call)) {
-			addActivity(hidden, activity);
-		}
+		collectNestedCalls(entry, call, { hidden, visible, prepared, coreReceipts });
 	}
-	return { hidden, visible };
+	return { hidden, visible, prepared, coreReceipts: coreReceipts satisfies CoreReceipts };
 }
 
-/** The index only spends room left over after the existing recovery sections. */
+function confirmedAt(
+	key: string,
+	prepared: ReadonlyMap<string, FileCoverage>,
+	edit: boolean,
+): boolean {
+	return prepared.get(key)?.[edit ? "edited" : "read"] === true;
+}
+
+function resolvedPreparedTargets(
+	rawPath: string,
+	matched: readonly CoreReceipt[] | undefined,
+	options: {
+		readonly edit: boolean;
+		readonly cwd: string | undefined;
+		readonly prepared: ReadonlyMap<string, FileCoverage>;
+	},
+): string[] {
+	if (matched !== undefined) {
+		return matched.flatMap((receipt) =>
+			receipt.resolved !== undefined &&
+			(receipt.ok ||
+				confirmedAt(pathComparisonKey(receipt.resolved), options.prepared, options.edit))
+				? [receipt.resolved]
+				: [],
+		);
+	}
+	// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames).
+	const resolved = pathKey(rawPath, options.cwd);
+	return resolved === undefined ? [] : [resolved];
+}
+
+function addPreparedOps(
+	target: Map<string, FileCoverage>,
+	paths: ReadonlySet<string> | readonly string[] | undefined,
+	options: {
+		readonly op: CoreOp;
+		readonly cwd: string | undefined;
+		readonly collected: {
+			readonly prepared: ReadonlyMap<string, FileCoverage>;
+			readonly coreReceipts: CoreReceipts;
+		};
+	},
+): Map<string, string> {
+	const accepted = new Map<string, string>();
+	if (paths === undefined) {
+		return accepted;
+	}
+	const edit = options.op !== "read";
+	const byRaw = options.collected.coreReceipts[options.op];
+	for (const rawPath of paths) {
+		const targets = resolvedPreparedTargets(rawPath, byRaw.get(rawPath), {
+			edit,
+			cwd: options.cwd,
+			prepared: options.collected.prepared,
+		});
+		for (const resolved of targets) {
+			accepted.set(pathComparisonKey(resolved), resolved);
+			addActivity(target, { path: resolved, edit });
+		}
+	}
+	return accepted;
+}
+
+function mergePreparedFileOps(
+	collected: {
+		readonly hidden: Map<string, FileCoverage>;
+		readonly prepared: ReadonlyMap<string, FileCoverage>;
+		readonly coreReceipts: CoreReceipts;
+	},
+	options: {
+		readonly fileOps: PreparationFileOps | undefined;
+		readonly cwd: string | undefined;
+	},
+): {
+	readonly files: Map<string, FileCoverage>;
+	readonly fileLists: ReconciledFileLists;
+} {
+	const { hidden } = collected;
+	if (options.fileOps === undefined) {
+		return { files: hidden, fileLists: { readFiles: [], modifiedFiles: [] } };
+	}
+	const merged = new Map<string, FileCoverage>();
+	const acceptedReads = addPreparedOps(merged, options.fileOps.read, {
+		op: "read",
+		cwd: options.cwd,
+		collected,
+	});
+	const acceptedWrites = addPreparedOps(merged, options.fileOps.written, {
+		op: "write",
+		cwd: options.cwd,
+		collected,
+	});
+	const acceptedEdits = addPreparedOps(merged, options.fileOps.edited, {
+		op: "edit",
+		cwd: options.cwd,
+		collected,
+	});
+	const modifiedByKey = new Map<string, string>([...acceptedEdits, ...acceptedWrites]);
+	const readFiles: string[] = [];
+	for (const [key, path] of acceptedReads) {
+		if (!modifiedByKey.has(key)) {
+			readFiles.push(path);
+		}
+	}
+	for (const [key, file] of hidden) {
+		const prior = merged.get(key);
+		merged.delete(key);
+		merged.set(key, {
+			displayPath: file.displayPath,
+			edited: file.edited || prior?.edited === true,
+			read: file.read || prior?.read === true,
+			ranges: [...file.ranges],
+		});
+	}
+	return {
+		files: merged,
+		fileLists: { readFiles, modifiedFiles: [...modifiedByKey.values()] },
+	};
+}
+
+/**
+ * Reconcile prepared file operations once against projected tool receipts, returning both the
+ * bounded working-set text and the confirmed read/modified file lists for compaction details.
+ */
 export function workingSet(
 	entries: readonly RecoveryEntry[],
 	covered: ReadonlySet<RecoveryEntry>,
 	limit: number,
-): string | undefined {
+	options?: {
+		readonly fileOps?: PreparationFileOps | undefined;
+		readonly cwd?: string | undefined;
+	},
+): { readonly index: string | undefined; readonly fileLists: ReconciledFileLists } {
+	const collected = collectFiles(entries, covered);
+	const { files, fileLists } = mergePreparedFileOps(collected, {
+		fileOps: options?.fileOps,
+		cwd: options?.cwd,
+	});
 	if (limit <= HEADER.length) {
-		return undefined;
+		return { index: undefined, fileLists };
 	}
-	const { hidden, visible } = collectFiles(entries, covered);
 	const lines = [HEADER];
 	let used = HEADER.length;
-	for (const [key, file] of [...hidden].toReversed()) {
-		const line = fileLine(file.displayPath, file, visible.get(key));
+	for (const [key, file] of [...files].toReversed()) {
+		const line = fileLine(file.displayPath, file, collected.visible.get(key));
 		if (line !== undefined && used + line.length + 1 <= limit) {
 			lines.push(line);
 			used += line.length + 1;
 		}
 	}
-	return lines.length > 1 ? lines.join("\n") : undefined;
+	return { index: lines.length > 1 ? lines.join("\n") : undefined, fileLists };
 }

@@ -10,6 +10,7 @@ export type RecoveryRecord = {
 	readonly label: string;
 	readonly text: string;
 	readonly supersededBy?: Supersession | undefined;
+	readonly maxChars?: number | undefined;
 };
 type RecordSource = {
 	readonly kind: RecoveryRecord["kind"];
@@ -95,10 +96,11 @@ export function recoveryRecord(
 	};
 }
 export function formatRecord(record: RecoveryRecord, limit: number): string {
+	const effectiveLimit = record.maxChars === undefined ? limit : Math.min(limit, record.maxChars);
 	return boundedBlock(
 		`[${record.label} | ${record.timestamp} | entry ${record.id}]`,
 		record.text,
-		limit,
+		effectiveLimit,
 	);
 }
 export function indexLine(record: RecoveryRecord): string {

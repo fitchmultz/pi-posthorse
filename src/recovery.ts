@@ -9,7 +9,7 @@ import {
 import { contextStart, rapidAutomaticRollover, windowHandoff } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
 import { boundedBlock, excerpt } from "./message-text.ts";
-import { automaticChainStart, recoveryInputs } from "./recovery-inputs.ts";
+import { recoveryInputs } from "./recovery-inputs.ts";
 import {
 	formatRecord,
 	indexLine,
@@ -19,7 +19,11 @@ import {
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { retainedSpan, type RetainedSpan } from "./retained-tail.ts";
-import { workingSet } from "./recovery-working-set.ts";
+import {
+	workingSet,
+	type PreparationFileOps,
+	type ReconciledFileLists,
+} from "./recovery-working-set.ts";
 import {
 	recoverableToolResults,
 	type RecoveryBatch,
@@ -98,23 +102,49 @@ function entryDirectories(
 	}
 	return directories;
 }
+function preparedPrefixIds(
+	entries: readonly EntryLike[],
+	firstKeptEntryId: string | undefined,
+): ReadonlySet<string> | undefined {
+	if (firstKeptEntryId === undefined) {
+		return undefined;
+	}
+	const cut = entries.findIndex((entry) => entry.id === firstKeptEntryId);
+	if (cut < 0) {
+		return undefined;
+	}
+	const ids = new Set<string>();
+	for (const entry of entries.slice(0, cut)) {
+		if (entry.id !== undefined) {
+			ids.add(entry.id);
+		}
+	}
+	return ids;
+}
 function projectedToolEntries(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
-	retained: ReadonlySet<string>,
-	cwd: string | undefined,
+	options: {
+		readonly retained: ReadonlySet<string>;
+		readonly cwd: string | undefined;
+		readonly prepared: ReadonlySet<string> | undefined;
+	},
 ): RecoveryEntry[] {
 	const edits = contextEdits(entries);
-	const directories = entryDirectories(entries, cwd);
+	const directories = entryDirectories(entries, options.cwd);
 	return projected.flatMap(({ sourceEntry, messages }) =>
 		messages
 			.filter((message) => message.role === "assistant" || message.role === "toolResult")
 			.map((message) => ({
 				type: "message",
-				// Resolve retention before replacing identity with the history-read reference.
-				retained: retained.has(sourceEntry.id ?? ""),
+				// Resolve retention and Pi's preparation prefix before replacing identity.
+				retained: options.retained.has(sourceEntry.id ?? ""),
+				prepared:
+					options.prepared === undefined
+						? true
+						: options.prepared.has(sourceEntry.id ?? ""),
 				id: edits.get(sourceEntry.id ?? "")?.id ?? sourceEntry.id,
-				cwd: directories.get(sourceEntry.id ?? "") ?? cwd,
+				cwd: directories.get(sourceEntry.id ?? "") ?? options.cwd,
 				message,
 			})),
 	);
@@ -253,6 +283,7 @@ function chainNotes(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	sources: {
+		readonly chainStart: number;
 		readonly retained: ReadonlySet<string>;
 		readonly notes?: NotesRecovery | undefined;
 	},
@@ -260,8 +291,9 @@ function chainNotes(
 	const span = retainedSpan(entries.slice(contextStart(entries).start), sources.retained);
 	return {
 		span,
-		...sessionNotesEvidence(entries.slice(automaticChainStart(entries)), entries, projected, {
-			...sources,
+		...sessionNotesEvidence(entries.slice(sources.chainStart), entries, projected, {
+			retained: sources.retained,
+			notes: sources.notes,
 			span,
 		}),
 	};
@@ -301,10 +333,16 @@ export function buildAutoRecovery(
 	options: {
 		readonly ownerQuestionRegistered: boolean;
 		readonly retainedEntryIds?: ReadonlySet<string>;
+		readonly preparedFirstKeptEntryId?: string | undefined;
 		readonly notes?: NotesRecovery | undefined;
 		readonly cwd?: string | undefined;
+		readonly fileOps?: PreparationFileOps | undefined;
 	},
-): { readonly handoff: string; readonly primaryNotePath: string | undefined } {
+): {
+	readonly handoff: string;
+	readonly primaryNotePath: string | undefined;
+	readonly fileLists: ReconciledFileLists;
+} {
 	const { ownerQuestionRegistered, retainedEntryIds: retained = new Set<string>() } = options;
 	const { fixed, others, ...history } = recoveryInputs(entries, projected, {
 		ownerQuestionRegistered,
@@ -319,7 +357,11 @@ export function buildAutoRecovery(
 		fixed.length > 0
 			? "Selected owner and coordination inputs (chronological):"
 			: emptyInputHeader;
-	const toolEntries = projectedToolEntries(entries, projected, retained, options.cwd);
+	const toolEntries = projectedToolEntries(entries, projected, {
+		retained,
+		cwd: options.cwd,
+		prepared: preparedPrefixIds(entries, options.preparedFirstKeptEntryId),
+	});
 	const batch = recoverableToolResults(toolEntries);
 	const header = batchHeader(batch);
 	const reserveParts = [
@@ -328,7 +370,11 @@ export function buildAutoRecovery(
 		header,
 		skippedRecords(history.skipped, 0),
 	];
-	const notes = chainNotes(entries, projected, { retained, notes: options.notes });
+	const notes = chainNotes(entries, projected, {
+		chainStart: history.chainStart,
+		retained,
+		notes: options.notes,
+	});
 	const { preamble, checkpoint: priorWindow } = rolloverPreamble(
 		notes,
 		reserveParts,
@@ -379,10 +425,14 @@ export function buildAutoRecovery(
 			? RAPID_ROLLOVER_ADVICE
 			: undefined;
 	room -= advisory === undefined ? 0 : advisory.length + 2;
-	const index = workingSet(toolEntries, renderedBatch.covered, room - 2);
+	const { index, fileLists } = workingSet(toolEntries, renderedBatch.covered, room - 2, {
+		fileOps: options.fileOps,
+		cwd: options.cwd,
+	});
 	return {
 		handoff: joined([preamble, advisory, body, index]),
 		primaryNotePath: notes.primaryNotePath,
+		fileLists,
 	};
 }
 export function buildAutoHandoff(
@@ -392,7 +442,10 @@ export function buildAutoHandoff(
 	options: {
 		readonly ownerQuestionRegistered: boolean;
 		readonly retainedEntryIds?: ReadonlySet<string>;
+		readonly preparedFirstKeptEntryId?: string | undefined;
 		readonly notes?: NotesRecovery | undefined;
+		readonly cwd?: string | undefined;
+		readonly fileOps?: PreparationFileOps | undefined;
 	},
 ): string {
 	return buildAutoRecovery(entries, projected, maxChars, options).handoff;
