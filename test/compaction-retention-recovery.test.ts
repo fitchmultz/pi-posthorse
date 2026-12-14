@@ -583,6 +583,45 @@ await test("3C: automaticRecovery uses scaled cap above 20,000 on 464k contexts 
 // 3D: Root-mission anchor & model-tagged carried inputs
 // ============================================================================
 
+await test("a fresh delegation keeps its origin through edits, unrelated section patches and rollover", () => {
+	const entries: EntryLike[] = [
+		{
+			type: "message",
+			id: "role",
+			message: { role: "system", sections: { delegation_role: "Assigned by parent." } },
+		},
+		{ type: "message", id: "root", message: userMessage("Discard this version.") },
+		{
+			type: "context_edit",
+			id: "edit",
+			targetId: "root",
+			replacement: { content: "Updated assignment." },
+		},
+		{
+			type: "compaction",
+			id: "boundary",
+			firstKeptEntryId: null,
+			details: posthorseDetails("threshold"),
+			summary: AUTO_HANDOFF_PREFIX,
+		},
+		{
+			type: "message",
+			id: "patch",
+			message: { role: "system", sections: { unrelated: "Other instructions." } },
+		},
+		{ type: "message", id: "continued", message: userMessage("Continue.") },
+	];
+	const { handoff } = buildAutoRecovery(entries, [], MAX_HANDOFF_CHARS, {
+		ownerQuestionRegistered: false,
+	});
+	assert.match(
+		handoff,
+		/\[delegated assignment; carried [^\n]+entry edit\]\nUpdated assignment\./,
+	);
+	assert.match(handoff, /\[delegated assignment [^\n]+entry continued\]\nContinue\./);
+	assert.doesNotMatch(handoff, /\[owner input|Discard this version/);
+});
+
 await test("3D: root mission stays pinned past C05 in a ~1,000-char slot and carried inputs carry age + active model", () => {
 	const auto = (id: string): EntryLike => ({
 		type: "compaction",

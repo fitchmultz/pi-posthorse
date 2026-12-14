@@ -6,7 +6,7 @@ export const MAX_RECOVERY_RECORD_CHARS = 4_000;
 export type RecoveryRecord = {
 	readonly id: string;
 	readonly timestamp: string;
-	readonly kind: "owner" | "coordination";
+	readonly kind: "owner" | "delegated" | "coordination";
 	readonly label: string;
 	readonly text: string;
 	readonly supersededBy?: Supersession | undefined;
@@ -28,22 +28,32 @@ function ownerAnswer(entry: EntryLike, ownerQuestion: boolean): boolean {
 		message.isError !== true
 	);
 }
-function recordSource(entry: EntryLike, ownerQuestion: boolean): RecordSource | undefined {
+type InputOrigin = {
+	readonly delegated: boolean;
+	readonly ownerQuestion: boolean;
+	readonly supersededBy?: Supersession | undefined;
+};
+function visibleCoordination(entry: EntryLike): boolean {
+	return (
+		entry.type === "custom_message" &&
+		entry.display === true &&
+		!isReminderType(entry.customType)
+	);
+}
+function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | undefined {
 	if (entry.type === "message" && entry.message?.role === "user") {
-		return { kind: "owner", label: "owner input", content: entry.message.content };
+		return origin.delegated
+			? { kind: "delegated", label: "delegated assignment", content: entry.message.content }
+			: { kind: "owner", label: "owner input", content: entry.message.content };
 	}
-	if (ownerAnswer(entry, ownerQuestion)) {
+	if (ownerAnswer(entry, origin.ownerQuestion)) {
 		return {
 			kind: "owner",
 			label: "owner answer via ask_question",
 			content: entry.message?.content,
 		};
 	}
-	if (
-		entry.type === "custom_message" &&
-		entry.display === true &&
-		!isReminderType(entry.customType)
-	) {
+	if (visibleCoordination(entry)) {
 		return {
 			kind: "coordination",
 			label: `visible ${(entry.customType ?? "custom").slice(0, 80)} coordination input (not direct owner input)`,
@@ -73,17 +83,14 @@ function recordBody(source: RecordSource, id: string): string {
 		.join("\n");
 	return body === "" ? "(non-text content; recover the entry from history)" : body;
 }
-export function recoveryRecord(
-	entry: EntryLike,
-	ownerQuestion: boolean,
-	supersededBy?: Supersession,
-): RecoveryRecord | undefined {
-	const source = recordSource(entry, ownerQuestion);
+export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
+	const source = recordSource(entry, origin);
 	if (source === undefined) {
 		return undefined;
 	}
 	const id = entry.id?.slice(0, 120) ?? "unknown";
-	const coordinationSupersession = source.kind === "coordination" ? supersededBy : undefined;
+	const coordinationSupersession =
+		source.kind === "coordination" ? origin.supersededBy : undefined;
 	return {
 		id,
 		timestamp: entry.timestamp?.slice(0, 80) ?? "unknown time",
@@ -105,7 +112,7 @@ export function formatRecord(record: RecoveryRecord, limit: number): string {
 }
 export function indexLine(record: RecoveryRecord): string {
 	const header = formatRecord(record, 0);
-	if (record.kind !== "owner") {
+	if (record.kind === "coordination") {
 		return header;
 	}
 	const preview = record.text.replace(/\s+/g, " ").trim();

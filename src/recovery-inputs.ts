@@ -1,5 +1,6 @@
 import {
 	OWNER_QUESTION_TOOL,
+	isRecord,
 	presentText,
 	type EntryLike,
 	type ProjectedEntry,
@@ -22,20 +23,52 @@ const MAX_ROOT_MISSION_CHARS = 1_000;
 
 type BranchLookup = {
 	readonly edits: ReturnType<typeof contextEdits>;
+	readonly ownerQuestionRegistered: boolean;
+	readonly delegated: ReadonlySet<string>;
 	readonly omittedIds: ReadonlySet<string | undefined>;
 	readonly indexById: ReadonlyMap<string, number>;
 };
+// pi-subagents supplies this named system section before its first assignment. Pi
+// journals only changes, so a continuation inherits it and null ends delegation.
+function delegationPatch(entry: EntryLike): boolean | undefined {
+	const message = entry.message;
+	if (entry.type !== "message" || message?.role !== "system" || !isRecord(message.sections)) {
+		return undefined;
+	}
+	const role = message.sections.delegation_role;
+	if (role === null) {
+		return false;
+	}
+	return typeof role === "string" ? true : undefined;
+}
 
 function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
+	ownerQuestionRegistered: boolean,
 ): BranchLookup {
 	const omittedIds = new Set(
 		projected
 			.filter(({ messages }) => messages.length === 0)
 			.map(({ sourceEntry }) => sourceEntry.id),
 	);
-	return { edits: contextEdits(entries), omittedIds, indexById: indexEntriesById(entries) };
+	const edits = contextEdits(entries);
+	const delegated = new Set<string>();
+	const indexById = new Map<string, number>();
+	let inDelegation = false;
+	for (const [index, entry] of entries.entries()) {
+		const id = presentText(entry.id);
+		inDelegation = delegationPatch(entry) ?? inDelegation;
+		if (id === undefined || indexById.has(id)) {
+			continue;
+		}
+		indexById.set(id, index);
+		if (inDelegation && entry.message?.role === "user") {
+			// projectedSlice substitutes an edit's id, but authorship belongs to the original input.
+			delegated.add(edits.get(id)?.id ?? id);
+		}
+	}
+	return { edits, delegated, omittedIds, indexById, ownerQuestionRegistered };
 }
 
 function formatModelRef(
@@ -161,10 +194,10 @@ function projectedSlice(
 		return [entry];
 	});
 }
-function ownerRecords(
+function inputRecords(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
-	ownerQuestionRegistered: boolean,
+	lookup: BranchLookup,
 	superseded?: ReadonlyMap<string, Supersession>,
 ): RecoveryRecord[] {
 	const calls = new Map(
@@ -178,13 +211,14 @@ function ownerRecords(
 	);
 	return entries.flatMap((entry) => {
 		const call = calls.get(entry.message?.toolCallId);
-		const record = recoveryRecord(
-			entry,
-			ownerQuestionRegistered &&
+		const record = recoveryRecord(entry, {
+			delegated: lookup.delegated.has(entry.id ?? ""),
+			ownerQuestion:
+				lookup.ownerQuestionRegistered &&
 				call?.name === OWNER_QUESTION_TOOL &&
 				call.namespace === undefined,
-			entry.id === undefined ? undefined : superseded?.get(entry.id),
-		);
+			supersededBy: entry.id === undefined ? undefined : superseded?.get(entry.id),
+		});
 		return record === undefined ? [] : [record];
 	});
 }
@@ -192,40 +226,38 @@ function anchors(records: readonly RecoveryRecord[]): {
 	fixed: RecoveryRecord[];
 	others: RecoveryRecord[];
 } {
-	const firstOwner =
+	const firstAssignment = records.find((record) => record.kind === "delegated");
+	const firstRequest =
 		records.find((record) => record.label === "owner input") ??
+		firstAssignment ??
 		records.find((record) => record.supersededBy === undefined) ??
 		records[0];
 	const latestOwner = records.findLast((record) => record.kind === "owner");
 	const latestOverall = records.findLast((record) => record.supersededBy === undefined);
-	const selected = new Set([firstOwner, latestOwner, latestOverall]);
+	const selected = new Set([
+		firstRequest,
+		latestOwner,
+		firstAssignment,
+		records.findLast((record) => record.kind === "delegated"),
+		latestOverall,
+	]);
 	return {
 		fixed: records.filter((record) => selected.has(record)),
 		others: records.filter((record) => !selected.has(record)),
 	};
 }
-function indexEntriesById(entries: readonly EntryLike[]): ReadonlyMap<string, number> {
-	const indexById = new Map<string, number>();
-	for (const [index, entry] of entries.entries()) {
-		if (entry.id !== undefined && entry.id !== "" && !indexById.has(entry.id)) {
-			indexById.set(entry.id, index);
-		}
-	}
-	return indexById;
-}
-function windowOwners(
+function windowDirectives(
 	entries: readonly EntryLike[],
 	bounds: { readonly start: number; readonly end: number },
 	lookup: BranchLookup,
-	ownerQuestionRegistered: boolean,
 ): RecoveryRecord[] {
 	const restored = projectedSlice(entries.slice(bounds.start, bounds.end), lookup);
 	const historical = restored.map((sourceEntry) => ({
 		sourceEntry,
 		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
 	}));
-	return ownerRecords(restored, historical, ownerQuestionRegistered).filter(
-		(record) => record.kind === "owner",
+	return inputRecords(restored, historical, lookup).filter(
+		(record) => record.kind !== "coordination",
 	);
 }
 type EarlierWindow = {
@@ -272,26 +304,30 @@ type CarryContext = {
 	readonly models: ReadonlyMap<string, string>;
 	readonly seen: Set<string>;
 };
-/** A window's owner inputs that still fit the room, taken newest first and returned oldest first. */
+/** A window's owner and delegated inputs that still fit the room, taken newest first and returned oldest first. */
 function newestThatFit(
-	owners: readonly RecoveryRecord[],
+	directives: readonly RecoveryRecord[],
 	room: number,
 	context: CarryContext,
 ): { readonly records: readonly RecoveryRecord[]; readonly used: number } {
 	const records: RecoveryRecord[] = [];
 	let used = 0;
-	for (const owner of owners.toReversed()) {
+	for (const directive of directives.toReversed()) {
 		if (used >= room) {
 			break;
 		}
-		if (context.seen.has(owner.id)) {
+		if (context.seen.has(directive.id)) {
 			continue;
 		}
 		const record: RecoveryRecord = {
-			...owner,
-			label: carriedLabel(owner.label, context.compactionsAgo, context.models.get(owner.id)),
+			...directive,
+			label: carriedLabel(
+				directive.label,
+				context.compactionsAgo,
+				context.models.get(directive.id),
+			),
 		};
-		context.seen.add(owner.id);
+		context.seen.add(directive.id);
 		records.unshift(record);
 		used += formatRecord(record, Number.MAX_SAFE_INTEGER).length;
 	}
@@ -299,14 +335,17 @@ function newestThatFit(
 }
 function findRootMission(
 	windows: readonly EarlierWindow[],
-	ownersAt: (index: number) => readonly RecoveryRecord[],
+	directivesAt: (index: number) => readonly RecoveryRecord[],
 	models: ReadonlyMap<string, string>,
 	seen: ReadonlySet<string>,
 ): RecoveryRecord | undefined {
 	for (let index = windows.length - 1; index >= 0; index--) {
 		const window = windows[index];
-		const owners = ownersAt(index);
-		const root = owners.find((record) => record.label === "owner input") ?? owners[0];
+		const directives = directivesAt(index);
+		const root =
+			directives.find(
+				(record) => record.label === "owner input" || record.kind === "delegated",
+			) ?? directives[0];
 		if (root === undefined || window === undefined) {
 			continue;
 		}
@@ -322,8 +361,8 @@ function findRootMission(
 	return undefined;
 }
 /**
- * Earlier windows give a record the owner's most recent inputs, newest first, until they fill the
- * room of one input. Owner text the current window already holds counts against that room, so a
+ * Earlier windows give a record the most recent directives, newest first, until they fill the
+ * room of one input. Directive text the current window already holds counts against that room, so a
  * short follow-up keeps the task before it and a long new request stands alone. When the chain's
  * initial user mission rolls out of that buffer, a dedicated 1,000-char slot keeps it anchored
  * until an explicit reset starts a new chain.
@@ -331,7 +370,6 @@ function findRootMission(
 function recoveryAncestry(
 	entries: readonly EntryLike[],
 	lookup: BranchLookup,
-	ownerQuestionRegistered: boolean,
 	options: {
 		readonly current: readonly RecoveryRecord[];
 		readonly currentBoundary: EntryLike | undefined;
@@ -345,41 +383,38 @@ function recoveryAncestry(
 	readonly skipped: readonly string[];
 } {
 	const held = options.current
-		.filter((record) => record.kind === "owner")
+		.filter((record) => record.kind !== "coordination")
 		.reduce((chars, record) => chars + record.text.length, 0);
 	let room =
 		Math.min(MAX_RECOVERY_RECORD_CHARS, Math.floor(options.maxChars / RECORD_SHARE)) - held;
 	const seen = new Set([...options.current.map((record) => record.id), ...options.retained]);
 	const models = entryModels(entries);
 	const { windows } = options;
-	const ownerCache = new Map<number, readonly RecoveryRecord[]>();
-	const ownersAt = (index: number): readonly RecoveryRecord[] => {
-		const cached = ownerCache.get(index);
+	const directiveCache = new Map<number, readonly RecoveryRecord[]>();
+	const directivesAt = (index: number): readonly RecoveryRecord[] => {
+		const cached = directiveCache.get(index);
 		if (cached !== undefined) {
 			return cached;
 		}
 		const window = windows[index];
-		const owners =
-			window === undefined
-				? []
-				: windowOwners(entries, window, lookup, ownerQuestionRegistered);
-		ownerCache.set(index, owners);
-		return owners;
+		const directives = window === undefined ? [] : windowDirectives(entries, window, lookup);
+		directiveCache.set(index, directives);
+		return directives;
 	};
 	const carried: RecoveryRecord[] = [];
 	const skipped: EntryLike[] = [];
-	let ownerWindowFound = false;
+	let directiveWindowFound = false;
 	let reached = options.currentBoundary;
 	for (const [index, window] of windows.entries()) {
-		if (ownerWindowFound && room <= 0) {
+		if (directiveWindowFound && room <= 0) {
 			break;
 		}
-		if (!ownerWindowFound) {
+		if (!directiveWindowFound) {
 			skipped.push(window.closedBy);
 		}
-		const owners = ownersAt(index);
-		ownerWindowFound ||= owners.length > 0;
-		const fit = newestThatFit(owners, room, {
+		const directives = directivesAt(index);
+		directiveWindowFound ||= directives.length > 0;
+		const fit = newestThatFit(directives, room, {
 			compactionsAgo: window.compactionsAgo,
 			models,
 			seen,
@@ -388,7 +423,7 @@ function recoveryAncestry(
 		room -= fit.used;
 		reached = window.openedBy;
 	}
-	const rootMission = findRootMission(windows, ownersAt, models, seen);
+	const rootMission = findRootMission(windows, directivesAt, models, seen);
 	if (rootMission !== undefined) {
 		carried.unshift(rootMission);
 	}
@@ -399,7 +434,7 @@ function recoveryAncestry(
 	};
 }
 /**
- * Entries use native branch order. First/latest owner anchors depend on that order, not timestamps.
+ * Entries use native branch order. First/latest task anchors depend on that order, not timestamps.
  * Returns the inputs quoted in full (oldest first), those only listed, and where ancestry ended.
  */
 export function recoveryInputs(
@@ -418,36 +453,22 @@ export function recoveryInputs(
 	readonly chainStart: number;
 } {
 	const { ownerQuestionRegistered, retained, maxChars } = options;
-	const lookup = createBranchLookup(entries, projected);
+	const lookup = createBranchLookup(entries, projected, ownerQuestionRegistered);
 	const { currentStart, currentBoundary, chainStart, windows } = earlierWindowSlices(
 		entries,
 		lookup.indexById,
 	);
 	const currentSlice = entries.slice(currentStart);
-	const { carried, checkpoint, skipped } = recoveryAncestry(
-		entries,
-		lookup,
-		ownerQuestionRegistered,
-		{
-			current: ownerRecords(
-				projectedSlice(currentSlice, lookup),
-				projected,
-				ownerQuestionRegistered,
-			),
-			currentBoundary,
-			windows,
-			retained,
-			maxChars,
-		},
-	);
+	const { carried, checkpoint, skipped } = recoveryAncestry(entries, lookup, {
+		current: inputRecords(projectedSlice(currentSlice, lookup), projected, lookup),
+		currentBoundary,
+		windows,
+		retained,
+		maxChars,
+	});
 	const superseded = supersededCoordinationMap(entries, projected, { retained });
 	const { fixed, others } = anchors(
-		ownerRecords(
-			projectedSlice(currentSlice, lookup, retained),
-			projected,
-			ownerQuestionRegistered,
-			superseded,
-		),
+		inputRecords(projectedSlice(currentSlice, lookup, retained), projected, lookup, superseded),
 	);
 	return { fixed: [...carried, ...fixed], others, checkpoint, skipped, chainStart };
 }

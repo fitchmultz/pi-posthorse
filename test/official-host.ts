@@ -34,6 +34,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
 	FIXTURE_PNG,
+	forkFixture,
 	hostFixture,
 	lastToolResult,
 	messageEntry,
@@ -1141,6 +1142,42 @@ await test("retained-tail order survives an earlier handler presenting a retaine
 		assert.equal(recovery, dumped + 1, "recovery follows the retained tail");
 		assert.ok(nextCall === -1 || nextCall > recovery, "new work follows recovery");
 	}
+});
+
+await test("rollover distinguishes inherited owner requests, delegated work and direct input after delegation", async (t) => {
+	const parent = await fixture(t);
+	parent.faux.setResponses([fauxAssistantMessage("Received.")]);
+	await parent.session.prompt("Original request.");
+	let delegated = true;
+	const h = await forkFixture(t, parent, {
+		fileExtension: true,
+		keepRecentTokens: 0,
+		afterExtension(pi) {
+			pi.on("before_agent_start", (event) => {
+				if (delegated) {
+					const { sections } = event.systemPromptOptions;
+					sections.delegation_role = "A parent agent assigned this work.";
+				}
+			});
+		},
+	});
+	h.faux.setResponses([
+		fauxAssistantMessage("Starting."),
+		fauxAssistantMessage("Finishing."),
+		fauxAssistantMessage("Done."),
+		overflow(),
+		fauxAssistantMessage("Recovered."),
+	]);
+	await h.session.prompt("Initial assignment.");
+	await h.session.prompt("Follow-up assignment.");
+	delegated = false;
+	await h.session.prompt("Direct follow-up.");
+	await h.session.prompt("Trigger recovery.");
+	const summary = requireValue(boundaries(h)[0]).summary;
+	assert.match(summary, /\[owner input [^\n]+\]\nOriginal request\./);
+	assert.match(summary, /\[delegated assignment [^\n]+\]\nInitial assignment\./);
+	assert.match(summary, /\[delegated assignment [^\n]+\]\nFollow-up assignment\./);
+	assert.match(summary, /\[owner input [^\n]+\]\s+Direct follow-up\./);
 });
 
 for (const { reason, asynchronous } of [
@@ -2953,7 +2990,7 @@ for (const start of ["explicit", "automatic", "replaced owner", "omitted owner"]
 			const owner = h.sessionManager
 				.getBranch()
 				.find((entry) => entry.type === "message" && entry.message.role === "user");
-			assert.match(last, /Selected owner and coordination inputs \(chronological\):/);
+			assert.match(last, /Selected inputs \(chronological\):/);
 			assert.match(
 				last,
 				/owner input; carried from an earlier window, possibly already handled; not current progress/,
