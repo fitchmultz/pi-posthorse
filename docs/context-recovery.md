@@ -19,12 +19,12 @@ all recent messages.
 
 With Posthorse loaded:
 
-| Path                               | What the next context receives                                                        | Summary-model call                                                                    |
-| ---------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Supported automatic rollover       | A bounded recovery record and a safe recent-message tail, reduced if necessary to fit | No. One host and model family gets [one line](#claude-reasoning-in-the-retained-tail) |
-| Explicit `new_context`             | Optional handoff, with no prior messages retained                                     | No                                                                                    |
-| Manual `/compact`                  | Pi's normal summary and retained tail                                                 | Pi's normal summarization                                                             |
-| Unsupported small automatic budget | Pi's native compaction fallback                                                       | May use Pi's summarizer                                                               |
+| Path                               | What the next context receives                                                        | Summary-model call                                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Supported automatic rollover       | A bounded recovery record and a safe recent-message tail, reduced if necessary to fit | No progress summary. Fitch Pi may request a [one-line provider block](#provider-summary-blocks). |
+| Explicit `new_context`             | Optional handoff, with no prior messages retained                                     | No                                                                                               |
+| Manual `/compact`                  | Pi's normal summary and retained tail                                                 | Pi's normal summarization                                                                        |
+| Unsupported small automatic budget | Pi's native compaction fallback                                                       | May use Pi's summarizer                                                                          |
 
 The practical additions are project-wide `notes` with private fork scopes, model-callable `history` search/read, context guidance,
 and a best-effort checkpoint nudge. The automatic record is assembled from selected inputs, tool
@@ -39,7 +39,11 @@ See the [reference](reference.md#how-it-works) for record selection, provenance 
 and Pi's [compaction reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md)
 for the stock algorithm.
 
-## Claude reasoning in the retained tail
+## Provider summary blocks
+
+Fitch Pi can ask eligible Anthropic Messages and OpenAI Responses models for a one-line pointer to task state. This is an extra provider call, not a generated account of progress. Official Pi skips it. The reasoning behavior measured below is specific to Claude.
+
+### Claude reasoning in the retained tail
 
 A Claude model accepts the reasoning of an earlier reply only while every message before that reply
 is unchanged. A rollover replaces the older messages, so Claude drops the reasoning in every
@@ -47,7 +51,7 @@ retained reply. The replies, the tool calls and the tool results stay.
 
 Pi can prevent that drop with a provider summary block. The provider writes the block, which
 stands where the older messages stood. Posthorse asks Pi for a block at an
-automatic rollover that retains recent messages, when both of these conditions are true:
+non-overflow automatic rollover that retains recent messages, when both of these conditions are true:
 
 - The host can make the block. [fitchmultz/pi](https://github.com/fitchmultz/pi) can, in builds
   that include [fitchmultz/pi#443](https://github.com/fitchmultz/pi/pull/443). Official Pi cannot.
