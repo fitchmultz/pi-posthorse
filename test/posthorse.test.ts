@@ -2696,14 +2696,16 @@ await test("notes and history page whole code points with lossless continuation 
 	assert.match(toolText(page), /\na💡e\n\[chars /u);
 });
 
-await test("notes explains how to correct an absolute mutation path", async (t) => {
+await test("notes explains when a path must be relative", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "notes-path-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const { tools, context, toolDefinitions } = await setup();
 	const schema = record(toolDefinitions.find(({ name }) => name === "notes")?.parameters);
+	const description = stringValue(record(record(schema.properties).path).description);
+	assert.match(description, /write and append require a relative path/iu);
 	assert.match(
-		stringValue(record(record(schema.properties).path).description),
-		/write and append require a relative path/iu,
+		description,
+		/With scope, use a relative path\. Without scope, read also accepts an absolute path inside this session's notes directory\./u,
 	);
 	for (const op of ["write", "append"]) {
 		await assert.rejects(
@@ -2715,6 +2717,28 @@ await test("notes explains how to correct an absolute mutation path", async (t) 
 			new RegExp(`notes ${op}.*relative path.*task.md`, "u"),
 		);
 	}
+});
+
+await test("history and its all parameter describe child runs in project-wide searches", async () => {
+	const { toolDefinitions } = await setup();
+	const history = requireValue(toolDefinitions.find(({ name }) => name === "history"));
+	const properties = record(record(history.parameters).properties);
+	assert.match(
+		stringValue(history.description),
+		/all=true includes this project's other sessions and child runs/u,
+	);
+	assert.match(stringValue(record(properties.all).description), /other sessions and child runs/u);
+});
+
+await test("the reference explains rollover, history visibility, and child run provenance", () => {
+	const reference = readFileSync(new URL("../docs/reference.md", import.meta.url), "utf8");
+	assert.ok(reference.includes("Automatic rollover without a generated progress summary"));
+	assert.ok(
+		reference.includes(
+			"`search` skips content already visible in the active context, but earlier image-bearing versions remain searchable",
+		),
+	);
+	assert.ok(/Hits from child runs .* are tagged `\[subagent\]`/u.test(reference));
 });
 
 await test("history returns stored images for a requested entry and summarizes them elsewhere", async () => {
@@ -4845,7 +4869,7 @@ await test("all-session history cursors fit the declared limit for nested sessio
 			),
 		);
 		assert.ok(next.includes(`[${archivedId("older", "older.jsonl")}]`));
-		assert.ok(first.includes("[subagent]"), "nested session hits are marked as subagent runs");
+		assert.ok(first.includes("[subagent]"), "nested session hits are marked as child runs");
 		assert.ok(!next.includes("[subagent]"), "top-level session hits carry no subagent marker");
 		const read = toolText(
 			await run(tools, "history", { op: "read", id: archivedId("newest", source) }, context),
@@ -5395,7 +5419,7 @@ await test("automatic recovery tracks session notes across tools, codemode, cont
 	);
 	assert.match(
 		partialRetained,
-		/Context rolled over after entry retained-partial-res\. Earlier turns before entry retained-partial-call were compacted into session history; entries retained-partial-call through retained-partial-res above are the carried-over recent tail from before this rollover\. Their inputs and tool evidence are not repeated in this record; new messages follow below\. Start the new context window from here\./,
+		/Context rolled over after entry retained-partial-res\. Earlier turns before entry retained-partial-call left active context and remain available through history; entries retained-partial-call through retained-partial-res above are the carried-over recent tail from before this rollover\. Their inputs and tool evidence are not repeated in this record; new messages follow below\. Start the new context window from here\./,
 	);
 	assert.doesNotMatch(partialRetained, /Recent messages follow separately/);
 	assert.match(
@@ -5671,7 +5695,7 @@ await test("rollover preamble copy distinguishes single-entry, multi-entry, and 
 	);
 	assert.match(
 		single,
-		/Context rolled over after entry single-retained\. Earlier turns before entry single-retained were compacted into session history; entry single-retained above is the carried-over recent turn from before this rollover\. Their inputs and tool evidence are not repeated in this record; new messages follow below\. Start the new context window from here\./,
+		/Context rolled over after entry single-retained\. Earlier turns before entry single-retained left active context and remain available through history; entry single-retained above is the carried-over recent turn from before this rollover\. Their inputs and tool evidence are not repeated in this record; new messages follow below\. Start the new context window from here\./,
 	);
 	assert.doesNotMatch(single, /Recent messages follow separately/);
 

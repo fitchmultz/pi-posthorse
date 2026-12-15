@@ -39,7 +39,7 @@ export const historyParameters = Type.Object(
 		),
 		all: Type.Optional(
 			Type.Boolean({
-				description: "Also search this project's other sessions and subagent runs",
+				description: "Also search this project's other sessions and child runs",
 			}),
 		),
 		limit: Type.Optional(
