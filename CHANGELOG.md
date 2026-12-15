@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.77 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: align notes, history, and rollover wording with runtime contracts (#285) ([182201a](https://github.com/fitchmultz/pi-posthorse/commit/182201af2aa267211584e6933e08312f0f6c189a))
+
+### What's Changed
+
+- fix: align notes, history, and rollover wording with runtime contracts by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/285
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.76...v0.10.77
+
 ## 0.10.76 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
