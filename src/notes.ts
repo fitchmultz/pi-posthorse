@@ -324,7 +324,7 @@ const notesParameters = Type.Object(
 		path: Type.Optional(
 			Type.String({
 				description:
-					"Write and append require a relative path (e.g. task.md). Read requires a path and also accepts absolute paths in this session's notes directory. Optional folder for list; unused for search.",
+					"Write and append require a relative path (e.g. task.md). Read requires a path. With scope, use a relative path. Without scope, read also accepts an absolute path inside this session's notes directory. Optional folder for list; unused for search.",
 			}),
 		),
 		scope: Type.Optional(

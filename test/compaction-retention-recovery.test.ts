@@ -392,7 +392,7 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 		thinkingSignature: JSON.stringify({ id: "rs_live_post", type: "reasoning" }),
 		timestamp: 40,
 	});
-	const summaryText = `${AUTO_HANDOFF_PREFIX}\n${RETAINED_MARKER_PREFIX}a-claude-redacted. Earlier turns before entry a-pre were compacted into session history; entries a-pre through a-claude-redacted above are the carried-over recent tail from before this rollover.`;
+	const summaryText = `${AUTO_HANDOFF_PREFIX}\n${RETAINED_MARKER_PREFIX}a-claude-redacted. Earlier turns before entry a-pre left active context and remain available through history; entries a-pre through a-claude-redacted above are the carried-over recent tail from before this rollover.`;
 	const summaryMessage: Extract<AgentMessage, { role: "compactionSummary" }> = {
 		role: "compactionSummary",
 		summary: summaryText,
