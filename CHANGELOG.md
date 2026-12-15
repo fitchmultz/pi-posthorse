@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.78 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: clarify context recovery and provider summary calls (#286) ([5875254](https://github.com/fitchmultz/pi-posthorse/commit/5875254b52b89dc2922da7344d92968db2e06226))
+
+### What's Changed
+
+- docs: clarify Posthorse README, fix provider-summary docs, and standardize AGENTS.md by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/286
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.77...v0.10.78
+
 ## 0.10.77 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
