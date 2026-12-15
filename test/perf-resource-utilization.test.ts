@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../index.ts";
-import { clearNotesDirCache, notesDir } from "../src/files.ts";
+import { createNotesRootResolver } from "../src/note-store.ts";
 import { scanSourceEntries } from "../src/note-provenance.ts";
 import { NOTES_BINDING, forkScope } from "../src/note-scopes.ts";
 import { createRetainedTailLookup, sameRetainedMessage } from "../src/retained-tail.ts";
@@ -22,16 +22,15 @@ import { scopedSessionFiles } from "../src/session-files.ts";
 import { headerReader, resolveProjectLayout } from "../src/session-project-scope.ts";
 import { loadFixture, requireValue } from "./harness.ts";
 
-await test("notesDir caches git root lookups for repeated calls on the same cwd", (t) => {
+await test("only tracking reuses a resolved notes root for repeated calls on the same cwd", (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-notesdir-cache-")));
 	t.after(() => {
-		clearNotesDirCache();
 		rmSync(root, { recursive: true, force: true });
 	});
 	mkdirSync(join(root, ".git"));
 	const nested = join(root, "packages", "app", "src");
 	mkdirSync(nested, { recursive: true });
-	clearNotesDirCache();
+	const notesDir = createNotesRootResolver();
 
 	const expected = join(root, ".pi", "notes");
 	assert.equal(notesDir(nested), expected);
@@ -41,7 +40,7 @@ await test("notesDir caches git root lookups for repeated calls on the same cwd"
 	syncBuiltinESMExports();
 	try {
 		for (let i = 0; i < 20; i++) {
-			assert.equal(notesDir(nested), expected);
+			assert.equal(notesDir(nested, "tracking"), expected);
 		}
 		assert.equal(existsSpy.mock.callCount(), 0);
 		assert.equal(realpathSpy.mock.callCount(), 0);
@@ -55,7 +54,6 @@ await test("notesDir caches git root lookups for repeated calls on the same cwd"
 await test("ordinary file tool calls skip ancestor scans and git walks while still tracking notes and directory aliases", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-guard-fastpath-")));
 	t.after(() => {
-		clearNotesDirCache();
 		rmSync(cwd, { recursive: true, force: true });
 	});
 	mkdirSync(join(cwd, ".git"));

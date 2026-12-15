@@ -298,6 +298,72 @@ await test("deleted literal targets and alternate spellings agree across handoff
 	assert.deepEqual(result.fileLists, { readFiles: [read], modifiedFiles: [edited, written] });
 });
 
+await test("background codemode completions reconcile prepared paths and retained coverage", () => {
+	const base = join(cwd, "project");
+	const target = join(base, "@literal");
+	const read = join(base, "sub", "input");
+	const completion = {
+		type: "custom_message",
+		id: "receipt",
+		customType: "codemode-background",
+		content: "completed",
+		details: {
+			runId: "job",
+			nestedCalls: {
+				calls: [
+					{ id: "job/1", name: "write", status: "ok", arguments: { path: "@literal" } },
+					{ id: "job/2", name: "write", status: "error", arguments: { path: "failed" } },
+					{ id: "job/3", name: "change_dir", status: "ok", arguments: { path: "sub" } },
+					{ id: "job/4", name: "read", status: "ok", arguments: { path: "input" } },
+				],
+			},
+		},
+	};
+	const entries = [
+		{
+			type: "custom_message",
+			id: "cwd",
+			customType: "change-working-dir:context",
+			details: { cwd: base },
+		},
+		{
+			type: "custom",
+			customType: FILE_TARGET,
+			data: { version: 1, toolCallId: "job/1", path: target },
+		},
+		...operation("job", "codemode", { code: "background" }),
+		// The final snapshot is delivered before the background receipt. Start replay at
+		// the linked caller's directory so the nested change isn't applied twice.
+		{
+			type: "custom_message",
+			id: "moved",
+			customType: "change-working-dir:context",
+			details: { cwd: join(base, "sub") },
+		},
+		completion,
+	];
+	const projected = entries.map((sourceEntry) => {
+		if (sourceEntry === completion) {
+			return { sourceEntry, messages: [{ ...completion, role: "custom" }] };
+		}
+		const message = "message" in sourceEntry ? sourceEntry.message : undefined;
+		return { sourceEntry, messages: message === undefined ? [] : [message] };
+	});
+	for (const retained of [false, true]) {
+		const result = buildAutoRecovery(entries, projected, MAX_HANDOFF_CHARS, {
+			cwd,
+			ownerQuestionRegistered: false,
+			retainedEntryIds: new Set(retained ? ["receipt"] : []),
+			fileOps: { written: ["@literal", "failed"], read: ["input"] },
+		});
+		assert.deepEqual(result.fileLists, { modifiedFiles: [target], readFiles: [read] });
+		assert.deepEqual(
+			indexLines(result.handoff),
+			retained ? [] : [`${read} (read)`, `${target} (edited)`],
+		);
+	}
+});
+
 await test("nested file tools resolve against the directory at each call, not the final receipt", () => {
 	const destination = join(cwd, "next");
 	const script = operation(

@@ -394,6 +394,8 @@ function automaticResult(
 				...context.sessionManager,
 				getLeafId: () => "boundary",
 				getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
+				// Notes scan journal metadata independently of Pi's compaction branch.
+				getEntries: () => branchEntries,
 				getBranch: () => {
 					throw new Error("Use compaction event history");
 				},
@@ -1747,7 +1749,7 @@ await test("history search skips entries already in the active context and says 
 		...base,
 		sessionManager: {
 			...base.sessionManager,
-			getBranch: () => branch,
+			...indexedBranch(branch),
 			buildSessionProjection: () => ({
 				entries: [
 					{
@@ -2587,6 +2589,132 @@ await test("async receipt recovery shares the handoff header budget across earli
 	assert.match(handoff, /history search\/read to recover them/);
 	assert.match(handoff, /owner input.*entry owner/);
 	assert.doesNotMatch(handoff, /no model has seen|no model has consumed/);
+});
+
+await test("same-MIME context edits expose the original image without re-listing its replacement", async () => {
+	const { tools, context } = await setup();
+	const manager = SessionManager.inMemory();
+	const caption = { type: "text", text: "same caption" } as const;
+	const original = { type: "image", data: "AA==", mimeType: "image/png" } as const;
+	const id = manager.appendMessage({ role: "user", content: [caption, original], timestamp: 1 });
+	const edit = manager.appendContextEdit(id, {
+		content: [caption, { ...original, data: "AQ==" }],
+	});
+	const ctx = { ...context, sessionManager: manager };
+	const found = toolText(await run(tools, "history", { op: "search", query: "image/png" }, ctx));
+	assert.ok(found.includes(`[${id}]`), found);
+	assert.ok(!found.includes(`[${edit}]`), found);
+	assert.deepEqual((await run(tools, "history", { op: "read", id }, ctx)).content.slice(1), [
+		original,
+	]);
+});
+
+await test("non-persisting history pages across active and archived entries, original before echo", async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "history-memory-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	t.after(() => {
+		if (previous === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = previous;
+		}
+	});
+	const peer = SessionManager.create(dir);
+	const archived = peer.appendMessage({ role: "user", content: "needle peer", timestamp: 1 });
+	peer.appendMessage(fauxAssistantMessage("done"));
+	const manager = SessionManager.inMemory(dir);
+	const active = manager.appendMessage({ role: "user", content: "needle active", timestamp: 1 });
+	const echo = manager.appendMessage({
+		role: "toolResult",
+		toolCallId: "search",
+		toolName: "history",
+		content: [{ type: "text", text: "needle echo" }],
+		isError: false,
+		timestamp: 2,
+	});
+	manager.appendCompaction("after", null, 1000);
+	const { tools, context } = await setup();
+	const ctx = { ...context, cwd: dir, sessionManager: manager };
+	const search = { op: "search", query: "needle", limit: 1 };
+	assert.ok(toolText(await run(tools, "history", search, ctx)).includes(`[${active}]`));
+	let cursor: string | undefined;
+	const ids: string[] = [];
+	do {
+		const { id, output } = historySearchPage(
+			await run(tools, "history", { ...search, all: true, cursor }, ctx),
+		);
+		assert.ok(!ids.includes(id));
+		ids.push(id);
+		assert.match(toolText(await run(tools, "history", { op: "read", id }, ctx)), /needle/u);
+		cursor = output.match(/continue with cursor "([^"]+)"/u)?.[1];
+	} while (cursor !== undefined);
+	assert.deepEqual(
+		ids.map((id) => id.split("@")[0]),
+		[active, archived, echo],
+	);
+});
+
+await test("notes and history page whole code points with lossless continuation offsets", async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "unicode-pages-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const manager = SessionManager.inMemory(dir);
+	const ctx = { ...context, cwd: dir, sessionManager: manager };
+	const content = "a".repeat(39_999 - "[user] ".length) + "💡end";
+	const id = manager.appendMessage({ role: "user", content, timestamp: 1 });
+	const path = "task.md";
+	await run(tools, "notes", { op: "write", path, content: "💡z" }, ctx);
+	for (const [name, args, expected] of [
+		["notes", { path, limit: 1 }, "💡z"],
+		["history", { id }, `[user] ${content}`],
+	] as const) {
+		let offset = 0;
+		let restored = "";
+		do {
+			const result = await run(tools, name, { op: "read", ...args, offset }, ctx);
+			const page = result.details;
+			assert.ok(page?.kind === "note-read" || page?.kind === "history-read");
+			const text = toolText(result);
+			assert.ok(text.isWellFormed());
+			assert.ok(page.end > offset);
+			const start = requireValue(page.headerLength);
+			restored += text.slice(start, start + page.end - offset);
+			offset = page.end;
+		} while (offset < expected.length);
+		assert.equal(restored, expected);
+	}
+	// The emoji straddles the 64 KiB decoder boundary. Later chunks must keep the page start.
+	const prefix = "a".repeat(64 * 1024 - 2);
+	await run(tools, "notes", { op: "write", path, content: `${prefix}💡end` }, ctx);
+	const offset = prefix.length - 1;
+	const page = await run(tools, "notes", { op: "read", path, offset, limit: 4 }, ctx);
+	assert.equal(page.details?.kind, "note-read");
+	assert.equal(page.details.offset, offset);
+	assert.equal(page.details.end, offset + 4);
+	assert.match(toolText(page), /\na💡e\n\[chars /u);
+});
+
+await test("notes explains how to correct an absolute mutation path", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "notes-path-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context, toolDefinitions } = await setup();
+	const schema = record(toolDefinitions.find(({ name }) => name === "notes")?.parameters);
+	assert.match(
+		stringValue(record(record(schema.properties).path).description),
+		/write and append require a relative path/iu,
+	);
+	for (const op of ["write", "append"]) {
+		await assert.rejects(
+			notesIn(tools, context)(cwd, {
+				op,
+				path: join(cwd, ".pi", "notes", "task.md"),
+				content: "x",
+			}),
+			new RegExp(`notes ${op}.*relative path.*task.md`, "u"),
+		);
+	}
 });
 
 await test("history returns stored images for a requested entry and summarizes them elsewhere", async () => {

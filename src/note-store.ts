@@ -1,17 +1,18 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getAgentDir,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { BoundedCache } from "./bounded-cache.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
-import { createEpochCache, type EpochValue } from "./epoch-cache.ts";
 import { notesDir } from "./files.ts";
 import {
 	queryExecutionCwd,
 	sessionBranchMetadata,
 	sessionEntriesMetadata,
-	sessionEntry,
 	type EventHost,
-	type SessionHost,
 } from "./host.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
@@ -31,7 +32,6 @@ import {
 	notePath,
 	noteRelative,
 	ownedPaths,
-	parseBinding,
 	resolveNoteScopes,
 	sameOwner,
 	sameScope,
@@ -40,7 +40,6 @@ import {
 	scopesOf,
 	type NoteAddress,
 	type NoteBinding,
-	type NoteOwner,
 	type NoteScope,
 	type NoteTouchRecord,
 	type ResolvedNoteScope,
@@ -404,8 +403,8 @@ function sessionKey(ctx: ExtensionContext): string {
 	return `${header.id}\0${header.timestamp}`;
 }
 export type NotesStore = {
-	readonly get: (ctx: ExtensionContext) => Promise<SessionNotes>;
-	readonly recovery: (ctx: ExtensionContext) => NotesRecovery | undefined;
+	readonly get: (ctx: ExtensionContext, purpose?: "tracking") => Promise<SessionNotes>;
+	readonly recovery: (ctx: ExtensionContext) => NotesRecovery;
 	readonly startCall: (id: string, parent: string | undefined) => NoteCall;
 	readonly finishCall: (id: string) => void;
 	readonly clearCalls: () => void;
@@ -414,145 +413,79 @@ export type NotesStore = {
 type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
-const CANONICAL_DIR_TTL_MS = 2_000;
-const CANONICAL_DIR_MAX = 64;
 const MAX_TRACKED_CALLS = 1_024;
-function createCanonicalNotesDirCache(): (cwd: string) => string {
-	const cache = new BoundedCache<string, string>({
-		maxEntries: CANONICAL_DIR_MAX,
-		ttlMs: CANONICAL_DIR_TTL_MS,
-	});
-	return (cwd) => {
-		const raw = notesDir(cwd);
-		const cached = cache.get(raw);
+/** Only file classification may reuse a resolution. A cwd change evicts the entire lookup. */
+export function createNotesRootResolver() {
+	const cache = new BoundedCache<string, string>({ maxEntries: 1, ttlMs: 2_000 });
+	return (cwd: string, purpose?: "tracking"): string => {
+		const key = `${getAgentDir()}\0${cwd}`;
+		const cached = purpose === "tracking" ? cache.get(key) : undefined;
 		if (cached !== undefined) {
 			return cached;
 		}
-		const canonical = canonicalPath(raw);
-		cache.set(raw, canonical);
-		return canonical;
+		cache.clear();
+		const root = canonicalPath(notesDir(cwd));
+		cache.set(key, root);
+		return root;
 	};
-}
-function bindingRootInTail(
-	manager: SessionHost,
-	leaf: EntryLike | undefined,
-	previous: EpochValue<string | undefined>,
-	owner: NoteOwner,
-): { readonly extended: boolean; readonly root: string | undefined } {
-	for (let entry = leaf; entry !== undefined; entry = sessionEntry(manager, entry.parentId)) {
-		if (entry === previous.identity.leaf) {
-			return { extended: true, root: previous.value };
-		}
-		if (entry.type === "custom" && entry.customType === NOTES_BINDING) {
-			const parsed = parseBinding(entry.data);
-			if (parsed !== undefined && sameOwner(parsed.owner, owner)) {
-				return { extended: true, root: parsed.root };
-			}
-		}
-	}
-	return { extended: false, root: undefined };
-}
-function ownerBindingRoot(manager: NotesManager, owner: NoteOwner): string | undefined {
-	const bindings = bindingsOf(sessionEntriesMetadata(manager));
-	return bindings.findLast((binding) => sameOwner(binding.owner, owner))?.root;
-}
-function createBoundRootReader(): {
-	readonly read: (ctx: ExtensionContext) => string | undefined;
-	readonly reset: () => void;
-} {
-	let currentManager: NotesManager | undefined;
-	const cache = createEpochCache<string | undefined>((ctx, identity, previous) => {
-		const manager = currentManager;
-		if (manager === undefined) {
-			return;
-		}
-		const header = manager.getHeader();
-		if (header === null) {
-			return;
-		}
-		if (previous !== undefined && previous.identity.leaf !== undefined) {
-			const tail = bindingRootInTail(ctx.sessionManager, identity.leaf, previous, header);
-			if (tail.extended) {
-				return tail.root;
-			}
-		}
-		return ownerBindingRoot(manager, header);
-	});
-	return {
-		read: (ctx) => {
-			if (ctx.sessionManager.getLeafId() === null) {
-				const header = ctx.sessionManager.getHeader();
-				return header === null ? undefined : ownerBindingRoot(ctx.sessionManager, header);
-			}
-			currentManager = ctx.sessionManager;
-			try {
-				return cache.read(ctx);
-			} finally {
-				currentManager = undefined;
-			}
-		},
-		reset: () => {
-			cache.reset();
-		},
-	};
-}
-function pruneForeignSessionEntries(
-	sessions: Map<string, SessionState>,
-	ownerPrefix: string,
-): void {
-	for (const key of sessions.keys()) {
-		if (!key.startsWith(ownerPrefix)) {
-			sessions.delete(key);
-		}
-	}
-}
-function latestReadyRecovery(
-	sessions: ReadonlyMap<string, SessionState>,
-	ownerPrefix: string,
-): NotesRecovery | undefined {
-	let latest: SessionNotes | undefined;
-	for (const [key, state] of sessions) {
-		if (key.startsWith(ownerPrefix) && state.kind === "ready") {
-			latest = state.value;
-		}
-	}
-	return latest?.recovery;
 }
 export function createNotesStore(pi: NotesApi): NotesStore {
 	const sessions = new Map<string, SessionState>();
 	const calls = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
-	const canonicalNotesDir = createCanonicalNotesDirCache();
-	const boundRoot = createBoundRootReader();
-	const targetNotesRoot = (ctx: ExtensionContext): string => {
-		const queried = queryExecutionCwd(pi.events, ctx);
-		if (queried.active) {
-			return canonicalNotesDir(queried.resolve());
+	const resolveRoot = createNotesRootResolver();
+	// Without a directory owner, preserve a resumed session's explicitly different binding.
+	// A binding created here must never pin a checkout or symlink to its previous target.
+	let owner: string | undefined;
+	let launch: { readonly pinned: string | undefined } | undefined;
+	// Recovery can be the first operation after a resume. Select ownership before either
+	// lookup, without creating a writable binding or publishing a fork snapshot.
+	const selectOwner = (ctx: ExtensionContext) => {
+		const key = sessionKey(ctx);
+		if (owner !== key) {
+			sessions.clear();
+			launch = undefined;
+			owner = key;
 		}
-		return boundRoot.read(ctx) ?? canonicalNotesDir(ctx.cwd);
+	};
+	const targetNotesRoot = (ctx: ExtensionContext, purpose?: "tracking"): string => {
+		selectOwner(ctx);
+		const queried = queryExecutionCwd(pi.events, ctx);
+		const root = resolveRoot(queried.resolve(), purpose);
+		if (queried.active) {
+			return root;
+		}
+		if (launch === undefined) {
+			const header = ctx.sessionManager.getHeader();
+			const existing =
+				header === null
+					? undefined
+					: bindingsOf(sessionEntriesMetadata(ctx.sessionManager)).findLast((binding) =>
+							sameOwner(binding.owner, header),
+						)?.root;
+			launch = { pinned: existing === root ? undefined : existing };
+		}
+		return launch.pinned ?? root;
 	};
 
-	const get = (ctx: ExtensionContext): Promise<SessionNotes> => {
-		const ownerKey = sessionKey(ctx);
-		let root: string;
+	const get = (ctx: ExtensionContext, purpose?: "tracking"): Promise<SessionNotes> => {
+		let key: string;
 		try {
-			root = targetNotesRoot(ctx);
+			key = targetNotesRoot(ctx, purpose);
 		} catch (error) {
 			return Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}
-		const key = `${ownerKey}\0${root}`;
 		const existing = sessions.get(key);
 		if (existing !== undefined) {
 			return existing.kind === "initializing"
 				? existing.value
 				: Promise.resolve(existing.value);
 		}
-		const initialized = loadNotesBinding(ctx.sessionManager, root)
+		const initialized = loadNotesBinding(ctx.sessionManager, key)
 			.then(({ binding, source, created }) => {
 				const session = new SessionNotes(pi, binding, ctx.sessionManager, source);
 				if (sessions.get(key)?.value === initialized) {
 					if (created) {
 						pi.appendEntry(NOTES_BINDING, binding);
-						boundRoot.reset();
 					}
 					sessions.set(key, { kind: "ready", value: session });
 				}
@@ -564,7 +497,6 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 				}
 				throw error;
 			});
-		pruneForeignSessionEntries(sessions, `${ownerKey}\0`);
 		sessions.set(key, { kind: "initializing", value: initialized });
 		return initialized;
 	};
@@ -580,21 +512,20 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		},
 		clearCalls() {
 			calls.clear();
-			boundRoot.reset();
 		},
 		call: (id) => ({ id, rootId: calls.get(id) ?? id }),
 		recovery: (ctx: ExtensionContext) => {
-			const ownerKey = sessionKey(ctx);
+			let destination: string | undefined;
 			try {
-				const root = targetNotesRoot(ctx);
-				const state = sessions.get(`${ownerKey}\0${root}`);
+				destination = targetNotesRoot(ctx);
+				const state = sessions.get(destination);
 				if (state?.kind === "ready") {
 					return state.value.recovery;
 				}
 			} catch {
-				return latestReadyRecovery(sessions, `${ownerKey}\0`);
+				// No relative address is trustworthy while the execution directory is unavailable.
 			}
-			return latestReadyRecovery(sessions, `${ownerKey}\0`);
+			return { destination, entries: sessionEntriesMetadata(ctx.sessionManager) };
 		},
 	};
 }

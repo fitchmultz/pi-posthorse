@@ -10,10 +10,11 @@ import {
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { decodeCursor, type HistoryCursor } from "./history-cursor.ts";
-import { historyHit, seenText, reverseWindowEntries } from "./history-entries.ts";
-import { shortKey } from "./message-text.ts";
+import { contextEdits, historyHit, seenText, reverseWindowEntries } from "./history-entries.ts";
+import { journalImages, shortKey } from "./message-text.ts";
 import { samePath } from "./paths.ts";
 import {
+	hasReadableJournal,
 	needleLines,
 	prefilterNeedles,
 	scopedSessionFiles,
@@ -99,30 +100,41 @@ function entryMessage(entry: EntryLike) {
 			return { content: entry.content, summary: entry.summary };
 	}
 }
+function visibilityIndex(projection: readonly ProjectedEntry[]) {
+	const edits = contextEdits(projection.map(({ sourceEntry }) => sourceEntry));
+	const visible = new Map<
+		string,
+		{ readonly mediaId: string; text: ProjectedEntry["messages"] | string }
+	>();
+	for (const { sourceEntry, messages } of projection) {
+		const id = presentText(sourceEntry.id);
+		if (id !== undefined && messages.length > 0) {
+			visible.set(id, { mediaId: edits.get(id)?.id ?? id, text: messages });
+		}
+	}
+	return visible;
+}
 function contextVisibility(project: HistorySource["projection"]): (entry: EntryLike) => boolean {
-	let visible: Map<string, ProjectedEntry["messages"] | string> | undefined;
+	let visible: ReturnType<typeof visibilityIndex> | undefined;
 	return (entry) => {
 		if (entry.type === "custom_message" && isReminderType(entry.customType)) {
 			return false;
 		}
-		// Pi owns edits and compaction; only matching candidates need their projected text.
-		visible ??= new Map(
-			project().flatMap(({ sourceEntry, messages }) =>
-				sourceEntry.id !== undefined && sourceEntry.id !== "" && messages.length > 0
-					? [[sourceEntry.id, messages]]
-					: [],
-			),
-		);
+		visible ??= visibilityIndex(project());
 		const id = (entry.type === "context_edit" ? entry.targetId : entry.id) ?? "";
-		let text = visible.get(id);
-		if (text === undefined) {
+		const target = visible.get(id);
+		if (target === undefined) {
 			return false;
 		}
-		if (typeof text !== "string") {
-			text = text.map(seenText).join("\n");
-			visible.set(id, text);
+		const candidate = entryMessage(entry);
+		// Equal MIME summaries are not proof of equal bytes. Pi's last edit owns the visible media.
+		if (entry.id !== target.mediaId && journalImages(candidate.content).length > 0) {
+			return false;
 		}
-		return text.includes(seenText(entryMessage(entry)));
+		if (typeof target.text !== "string") {
+			target.text = target.text.map(seenText).join("\n");
+		}
+		return target.text.includes(seenText(candidate));
 	};
 }
 type SearchProgress = {
@@ -274,6 +286,12 @@ async function archivedMatches(
 	const currentFile = scope.detachedCurrentFile ?? scope.currentFile;
 	const current = presentText(currentFile);
 	let skipped = 0;
+	if (!(await hasReadableJournal(current, search.signal))) {
+		skipped = branchMatches(source, search.query, search.inContext, accumulator);
+		if (accumulator.enough()) {
+			return skipped;
+		}
+	}
 	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
 		...scope,
 		signal: search.signal,

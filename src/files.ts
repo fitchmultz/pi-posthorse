@@ -26,7 +26,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { BoundedCache } from "./bounded-cache.ts";
+import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { samePath } from "./paths.ts";
 
@@ -165,7 +165,9 @@ export async function readNoteWindow(
 	offset: number,
 	limit: number,
 	signal?: AbortSignal,
-): Promise<{ readonly window: string; readonly total: number } | undefined> {
+): Promise<
+	{ readonly window: string; readonly offset: number; readonly total: number } | undefined
+> {
 	signal?.throwIfAborted();
 	const file = await open(path, "r");
 	try {
@@ -174,6 +176,17 @@ export async function readNoteWindow(
 		let bytesSeen = 0;
 		let total = 0;
 		let window = "";
+		let start = offset;
+		const accumulate = (text: string) => {
+			// Keep one unit of lookahead until the final, budget-dependent cut.
+			if (total <= start + limit && total + text.length > start) {
+				if (start >= total) {
+					start = total + codePointBoundary(text, start - total);
+				}
+				window += text.slice(Math.max(0, start - total), start + limit + 1 - total);
+			}
+			total += text.length;
+		};
 		while (true) {
 			const { bytesRead } = await file.read(buffer);
 			signal?.throwIfAborted();
@@ -185,13 +198,9 @@ export async function readNoteWindow(
 				return;
 			}
 			bytesSeen += bytesRead;
-			const text = bytesRead === 0 ? decoder.end() : decoder.write(bytes);
-			if (total < offset + limit && total + text.length > offset) {
-				window += text.slice(Math.max(0, offset - total), offset + limit - total);
-			}
-			total += text.length;
+			accumulate(bytesRead === 0 ? decoder.end() : decoder.write(bytes));
 			if (bytesRead === 0) {
-				return { window, total };
+				return { window, offset: start, total };
 			}
 		}
 	} finally {
@@ -301,20 +310,6 @@ function migrationTarget(moved: string): string {
 	}
 	return target;
 }
-type NotesDirCacheEntry = {
-	readonly local: string;
-	readonly moved: string | undefined;
-};
-const NOTES_DIR_CACHE_TTL_MS = 2_000;
-const NOTES_DIR_CACHE_MAX = 64;
-const notesDirCache = new BoundedCache<string, NotesDirCacheEntry>({
-	maxEntries: NOTES_DIR_CACHE_MAX,
-	ttlMs: NOTES_DIR_CACHE_TTL_MS,
-});
-
-export function clearNotesDirCache(): void {
-	notesDirCache.clear();
-}
 function migrateCheckoutNotes(local: string, moved: string): void {
 	if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() !== true) {
 		return;
@@ -342,21 +337,11 @@ function migrateCheckoutNotes(local: string, moved: string): void {
 }
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
-	const key = `${cwd}\0${getAgentDir()}`;
-	const cached = notesDirCache.get(key);
-	if (cached !== undefined) {
-		if (cached.moved !== undefined) {
-			migrateCheckoutNotes(cached.local, cached.moved);
-			return cached.moved;
-		}
-		return cached.local;
-	}
 	const root = notesRoot(cwd);
 	const local = join(root, CONFIG_DIR_NAME, "notes");
 	const moved = packageNotes(root, cwd);
 	if (moved !== undefined) {
 		migrateCheckoutNotes(local, moved);
 	}
-	notesDirCache.set(key, { local, moved });
 	return moved ?? local;
 }

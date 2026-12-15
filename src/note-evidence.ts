@@ -22,9 +22,8 @@ import {
 } from "./note-scopes.ts";
 
 export type NotesRecovery = {
-	readonly binding: NoteBinding;
 	readonly entries: readonly EntryLike[];
-};
+} & ({ readonly binding: NoteBinding } | { readonly destination: string | undefined });
 
 export type NoteEvidence = {
 	/** Active branch in native journal order; later edits and receipts supersede earlier ones. */
@@ -182,7 +181,7 @@ export function scopeRecoveryTouches(
 	touches: readonly NoteTouch[],
 	recovery: NotesRecovery | undefined,
 ): readonly NoteTouch[] {
-	if (recovery === undefined || recovery.binding.kind === "project") {
+	if (recovery === undefined || !("binding" in recovery) || recovery.binding.kind === "project") {
 		return touches;
 	}
 	const owned = ownedPaths(recovery.binding, recovery.entries);

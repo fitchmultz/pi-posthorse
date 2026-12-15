@@ -12,7 +12,7 @@ import {
 	contentText,
 	excerptAround,
 	imageSummary,
-	imagesOf,
+	journalImages,
 	isRecoveryCall,
 	isRecoveryTool,
 	shortKey,
@@ -45,7 +45,7 @@ function flattenMessage(message: MessageLike): string {
 	const parts = [
 		textOf(message),
 		assistantFailure(message),
-		imageSummary(imagesOf(message.content)),
+		imageSummary(journalImages(message.content)),
 		identity,
 	];
 	return `[${message.role ?? "message"}] ${parts.filter((part) => part !== "").join("\n")}`;
@@ -72,7 +72,7 @@ export function flattenEntry(entry: EntryLike): string | undefined {
 	}
 }
 function entryBodyText(content: unknown): string {
-	return [contentText(content), imageSummary(imagesOf(content))]
+	return [contentText(content), imageSummary(journalImages(content))]
 		.filter((part) => part !== "")
 		.join("\n");
 }
@@ -192,7 +192,7 @@ export function toWindowedEntry(
 		entry,
 		windowId: isWindow(entry) ? id : inheritedWindow,
 		text,
-		images: imagesOf(entryContent(entry)),
+		images: journalImages(entryContent(entry)),
 	};
 }
 /**
@@ -226,7 +226,7 @@ export function seenText(message: MessageLike): string {
 	return [
 		textOf(message),
 		assistantFailure(message),
-		imageSummary(imagesOf(message.content)),
+		imageSummary(journalImages(message.content)),
 		message.summary,
 		message.command,
 		message.output,

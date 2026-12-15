@@ -181,6 +181,19 @@ await test("an opaque system patch preserves its timestamp and journal order", (
 		{ role: "user", content: "Newer." },
 	];
 	assert.equal(retainedTailEnd(messages, 0, [snapshot, user]), 4);
+	const presented = {
+		role: "user",
+		timestamp: 123,
+		content: "<cwd>\n/w\n</cwd>\n\n<change-working-dir>\nnotice\n</change-working-dir>",
+	};
+	assert.equal(retainedTailEnd([record, presented, user], 0, [snapshot, user]), 3);
+	for (const foreign of [
+		{ ...presented, timestamp: 124 },
+		{ ...presented, content: "unrelated" },
+		{ ...presented, content: "<cwd>\n/other\n</cwd>" },
+	]) {
+		assert.equal(retainedTailEnd([record, foreign], 0, [snapshot]), undefined);
+	}
 	// An unrelated system message before the final retained patch must not consume it.
 	assert.equal(
 		retainedTailEnd(

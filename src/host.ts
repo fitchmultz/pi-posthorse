@@ -1,7 +1,14 @@
 import { isAbsolute } from "node:path";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { OWNER_QUESTION_TOOL, isRecord, type EntryLike, type ProjectedEntry } from "./contracts.ts";
+import * as sdk from "@earendil-works/pi-coding-agent";
+import {
+	OWNER_QUESTION_TOOL,
+	isRecord,
+	presentText,
+	type EntryLike,
+	type ProjectedEntry,
+} from "./contracts.ts";
 
 const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
 const INVALID_EXECUTION_CWD =
@@ -9,6 +16,56 @@ const INVALID_EXECUTION_CWD =
 
 // Fitch Pi leaves journal images on disk. Official Pi ignores the extra argument.
 const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
+
+function hasDirectoryGetter<Key extends string>(
+	manager: object,
+	key: Key,
+): manager is Record<Key, () => unknown> {
+	return typeof Reflect.get(manager, key) === "function";
+}
+export function sessionAgentDir(manager: ExtensionContext["sessionManager"]): string {
+	if (hasDirectoryGetter(manager, "getAgentDir")) {
+		const dir: unknown = manager.getAgentDir();
+		if (typeof dir === "string" && dir !== "") {
+			return dir;
+		}
+	}
+	return sdk.getAgentDir();
+}
+type BlobHost = {
+	readonly readJournalImageBlob: (
+		file: string,
+		ref: string,
+		options: { readonly agentDir: string; readonly customSessionDir?: string | undefined },
+	) => unknown;
+};
+function hasBlobReader(host: unknown): host is BlobHost {
+	return isRecord(host) && typeof host.readJournalImageBlob === "function";
+}
+/** Only the loaded host knows the blob store layout and integrity checks. Never open the journal. */
+export function journalImageReader(
+	manager: ExtensionContext["sessionManager"],
+	file: string,
+	host: unknown = sdk,
+): (ref: string) => string | undefined {
+	return (ref) => {
+		if (!hasBlobReader(host)) {
+			return;
+		}
+		try {
+			const customSessionDir: unknown = hasDirectoryGetter(manager, "getCustomSessionDir")
+				? manager.getCustomSessionDir()
+				: manager.getSessionDir();
+			const data = host.readJournalImageBlob(file, ref, {
+				agentDir: sessionAgentDir(manager),
+				customSessionDir: presentText(customSessionDir),
+			});
+			return typeof data === "string" ? data : undefined;
+		} catch {
+			return;
+		}
+	};
+}
 
 type BranchReader<Entry extends EntryLike> = {
 	readonly getBranch: (fromId?: string, options?: typeof DEFER_IMAGES) => readonly Entry[];
@@ -19,7 +76,7 @@ export type SessionHost = Pick<
 	"getSessionId" | "getSessionFile" | "getLeafId"
 > &
 	BranchReader<EntryLike> & {
-		readonly getEntry: (id: string) => EntryLike | undefined;
+		readonly getEntry: (id: string, options?: typeof DEFER_IMAGES) => EntryLike | undefined;
 		readonly buildSessionProjection: () => {
 			readonly entries: readonly ProjectedEntry[];
 			readonly messages: TranscriptMessages;
@@ -57,7 +114,9 @@ export function sessionEntry(
 	manager: Pick<SessionHost, "getEntry">,
 	id: string | null | undefined,
 ): EntryLike | undefined {
-	return id === undefined || id === null || id === "" ? undefined : manager.getEntry(id);
+	return id === undefined || id === null || id === ""
+		? undefined
+		: manager.getEntry(id, DEFER_IMAGES);
 }
 export function sessionIdentity(manager: SessionHost): SessionIdentity {
 	return {

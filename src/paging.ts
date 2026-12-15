@@ -7,7 +7,7 @@ import {
 	PAGE_MARGIN_TOKENS,
 	type PolicyContext,
 } from "./contracts.ts";
-import { excerpt } from "./message-text.ts";
+import { codePointBoundary, excerpt, pageEnd } from "./message-text.ts";
 import { skippedNotesNotice, textResult, type TextResult } from "./ui/display.ts";
 
 /** What else the page carries: images share the budget, and the header comes out of the body. */
@@ -110,7 +110,7 @@ export class PageReservations {
 		throw new Error(message);
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {
-		const { rows, notices, offset, kind, empty, more } = page;
+		const { rows, notices, kind, empty, more } = page;
 		const skipped = kind === "notes-search" && page.skipped > 0 ? page.skipped : undefined;
 		const prefix = kind === "notes-list" ? page.header : "";
 		const header =
@@ -118,6 +118,7 @@ export class PageReservations {
 			(skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`) +
 			discoveryHeader(notices);
 		const text = rows.length > 0 ? rows.join("\n") : empty;
+		const offset = codePointBoundary(text, page.offset);
 		return this.deliver(ctx, { headerChars: header.length }, (chars) => {
 			const footer = (end: number) =>
 				`\n[chars ${offset}-${end}${more === true ? "; more matches follow" : ` of ${text.length}`}; continue with offset ${end}]`;
@@ -131,10 +132,13 @@ export class PageReservations {
 				end: Math.min(text.length, offset + chars),
 				maxRows: page.maxRows,
 			});
-			const end =
+			const end = pageEnd(
+				text,
+				offset,
 				range.end < text.length
 					? Math.min(range.end, offset + chars - footer(text.length).length)
-					: range.end;
+					: range.end,
+			);
 			return textResult(
 				header + text.slice(offset, end) + (end < text.length ? footer(end) : ""),
 				[],

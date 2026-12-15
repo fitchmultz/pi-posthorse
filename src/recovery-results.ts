@@ -13,6 +13,10 @@ export type RecoveryEntry = EntryLike & {
 	readonly retained: boolean;
 	readonly prepared?: boolean | undefined;
 	readonly cwd?: string | undefined;
+	readonly background?: {
+		readonly runId: string | undefined;
+		readonly calls: readonly unknown[];
+	};
 };
 const INCOMPLETE_STOPS = new Set(["error", "aborted", "length"]);
 export type LinkedCall = { readonly entry: RecoveryEntry; readonly block: ToolCallLike };

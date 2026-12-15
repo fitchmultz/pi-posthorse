@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -584,6 +594,20 @@ await test("a hidden change through another spelling invalidates only the same l
 		const sameFile = a.dev === b.dev && a.ino === b.ino;
 		const expected = sameFile ? `Read ${path} ` : `Use the retained text of ${path} `;
 		assert.ok(afterChange(alias).includes(expected), alias);
+	}
+	const real = join(root, "target.md");
+	unlinkSync(file);
+	writeFileSync(real, "old");
+	symlinkSync(real, file);
+	appendFileSync(real, " more");
+	assert.ok(afterChange("target.md").includes(`Read ${path} `));
+	unlinkSync(file);
+	writeFileSync(file, "old");
+	for (const link of [symlinkSync, linkSync]) {
+		unlinkSync(real);
+		link(file, real);
+		appendFileSync(real, " more");
+		assert.ok(afterChange("target.md").includes(`Read ${path} `));
 	}
 });
 

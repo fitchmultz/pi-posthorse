@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
 	formatSize,
@@ -21,12 +21,11 @@ import {
 	type PolicyContext,
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
-import { notesDir, publishFile, readNoteWindow, readText } from "./files.ts";
-import { queryExecutionCwd } from "./host.ts";
+import { publishFile, readNoteWindow, readText } from "./files.ts";
 import { notePath, scopeDirectory } from "./note-scopes.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import { NoteDiscovery, noteLabel } from "./note-discovery.ts";
-import { excerpt, excerptAround } from "./message-text.ts";
+import { excerpt, excerptAround, pageEnd } from "./message-text.ts";
 import type { PageAccess } from "./paging.ts";
 
 type NoteHits = {
@@ -115,15 +114,14 @@ async function readNote(
 			access,
 		);
 	}
-	const offset = params.offset ?? 0;
 	const limit = Math.min(params.limit ?? MAX_PAGE_CHARS, MAX_PAGE_CHARS);
-	const page = await readNoteWindow(path, offset, limit, access.signal);
+	const page = await readNoteWindow(path, params.offset ?? 0, limit, access.signal);
 	if (page === undefined) {
 		throw new Error(
 			`${relative} is a binary file (${formatSize(info.size)}); notes read returns text only.`,
 		);
 	}
-	const { window, total } = page;
+	const { window, offset, total } = page;
 	if (offset > 0 && offset >= total) {
 		return pages.deliver(access.host(), {}, () =>
 			textResult(
@@ -136,13 +134,13 @@ async function readNote(
 			? noteReadHeader(path)
 			: `Read-only live reference: notes read ${JSON.stringify({ scope: scopeDirectory(target.address), path: target.address.path })}\n`;
 	return pages.deliver(access.host(), { headerChars: header.length }, (chars) => {
-		const end = Math.min(total, offset + Math.min(chars, limit));
+		const end = offset + pageEnd(window, 0, Math.min(chars, limit));
 		const more =
 			end < total
 				? `\n[chars ${offset}-${end} of ${total}; continue with offset ${end}]`
 				: "";
 		session.record([{ ...target.address, kind: "read" }], access.call);
-		return textResult(`${header}${window.slice(0, chars)}${more}`, [], {
+		return textResult(`${header}${window.slice(0, end - offset)}${more}`, [], {
 			kind: "note-read",
 			headerLength: header.length,
 			offset,
@@ -326,7 +324,7 @@ const notesParameters = Type.Object(
 		path: Type.Optional(
 			Type.String({
 				description:
-					"Path relative to the notes directory. Required for read, write, and append; optional folder filter for list; unused for search. Read also accepts an absolute path in this session's notes directory.",
+					"Write and append require a relative path (e.g. task.md). Read requires a path and also accepts absolute paths in this session's notes directory. Optional folder for list; unused for search.",
 			}),
 		),
 		scope: Type.Optional(
@@ -373,8 +371,15 @@ export function registerNotes(
 		parameters: notesParameters,
 		async execute(...[id, received, signal, , ctx]) {
 			const params = withoutEmptyScope(received);
-			// Migrate newly returned legacy package notes without changing an unchanged session’s binding.
-			notesDir(queryExecutionCwd(pi.events, ctx).resolve());
+			if (
+				(params.op === "write" || params.op === "append") &&
+				params.path !== undefined &&
+				isAbsolute(params.path)
+			) {
+				throw new Error(
+					`notes ${params.op} cannot use absolute path ${JSON.stringify(params.path)}; use a relative path such as "task.md" (only read accepts absolute note paths).`,
+				);
+			}
 			const session = await store.get(ctx);
 			if (params.scope !== undefined && (params.op === "write" || params.op === "append")) {
 				throw new Error(

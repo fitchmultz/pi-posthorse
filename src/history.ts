@@ -1,11 +1,23 @@
-import { resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join, resolve } from "node:path";
+import {
+	buildSessionProjection,
+	SessionManager,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { toolCards } from "../ui.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
 import { historyMatches, historyParameters, type HistorySource } from "./history-search.ts";
-import { queryExecutionCwd, sessionBranchMetadata, type EventHost } from "./host.ts";
+import {
+	journalImageReader,
+	queryExecutionCwd,
+	sessionAgentDir,
+	sessionBranchMetadata,
+	type EventHost,
+} from "./host.ts";
 import type { PageAccess } from "./paging.ts";
 import {
 	currentSessionFile,
@@ -14,9 +26,10 @@ import {
 	type ScopedSessionFile,
 	type SessionScope,
 } from "./session-files.ts";
-import { destinationHistoryDir, historyProjectCwd } from "./session-project-scope.ts";
+import { destinationHistoryDir, encodedCwd, historyProjectCwd } from "./session-project-scope.ts";
 
 type LocatedEntry = {
+	readonly file?: string;
 	readonly item: WindowedEntry;
 	readonly source: string;
 	readonly subagent: boolean;
@@ -49,7 +62,7 @@ async function readFileEntry(
 	signal: AbortSignal | undefined,
 ): Promise<LocatedEntry | undefined> {
 	for await (const item of sessionWindowEntries(file, signal, (entry) => entry.id === id)) {
-		return { item, source, subagent };
+		return { item, source, subagent, file };
 	}
 	return undefined;
 }
@@ -97,9 +110,17 @@ function fallbackHistoryCwd(headerCwd: string | undefined, contextCwd: string): 
 function historySource(events: EventHost | undefined, ctx: ExtensionContext): HistorySource {
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
+	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
+	const dir = manager.getSessionDir();
+	let snapshot: readonly SessionEntry[] | undefined;
+	const branch = () => {
+		snapshot ??=
+			manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
+		return snapshot;
+	};
 	const launchScope: SessionScope = {
-		dir: manager.getSessionDir(),
-		cwd: resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd)),
+		dir: dir === "" ? join(sessionAgentDir(manager), "sessions", encodedCwd(launchCwd)) : dir,
+		cwd: launchCwd,
 		currentFile: manager.getSessionFile(),
 		currentSessionId: header?.id,
 		parentSession: header?.parentSession,
@@ -119,15 +140,21 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 						detachedCurrentFile: launchScope.currentFile,
 					};
 		},
-		branch: () => sessionBranchMetadata(manager),
+		branch,
 		entry: (id) => manager.getEntry(id),
-		projection: () => manager.buildSessionProjection().entries,
+		// The native manager materializes the active images before projecting (even edited-away
+		// ones). Run Pi's same projector on deferred metadata. Respect custom host projections.
+		projection: () =>
+			manager instanceof SessionManager
+				? buildSessionProjection([...branch()]).entries
+				: manager.buildSessionProjection().entries,
 	};
 }
 export function registerHistory(
 	pi: ExtensionAPI,
 	policy: (ctx: ExtensionContext) => PolicyContext,
 	pages: PageAccess,
+	sdk?: unknown,
 ): void {
 	pi.registerTool({
 		name: "history",
@@ -153,7 +180,14 @@ export function registerHistory(
 				located.item,
 				params,
 				{ host: policy(ctx), pages },
-				{ source: located.source, subagent: located.subagent },
+				{
+					source: located.source,
+					subagent: located.subagent,
+					readBlob:
+						located.file === undefined
+							? undefined
+							: journalImageReader(ctx.sessionManager, located.file, sdk),
+				},
 			);
 		},
 	});
