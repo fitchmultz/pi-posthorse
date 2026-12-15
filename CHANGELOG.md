@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- History now finds earlier messages in non-persisting sessions, keeps replaced screenshots searchable even when the caption and format match, and retrieves separately stored images on supported Fitch Pi hosts. Unavailable attachments are labeled.
+- Notes follow Git directory and symlink changes immediately. After a project switch, rollover points to the original note by its full path and requests a reread after edits through file aliases.
+- Forks keep parent notes read-only during rollover, even immediately after resuming or changing projects. Only a fork's own writes replace its earlier checkpoint.
+- Rollover now accounts for successful background codemode file operations, reconstructs read ranges from coerced arguments, and recognizes directory updates presented as user messages. A batch of terminating tools no longer triggers an extra reminder turn.
+- Notes and history pages keep emoji intact. Notes now explain when a relative path is required, and the recovery guide covers provider summary support and timeouts for Anthropic and OpenAI.
+
 ## 0.10.75 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->

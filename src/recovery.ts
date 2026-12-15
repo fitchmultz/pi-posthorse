@@ -3,13 +3,14 @@ import {
 	AUTO_HANDOFF_PREFIX,
 	RETAINED_MARKER_PREFIX,
 	isRecord,
+	optionalString,
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { contextStart, rapidAutomaticRollover, windowHandoff } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
-import { boundedBlock, excerpt } from "./message-text.ts";
+import { backgroundCodemodeCalls, boundedBlock, excerpt } from "./message-text.ts";
 import { recoveryInputs } from "./recovery-inputs.ts";
 import {
 	formatRecord,
@@ -133,22 +134,32 @@ function projectedToolEntries(
 ): RecoveryEntry[] {
 	const edits = contextEdits(entries);
 	const directories = entryDirectories(entries, options.cwd);
-	return projected.flatMap(({ sourceEntry, messages }) =>
-		messages
+	return projected.flatMap(({ sourceEntry, messages }): RecoveryEntry[] => {
+		const id = sourceEntry.id ?? "";
+		const membership = {
+			retained: options.retained.has(id),
+			prepared: options.prepared === undefined || options.prepared.has(id),
+			cwd: directories.get(id) ?? options.cwd,
+		};
+		const calls = backgroundCodemodeCalls(sourceEntry);
+		if (messages.length > 0 && calls !== undefined) {
+			const runId = isRecord(sourceEntry.details)
+				? optionalString(sourceEntry.details.runId)
+				: undefined;
+			return [{ id: sourceEntry.id, ...membership, background: { runId, calls } }];
+		}
+		return messages
 			.filter((message) => message.role === "assistant" || message.role === "toolResult")
 			.map((message) => ({
 				type: "message",
 				// Resolve retention and Pi's preparation prefix before replacing identity.
-				retained: options.retained.has(sourceEntry.id ?? ""),
-				prepared:
-					options.prepared === undefined
-						? true
-						: options.prepared.has(sourceEntry.id ?? ""),
-				id: edits.get(sourceEntry.id ?? "")?.id ?? sourceEntry.id,
-				cwd: directories.get(sourceEntry.id ?? "") ?? options.cwd,
+				retained: membership.retained,
+				prepared: membership.prepared,
+				cwd: membership.cwd,
+				id: edits.get(id)?.id ?? sourceEntry.id,
 				message,
-			})),
-	);
+			}));
+	});
 }
 function joined(parts: readonly (string | undefined)[]): string {
 	return parts.filter((part) => part !== undefined && part !== "").join("\n\n");

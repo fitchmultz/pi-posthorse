@@ -52,6 +52,9 @@ export type ImageLike = {
 	readonly data: string;
 	readonly mimeType: string;
 };
+export type JournalImage =
+	| ImageLike
+	| { readonly type: "image"; readonly mimeType: string; readonly blobRef: string };
 export type ToolCallLike = {
 	readonly type?: string | undefined;
 	readonly id?: string | undefined;
@@ -109,7 +112,7 @@ export type WindowedEntry = {
 	readonly entry: EntryLike;
 	readonly windowId: string;
 	readonly text: string;
-	readonly images: readonly ImageLike[];
+	readonly images: readonly JournalImage[];
 };
 export type ProjectedEntry = {
 	readonly sourceEntry: EntryLike;

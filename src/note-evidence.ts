@@ -1,29 +1,33 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isRecord, optionalString, type EntryLike, type ProjectedEntry } from "./contracts.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import {
 	collectTouches,
 	noteTargetKey,
+	stripNotesFileSuffix,
 	type NoteTouch,
 	type ScannedNoteEntry,
 } from "./recovery-note-touches.ts";
-import { noteLookupKey } from "./paths.ts";
 import {
-	addressOf,
 	bindingsOf,
-	notePath,
-	ownedPaths,
+	matchNoteDirectory,
 	sameOwner,
-	sameScope,
 	scopeDirectory,
 	touchRecords,
 	type NoteBinding,
+	type NoteOwner,
 } from "./note-scopes.ts";
 
 export type NotesRecovery = {
-	readonly binding: NoteBinding;
 	readonly entries: readonly EntryLike[];
+	/** The selected root and its matching binding, if already initialized or persisted. */
+	readonly destination: string | undefined;
+	readonly binding: NoteBinding | undefined;
+	/** Ownership is independent of whether the selected root has a writable scope yet. */
+	readonly fork:
+		| { readonly owner: NoteOwner; readonly directories: readonly string[] }
+		| undefined;
 };
 
 export type NoteEvidence = {
@@ -177,45 +181,37 @@ export function sessionNoteTouches(evidence: NoteEvidence): {
 	};
 }
 
-/** Inherited history describes source bytes, not necessarily the bytes snapshotted at fork time. */
+/** A private snapshot copies bytes, not authorship of the parent's journal effects. */
 export function scopeRecoveryTouches(
 	touches: readonly NoteTouch[],
 	recovery: NotesRecovery | undefined,
 ): readonly NoteTouch[] {
-	if (recovery === undefined || recovery.binding.kind === "project") {
+	const fork = recovery?.fork;
+	if (fork === undefined) {
 		return touches;
 	}
-	const owned = ownedPaths(recovery.binding, recovery.entries);
-	const scopes = [
-		recovery.binding,
-		...bindingsOf(recovery.entries),
-		...(recovery.binding.source === null ? [] : [recovery.binding.source]),
-	];
-	return touches.map((touch): NoteTouch => {
-		const address = touch.absPath === undefined ? undefined : addressOf(touch.absPath, scopes);
-		if (address !== undefined && sameScope(address, recovery.binding)) {
-			return touch;
+	return touches.flatMap((touch): NoteTouch[] => {
+		// An explicit owner wins even for an intentional file-tool edit in a shared scope.
+		const own =
+			touch.owner === undefined
+				? touch.absPath !== undefined &&
+					matchNoteDirectory(touch.absPath, fork.directories) !== undefined
+				: sameOwner(touch.owner, fork.owner);
+		if (own) {
+			return [touch];
 		}
-		// This session's own file-tool effects keep their recorded address and kind in any scope.
-		if (touch.owner !== undefined && sameOwner(touch.owner, recovery.binding.owner)) {
-			return touch;
+		// A bare legacy name cannot identify a parent scope. Do not rebase it onto the fork.
+		if (touch.absPath === undefined) {
+			return [];
 		}
-		if (owned.has(noteLookupKey(touch.notePath))) {
-			return {
+		return [
+			{
 				...touch,
-				absPath: notePath(recovery.binding, touch.notePath),
-				kind:
-					touch.kind === "read" || touch.kind === "clear" ? touch.kind : "observed-write",
+				kind: touch.kind === "clear" ? "clear" : "read",
+				referenceScope:
+					stripNotesFileSuffix(touch.absPath, touch.notePath) ?? dirname(touch.absPath),
 				inRetained: false,
-			};
-		}
-		return address === undefined
-			? touch
-			: {
-					...touch,
-					kind: "read",
-					referenceScope: scopeDirectory(address),
-					inRetained: false,
-				};
+			},
+		];
 	});
 }

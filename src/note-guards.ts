@@ -282,7 +282,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 			: undefined;
 		let session: SessionNotes;
 		try {
-			session = await store.get(ctx);
+			session = await store.get(ctx, "tracking");
 		} catch {
 			// Failed notes initialization skips bookkeeping; the notes tool reports the error itself.
 			return;

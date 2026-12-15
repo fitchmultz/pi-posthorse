@@ -220,14 +220,33 @@ export function createRetainedTailLookup(projectionCache?: ProjectionCache): Ret
  * evidence that the expected custom message survived.
  */
 function isOpaquePresentation(journal: MessageLike, event: MessageLike): boolean {
-	return (
-		event.role === "system" &&
-		event.content === "" &&
-		event.sections !== undefined &&
-		journal.role === "custom" &&
-		journal.timestamp !== undefined &&
-		event.timestamp === journal.timestamp
-	);
+	if (
+		journal.role !== "custom" ||
+		journal.timestamp === undefined ||
+		event.timestamp !== journal.timestamp
+	) {
+		return false;
+	}
+	if (event.role === "system") {
+		return event.content === "" && event.sections !== undefined;
+	}
+	return isUserDirectoryUpdate(journal, event);
+}
+// On models without mid-conversation system messages, the cwd presenter emits a user update.
+function isUserDirectoryUpdate(journal: MessageLike, event: MessageLike): boolean {
+	if (
+		event.role !== "user" ||
+		journal.customType !== "change-working-dir:context" ||
+		!isRecord(journal.details)
+	) {
+		return false;
+	}
+	const { cwd, notice } = journal.details;
+	const suffix =
+		typeof notice === "string"
+			? `\n\n<change-working-dir>\n${notice}\n</change-working-dir>`
+			: "";
+	return typeof cwd === "string" && event.content === `<cwd>\n${cwd}\n</cwd>${suffix}`;
 }
 
 export type ProjectedMessageMatcher = (journal: MessageLike, event: MessageLike) => boolean;

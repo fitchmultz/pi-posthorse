@@ -61,18 +61,9 @@ type ReadEvidence = {
 	readonly retained: ReadonlySet<string>;
 };
 
-// Decompose before case conversion (İ and i + combining dot). Lowercase first so both
-// ß and ẞ expand to SS. A matching spelling is only a reason to check file identity.
-function aliasCandidate(path: string): string {
-	return path.normalize("NFD").toLowerCase().toUpperCase();
-}
-
-/** Only consult the live filesystem for ambiguous spellings. An unavailable file cannot
- * establish that the other spelling was a separate note. */
+/** Only live freshness uses filesystem identity. stat follows symlinks and covers hard links;
+ * missing files cannot establish that a later mutation touched a different note. */
 function possibleAlias(left: string, right: string): boolean {
-	if (aliasCandidate(left) !== aliasCandidate(right)) {
-		return false;
-	}
 	try {
 		const a = statSync(left, { bigint: true });
 		const b = statSync(right, { bigint: true });
@@ -97,7 +88,9 @@ function onlyRecordedRead(entries: readonly EntryLike[], read: NoteTouch, path: 
 				target: join(scopeDirectory(file), file.path),
 			}))
 			.filter(
-				({ target }) => sameArchivedNotePath(target, path) || possibleAlias(target, path),
+				({ target, kind }) =>
+					sameArchivedNotePath(target, path) ||
+					(kind !== "read" && possibleAlias(target, path)),
 			),
 	);
 	const [effect] = effects;
@@ -229,10 +222,16 @@ function sameArchivedNotePath(left: string, right: string): boolean {
 		? leftNorm.toLowerCase() === rightNorm.toLowerCase()
 		: leftNorm === rightNorm;
 }
+// Historical callers may have no directory evidence (undefined). An unavailable live
+// destination (null) explicitly rules out relative instructions.
+type NoteDestination = string | null | undefined;
 /** `notes read` resolves a bare name in this session's own notes, so a note elsewhere is named by its path. */
-function pathElsewhere(note: TrackedNote, notesDirectory: string | undefined): string | undefined {
+function pathElsewhere(note: TrackedNote, notesDirectory: NoteDestination): string | undefined {
 	if (note.referenceScope !== undefined) {
 		return note.absPath ?? join(note.referenceScope, note.notePath);
+	}
+	if (notesDirectory === null) {
+		return note.absPath;
 	}
 	return note.absPath !== undefined &&
 		notesDirectory !== undefined &&
@@ -250,7 +249,7 @@ function formatNoteLabel(note: TrackedNote, elsewhere: string | undefined): stri
 }
 type WrittenNoteOptions = {
 	readonly span: RetainedSpan | undefined;
-	readonly notesDirectory: string | undefined;
+	readonly notesDirectory: NoteDestination;
 	readonly isPrimary: boolean;
 	readonly inCurrentWindow: boolean;
 };
@@ -334,7 +333,7 @@ function formatWrittenNoteLine(note: WrittenNote, options: WrittenNoteOptions): 
 function formatReadNoteLine(
 	note: ReadNote,
 	span: RetainedSpan | undefined,
-	notesDirectory: string | undefined,
+	notesDirectory: NoteDestination,
 ): string {
 	const label = formatNoteLabel(note, pathElsewhere(note, notesDirectory));
 	if (span !== undefined && note.inRetained) {
@@ -347,7 +346,7 @@ function formatReadNoteLine(
 function formatNotesAction(
 	primaryWritten: WrittenNote | undefined,
 	span: RetainedSpan | undefined,
-	notesDirectory: string | undefined,
+	notesDirectory: NoteDestination,
 ): string {
 	if (primaryWritten === undefined) {
 		return "Read the referenced note again if its context is still needed, and keep one current-state note for this task.";
@@ -428,26 +427,37 @@ type NoteSources = {
 	readonly retained: ReadonlySet<string>;
 	readonly notes?: NotesRecovery | undefined;
 };
+/** A fork cannot use the project's shared root while waiting for its own binding. */
+function noteDestination(
+	notes: NotesRecovery,
+	bindingDirectory: string | undefined,
+): string | null {
+	if (bindingDirectory !== undefined) {
+		return bindingDirectory;
+	}
+	return notes.fork === undefined ? (notes.destination ?? null) : null;
+}
 function sessionNotes(
 	chainEntries: readonly EntryLike[],
 	allEntries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	sources: NoteSources,
-): { readonly all: readonly TrackedNote[]; readonly notesDirectory: string | undefined } {
+): { readonly all: readonly TrackedNote[]; readonly notesDirectory: NoteDestination } {
+	const notes = sources.notes;
 	const bindingDirectory =
-		sources.notes === undefined ? undefined : scopeDirectory(sources.notes.binding);
+		notes?.binding === undefined ? undefined : scopeDirectory(notes.binding);
 	const collected = sessionNoteTouches({
 		branch: chainEntries,
-		allEntries: sources.notes?.entries ?? allEntries,
+		allEntries: notes?.entries ?? allEntries,
 		projected,
 		retained: sources.retained,
 		sessionDir: bindingDirectory,
 	});
-	const touches = scopeRecoveryTouches(collected.touches, sources.notes);
-	const notesDirectory = bindingDirectory ?? collected.defaultDir;
+	const touches = scopeRecoveryTouches(collected.touches, notes);
 	return {
-		all: trackedNotes(touches, notesDirectory),
-		notesDirectory,
+		all: trackedNotes(touches, bindingDirectory ?? collected.defaultDir),
+		notesDirectory:
+			notes === undefined ? collected.defaultDir : noteDestination(notes, bindingDirectory),
 	};
 }
 /**

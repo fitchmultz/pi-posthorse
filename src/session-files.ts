@@ -323,6 +323,14 @@ export function matchesFileKey(source: string, fileKey: string | undefined): boo
 	return winSource !== source && fileKey.startsWith(shortKey(winSource));
 }
 
+/** A non-persisting or not-yet-flushed manager has no archive to supply its branch. */
+export async function hasReadableJournal(
+	file: string | undefined,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	signal?.throwIfAborted();
+	return file !== undefined && (await headerReader(signal)(file)) !== undefined;
+}
 /** Locate only the journal Pi already opened, using its launch or detached locator. */
 export async function currentSessionFile(
 	scope: SessionScope,

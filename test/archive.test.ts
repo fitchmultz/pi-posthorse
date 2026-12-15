@@ -1,15 +1,31 @@
 import assert from "node:assert/strict";
-import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { hash } from "node:crypto";
+import {
+	closeSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { EntryLike } from "../src/contracts.ts";
 import { registerHistory } from "../src/history.ts";
 import { PageReservations } from "../src/paging.ts";
+import { encodedCwd } from "../src/session-project-scope.ts";
 import { retainFile } from "./fixture-files.ts";
 import { executeFixtureTool, loadFixture, requireValue } from "./harness.ts";
 
-async function historyAt(dir: string, branch: readonly EntryLike[] = []) {
+async function historyAt(
+	dir: string,
+	branch: readonly EntryLike[] | SessionManager = [],
+	sdk?: unknown,
+) {
 	const { extension } = await loadFixture((pi) => {
 		registerHistory(
 			pi,
@@ -19,18 +35,25 @@ async function historyAt(dir: string, branch: readonly EntryLike[] = []) {
 				getSystemPrompt: () => "Synthetic archive test",
 			}),
 			new PageReservations(() => 0),
+			sdk,
 		);
 	});
 	const context = {
 		cwd: dir,
-		sessionManager: {
-			getHeader: () => null,
-			getSessionDir: () => dir,
-			getSessionFile: () => join(dir, "synthetic.jsonl"),
-			getBranch: () => branch,
-			getEntry: (id: string) => branch.find((entry) => entry.id === id),
-			buildSessionProjection: () => ({ entries: [] }),
-		},
+		sessionManager:
+			branch instanceof SessionManager
+				? branch
+				: {
+						getHeader: () => null,
+						getSessionDir: () => dir,
+						getCustomSessionDir: () => dir,
+						getAgentDir: () => join(dir, "agent"),
+						getSessionFile: () => join(dir, "synthetic.jsonl"),
+						getBranch: () => branch,
+						getLeafId: () => branch.at(-1)?.id ?? null,
+						getEntry: (id: string) => branch.find((entry) => entry.id === id),
+						buildSessionProjection: () => ({ entries: [] }),
+					},
 	};
 	return async (
 		params: Readonly<Record<string, unknown>>,
@@ -60,6 +83,108 @@ function header(dir: string): string {
 function message(id: string, content: unknown, parentId: string | null = null): string {
 	return JSON.stringify({ type: "message", id, parentId, message: { role: "user", content } });
 }
+
+await test("archived image blobs load only on read, including replacements and missing attachments", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-blob-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "synthetic.jsonl");
+	const bytes = Buffer.alloc(40_000, 17);
+	const blobRef = hash("sha256", bytes, "hex") + ".png";
+	const blob = { type: "image", mimeType: "image/png", blobRef };
+	const inline = { type: "image", mimeType: "image/png", data: "AA==" };
+	const missing = { ...blob, blobRef: "0".repeat(64) + ".png" };
+	mkdirSync(join(dir, "blobs"));
+	writeFileSync(join(dir, "blobs", blobRef), bytes);
+	writeFileSync(
+		file,
+		header(dir) +
+			[
+				message("user", [blob]),
+				JSON.stringify({
+					type: "message",
+					id: "tool",
+					parentId: "user",
+					message: { role: "toolResult", content: [inline, blob, missing] },
+				}),
+				JSON.stringify({
+					type: "context_edit",
+					id: "edit",
+					parentId: "tool",
+					targetId: "user",
+					replacement: { content: [blob] },
+				}),
+			].join("\n") +
+			"\n",
+	);
+	const readJournalImageBlob = t.mock.fn(
+		(
+			sessionFile: string,
+			ref: string,
+			options: { agentDir: string; customSessionDir: string },
+		) => {
+			assert.equal(sessionFile, file);
+			assert.deepEqual(options, { agentDir: join(dir, "agent"), customSessionDir: dir });
+			return readFileSync(join(options.customSessionDir, "blobs", ref), "base64");
+		},
+	);
+	const history = await historyAt(dir, [], { readJournalImageBlob });
+	const search = text(await history({ op: "search", query: "image/png", all: true }));
+	assert.equal(readJournalImageBlob.mock.callCount(), 0);
+	const image = { ...inline, data: bytes.toString("base64") };
+	for (const entry of ["user", "tool", "edit"]) {
+		const id = requireValue(
+			search.match(new RegExp(`\\[(${entry}@[^\\]]+)\\]`, "u"))?.[1],
+			search,
+		);
+		const page = await history({ op: "read", id });
+		assert.deepEqual(page.content.slice(1), entry === "tool" ? [inline, image] : [image]);
+		if (entry === "tool") {
+			assert.match(text(page), /attachment 3 unavailable/iu);
+		}
+		const unsupported = await historyAt(dir, [], {});
+		assert.match(text(await unsupported({ op: "read", id })), /attachment \d+ unavailable/iu);
+	}
+	assert.equal(readJournalImageBlob.mock.callCount(), 4);
+});
+
+await test("non-persisting history reads archived image blobs without an empty custom session directory", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-memory-blob-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const manager = SessionManager.inMemory(dir);
+	assert.equal(manager.getSessionDir(), "");
+	// Exercise the read-only manager surface that only exposes getSessionDir.
+	Object.defineProperties(manager, {
+		getCustomSessionDir: { value: undefined },
+		getAgentDir: { value: () => dir },
+	});
+	const sessions = join(dir, "sessions");
+	const archive = join(sessions, encodedCwd(dir));
+	const bytes = Buffer.alloc(40_000, 23);
+	const blobRef = `${hash("sha256", bytes, "hex")}.png`;
+	mkdirSync(archive, { recursive: true });
+	mkdirSync(join(sessions, "blobs"));
+	writeFileSync(join(sessions, "blobs", blobRef), bytes);
+	const file = join(archive, "peer.jsonl");
+	writeFileSync(
+		file,
+		header(dir) + message("shot", [{ type: "image", mimeType: "image/png", blobRef }]) + "\n",
+	);
+	const readJournalImageBlob = t.mock.fn(
+		(_file: string, ref: string, options: { agentDir: string; customSessionDir?: string }) =>
+			readFileSync(join(options.agentDir, "sessions", "blobs", ref), "base64"),
+	);
+	const history = await historyAt(dir, manager, { readJournalImageBlob });
+	const found = text(await history({ op: "search", query: "image/png", all: true }));
+	const id = requireValue(found.match(/\[(shot@[^\]]+)\]/u)?.[1], found);
+	const page = await history({ op: "read", id });
+	assert.deepEqual(page.content.slice(1), [
+		{ type: "image", mimeType: "image/png", data: bytes.toString("base64") },
+	]);
+	assert.deepEqual(
+		readJournalImageBlob.mock.calls.map((call) => call.arguments),
+		[[file, blobRef, { agentDir: dir, customSessionDir: undefined }]],
+	);
+});
 
 await test("history searches and reads structured system messages in memory and on disk", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "posthorse-system-archive-"));

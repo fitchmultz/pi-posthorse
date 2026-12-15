@@ -299,7 +299,7 @@ function agentRunContext(dir: string): AgentRunContext | undefined {
 }
 
 // Pi encodes the absolute cwd in default session directory names.
-function encodedCwd(cwd: string): string {
+export function encodedCwd(cwd: string): string {
 	return `--${resolve(cwd)
 		.replace(/^[/\\]/u, "")
 		.replace(/[/\\:]/gu, "-")}--`;

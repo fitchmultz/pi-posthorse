@@ -5,6 +5,7 @@ import {
 	unknownArray,
 	type EntryLike,
 	type ImageLike,
+	type JournalImage,
 	type MessageLike,
 	type ToolCallLike,
 } from "./contracts.ts";
@@ -22,7 +23,20 @@ function isImage(part: unknown): part is ImageLike {
 export function imagesOf(content: unknown): ImageLike[] {
 	return unknownArray(content)?.filter(isImage) ?? [];
 }
-export function imageSummary(images: readonly ImageLike[]): string {
+/** Archive JSONL can carry a content-addressed reference instead of the inline bytes. */
+export function journalImages(content: unknown): JournalImage[] {
+	return (unknownArray(content) ?? []).filter(
+		(part): part is JournalImage =>
+			isImage(part) ||
+			(isRecord(part) &&
+				part.type === "image" &&
+				typeof part.mimeType === "string" &&
+				part.data === undefined &&
+				typeof part.blobRef === "string" &&
+				/^[a-f0-9]{64}\.[a-z0-9]{1,8}$/u.test(part.blobRef)),
+	);
+}
+export function imageSummary(images: readonly JournalImage[]): string {
 	if (images.length === 0) {
 		return "";
 	}
@@ -139,8 +153,13 @@ export function sourceTag(subagent: boolean): string {
 	return subagent ? " [subagent]" : "";
 }
 /** Move a UTF-16 cut back one unit only when it splits a surrogate pair. */
-function codePointBoundary(text: string, offset: number): number {
+export function codePointBoundary(text: string, offset: number): number {
 	return (text.codePointAt(offset - 1) ?? 0) > 0xffff ? offset - 1 : offset;
+}
+/** Offsets count UTF-16 units. A one-unit page still delivers a whole first code point. */
+export function pageEnd(text: string, start: number, requestedEnd: number): number {
+	const end = codePointBoundary(text, Math.min(text.length, requestedEnd));
+	return end === start && start < text.length ? start + 2 : end;
 }
 export function excerptAround(text: string, index: number, before: number, length: number): string {
 	const start = codePointBoundary(text, Math.max(0, index - before));
@@ -153,10 +172,12 @@ export function excerpt(text: string, limit: number): string {
 	}
 	const marker = "\n… middle omitted …\n";
 	if (limit <= marker.length) {
-		return text.slice(0, limit);
+		return text.slice(0, codePointBoundary(text, limit));
 	}
 	const head = Math.floor((limit - marker.length) / 2);
-	return `${text.slice(0, head)}${marker}${text.slice(text.length - (limit - marker.length - head))}`;
+	const tail = text.length - (limit - marker.length - head);
+	const start = codePointBoundary(text, tail) === tail ? tail : tail + 1;
+	return `${text.slice(0, codePointBoundary(text, head))}${marker}${text.slice(start)}`;
 }
 export function boundedBlock(header: string, text: string, limit: number): string {
 	const textLimit = Math.max(0, limit - header.length - 1);

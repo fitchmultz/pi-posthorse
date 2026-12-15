@@ -531,7 +531,7 @@ export function registerRollover(
 	};
 	registerAutomaticRollover(pi, capacity, registerNewContextCommand(pi, capacity));
 	pi.on("turn_end", (event, ctx) => {
-		const reset = resetRequests.settle(event.toolResults, {
+		const { reset, terminates } = resetRequests.settle(event.toolResults, {
 			aborted: event.outcome === "aborted" || ctx.signal?.aborted === true,
 		});
 		const host = policy(ctx);
@@ -553,7 +553,7 @@ export function registerRollover(
 		if (fallback.kind === "draft") {
 			return fallback.value;
 		}
-		const reminder = reminderDecision(event, ctx, host, reminders);
+		const reminder = reminderDecision(event, ctx, host, { reminders, terminates });
 		if (reminder.kind === "send") {
 			pi.sendMessage(
 				{

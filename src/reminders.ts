@@ -326,10 +326,11 @@ function reminderBudget(
 function endsRun(
 	event: TurnEndEvent,
 	ctx: { readonly hasPendingMessages: () => boolean },
+	terminates: boolean,
 ): boolean {
 	return (
 		event.message.role === "assistant" &&
-		!event.message.content.some((part) => part.type === "toolCall") &&
+		(terminates || !event.message.content.some((part) => part.type === "toolCall")) &&
 		!event.continue &&
 		event.context.pendingMessages.length === 0 &&
 		!ctx.hasPendingMessages()
@@ -339,9 +340,9 @@ export function reminderDecision(
 	event: TurnEndEvent,
 	ctx: ExtensionContext,
 	host: PolicyContext,
-	reminders: ReminderLookup,
+	{ reminders, terminates }: { readonly reminders: ReminderLookup; readonly terminates: boolean },
 ): ReminderDecision {
-	if (endsRun(event, ctx)) {
+	if (endsRun(event, ctx, terminates)) {
 		return { kind: "skip", reason: "run-ended" };
 	}
 	const available = reminderBudget(host);

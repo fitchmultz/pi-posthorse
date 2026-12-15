@@ -53,7 +53,9 @@ function activityPath(tool: string, path: string, cwd: string | undefined): stri
 }
 
 function lineNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+	// Pi validates a clone; the persisted assistant call may still contain numeric strings.
+	const number = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	return typeof number === "number" && Number.isSafeInteger(number) ? number : undefined;
 }
 
 /** Both hosts report the actual output line count when a text read hits their own cap. */
@@ -84,7 +86,7 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	const args = isRecord(input) ? input : {};
 	const text = textOf(receipt);
 	if (
-		args.json !== undefined ||
+		(args.json !== undefined && args.json !== null) ||
 		text === "" ||
 		text.startsWith("Read image file [") ||
 		imagesOf(receipt.content).length > 0
@@ -178,6 +180,7 @@ function recordNestedCall(
 function collectNestedCalls(
 	receipt: RecoveryEntry,
 	outerCall: LinkedCall | undefined,
+	calls: readonly unknown[],
 	targets: {
 		readonly hidden: Map<string, FileCoverage>;
 		readonly visible: Map<string, FileCoverage>;
@@ -192,7 +195,6 @@ function collectNestedCalls(
 		coreReceipts: targets.coreReceipts,
 	};
 	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
-	const calls = nestedToolCalls(receipt.message?.nestedCalls) ?? [];
 	for (const call of calls.filter(isRecord)) {
 		const name = presentText(call.name);
 		const ok = call.status === "ok";
@@ -390,6 +392,16 @@ function recordCoreReceipt(
 	}
 }
 
+function preparedReceipt(entry: RecoveryEntry, call: LinkedCall | undefined): boolean {
+	return entry.prepared !== false || call?.entry.prepared === true;
+}
+function backgroundCaller(
+	entry: RecoveryEntry,
+	calls: ReadonlyMap<string, LinkedCall>,
+): LinkedCall | undefined {
+	const runId = entry.background?.runId;
+	return runId === undefined ? undefined : calls.get(runId);
+}
 function collectFiles(
 	entries: readonly RecoveryEntry[],
 	covered: ReadonlySet<RecoveryEntry>,
@@ -404,14 +416,24 @@ function collectFiles(
 		write: new Map<string, CoreReceipt[]>(),
 		edit: new Map<string, CoreReceipt[]>(),
 	};
+	const targets = { hidden, visible, prepared, coreReceipts, fileTargets };
 	for (const entry of entries) {
+		if (entry.background !== undefined) {
+			collectNestedCalls(
+				entry,
+				backgroundCaller(entry, calls),
+				entry.background.calls,
+				targets,
+			);
+			continue;
+		}
 		const message = entry.message;
 		if (message?.role !== "toolResult") {
 			continue;
 		}
 		const call = calls.get(message.toolCallId ?? "");
 		const direct = entry.retained || covered.has(entry) ? visible : hidden;
-		const inPrepared = entry.prepared !== false || call?.entry.prepared === true;
+		const inPrepared = preparedReceipt(entry, call);
 		const target = replayTarget(fileTargets, message.toolCallId, message.details);
 		const directList = directActivities(call, message, target);
 		addActivities(direct, directList);
@@ -419,7 +441,7 @@ function collectFiles(
 			addActivities(prepared, directList);
 			recordCoreReceipt(coreReceipts, call, message, target);
 		}
-		collectNestedCalls(entry, call, { hidden, visible, prepared, coreReceipts, fileTargets });
+		collectNestedCalls(entry, call, nestedToolCalls(message.nestedCalls) ?? [], targets);
 	}
 	return { hidden, visible, prepared, coreReceipts: coreReceipts satisfies CoreReceipts };
 }

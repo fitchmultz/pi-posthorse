@@ -2,11 +2,12 @@ import {
 	MIN_PAGE_CHARS,
 	ESTIMATED_IMAGE_CHARS,
 	type HistoryHit,
+	type ImageLike,
 	type PolicyContext,
 	type WindowedEntry,
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
-import { excerpt, shortKey, sourceTag } from "./message-text.ts";
+import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
 import { cursorFor as cursorAt } from "./history-cursor.ts";
 import { MAX_SEARCH_LIMIT, type HistoryMatches, type HistoryParams } from "./history-search.ts";
 import type { PageAccess } from "./paging.ts";
@@ -34,7 +35,7 @@ function hitFragment(
 			readonly headerLength: number;
 	  }
 	| undefined {
-	const offset = cursor?.[0] === hit.id ? cursor[2] : 0;
+	const offset = codePointBoundary(hit.text, cursor?.[0] === hit.id ? cursor[2] : 0);
 	if (!first && hit.text.length - offset > available) {
 		return undefined;
 	}
@@ -43,7 +44,7 @@ function hitFragment(
 	if (prefix.length >= available) {
 		return undefined;
 	}
-	const end = Math.min(hit.text.length, offset + available - prefix.length);
+	const end = pageEnd(hit.text, offset, offset + available - prefix.length);
 	return {
 		part: prefix + hit.text.slice(offset, end),
 		end,
@@ -116,7 +117,7 @@ function readOffsets(
 	params: HistoryParams,
 	shownId: string,
 ): { readonly offset: number; readonly imageOffset: number } | string {
-	const offset = params.offset ?? 0;
+	const offset = codePointBoundary(item.text, params.offset ?? 0);
 	const imageOffset = params.imageOffset ?? (offset === 0 ? 0 : item.images.length);
 	const restart =
 		item.images.length > 0
@@ -136,11 +137,37 @@ function readOffsets(
 function shownEntryId(item: WindowedEntry, id: string | undefined, source: string): string {
 	return source === "" ? (id ?? "") : `${item.entry.id ?? "unknown"}@${shortKey(source)}`;
 }
+function pageAttachments(
+	page: WindowedEntry["images"],
+	imageOffset: number,
+	readBlob: ((ref: string) => string | undefined) | undefined,
+) {
+	const images: ImageLike[] = [];
+	let unavailable = "";
+	for (const [index, image] of page.entries()) {
+		if ("data" in image) {
+			images.push(image);
+			continue;
+		}
+		const data = readBlob?.(image.blobRef);
+		if (data === undefined) {
+			unavailable += `\n[Attachment ${imageOffset + index + 1} unavailable: this host could not read the archived image.]`;
+		} else {
+			images.push({ type: "image", mimeType: image.mimeType, data });
+		}
+	}
+
+	return { images, unavailable };
+}
 export function historyReadPage(
 	item: WindowedEntry,
 	params: HistoryParams,
 	access: { readonly host: PolicyContext; readonly pages: PageAccess },
-	origin: { readonly source?: string | undefined; readonly subagent?: boolean | undefined } = {},
+	origin: {
+		readonly source?: string | undefined;
+		readonly subagent?: boolean | undefined;
+		readonly readBlob?: ((ref: string) => string | undefined) | undefined;
+	} = {},
 ): TextResult {
 	const source = origin.source ?? "";
 	const shownId = shownEntryId(item, params.id, source);
@@ -155,10 +182,12 @@ export function historyReadPage(
 			item.images.length,
 			imageOffset + firstImage + Math.floor((chars - MIN_PAGE_CHARS) / ESTIMATED_IMAGE_CHARS),
 		);
-		const images = item.images.slice(imageOffset, imageEnd);
-		const end = Math.min(
-			item.text.length,
-			offset + chars - (images.length - firstImage) * ESTIMATED_IMAGE_CHARS,
+		const page = item.images.slice(imageOffset, imageEnd);
+		const { images, unavailable } = pageAttachments(page, imageOffset, origin.readBlob);
+		const end = pageEnd(
+			item.text,
+			offset,
+			offset + chars - (page.length - firstImage) * ESTIMATED_IMAGE_CHARS,
 		);
 		const continuation: Continuation<{
 			readonly offset: number;
@@ -176,15 +205,19 @@ export function historyReadPage(
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
 		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${shownId}] [chars ${offset}-${end} of ${item.text.length}] `;
-		return textResult(`${header}${item.text.slice(offset, end)}${more}${limitHint}`, images, {
-			kind: "history-read",
-			headerLength: header.length,
-			offset,
-			end,
-			total: item.text.length,
-			imageOffset,
-			imageEnd,
-			imageTotal: item.images.length,
-		});
+		return textResult(
+			`${header}${item.text.slice(offset, end)}${unavailable}${more}${limitHint}`,
+			images,
+			{
+				kind: "history-read",
+				headerLength: header.length,
+				offset,
+				end,
+				total: item.text.length,
+				imageOffset,
+				imageEnd,
+				imageTotal: item.images.length,
+			},
+		);
 	});
 }

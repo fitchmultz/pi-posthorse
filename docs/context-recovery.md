@@ -45,13 +45,14 @@ A Claude model accepts the reasoning of an earlier reply only while every messag
 is unchanged. A rollover replaces the older messages, so Claude drops the reasoning in every
 retained reply. The replies, the tool calls and the tool results stay.
 
-Pi can prevent that drop with a provider summary block. The Anthropic API writes the block and signs
-it, and the block then stands where the older messages stood. Posthorse asks Pi for a block at an
+Pi can prevent that drop with a provider summary block. The provider writes the block, which
+stands where the older messages stood. Posthorse asks Pi for a block at an
 automatic rollover that retains recent messages, when both of these conditions are true:
 
 - The host can make the block. [fitchmultz/pi](https://github.com/fitchmultz/pi) can, in builds
   that include [fitchmultz/pi#443](https://github.com/fitchmultz/pi/pull/443). Official Pi cannot.
-- The session's model is a Claude model of the `anthropic` or `cloudflare-ai-gateway` provider.
+- The host reports support for the session's model on Anthropic Messages or OpenAI Responses
+  (including Codex and Azure). Personal Sign in with ChatGPT on OpenAI Responses is excluded.
 
 With any other host or model, a rollover sends no request and works as the rest of this guide
 describes.
@@ -72,7 +73,8 @@ A rollover with a block differs in these ways:
 The request adds time and cost to the rollover. With `claude-fable-5-2` and windows of 112,000 to
 326,000 tokens, the request took 3 to 9 seconds and cost 2 to 7 US cents. The provider's prompt
 cache held the window in those measurements. When the cache has expired, the request reads the
-whole window at the uncached input price. That case was not measured. Pi waits 30 seconds at most.
+whole window at the uncached input price. That case was not measured. Pi waits up to 30 seconds for
+Anthropic Messages and 120 seconds for OpenAI Responses.
 
 Pi continues the rollover without a block in these cases, and Claude then drops the retained
 reasoning as before:
@@ -80,7 +82,7 @@ reasoning as before:
 - The rollover follows a context overflow.
 - An extension replaced the system prompt of the run.
 - The rollover retains no recent message.
-- The request fails, is refused, or takes longer than 30 seconds.
+- The request fails, is refused, or exceeds the provider's timeout.
 
 Pi writes the block, or the reason for its absence, to `providerSummary` on the compaction entry in
 the session file. Only the model that wrote a block can read it. After a switch to another model, Pi
@@ -119,7 +121,8 @@ instructions are not an enforcement mechanism for every downstream action.
 - `history search` and `notes search` use case-insensitive text matching, not semantic retrieval.
   Try exact paths, tool names, distinctive phrases or call IDs; synonyms alone may not match.
 - History searches normalized entry text, not arbitrary files or the visual contents of images.
-  Use `history read` to retrieve an entry's stored images and remaining text.
+  Use `history read` to retrieve an entry's stored images and remaining text. If the host cannot
+  load a separately stored image, the page identifies the unavailable attachment.
 - By default, history searches the active branch and skips entries whose full text is already in
   active context. `all: true` adds eligible session files in the project's Pi session directory whose
   saved working directory matches the launch directory when `change_dir` is inactive or stays in the

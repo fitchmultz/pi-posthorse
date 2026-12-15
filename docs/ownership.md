@@ -86,7 +86,8 @@ navigation resets the cache and reconstructs the selected branch from the journa
 
 Retained-tail matching compares the projected journal payload, including tool-call linkage and
 outcome, in journal order. An opaque custom-message presentation as an empty system-section
-patch must preserve its timestamp and order. Timestamps are correlation values, not globally
+patch must preserve its timestamp and order. A directory snapshot presented as a user message
+must also match the recorded cwd and notice. Timestamps are correlation values, not globally
 unique IDs; presenters must not replace one retained message with another message's patch.
 If a projected tail cannot be matched, Posthorse leaves its order unchanged. A host without
 session projection retains the positional contract: preceding handlers must preserve the
@@ -114,11 +115,14 @@ The manifest records adopted files; the journal records later writes and deletio
 both preserves provenance. Removing a parent's journal can lose deletion evidence even when
 its manifest survives.
 
-The notes binding stores an absolute root for the session. Changing the working directory,
-including entering another repository, does not rebind it. Moving a project does not relocate
-an existing binding automatically: preserve the bound location when resuming that session.
-Do not infer a relocation mapping from the current working directory or rewrite ancestry roots
-that may belong to other projects.
+Each notes binding belongs to one session and absolute root. A directory-owner reply selects
+that project's root. `notes` resolves the Git layout and directory aliases on every operation;
+only ordinary file tracking can reuse a short-lived lookup. Without a directory owner, resuming
+away from the saved binding preserves its location. Recovery uses the destination to decide
+whether a relative name is usable; it never initializes a fork snapshot or relocates old touches.
+Fork ownership survives a resume or a directory change. A snapshot copies a note's bytes, not
+the parent's authorship: only the fork's own writes can supersede its earlier checkpoint. Until
+the destination has a matching private binding, recovery uses absolute paths for those writes.
 
 Snapshot creation owns its `.staging-*` folder until publication and cleans it on a handled
 failure. Discovery ignores staging folders, including crash leftovers. Atomic note publication
