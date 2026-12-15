@@ -2,11 +2,25 @@
 
 ## Unreleased
 
+## 0.10.76 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+
 - History now finds earlier messages in non-persisting sessions, keeps replaced screenshots searchable even when the caption and format match, and retrieves separately stored images on supported Fitch Pi hosts. Unavailable attachments are labeled.
 - Notes follow Git directory and symlink changes immediately. After a project switch, rollover points to the original note by its full path and requests a reread after edits through file aliases.
 - Forks keep parent notes read-only during rollover, even immediately after resuming or changing projects. Only a fork's own writes replace its earlier checkpoint.
 - Rollover now accounts for successful background codemode file operations, reconstructs read ranges from coerced arguments, and recognizes directory updates presented as user messages. A batch of terminating tools no longer triggers an extra reminder turn.
 - Notes and history pages keep emoji intact. Notes now explain when a relative path is required, and the recovery guide covers provider summary support and timeouts for Anthropic and OpenAI.
+
+<!-- npm-release:unreleased:end -->
+
+- fix: recover archived media, note destinations and tool effects across rollovers (PPH-219–229) (#284) ([6f0a828](https://github.com/fitchmultz/pi-posthorse/commit/6f0a828049e9f644e5c01134f1dae1b3e104512b))
+
+### What's Changed
+
+- fix: recover archived media, note destinations and tool effects across rollovers (PPH-219–229) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/284
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.75...v0.10.76
 
 ## 0.10.75 - 2026-12-14
 
