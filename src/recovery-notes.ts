@@ -427,6 +427,16 @@ type NoteSources = {
 	readonly retained: ReadonlySet<string>;
 	readonly notes?: NotesRecovery | undefined;
 };
+/** A fork cannot use the project's shared root while waiting for its own binding. */
+function noteDestination(
+	notes: NotesRecovery,
+	bindingDirectory: string | undefined,
+): string | null {
+	if (bindingDirectory !== undefined) {
+		return bindingDirectory;
+	}
+	return notes.fork === undefined ? (notes.destination ?? null) : null;
+}
 function sessionNotes(
 	chainEntries: readonly EntryLike[],
 	allEntries: readonly EntryLike[],
@@ -435,23 +445,19 @@ function sessionNotes(
 ): { readonly all: readonly TrackedNote[]; readonly notesDirectory: NoteDestination } {
 	const notes = sources.notes;
 	const bindingDirectory =
-		notes !== undefined && "binding" in notes ? scopeDirectory(notes.binding) : undefined;
+		notes?.binding === undefined ? undefined : scopeDirectory(notes.binding);
 	const collected = sessionNoteTouches({
 		branch: chainEntries,
-		allEntries: sources.notes?.entries ?? allEntries,
+		allEntries: notes?.entries ?? allEntries,
 		projected,
 		retained: sources.retained,
 		sessionDir: bindingDirectory,
 	});
-	const touches = scopeRecoveryTouches(collected.touches, sources.notes);
-	const notesDirectory = bindingDirectory ?? collected.defaultDir;
+	const touches = scopeRecoveryTouches(collected.touches, notes);
 	return {
-		all: trackedNotes(touches, notesDirectory),
-		// A switch changes how a note can be addressed now, never where it was written.
+		all: trackedNotes(touches, bindingDirectory ?? collected.defaultDir),
 		notesDirectory:
-			notes !== undefined && "destination" in notes
-				? (notes.destination ?? null)
-				: notesDirectory,
+			notes === undefined ? collected.defaultDir : noteDestination(notes, bindingDirectory),
 	};
 }
 /**

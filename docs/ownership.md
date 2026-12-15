@@ -120,6 +120,9 @@ that project's root. `notes` resolves the Git layout and directory aliases on ev
 only ordinary file tracking can reuse a short-lived lookup. Without a directory owner, resuming
 away from the saved binding preserves its location. Recovery uses the destination to decide
 whether a relative name is usable; it never initializes a fork snapshot or relocates old touches.
+Fork ownership survives a resume or a directory change. A snapshot copies a note's bytes, not
+the parent's authorship: only the fork's own writes can supersede its earlier checkpoint. Until
+the destination has a matching private binding, recovery uses absolute paths for those writes.
 
 Snapshot creation owns its `.staging-*` folder until publication and cleans it on a handled
 failure. Discovery ignores staging folders, including crash leftovers. Atomic note publication

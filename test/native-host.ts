@@ -93,7 +93,7 @@ import type { HistoryParams } from "../src/history-search.ts";
 import type { NotesParams } from "../src/notes.ts";
 import { createNotesStore } from "../src/note-store.ts";
 import { fileTargets, HOST_PATH_MODE } from "../src/core-tool-paths.ts";
-import { touchRecords } from "../src/note-scopes.ts";
+import { bindingsOf, scopeDirectory, touchRecords } from "../src/note-scopes.ts";
 import { renderSessionNotes } from "../src/recovery-notes.ts";
 import { buildAutoRecovery } from "../src/recovery.ts";
 import { retainFile, retainSession } from "./fixture-files.ts";
@@ -1130,38 +1130,183 @@ await test("a resumed session recovers the original absolute note before the fir
 			},
 		},
 	});
-	const ctx = resumed.session.extensionRunner.createContext();
-	const manager = resumed.sessionManager;
-	const recovery = buildAutoRecovery(
-		manager.getBranch(),
-		manager.buildSessionProjection().entries,
-		12_000,
-		{
-			ownerQuestionRegistered: false,
-			notes: store.recovery(ctx),
-		},
-	);
+	const recovery = recoverNotes(resumed, store);
 	const path = join(original.cwd, ".pi", "notes", "task.md");
 	assert.equal(recovery.primaryNotePath, path);
 	assert.ok(recovery.handoff.includes(`Read ${path} (read on its path)`), recovery.handoff);
 	assert.doesNotMatch(recovery.handoff, /Read task\.md|notes read/u);
 });
 
+function recoverNotes(h: HostFixture, store: ReturnType<typeof createNotesStore>) {
+	const manager = h.sessionManager;
+	return buildAutoRecovery(
+		manager.getBranch(),
+		manager.buildSessionProjection().entries,
+		12_000,
+		{
+			ownerQuestionRegistered: false,
+			notes: store.recovery(h.session.extensionRunner.createContext()),
+		},
+	);
+}
+
+async function forkWithCheckpoint(t: TestContext, initialize = true) {
+	const parent = await fixture(t, {
+		seed(manager) {
+			reset(manager, "Preserve the earlier checkpoint.");
+		},
+	});
+	await notesCall(parent, { op: "write", path: "task.md", content: "parent progress" });
+	const child = await forkFixture(t, parent, { posthorse: initialize });
+	return { child, shared: join(parent.cwd, ".pi", "notes", "task.md") };
+}
+
+function assertInheritedReference(recovery: ReturnType<typeof recoverNotes>, shared: string) {
+	assert.ok(
+		recovery.handoff.includes(`Referenced note (read): ${shared} (another notes scope)`),
+		recovery.handoff,
+	);
+	assert.ok(!recovery.handoff.includes(`Read ${shared} (`), recovery.handoff);
+	assert.equal(recovery.primaryNotePath, undefined);
+	assert.doesNotMatch(recovery.handoff, /Active note \(written\)|Read task\.md/u);
+	assert.match(recovery.handoff, /Preserve the earlier checkpoint\./u);
+}
+
+for (const privateWrite of [false, true]) {
+	await test(`resumed fork scopes notes before any store access (private write=${privateWrite})`, async (t) => {
+		const { child, shared } = await forkWithCheckpoint(t);
+		const binding = requireValue(bindingsOf(child.sessionManager.getEntries()).at(-1));
+		assert.equal(binding.kind, "fork");
+		const privatePath = join(scopeDirectory(binding), "task.md");
+		assert.equal(readFileSync(privatePath, "utf8"), "parent progress");
+		if (privateWrite) {
+			await notesCall(child, { op: "write", path: "task.md", content: "private progress" });
+		}
+		const resumed = await resumeFixture(t, child, { posthorse: false });
+		const store = createNotesStore({
+			appendEntry: () => assert.fail("Recovery cannot initialize a fork"),
+		});
+		const recovery = recoverNotes(resumed, store);
+		if (!privateWrite) {
+			assertInheritedReference(recovery, shared);
+			return;
+		}
+		assert.equal(recovery.primaryNotePath, privatePath);
+		assert.ok(
+			recovery.handoff.includes(`Active note (written): task.md (${privatePath})`),
+			recovery.handoff,
+		);
+		assert.match(recovery.handoff, /Read task\.md \(notes read or read on its path\)/u);
+		assert.ok(
+			recovery.handoff.includes(`Referenced note (read): ${shared} (another notes scope)`),
+		);
+		assert.doesNotMatch(recovery.handoff, /Preserve the earlier checkpoint\./u);
+	});
+}
+
+for (const target of ["uninitialized", "unavailable", "initialized"]) {
+	await test(`fork recovery keeps inherited notes read-only with an ${target} destination`, async (t) => {
+		const { child, shared } = await forkWithCheckpoint(t);
+		const destination = join(dirname(child.cwd), "project-b");
+		mkdirSync(join(destination, ".pi", "notes"), { recursive: true });
+		writeFileSync(join(destination, ".pi", "notes", "task.md"), "unrelated");
+		let reply: { cwd: string; error?: string } = { cwd: child.cwd };
+		const store = createNotesStore({
+			appendEntry: (type, data) => child.sessionManager.appendCustomEntry(type, data),
+			events: {
+				emit(_name, query) {
+					assert.ok(isRecord(query));
+					Reflect.set(query, "result", reply);
+				},
+			},
+		});
+		const ctx = child.session.extensionRunner.createContext();
+		await store.get(ctx);
+		reply =
+			target === "unavailable"
+				? { cwd: destination, error: "Worktree removed" }
+				: { cwd: destination };
+		if (target === "initialized") {
+			await store.get(ctx);
+		}
+		const before = child.sessionManager.getEntries().length;
+		assertInheritedReference(recoverNotes(child, store), shared);
+		assert.equal(child.sessionManager.getEntries().length, before);
+		if (target !== "initialized") {
+			assert.equal(existsSync(join(destination, ".pi", "notes", ".forks")), false);
+		}
+	});
+}
+
+await test("a fork with only parent lineage does not claim a shared note or create a snapshot", async (t) => {
+	const { child, shared } = await forkWithCheckpoint(t, false);
+	const store = createNotesStore({
+		appendEntry: () => assert.fail("Recovery cannot initialize a fork"),
+	});
+	assertInheritedReference(recoverNotes(child, store), shared);
+	assert.equal(existsSync(join(dirname(shared), ".forks")), false);
+});
+
+await test("multi-root fork recovery keeps private writes at their recorded root across resume", async (t) => {
+	const { child, shared } = await forkWithCheckpoint(t);
+	await notesCall(child, { op: "write", path: "task.md", content: "private progress" });
+	const manager = child.sessionManager;
+	const binding = requireValue(bindingsOf(manager.getEntries()).at(-1));
+	const privatePath = join(scopeDirectory(binding), "task.md");
+	const destination = join(dirname(child.cwd), "project-b");
+	mkdirSync(destination);
+	const store = createNotesStore({
+		appendEntry: (type, data) => manager.appendCustomEntry(type, data),
+		events: {
+			emit(_name, query) {
+				assert.ok(isRecord(query));
+				Reflect.set(query, "result", { cwd: destination });
+			},
+		},
+	});
+	const ctx = child.session.extensionRunner.createContext();
+	for (const initialized of [false, true]) {
+		if (initialized) {
+			await store.get(ctx);
+		}
+		const away = recoverNotes(child, store);
+		assert.equal(away.primaryNotePath, privatePath);
+		assert.ok(away.handoff.includes(`Read ${privatePath} (read on its path)`), away.handoff);
+		assert.ok(away.handoff.includes(`Referenced note (read): ${shared} (another notes scope)`));
+	}
+	const resumed = await resumeFixture(t, child, { posthorse: false });
+	const fresh = createNotesStore({
+		appendEntry: () => assert.fail("Recovery cannot initialize a fork"),
+	});
+	const home = recoverNotes(resumed, fresh);
+	assert.equal(home.primaryNotePath, privatePath);
+	assert.match(home.handoff, /Read task\.md \(notes read or read on its path\)/u);
+});
+
 await test("switching the notes store evicts initializing and ready sessions", async (t) => {
-	const h = await fixture(t);
+	const h = await fixture(t, { posthorse: false });
 	const current = h.session.extensionRunner.createContext();
 	const other = { ...current, sessionManager: SessionManager.inMemory(h.cwd) };
+	// Keep these bindings memory-only so a lookup cannot restore an evicted one from disk.
+	const appended: string[] = [];
 	const store = createNotesStore({
-		appendEntry: (type, data) => other.sessionManager.appendCustomEntry(type, data),
+		appendEntry: (type) => {
+			appended.push(type);
+		},
 	});
 	const pending = store.get(current);
 	await store.get(other);
 	await pending;
-	assert.ok("binding" in store.recovery(other));
-	assert.ok("destination" in store.recovery(current));
+	const currentId = current.sessionManager.getSessionId();
+	const otherId = other.sessionManager.getSessionId();
+	assert.notEqual(currentId, otherId);
+	assert.equal(store.recovery(other).binding?.owner.id, otherId);
+	assert.equal(store.recovery(current).binding, undefined);
+	assert.equal(appended.length, 1);
 	await store.get(current);
-	assert.ok("binding" in store.recovery(current));
-	assert.ok("destination" in store.recovery(other));
+	assert.equal(store.recovery(current).binding?.owner.id, currentId);
+	assert.equal(store.recovery(other).binding, undefined);
+	assert.equal(appended.length, 2);
 });
 
 await test("notes keep captured file effects when shutdown precedes the final receipt", async (t) => {

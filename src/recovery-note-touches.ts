@@ -223,7 +223,7 @@ function collectResultMap(
 	return results;
 }
 
-function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
+export function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
 	const slash = toPosixSlashes(rawPath);
 	const suffix = `/${callPath}`;
 	return slash.length > suffix.length && samePlatformText(slash.slice(-suffix.length), suffix)

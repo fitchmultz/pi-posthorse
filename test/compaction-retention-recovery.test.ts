@@ -966,7 +966,7 @@ await test("3E: canonicalizes session-local note keys across absPath and empty-l
 			retained: new Set(),
 			span: undefined,
 			maxChars: 2_000,
-			notes: { binding, entries },
+			notes: { binding, entries, destination: notesRoot, fork: undefined },
 		}),
 	);
 	const lines = section.split("\n");

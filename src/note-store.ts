@@ -40,11 +40,12 @@ import {
 	scopesOf,
 	type NoteAddress,
 	type NoteBinding,
+	type NoteOwner,
 	type NoteScope,
 	type NoteTouchRecord,
 	type ResolvedNoteScope,
 } from "./note-scopes.ts";
-import { noteLookupKey, toPosixSlashes } from "./paths.ts";
+import { noteLookupKey, samePath, toPosixSlashes } from "./paths.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
@@ -175,8 +176,8 @@ export class SessionNotes {
 	revision(path: string): number {
 		return this.#revisions.get(canonicalPath(path)) ?? 0;
 	}
-	get recovery(): NotesRecovery {
-		return { binding: this.binding, entries: sessionEntriesMetadata(this.#manager) };
+	get entries(): readonly EntryLike[] {
+		return sessionEntriesMetadata(this.#manager);
 	}
 	/** A project session owns its whole scope; a fork owns recorded paths and files it already has. */
 	#ownsPath(path: string): boolean {
@@ -413,6 +414,48 @@ export type NotesStore = {
 type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
+/** A visited project's later binding does not relocate the session's launch project. */
+function launchOverride(manager: NotesManager, root: string): string | undefined {
+	const header = manager.getHeader();
+	if (header === null) {
+		return;
+	}
+	const own = bindingsOf(sessionEntriesMetadata(manager)).filter((item) =>
+		sameOwner(item.owner, header),
+	);
+	return own.some((item) => samePath(item.root, root)) ? undefined : own.at(-1)?.root;
+}
+/** Foreign bindings are ancestry, never writable destinations. A fork has one owner across roots. */
+function recoveryScopes(
+	header: NoteOwner & { readonly parentSession?: string | undefined },
+	entries: readonly EntryLike[],
+	destination: string | undefined,
+	sessions: ReadonlyMap<string, SessionState>,
+): NotesRecovery {
+	const persisted = bindingsOf(entries);
+	const own = persisted.filter((binding) => sameOwner(binding.owner, header));
+	const inherited = own.length !== persisted.length;
+	for (const state of sessions.values()) {
+		if (state.kind === "ready" && sameOwner(state.value.binding.owner, header)) {
+			own.push(state.value.binding);
+		}
+	}
+	const privateBindings = own.filter((item) => item.kind === "fork");
+	const isFork = header.parentSession !== undefined || inherited || privateBindings.length > 0;
+	const candidates = isFork ? privateBindings : own;
+	const binding =
+		destination === undefined
+			? undefined
+			: candidates.findLast((item) => samePath(item.root, destination));
+	return {
+		entries,
+		binding,
+		destination,
+		fork: isFork
+			? { owner: header, directories: [...new Set(privateBindings.map(scopeDirectory))] }
+			: undefined,
+	};
+}
 const MAX_TRACKED_CALLS = 1_024;
 /** Only file classification may reuse a resolution. A cwd change evicts the entire lookup. */
 export function createNotesRootResolver() {
@@ -454,16 +497,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		if (queried.active) {
 			return root;
 		}
-		if (launch === undefined) {
-			const header = ctx.sessionManager.getHeader();
-			const existing =
-				header === null
-					? undefined
-					: bindingsOf(sessionEntriesMetadata(ctx.sessionManager)).findLast((binding) =>
-							sameOwner(binding.owner, header),
-						)?.root;
-			launch = { pinned: existing === root ? undefined : existing };
-		}
+		launch ??= { pinned: launchOverride(ctx.sessionManager, root) };
 		return launch.pinned ?? root;
 	};
 
@@ -518,14 +552,14 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 			let destination: string | undefined;
 			try {
 				destination = targetNotesRoot(ctx);
-				const state = sessions.get(destination);
-				if (state?.kind === "ready") {
-					return state.value.recovery;
-				}
 			} catch {
 				// No relative address is trustworthy while the execution directory is unavailable.
 			}
-			return { destination, entries: sessionEntriesMetadata(ctx.sessionManager) };
+			const header = ctx.sessionManager.getHeader();
+			const entries = sessionEntriesMetadata(ctx.sessionManager);
+			return header === null
+				? { entries, binding: undefined, destination: undefined, fork: undefined }
+				: recoveryScopes(header, entries, destination, sessions);
 		},
 	};
 }

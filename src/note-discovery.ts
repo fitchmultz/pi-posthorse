@@ -247,7 +247,7 @@ export class NoteDiscovery {
 		if (session.binding.kind !== "fork" || options.scope !== undefined) {
 			return [];
 		}
-		const recovery = session.recovery;
+		const entries = session.entries;
 		let sourceEntries: readonly EntryLike[];
 		try {
 			sourceEntries = await session.ancestorEntries(options.signal);
@@ -260,7 +260,7 @@ export class NoteDiscovery {
 		}
 		const { touches } = sessionNoteTouches({
 			branch: session.branch,
-			allEntries: recovery.entries,
+			allEntries: entries,
 			projected: session.projection,
 			retained: new Set(),
 			directories: new Set(
