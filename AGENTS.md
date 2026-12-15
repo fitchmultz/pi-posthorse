@@ -1,13 +1,31 @@
-# Agent instructions
+# pi-posthorse
 
-## Architecture and ownership
+## Overview
 
-- Posthorse owns no-summary rollover policy, task-note provenance, and bounded recovery records; Pi owns the agent loop, tool execution, session journal, context projection, and file mutation queues across official Pi and Fitch Pi (see [`docs/ownership.md`](docs/ownership.md)).
+Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Apple Silicon macOS and Linux are tested; Android/Termux and Windows are best-effort.
+
+- Posthorse owns no-progress-summary rollover policy, task-note provenance, and bounded recovery records; Pi owns the agent loop, tool execution, session journal, context projection, and file mutation queues across official Pi and Fitch Pi (see [`docs/ownership.md`](docs/ownership.md)).
+
+## Architecture and code map
+
+- `index.ts#createPosthorse` registers hooks, guidance, notes, and history. `src/rollover.ts#registerRollover` manages automatic boundaries and reset requests.
+- Follow `src/budget.ts` and `src/reminders.ts` for timing, `src/retained-tail.ts` and `src/recovery.ts` for the next window, and `src/provider-summary.ts` for optional host requests.
+- `src/notes.ts` → `src/note-store.ts` for durable files; `src/history.ts` → `src/history-search.ts` and `src/history-pages.ts` for journal retrieval. `src/new-context-command.ts` owns idle resets.
+
+## Documentation map
+
+- Human: [README.md](README.md) for installation and first use. `docs/reference.md`, `docs/context-recovery.md`, and `docs/reminder-timing.md` cover behavior. `docs/field-study.md` and `docs/controlled-comparison.md` separate observations from experiments.
+- Agent (contributor/explorer): `docs/ownership.md`, `docs/performance.md`, `docs/development.md`, and `docs/quality.md` cover lifetimes, measurements, gates, and policy.
+- Agent (runtime): `src/guidance.ts` supplies instructions directly; no packaged skills or prompt templates.
+
+## Invariants and gotchas
+
 - Keep the complete public official-Pi path working and probe fork-only capabilities (such as `supportsProviderSummary` and background `codemode`) from the loaded host SDK rather than inferring from version strings.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B adoption record: [`docs/quality.md`](docs/quality.md)). Maintain zero inline lint, compiler, or formatter suppressions in maintained source (`scripts/quality-policy.ts` and `scripts/quality-directives.ts` enforce this).
 
 ## Verification
 
+- Docs: `npm run format:check`. Host checks: `npm run check:compat` (typecheck and tests).
 - Run `npm ci --ignore-scripts` and invoke `npm run verify` with Node 24 or 26 and the exact npm version declared in `package.json#packageManager` (`scripts/toolchain-policy.ts` rejects mismatched invoking npm binaries):
   ```bash
   BASH_ENV=/dev/null npm exec --yes --package="$(node -p 'require("./package.json").packageManager')" -- npm run verify
