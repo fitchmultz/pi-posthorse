@@ -1,5 +1,6 @@
 import { hash, randomUUID } from "node:crypto";
 import {
+	copyFileSync,
 	createReadStream,
 	existsSync,
 	linkSync,
@@ -96,6 +97,9 @@ export function isPublicationTemporaryName(name: string): boolean {
 		name,
 	);
 }
+function publicationTemporaryPath(target: string): string {
+	return join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
+}
 /** Same-directory replacement; pre-rename failures preserve the old note and its metadata. */
 export async function publishFile(
 	path: string,
@@ -105,7 +109,7 @@ export async function publishFile(
 	signal?.throwIfAborted();
 	const target = await resolveFileTarget(path);
 	const previous = await existingNote(target);
-	const temporary = join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
+	const temporary = publicationTemporaryPath(target);
 	const file = await open(temporary, "wx", previous === undefined ? 0o666 : 0o600);
 	try {
 		await file.writeFile(content, { signal });
@@ -299,15 +303,37 @@ function packageNotes(root: string, cwd: string): string | undefined {
 		? (projectPackageNotes(root, cwd) ?? projectPackageNotes(root, root))
 		: join(agentDir, "notes", path);
 }
+/** A hard link publishes a complete note without replacing a concurrent writer's file. */
+function tryLinkNote(source: string, target: string): boolean {
+	try {
+		linkSync(source, target);
+		return true;
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
+			return false;
+		}
+		throw error;
+	}
+}
+function copyCheckoutFile(local: string, moved: string): void {
+	const temporary = publicationTemporaryPath(moved);
+	copyFileSync(local, temporary, constants.COPYFILE_EXCL);
+	try {
+		// Some destination volumes do not support even same-directory hard links.
+		if (!tryLinkNote(temporary, moved)) {
+			copyFileSync(temporary, moved, constants.COPYFILE_EXCL);
+		}
+	} finally {
+		unlinkSync(temporary);
+	}
+}
 function mergeCheckoutFile(local: string, moved: string): void {
 	try {
-		// Unlike rename, link never overwrites a note published by another session.
-		linkSync(local, moved);
-		const source = lstatSync(local);
-		const target = lstatSync(moved);
-		if (source.dev === target.dev && source.ino === target.ino) {
-			unlinkSync(local);
+		if (!tryLinkNote(local, moved)) {
+			copyCheckoutFile(local, moved);
 		}
+		unlinkSync(local);
 	} catch (error) {
 		const code = errorCode(error);
 		if (code !== "ENOENT" && code !== "EEXIST") {
@@ -327,7 +353,9 @@ function moveCheckoutNotes(local: string, moved: string): void {
 			if (code === "ENOENT") {
 				return;
 			}
-			if (code !== "EEXIST" && code !== "ENOTEMPTY") {
+			if (code === "EXDEV") {
+				mkdirSync(moved, { recursive: true });
+			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
 				throw error;
 			}
 			destination = lstatSync(moved, { throwIfNoEntry: false });

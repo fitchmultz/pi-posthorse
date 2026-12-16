@@ -1,21 +1,23 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import {
+import fs, {
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
-import { notesDir } from "../../src/files.ts";
+import { isPublicationTemporaryName, notesDir } from "../../src/files.ts";
 
 function projectStore(project: string, identity = "github.com/acme/tool"): string {
 	return join(project, ".pi", "package-notes", hash("sha256", identity, "hex"), "notes");
@@ -120,6 +122,71 @@ await test("notes written back into the checkout merge into the existing package
 		rmSync(project, { recursive: true, force: true });
 	}
 });
+
+for (const linkFailure of [undefined, "EPERM", "ENOTSUP"]) {
+	await test(`linked checkout merges across volumes with ${linkFailure ?? "hard links"} at the destination`, (t) => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-volume-")));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const project = join(dir, "project");
+		const external = join(dir, "external");
+		mkdirSync(external);
+		mkdirSync(join(project, ".pi"), { recursive: true });
+		symlinkSync(external, join(project, ".pi", "git"), "dir");
+		const checkout = packageCheckout(project);
+		const local = writeCheckoutNote(checkout, "checkout contents");
+		writeFileSync(join(local, "late.md"), "late arrival");
+		mkdirSync(join(local, "task", "extra"));
+		writeFileSync(join(local, "task", "extra", "nested.md"), "nested");
+		const moved = projectStore(project);
+		mkdirSync(join(moved, "task"), { recursive: true });
+		writeFileSync(join(moved, "task", "state.md"), "canonical");
+
+		// Only operations crossing the simulated volume boundary fail with EXDEV.
+		const { linkSync, renameSync } = fs;
+		const crossVolume = (source: string, target: string): void => {
+			if (source.startsWith(external) && target.startsWith(moved)) {
+				throw Object.assign(new Error("cross-volume"), { code: "EXDEV" });
+			}
+		};
+		t.mock.method(fs, "renameSync", (source: string, target: string) => {
+			crossVolume(source, target);
+			renameSync(source, target);
+		});
+		t.mock.method(fs, "linkSync", (source: string, target: string) => {
+			crossVolume(source, target);
+			assert.equal(dirname(source), dirname(target));
+			assert.ok(isPublicationTemporaryName(basename(source)));
+			if (linkFailure !== undefined) {
+				throw Object.assign(new Error("no hard links"), { code: linkFailure });
+			}
+			linkSync(source, target);
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.equal(notesDir(checkout), moved);
+			assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "canonical");
+			assert.equal(readFileSync(join(moved, "late.md"), "utf8"), "late arrival");
+			assert.equal(readFileSync(join(moved, "task", "extra", "nested.md"), "utf8"), "nested");
+			assert.deepEqual(readdirSync(local, { recursive: true }), [
+				"task",
+				join("task", "state.md"),
+			]);
+			assert.equal(
+				readFileSync(join(local, "task", "state.md"), "utf8"),
+				"checkout contents",
+			);
+			assert.equal(
+				readdirSync(moved, { encoding: "utf8", recursive: true }).some((name) =>
+					name.endsWith(".tmp"),
+				),
+				false,
+			);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+}
 
 await test("a package note collision leaves both versions untouched and still merges siblings", () => {
 	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-collision-")));
