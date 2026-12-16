@@ -1,4 +1,6 @@
 import { Type, type Static } from "typebox";
+import type { ArchiveOffsets } from "./archive-filter.ts";
+import { searchIndexed } from "./archive-index.ts";
 import type { LineMatcher } from "./session-lines.ts";
 import {
 	isRecord,
@@ -9,6 +11,7 @@ import {
 	type HistoryHit,
 	type Immutable,
 	type ProjectedEntry,
+	type WindowedEntry,
 } from "./contracts.ts";
 import { decodeCursor, type HistoryCursor } from "./history-cursor.ts";
 import { contextEdits, historyHit, seenText, reverseWindowEntries } from "./history-entries.ts";
@@ -123,15 +126,18 @@ function visibilityIndex(projection: readonly ProjectedEntry[]) {
 	}
 	return visible;
 }
-function contextVisibility(project: HistorySource["projection"]): (entry: EntryLike) => boolean {
-	let visible: ReturnType<typeof visibilityIndex> | undefined;
-	return (entry) => {
+function contextVisibility(project: HistorySource["projection"]) {
+	let index: ReturnType<typeof visibilityIndex> | undefined;
+	const visible = () => {
+		index ??= visibilityIndex(project());
+		return index;
+	};
+	const inContext = (entry: EntryLike) => {
 		if (entry.type === "custom_message" && isReminderType(entry.customType)) {
 			return false;
 		}
-		visible ??= visibilityIndex(project());
 		const id = (entry.type === "context_edit" ? entry.targetId : entry.id) ?? "";
-		const target = visible.get(id);
+		const target = visible().get(id);
 		if (target === undefined) {
 			return false;
 		}
@@ -145,12 +151,15 @@ function contextVisibility(project: HistorySource["projection"]): (entry: EntryL
 		}
 		return target.text.includes(seenText(candidate));
 	};
+	return { inContext, visible };
 }
+type Visibility = ReturnType<typeof contextVisibility>;
 type SearchProgress = {
 	readonly limit: number;
 	readonly add: (hit: HistoryHit) => void;
 	readonly seeking: (priority: 0 | 1) => boolean;
 	readonly enough: () => boolean;
+	readonly remaining: () => "all" | "echoes" | "done";
 	readonly fileFeed: () => FileFeed;
 };
 type CursorProgress =
@@ -207,6 +216,13 @@ class SearchAccumulator {
 	enough(): boolean {
 		return this.groups[0].length > this.limit;
 	}
+	remaining(): "all" | "echoes" | "done" {
+		// Even off-page echoes can change the cursor space reserved for a partial hit.
+		if (!this.enough() && this.cursor?.[1] !== 1) {
+			return "all";
+		}
+		return this.groups[1].length > this.limit ? "done" : "echoes";
+	}
 	results(): HistoryHit[] {
 		if (this.progress.kind === "seeking") {
 			this.fail("History cursor entry no longer matches; restart the search without it.");
@@ -253,39 +269,70 @@ async function scanArchive(
 		readonly query: string;
 		readonly signal?: AbortSignal | undefined;
 		readonly wanted?: LineMatcher | undefined;
-		readonly inContext: (entry: EntryLike) => boolean;
+		readonly candidates?: ArchiveOffsets | undefined;
+		readonly active?: Visibility | undefined;
 	},
 	accumulator: SearchProgress,
-): Promise<{ readonly groups: readonly (readonly HistoryHit[])[]; readonly skipped: number }> {
-	const collector = accumulator.fileFeed();
+): Promise<number> {
 	let skipped = 0;
+	const match = (item: WindowedEntry) => {
+		const hit = historyHit(item, options.query, options);
+		if (hit !== undefined && options.active?.inContext(item.entry) === true) {
+			skipped++;
+			return;
+		}
+		return hit;
+	};
+	if (
+		options.candidates !== undefined &&
+		(await searchIndexed(file, options.candidates, options.signal, {
+			needed(id) {
+				const remaining = accumulator.remaining();
+				const visible = options.active?.visible();
+				if (visible === undefined || visible.size === 0) {
+					return remaining;
+				}
+				// The active journal still owes an exact skipped count, including earlier edits.
+				if (id === undefined || visible.has(id)) {
+					return "all";
+				}
+				return remaining === "done" ? "skip" : remaining;
+			},
+			match(item) {
+				const hit = match(item);
+				if (hit !== undefined) {
+					accumulator.add(hit);
+				}
+			},
+		}))
+	) {
+		return skipped;
+	}
+	const collector = accumulator.fileFeed();
 	for await (const item of sessionWindowEntries(
 		file,
 		options.signal,
 		undefined,
 		options.wanted,
 	)) {
-		const hit = historyHit(item, options.query, {
-			source: options.source,
-			subagent: options.subagent,
-		});
-		if (hit === undefined) {
-			continue;
-		}
-		if (options.inContext(item.entry)) {
-			skipped++;
-		} else {
+		const hit = match(item);
+		if (hit !== undefined) {
 			collector.add(hit);
 		}
 	}
-	return { groups: collector.finish(), skipped };
+	for (const group of collector.finish()) {
+		for (const hit of group.toReversed()) {
+			accumulator.add(hit);
+		}
+	}
+	return skipped;
 }
 async function archivedMatches(
 	source: HistorySource,
 	search: {
 		readonly query: string;
 		readonly signal?: AbortSignal | undefined;
-		readonly inContext: (entry: EntryLike) => boolean;
+		readonly active: Visibility;
 	},
 	accumulator: SearchProgress,
 ): Promise<number> {
@@ -296,18 +343,18 @@ async function archivedMatches(
 	const current = presentText(currentFile);
 	let skipped = 0;
 	if (!(await hasReadableJournal(current, search.signal))) {
-		skipped = branchMatches(source, search.query, search.inContext, accumulator);
+		skipped = branchMatches(source, search.query, search.active.inContext, accumulator);
 		if (accumulator.enough()) {
 			return skipped;
 		}
 	}
-	for await (const { file, source: entrySource, subagent } of scopedSessionFiles({
+	for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles({
 		...scope,
 		signal: search.signal,
 		needles,
 	})) {
 		const inCurrent = current !== undefined && samePath(file, current);
-		const recent = await scanArchive(
+		skipped += await scanArchive(
 			file,
 			{
 				source: entrySource,
@@ -315,16 +362,11 @@ async function archivedMatches(
 				query: search.query,
 				signal: search.signal,
 				wanted,
-				inContext: (entry) => inCurrent && search.inContext(entry),
+				candidates,
+				active: inCurrent ? search.active : undefined,
 			},
 			accumulator,
 		);
-		skipped += recent.skipped;
-		for (const group of recent.groups) {
-			for (const hit of group.toReversed()) {
-				accumulator.add(hit);
-			}
-		}
 		if (accumulator.enough()) {
 			break;
 		}
@@ -375,10 +417,10 @@ export async function historyMatches(
 	const accumulator = new SearchAccumulator(limit, cursor, fail);
 	// Archive scans await I/O; keep their visibility snapshot at invocation time.
 	const projected = params.all === true ? source.projection() : undefined;
-	const inContext = contextVisibility(() => projected ?? source.projection());
+	const active = contextVisibility(() => projected ?? source.projection());
 	const skipped =
 		params.all === true
-			? await archivedMatches(source, { query, signal, inContext }, accumulator)
-			: branchMatches(source, query, inContext, accumulator);
+			? await archivedMatches(source, { query, signal, active }, accumulator)
+			: branchMatches(source, query, active.inContext, accumulator);
 	return { hits: accumulator.results(), skipped, cursor, key, limit };
 }

@@ -1,10 +1,7 @@
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { promisify } from "node:util";
-
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
 import {
 	errorCode,
 	isRecord,
@@ -17,13 +14,7 @@ import {
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
-import {
-	pathComparisonKey,
-	ripgrepArgumentBudget,
-	ripgrepBinaryName,
-	samePath,
-	uniquePaths,
-} from "./paths.ts";
+import { pathComparisonKey, samePath, uniquePaths } from "./paths.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
 import { membership } from "./session-membership.ts";
 import {
@@ -44,23 +35,12 @@ import {
 } from "./session-project-scope.ts";
 
 export type { SessionScope } from "./session-project-scope.ts";
+export { commandGroups } from "./archive-filter.ts";
 
 /** Newest archive bytes searched before the rest; common queries finish within them. */
 const FIRST_SEARCH_BYTES = 256 * 1024 * 1024;
-/** File-list characters per ripgrep run, within Windows' 32,767 and POSIX ARG_MAX limits. */
-const ARGUMENT_CHARS = ripgrepArgumentBudget();
 /** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
 const ENTRY_HEAD = /^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(null|"[^"\\]*")[,}]/u;
-const execFileAsync = promisify(execFile);
-
-async function execFileText(
-	file: string,
-	args: readonly string[],
-	cwd: string,
-	signal?: AbortSignal,
-): Promise<string> {
-	return (await execFileAsync(file, args, { cwd, signal, maxBuffer: 64 * 1024 * 1024 })).stdout;
-}
 /** Label text normalization adds, and raw JSONL that every entry showing it contains. */
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
@@ -127,64 +107,6 @@ export function needleLines(needles: readonly string[]): LineMatcher {
 	const pattern = new RegExp(needles.map((needle) => RegExp.escape(needle)).join("|"), "iu");
 	return { test: (text) => pattern.test(text), encoding: "utf8", overlap };
 }
-/** File lists that each fit one ripgrep command line. */
-export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHARS): string[][] {
-	const groups: string[][] = [];
-	let group: string[] = [];
-	let chars = 0;
-	for (const path of paths) {
-		if (group.length > 0 && chars + path.length > maxChars) {
-			groups.push(group);
-			group = [];
-			chars = 0;
-		}
-		group.push(path);
-		chars += path.length + 1;
-	}
-	return group.length > 0 ? [...groups, group] : groups;
-}
-/** Files containing a needle, per ripgrep; files of a failed run stay candidates. */
-function ripgrepFilter(
-	dir: string,
-	needles: readonly string[],
-	signal?: AbortSignal,
-): (files: readonly string[]) => Promise<string[]> {
-	const rg = ripgrepBinaryName();
-	let binaries = [join(getAgentDir(), "bin", rg), rg];
-	const flags = [
-		"--files-with-matches",
-		"--null",
-		"--fixed-strings",
-		"--ignore-case",
-		"--no-messages",
-		...needles.flatMap((needle) => ["--regexp", needle]),
-		"--",
-	];
-	const matching = async (paths: readonly string[]): Promise<readonly string[]> => {
-		for (const binary of binaries) {
-			try {
-				// Try the host-managed binary first; PATH is a fallback only when it is unavailable.
-				return (await execFileText(binary, [...flags, ...paths], dir, signal)).split("\0");
-			} catch (error) {
-				const code = isRecord(error) ? error.code : undefined;
-				if (code === 1) {
-					return [];
-				}
-				if (code !== "ENOENT") {
-					signal?.throwIfAborted();
-					return paths;
-				}
-				binaries = binaries.filter((candidate) => candidate !== binary);
-			}
-		}
-		return paths;
-	};
-	return async (files) => {
-		const paths = files.map((file) => relative(dir, file));
-		const found = new Set((await Promise.all(commandGroups(paths).map(matching))).flat());
-		return files.filter((file) => found.has(relative(dir, file)));
-	};
-}
 function messageFrom(value: unknown): MessageLike | undefined {
 	if (!isRecord(value)) {
 		return undefined;
@@ -239,7 +161,7 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 	} // Pi skips malformed journal lines too.
 }
 /** Window metadata of a Pi-ordered line that cannot open a window, without parsing it. */
-function entryHead(prefix: string): EntryLike | undefined {
+export function entryHead(prefix: string): EntryLike | undefined {
 	const head = ENTRY_HEAD.exec(prefix);
 	if (head === null || head[1] === "compaction") {
 		return undefined;
@@ -290,22 +212,31 @@ export async function* sessionWindowEntries(
 		}
 	}
 }
-/** The newest files up to FIRST_SEARCH_BYTES, then the rest. */
-function searchPhases(files: readonly SessionFile[]): readonly (readonly string[])[] {
-	let count = 0;
+/** Bound each prefilter batch while preserving the order chosen by newestFirst. */
+async function* searchPhases(files: readonly SessionFile[], root: string, scope: SessionScope) {
+	const prefilter =
+		scope.needles === undefined ? undefined : ripgrepFilter(root, scope.needles, scope.signal);
+	let phase: SessionFile[] = [];
 	let bytes = 0;
 	for (const file of files) {
-		if (bytes >= FIRST_SEARCH_BYTES) {
-			break;
+		phase.push(file);
+		bytes += file.info.size;
+		if (bytes < FIRST_SEARCH_BYTES && file !== files.at(-1)) {
+			continue;
 		}
-		bytes += file.size;
-		count++;
+		const matches = await prefilter?.(phase);
+		for (const item of phase) {
+			if (matches === undefined || matches.has(item.file)) {
+				yield { file: item.file, candidates: matches?.get(item.file) };
+			}
+		}
+		phase = [];
+		bytes = 0;
 	}
-	const paths = files.map(({ file }) => file);
-	return [paths.slice(0, count), paths.slice(count)];
 }
 
 export type ScopedSessionFile = {
+	readonly candidates?: ArchiveOffsets | undefined;
 	readonly file: string;
 	/** Stable relative source used for @fileKey hashes. */
 	readonly source: string;
@@ -714,21 +645,15 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 	const selected = await newestFirst(sessionFileCandidates(files, detachedFile, fileKeyMatch));
 	const selectedPaths = selected.map(({ file }) => file);
 	const searchRoot = searchRootFor(layout, selectedPaths);
-	const prefilter =
-		scope.needles === undefined
-			? undefined
-			: ripgrepFilter(searchRoot, scope.needles, scope.signal);
-	for (const phase of searchPhases(selected)) {
-		// Older files are searched only when the newest ones did not satisfy the caller.
-		for (const file of prefilter === undefined ? phase : await prefilter(phase)) {
-			// Preserve newest-first traversal while closing each header stream before opening another.
-			if (await canScan(file)) {
-				yield {
-					file,
-					source: fileSource(file, layout),
-					subagent: isSubagentFile(file, layout),
-				};
-			}
+	for await (const { file, candidates } of searchPhases(selected, searchRoot, scope)) {
+		// Close each header stream before opening another.
+		if (await canScan(file)) {
+			yield {
+				file,
+				candidates,
+				source: fileSource(file, layout),
+				subagent: isSubagentFile(file, layout),
+			};
 		}
 	}
 }

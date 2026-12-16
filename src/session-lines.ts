@@ -60,9 +60,9 @@ async function* lineRanges(
 		}
 	}
 }
-async function rangeText(
+export async function rangeText(
 	handle: Readonly<Pick<FileHandle, "read">>,
-	line: LineRange,
+	line: Pick<LineRange, "start" | "end" | "bytes">,
 	signal?: AbortSignal,
 ): Promise<string> {
 	signal?.throwIfAborted();
