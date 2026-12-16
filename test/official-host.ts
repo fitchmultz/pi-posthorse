@@ -49,7 +49,14 @@ import {
 	type TranscriptMessages,
 } from "./host-helpers.ts";
 import { record, requireValue } from "./harness.ts";
-import { BOUNDARY_TYPE, EMPTY_HANDOFF, isRecord, posthorseDetails } from "../src/contracts.ts";
+import {
+	AUTO_HANDOFF_PREFIX,
+	BOUNDARY_TYPE,
+	EMPTY_HANDOFF,
+	RETAINED_MARKER_PREFIX,
+	isRecord,
+	posthorseDetails,
+} from "../src/contracts.ts";
 
 const overflow = () =>
 	fauxAssistantMessage("", {
@@ -187,82 +194,70 @@ await test("/new-context queues its follow-up when a compaction_end listener sta
 	assert.equal(h.faux.state.callCount, 2);
 });
 
-await test(
-	"/new-context resets a short Fitch Pi window directly without aborting background runs",
-	{
-		skip: Reflect.get(codingAgent, "supportsCompactBoundary") !== true,
-	},
-	async (t) => {
-		const release = Promise.withResolvers<undefined>();
-		const completed = Promise.withResolvers<undefined>();
-		let backgroundAborted: boolean | undefined;
-		let waitingForBackground = false;
-		const h = await fixture(t, {
-			keepRecentTokens: 20_000,
-			extension: (pi) => {
-				pi.registerTool({
-					name: "start_bg_for_reset",
-					label: "start_bg_for_reset",
-					description: "Start a background run",
-					parameters: { type: "object", properties: {} },
-					execute: (...[, , , , ctx]) => {
-						const runInBackground: unknown = Reflect.get(ctx, "runInBackground");
-						assert.equal(typeof runInBackground, "function");
-						if (typeof runInBackground === "function") {
-							Reflect.apply(runInBackground, ctx, [
-								"posthorse-bg-test",
-								async (signal: AbortSignal) => {
-									await release.promise;
-									backgroundAborted = signal.aborted;
-									return {
-										content: [
-											{ type: "text", text: "Background finished cleanly" },
-										],
-										details: undefined,
-									};
-								},
-							]);
-						}
-						return Promise.resolve({
-							content: [{ type: "text", text: "Started background run" }],
-							details: undefined,
-						});
-					},
-				});
-				pi.on("agent_settled", () => {
-					if (waitingForBackground) {
-						completed.resolve(undefined);
-					}
-				});
-			},
-		});
-		h.faux.setResponses([
-			toolTurn(fauxToolCall("start_bg_for_reset", {})),
-			fauxAssistantMessage("Waiting on background work."),
-			fauxAssistantMessage("Received background completion in clean window."),
-		]);
-		await h.session.prompt("Kick off background work.");
-		const callsBefore = h.faux.state.callCount;
-		await h.session.prompt("/new-context");
-		const reset = requireValue(boundaries(h).at(-1));
-		assert.equal(reset.firstKeptEntryId, reset.id);
-		assert.equal(reset.summary, EMPTY_HANDOFF);
-		assert.equal(h.faux.state.callCount, callsBefore);
-		assert.deepEqual(
-			h.sessionManager.buildSessionProjection().messages.map((message) => message.role),
-			["system", "compactionSummary"],
-		);
+for (const inline of [false, true]) {
+	await test(
+		inline
+			? "/rollover [message] calls the model only for the follow-up"
+			: "bare /rollover stays idle and a repeated command reuses the same boundary",
+		async (t) => {
+			const nextRun = afterNextRun();
+			const h = await fixture(t, {
+				keepRecentTokens: 1,
+				seed: seedResettableTail,
+				extension: nextRun.extension,
+				enabled: inline,
+			});
+			const request: string[] = [];
+			h.faux.setResponses([
+				(ctx) => {
+					request.push(
+						...ctx.messages.filter((message) => message.role !== "system").map(textOf),
+					);
+					return fauxAssistantMessage("Continued.");
+				},
+			]);
+			if (!inline) {
+				await h.session.prompt("/rollover");
+				assert.equal(h.faux.state.callCount, 0);
+				assert.equal(h.session.isIdle, true);
+				assert.equal(boundaries(h).length, 1);
+			}
+			await h.session.prompt("/rollover   continue debugging  ");
+			await nextRun.settled;
+			assert.equal(h.faux.state.callCount, 1);
+			assert.equal(boundaries(h).length, 1);
+			const boundary = requireValue(boundaries(h)[0]);
+			assert.deepEqual(boundary.details, posthorseDetails("rollover"));
+			assert.ok(boundary.summary.startsWith(AUTO_HANDOFF_PREFIX));
+			assert.ok(boundary.summary.includes(RETAINED_MARKER_PREFIX));
+			assert.equal(boundary.usage, undefined);
+			assert.equal(Reflect.get(boundary, "providerSummary"), undefined);
+			assert.equal(request.at(-3), "Most recent user input.");
+			assert.ok(requireValue(request.at(-2)).includes(boundary.summary));
+			assert.equal(request.at(-1), "continue debugging");
+		},
+	);
+}
 
-		waitingForBackground = true;
-		release.resolve(undefined);
-		await completed.promise;
-		assert.equal(backgroundAborted, false);
-		assert.deepEqual(
-			h.sessionManager.buildSessionProjection().messages.map((message) => message.role),
-			["system", "compactionSummary", "custom", "assistant"],
-		);
-	},
-);
+await test("/rollover with keepRecentTokens zero commits only the local recovery record", async (t) => {
+	const h = await fixture(t, { keepRecentTokens: 0, seed: seedResettableTail });
+	await h.session.prompt("/rollover");
+	assert.equal(h.faux.state.callCount, 0);
+	const boundary = requireValue(boundaries(h)[0]);
+	assert.ok(boundary.summary.startsWith(AUTO_HANDOFF_PREFIX));
+	assert.ok(!boundary.summary.includes(RETAINED_MARKER_PREFIX));
+	assert.equal(
+		record(h.sessionManager.getEntry(boundary.firstKeptEntryId)).customType,
+		BOUNDARY_TYPE,
+	);
+	assert.deepEqual(
+		h.sessionManager
+			.buildSessionProjection()
+			.messages.filter((message) => message.role !== "system")
+			.map((message) => message.role),
+		["compactionSummary"],
+	);
+});
 
 await test("/new-context in a fresh official-host window skips compaction and can still send text", async (t) => {
 	const nextRun = afterNextRun();
@@ -297,34 +292,28 @@ await test("/new-context in a fresh official-host window skips compaction and ca
 	);
 });
 
-await test(
-	"/new-context on a short official-host window leaves it unchanged and /compact still summarizes",
-	{
-		skip: Reflect.get(codingAgent, "supportsCompactBoundary") === true,
-	},
-	async (t) => {
-		const notices: unknown[] = [];
-		t.mock.method(console, "error", (message: unknown) => notices.push(message));
-		const h = await fixture(t, { keepRecentTokens: 20_000, seed: seedResettableTail });
-		const before = h.sessionManager.buildSessionProjection().messages;
-		await h.session.prompt("/new-context");
-		await h.session.prompt("/new-context do not send");
-		assert.deepEqual(notices, [
-			"This Pi host can't reset this short window. Your context is unchanged.",
-			"This Pi host can't reset this short window. Your context is unchanged; no message was sent.",
-		]);
-		assert.deepEqual(h.sessionManager.buildSessionProjection().messages, before);
-		assert.equal(boundaries(h).length, 0);
-		assert.equal(h.faux.state.callCount, 0);
+await test("/new-context on a short official-host window leaves it unchanged and /compact still summarizes", async (t) => {
+	const notices: unknown[] = [];
+	t.mock.method(console, "error", (message: unknown) => notices.push(message));
+	const h = await fixture(t, { keepRecentTokens: 20_000, seed: seedResettableTail });
+	const before = h.sessionManager.buildSessionProjection().messages;
+	await h.session.prompt("/new-context");
+	await h.session.prompt("/new-context do not send");
+	assert.deepEqual(notices, [
+		"This Pi host can't reset this short window. Your context is unchanged.",
+		"This Pi host can't reset this short window. Your context is unchanged; no message was sent.",
+	]);
+	assert.deepEqual(h.sessionManager.buildSessionProjection().messages, before);
+	assert.equal(boundaries(h).length, 0);
+	assert.equal(h.faux.state.callCount, 0);
 
-		h.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
-		h.faux.setResponses([fauxAssistantMessage("Native summary.")]);
-		const native = await h.session.compact();
-		assert.equal(native.summary, "Native summary.");
-		assert.equal(h.faux.state.callCount, 1);
-		assert.equal(boundaries(h).length, 0);
-	},
-);
+	h.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+	h.faux.setResponses([fauxAssistantMessage("Native summary.")]);
+	const native = await h.session.compact();
+	assert.equal(native.summary, "Native summary.");
+	assert.equal(h.faux.state.callCount, 1);
+	assert.equal(boundaries(h).length, 0);
+});
 
 await test("official explicit reset preserves system/tools and raw transcript; notes/history work after reset and resume", async (t) => {
 	const h = await fixture(t, {

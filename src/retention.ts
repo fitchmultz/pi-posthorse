@@ -173,6 +173,28 @@ function projectedCut(entries: readonly ProjectionEntry[], keep: number): number
 	const id = materialized[cut.firstKeptEntryIndex]?.id;
 	return entries.findIndex((entry) => entry.sourceEntry.id === id);
 }
+function recentTokens(host: PolicyContext): number {
+	return (
+		host.getCompactionSettings().keepRecentTokens ??
+		DEFAULT_COMPACTION_SETTINGS.keepRecentTokens
+	);
+}
+/** Pi cannot prepare a manual compaction if nothing visible precedes the cut. */
+export function fitsRecentTail(
+	projected: readonly ProjectionEntry[],
+	host: PolicyContext,
+): boolean {
+	const keep = recentTokens(host);
+	if (!Number.isFinite(keep) || keep <= 0) {
+		return false;
+	}
+	const entries = projected.slice(activeBoundaryIndex(projected) + 1);
+	const cut = projectedCut(entries, keep);
+	if (cut <= 0) {
+		return true;
+	}
+	return !entries.slice(0, cut).some((entry) => visibleMessages(entry).length > 0);
+}
 function pairedTail(entries: readonly ProjectionEntry[]): boolean {
 	const calls = new Set<string>();
 	for (const message of entries.flatMap(visibleMessages)) {
@@ -233,9 +255,7 @@ function retainedTail(
 		ids: new Set(),
 		requiresAssistantStart,
 	};
-	const keep =
-		capacity.host.getCompactionSettings().keepRecentTokens ??
-		DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+	const keep = recentTokens(capacity.host);
 	if (!Number.isFinite(keep) || keep <= 0 || maxTokens <= 0) {
 		return empty;
 	}

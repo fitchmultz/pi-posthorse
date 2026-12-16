@@ -32,13 +32,21 @@ Both hosts get the same tools, guidance, reminders, notes, history, and recovery
 
 Legacy fork `context_window` entries remain readable for history recovery. New boundaries do not use the retired native-window/async ABI. Opening legacy fork journals in official Pi can reintroduce earlier context because official Pi does not interpret those old markers; do not assume cross-host session migration.
 
+### `/rollover [message]`
+
+Use `/rollover` while idle to keep recent messages and a local recovery record without waiting for the automatic threshold. For example, `/rollover continue debugging` rolls over and then sends `continue debugging` as a new user message. The rollover itself makes **zero model calls** on both hosts: it never asks for a provider summary block or falls back to Pi's summarizer. Later automatic rollovers can still trace the original mission, instructions and note history through this boundary.
+
+Posthorse uses the active model's `compaction.keepRecentTokens` and can shrink the tail to fit safely. Zero retains no conversation. If the window is fresh, no new conversation has arrived since the last compaction, or the cut would discard nothing, Posthorse skips the boundary and checks any message against the **current** window. With `compaction.enabled: false`, `/rollover` still works and sizes against the full context window. With automatic compaction enabled it requires at least 10,000 usable tokens after the reserve. Insufficient room for recovery and the optional message stops the command without sending anything.
+
 ### `/new-context [message]`
 
-Run `/new-context` when Pi is idle to start a fresh context window in the same session and stay idle. Add a message, for example `/new-context continue finishing the task`, to submit it as a new user message (`deliverAs: "followUp"`) once the reset commits. A follow-up requires a selected model and is counted against the fresh context budget alongside the reset record. In non-interactive print mode (`-p`), pass `/new-context` and any follow-up as separate prompts (`pi -p "/new-context" "continue"`), because the command dispatches an inline follow-up through Pi's fire-and-forget `sendUserMessage`. An empty window or an explicit retain-none window with no later conversation skips another reset and can still send the message. Ordinary summaries and automatic recovery records are not already-fresh windows.
+Use `/new-context` to clear prior messages from the active window in the same session. Posthorse keeps a short checkpoint with pointers to task notes touched across the active branch, including earlier windows. Notes and the original journal remain available through `notes` and `history`. An empty window or an explicit checkpoint with no conversation skips another reset and can still send a message. Ordinary summaries and rollover recovery records are not clean checkpoints.
 
-The reset retains no prior conversation and makes no summarization request. Its short recovery text contains bounded pointers to task notes touched across the active branch, including earlier windows. It does not contain the follow-up. Notes and the original journal remain available through `notes` and `history`. The slash command is separate from the model's `new_context` tool and does not settle foreground tool requests.
+### How both idle commands work
 
-When the loaded Fitch Pi SDK exposes `supportsCompactBoundary`, Posthorse asks Pi to commit a direct retain-none boundary (checking prompt preflight natively and preserving background work). Otherwise, Posthorse supplies its recovery text through Pi's public manual compaction hook. Official Pi checks eligibility before the hook and can refuse a short window or a compaction leaf; in that case the context stays unchanged and no follow-up is sent. On official Pi, this fallback inherits Pi's manual compaction prerequisites (including a selected model and abort behavior), does not cover prompts still awaiting async `input` hooks in `ctx.isIdle()`, and assumes Posthorse is the only active compaction-policy extension (a later `session_before_compact` handler can still replace the draft). Ordinary `/compact` still runs Pi's native summarizer.
+Select a model and wait for Pi to be idle. Only one `/new-context` or `/rollover` can run at a time in a session. A bare command stays idle. Optional text counts against the available capacity, stays outside the checkpoint, and goes to Pi as a user message (`deliverAs: "followUp"`) after a verified commit or an intentional no-op. In print mode pass the command and follow-up as separate prompts, for example `pi -p "/rollover" "continue"`, because Pi dispatches inline follow-ups asynchronously.
+
+Both hosts use Pi's public manual compaction hook. Pi can refuse a short window or a compaction leaf before the hook runs; a refusal sends no message. A later handler can replace the draft, so keep only one compaction policy loaded. These commands are separate from the model's `new_context` tool. Ordinary `/compact` still runs Pi's native summarizer.
 
 ## How it works
 
@@ -72,20 +80,13 @@ cannot save money. A pre-expiry policy would need a safe scheduling boundary and
 advantage over a request-time decision: Posthorse's local rollover itself neither calls a model
 nor refreshes the provider cache.
 
-The public `ctx.compact()` entry point is manual compaction, not a non-aborting automatic
-checkpoint. In [official Pi 1.9.0](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/src/core/agent-session.ts)
-it aborts the current operation before `session_before_compact`; the
-[maintained fork](https://github.com/fitchmultz/pi/blob/ea5fe4563fd15e7b630fa33c776865a1e30c7acb/packages/coding-agent/src/core/agent-session.ts)
-also cancels and joins native `runInBackground` tools there. Those tools can still be running
-while `isIdle()` is true. Cancelling in the later hook cannot undo that cancellation, and
-Posthorse deliberately leaves manual compaction on Pi's summarization path.
-
-For a deliberate clean context while idle, use [`/new-context [message]`](#new-context-message).
+Use [`/rollover [message]`](#rollover-message) before a cold resume to keep a safe recent tail
+without paying for a summary request. Use [`/new-context [message]`](#new-context-message)
+to start clean. Both commands use Pi's manual compaction lifecycle, so Pi controls what happens
+to background work. `ctx.isIdle()` does not cover prompts still awaiting asynchronous `input` hooks.
 To have the model save state first, ask it to call `new_context` with a handoff. The tool retains
 no prior messages and still waits for its foreground batch to succeed.
-Use `/compact` when you want native summarization, with Pi's normal abort behavior; it is not a
-background-preserving substitute. No configuration migration is needed because the proposed
-scheduler was never shipped.
+Use `/compact` when you want native summarization.
 
 ## Settings
 
@@ -94,7 +95,7 @@ contracts.
 
 A custom reserve (for example a 64k reserve on a 335k window so rollover triggers at 271,001 tokens before a 272k long-context pricing tier) moves the trigger line, but the rollover threshold is a trigger rather than a hard request-size cap.
 
-Posthorse follows Pi's effective `compaction` settings, including Pi's decision about whether project settings are trusted. Disabling `compaction.enabled` disables reminders and automatic rollover; `new_context` stays available. `keepRecentTokens` defaults to Pi's 20,000 tokens and supports runtime and per-model overrides. Existing injected policy readers that supply only `enabled` and `reserveTokens` remain compatible and use Pi's default retention on the turn-end fallback; the native hook always uses its resolved event settings.
+Posthorse follows Pi's effective `compaction` settings, including Pi's decision about whether project settings are trusted. Disabling `compaction.enabled` disables reminders and automatic rollover; `/rollover`, `/new-context` and `new_context` stay available. `keepRecentTokens` defaults to Pi's 20,000 tokens and supports runtime and per-model overrides. Existing injected policy readers that supply only `enabled` and `reserveTokens` remain compatible and use Pi's default retention on the turn-end fallback; the native hook always uses its resolved event settings.
 
 The model's context window minus `compaction.reserveTokens` must leave at least 10,000 usable tokens. Below that (for example an 8K or 16K model with the default 16,384 reserve) Posthorse reports an unsupported configuration in the guidance and in `get_context_remaining`, turns automatic behavior off for that model, and leaves Pi's own compaction in place. Lower the reserve or use a larger model. The checkpoint reminder band is the last 10% of usable context, capped at 32,000 tokens, so a large reserve cannot trigger a reminder immediately in a fresh window.
 

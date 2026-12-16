@@ -22,6 +22,8 @@ With Posthorse loaded:
 | Path                               | What the next context receives                                                        | Summary-model call                                                                               |
 | ---------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Supported automatic rollover       | A bounded recovery record and a safe recent-message tail, reduced if necessary to fit | No progress summary. Fitch Pi may request a [one-line provider block](#provider-summary-blocks). |
+| Idle `/rollover`                   | A safe recent tail followed by the same kind of recovery record                       | No, including on Fitch Pi                                                                        |
+| Idle `/new-context`                | A clean checkpoint with pointers to task notes, without prior conversation            | No                                                                                               |
 | Explicit `new_context`             | Optional handoff, with no prior messages retained                                     | No                                                                                               |
 | Manual `/compact`                  | Pi's normal summary and retained tail                                                 | Pi's normal summarization                                                                        |
 | Unsupported small automatic budget | Pi's native compaction fallback                                                       | May use Pi's summarizer                                                                          |
@@ -106,12 +108,13 @@ the quality of the work.
 
 ## Available evidence is not guaranteed recall
 
-Automatic rollover keeps safely paired recent messages according to Pi's effective
+Automatic rollover and `/rollover` keep safely paired recent messages according to Pi's effective
 `compaction.keepRecentTokens`. The budget is approximate: Posthorse can shrink the tail past whole
 groups or retain none if no safe group fits. Setting it to zero explicitly keeps no messages.
 The recovery record is also bounded, with selected inputs, short tool-result excerpts and entry
-IDs rather than the full discarded conversation. Explicit `new_context` deliberately keeps no
-recent tail.
+IDs rather than the full discarded conversation. Later rollovers can trace the original task,
+carried instructions and task notes through `/rollover`. Both `/new-context` and `new_context`
+end that chain and deliberately keep no recent tail.
 
 Earlier material remains recoverable from the saved journal, subject to the tool's scope and
 normalization. That does not mean all of it is in the next request, will be searched for, will match
@@ -156,8 +159,13 @@ the nudge.
 tools; errors, aborted turns or a handoff that no longer fits can prevent commitment. Its request
 card is not confirmation. Look for Pi's committed compaction card. Posthorse's automatic and
 explicit rollovers neither stop nor serialize background work outside that foreground batch;
-inspect its actual status before repeating an operation. Manual `/compact` instead follows Pi's
-abort behavior, which cancels native background tools on the maintained fork.
+inspect its actual status before repeating an operation. The idle commands and `/compact` use
+Pi's manual compaction lifecycle. Pi owns how that lifecycle handles background work.
+
+Use [`/rollover [message]`](reference.md#rollover-message) to reduce context while idle without
+replaying the discarded conversation to a summarizer. If no new conversation has arrived or
+the entire conversation fits the recent tail, Posthorse skips the boundary. Optional text still
+starts a normal model request if it fits the active window.
 
 Idle time and provider-cache expiry do not trigger a Posthorse rollover. Below-threshold idle
 sessions keep their context, so a cold resume can still send a large request. See

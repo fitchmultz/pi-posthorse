@@ -818,6 +818,77 @@ await test("3D: root mission stays pinned past C05 in a ~1,000-char slot and car
 	);
 });
 
+await test("manual rollover strips stale Responses signatures and chains mission, directives and note evidence into the next automatic recovery", async () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage(userMessage("ORIGINAL_MISSION"));
+	const call = PiAi.fauxToolCall("notes", {
+		op: "write",
+		path: "mission.md",
+		content: "NOTE_BODY",
+	});
+	manager.appendMessage(PiAi.fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "notes",
+		isError: false,
+		timestamp: 2,
+		content: [{ type: "text", text: "Wrote /project/.pi/notes/mission.md" }],
+	});
+	manager.appendMessage(userMessage(`CARRIED_DIRECTIVE ${"d".repeat(5_000)}`, 3));
+	const kept = manager.appendMessage(
+		assistantWithSignatures({
+			text: "Latest answer.",
+			thinking: "Retained thought.",
+			thinkingSignature: "rs_old",
+			timestamp: 4,
+		}),
+	);
+	const capacity = {
+		host: policyHost({ contextWindow: 100_000, keepRecentTokens: 1 }),
+		toolTokens: 0,
+		providerSummary: false,
+	};
+	const recover = () =>
+		requireValue(
+			automaticRecovery(
+				manager.getBranch(),
+				manager.buildSessionProjection().entries,
+				capacity,
+				false,
+			),
+		);
+	const manual = recover();
+	assert.equal(manual.firstKeptEntryId, kept);
+	manager.appendCompaction(manual.handoff, kept, 50_000, posthorseDetails("rollover"));
+	const { extension } = await loadPosthorseFixture();
+	const ctx = { sessionManager: manager, ...capacity.host };
+	let messages: unknown = manager.buildSessionProjection().messages;
+	for (const handler of extension.handlers.get("context_with_system") ?? []) {
+		const result: unknown = await handler({ type: "context_with_system", messages }, ctx);
+		if (result !== undefined) {
+			messages = record(result).messages;
+		}
+	}
+	const replay = requireValue(unknownArray(messages));
+	assert.deepEqual(
+		record(replay.find((message) => record(message).role === "assistant")).content,
+		[
+			{ type: "thinking", thinking: "Retained thought." },
+			{ type: "text", text: "Latest answer." },
+		],
+	);
+	manager.appendMessage(userMessage("Next step", 5));
+	const automatic = recover();
+	assert.match(automatic.handoff, /session root mission[^\n]*\nORIGINAL_MISSION/);
+	assert.match(automatic.handoff, /carried from an earlier window[^\n]*\nCARRIED_DIRECTIVE/);
+	assert.match(automatic.handoff, /mission\.md/);
+	assert.doesNotMatch(automatic.handoff, /Rapid rollovers|NOTE_BODY/);
+	manager.appendCompaction("Fresh context.", null, 100, posthorseDetails("explicit"));
+	manager.appendMessage(userMessage("Different mission", 6));
+	assert.doesNotMatch(recover().handoff, /ORIGINAL_MISSION|CARRIED_DIRECTIVE|mission\.md/);
+});
+
 await test("3D: explicit /new-context resets the root mission slot and retained-only window keeps empty-input header", () => {
 	const entries: EntryLike[] = [
 		{

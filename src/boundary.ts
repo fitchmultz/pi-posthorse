@@ -7,7 +7,7 @@ import {
 	type ProjectedEntry,
 } from "./contracts.ts";
 
-export type BoundaryKind = "fork" | "native" | "automatic" | "explicit" | "posthorse";
+export type BoundaryKind = "fork" | "native" | "automatic" | "rollover" | "explicit" | "posthorse";
 /** Everything the app derives from one persisted context boundary, decided in one place. */
 export type Boundary = {
 	readonly kind: BoundaryKind;
@@ -41,7 +41,9 @@ function compactionKind(details: Readonly<Record<string, unknown>>): BoundaryKin
 	if (details.reason === "threshold" || details.reason === "overflow") {
 		return "automatic";
 	}
-	return details.reason === "explicit" ? "explicit" : "posthorse";
+	return details.reason === "explicit" || details.reason === "rollover"
+		? details.reason
+		: "posthorse";
 }
 export function classifyBoundary(entry?: EntryLike): Boundary | undefined {
 	if (entry?.type === "context_window") {
@@ -64,7 +66,7 @@ export function classifyBoundary(entry?: EntryLike): Boundary | undefined {
 	return {
 		kind,
 		window: true,
-		chainsAncestry: kind === "automatic" && automaticHandoff(entry),
+		chainsAncestry: (kind === "automatic" || kind === "rollover") && automaticHandoff(entry),
 		freshGuidance,
 	};
 }

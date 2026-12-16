@@ -19,19 +19,19 @@ In a long debugging session, ask:
 
 When Pi is idle, try this in the editor:
 
-> /new-context Read the task note, check the current diff, and continue debugging.
+> /rollover Read the task note, check the current diff, and continue debugging.
 
-This deliberately clears prior messages from the active window. The original conversation stays in history. Official Pi may refuse a reset if the conversation is too short; in that case nothing changes.
+This keeps recent messages and a short recovery record, then sends your message. The rollover itself makes no model call. If the conversation already fits in the recent tail, Pi just sends your message. Use `/rollover` alone to stay idle.
 
 ## How it works
 
 - **Automatic rollover** keeps as many recent messages as fit safely, plus a short record of earlier inputs and tool results. Pi may remind the model to update its note first. No action is required from you.
 - **Find earlier work.** Ask Pi to read a note or search the original history for an error, decision, or screenshot. Saved history is available to look up, not automatically remembered.
-- **Start fresh.** Use `/new-context` alone to stay idle after a reset, or ask Pi to use `new_context` with a handoff. Use `/compact` if you want Pi’s usual summary instead.
+- **Clear all prior messages.** Use `/new-context [message]` instead of `/rollover [message]`, or ask Pi to use `new_context` with a handoff. The original conversation stays in history. Pi can refuse to reset a short window. Use `/compact` if you want Pi’s usual summary instead.
 
 ## Limits, costs, and privacy
 
-Posthorse uses Pi’s [compaction settings](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#settings). Keep only one compaction extension active. Very small context budgets fall back to Pi’s normal compaction.
+Posthorse uses Pi’s [compaction settings](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#settings). Keep only one compaction extension active. With too little usable context, automatic rollover falls back to Pi’s normal compaction and `/rollover` reports the problem instead.
 
 On Fitch Pi, an automatic rollover that keeps recent messages can trigger an extra paid request for a [one-line provider summary block](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/context-recovery.md#provider-summary-blocks). It points to the note or recovery record, not a progress summary. Eligible Anthropic Messages and OpenAI Responses models support this, excluding personal ChatGPT sign-in on OpenAI Responses. Official Pi skips that request.
 

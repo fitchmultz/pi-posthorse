@@ -7,6 +7,7 @@ import {
 	classifyBoundary,
 	contextStart,
 	isWindow,
+	rapidAutomaticRollover,
 	startsFreshGuidanceEpoch,
 } from "../src/boundary.ts";
 
@@ -88,6 +89,27 @@ await test("automatic, explicit, and unrecognized Posthorse compactions stay dis
 		}),
 		{ kind: "posthorse", window: true, chainsAncestry: false, freshGuidance: true },
 	);
+});
+
+await test("manual rollover chains recovery and refreshes guidance without counting as rapid automatic rollover", () => {
+	const manual = {
+		type: "compaction",
+		summary: automaticSummary,
+		details: { posthorse: 1, reason: "rollover" },
+	};
+	assert.deepEqual(classifyBoundary(manual), {
+		kind: "rollover",
+		window: true,
+		chainsAncestry: true,
+		freshGuidance: true,
+	});
+	assert.equal(chainsAncestry({ ...manual, summary: "Foreign handoff" }), false);
+	assert.equal(startsFreshGuidanceEpoch({ ...manual, ...block }), false);
+	for (const reason of ["threshold", "overflow"]) {
+		const automatic = { ...manual, details: { posthorse: 1, reason } };
+		assert.equal(rapidAutomaticRollover([automatic]), true);
+		assert.equal(rapidAutomaticRollover([automatic, manual]), false);
+	}
 });
 
 await test("ordinary entries are not boundaries", () => {

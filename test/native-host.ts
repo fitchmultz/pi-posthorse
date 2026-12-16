@@ -2522,6 +2522,26 @@ async function providerSummaryHost(t: TestContext, extension: ExtensionFactory) 
 	};
 }
 
+await test("/rollover never asks a provider-summary-capable model for a block", async (t) => {
+	const h = await providerSummaryHost(t, (pi) => {
+		pi.on("session_before_compact", (event) => {
+			assert.equal(event.reason, "manual");
+		});
+	});
+	if (h === undefined) {
+		return;
+	}
+	h.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+	h.faux.setResponses([fauxAssistantMessage("Keep this reply.")]);
+	await h.session.prompt("Work locally.");
+	await h.session.prompt("/rollover");
+	const boundary = requireValue(posthorseBoundaries(h.sessionManager)[0]);
+	assert.equal(record(boundary.details).reason, "rollover");
+	assert.equal(h.sessionManager.getEntry(boundary.firstKeptEntryId)?.type, "message");
+	assert.equal(record(boundary).providerSummary, undefined);
+	assert.equal(h.faux.state.callCount, 1, "only the initial user prompt called the model");
+});
+
 await test("automatic rollover gets a provider summary block and leaves the messages below it unchanged", async (t) => {
 	let piCut: string | undefined;
 	const h = await providerSummaryHost(t, (pi) => {

@@ -187,6 +187,32 @@ function guidanceTokenCount(guidance: string): number {
 function promptWithoutGuidanceSection(systemPrompt: string): string {
 	return systemPrompt.replace(EMBEDDED_GUIDANCE_SECTION, "");
 }
+function systemTokens(ctx: PolicyContext): number {
+	return estimateTokens({
+		role: "system",
+		content: promptWithoutGuidanceSection(ctx.getSystemPrompt()),
+		timestamp: 0,
+	});
+}
+/** Pi reports null usage just after compaction. Count the projected tail and record even then. */
+export function fitsActiveWindow(
+	ctx: PolicyContext,
+	toolTokens: number,
+	conversationTokens: number,
+	followUp: string,
+): boolean {
+	const budget = budgetFor(ctx);
+	if (budget === undefined) {
+		return true;
+	}
+	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
+	const active = Math.max(
+		ctx.getContextUsage()?.tokens ?? 0,
+		systemTokens(ctx) + toolTokens + conversationTokens,
+	);
+	const pending = estimateTokens({ role: "user", content: followUp, timestamp: 0 });
+	return active + guidanceTokens(ctx) + pending + PAGE_MARGIN_TOKENS < line;
+}
 /** ponytail: native estimates omit request-local guidance; reserve it until post-transform usage is exposed. */
 export function guidanceTokens(ctx: PolicyContext): number {
 	return guidanceTokenCount(guidanceFor(ctx));
@@ -230,12 +256,7 @@ export function freshPayloadChars(
 	}
 	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
 	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
-	const promptTokens =
-		estimateTokens({
-			role: "system",
-			content: promptWithoutGuidanceSection(ctx.getSystemPrompt()),
-			timestamp: 0,
-		}) + reservedGuidance;
+	const promptTokens = systemTokens(ctx) + reservedGuidance;
 	const pendingTokens = pendingMessages.reduce(
 		(total, message) =>
 			total +
