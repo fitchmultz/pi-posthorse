@@ -173,6 +173,28 @@ function projectedCut(entries: readonly ProjectionEntry[], keep: number): number
 	const id = materialized[cut.firstKeptEntryIndex]?.id;
 	return entries.findIndex((entry) => entry.sourceEntry.id === id);
 }
+function recentTokens(host: PolicyContext): number {
+	return (
+		host.getCompactionSettings().keepRecentTokens ??
+		DEFAULT_COMPACTION_SETTINGS.keepRecentTokens
+	);
+}
+/** Pi cannot prepare a manual compaction if nothing visible precedes the cut. */
+export function fitsRecentTail(
+	projected: readonly ProjectionEntry[],
+	host: PolicyContext,
+): boolean {
+	const keep = recentTokens(host);
+	if (!Number.isFinite(keep) || keep <= 0) {
+		return false;
+	}
+	const entries = projected.slice(activeBoundaryIndex(projected) + 1);
+	const cut = projectedCut(entries, keep);
+	if (cut <= 0) {
+		return true;
+	}
+	return !entries.slice(0, cut).some((entry) => visibleMessages(entry).length > 0);
+}
 function pairedTail(entries: readonly ProjectionEntry[]): boolean {
 	const calls = new Set<string>();
 	for (const message of entries.flatMap(visibleMessages)) {
@@ -233,9 +255,7 @@ function retainedTail(
 		ids: new Set(),
 		requiresAssistantStart,
 	};
-	const keep =
-		capacity.host.getCompactionSettings().keepRecentTokens ??
-		DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+	const keep = recentTokens(capacity.host);
 	if (!Number.isFinite(keep) || keep <= 0 || maxTokens <= 0) {
 		return empty;
 	}
@@ -254,6 +274,22 @@ function retainedTail(
 	return start < 0 ? empty : boundedTail(entries, start, maxTokens, requiresAssistantStart);
 }
 /** Recent messages and recovery share half the fresh operational budget, leaving work headroom. */
+export function recoveryBudget({
+	host,
+	toolTokens,
+	pendingMessages,
+}: Pick<RecoveryCapacity, "host" | "toolTokens" | "pendingMessages">):
+	| { readonly payload: number; readonly limit: number }
+	| undefined {
+	const payload = freshPayloadChars(host, toolTokens, {
+		pendingMessages,
+		cap: Number.MAX_SAFE_INTEGER,
+		guidance: "effective",
+	});
+	const limit = Math.min(automaticHandoffCap(host.getContextUsage()?.contextWindow), payload);
+	return limit < MIN_PAGE_CHARS ? undefined : { payload, limit };
+}
+
 export function automaticRecovery(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectionEntry[],
@@ -267,16 +303,11 @@ export function automaticRecovery(
 			readonly fileLists: ReconciledFileLists;
 	  }
 	| undefined {
-	const payload = freshPayloadChars(capacity.host, capacity.toolTokens, {
-		pendingMessages: capacity.pendingMessages,
-		cap: Number.MAX_SAFE_INTEGER,
-		guidance: "effective",
-	});
-	const cap = automaticHandoffCap(capacity.host.getContextUsage()?.contextWindow);
-	const limit = Math.min(cap, payload);
-	if (limit < MIN_PAGE_CHARS) {
+	const budget = recoveryBudget(capacity);
+	if (budget === undefined) {
 		return undefined;
 	}
+	const { payload, limit } = budget;
 	// A summary block is counted against the tail budget before any tail is chosen.
 	const asksProvider = capacity.providerSummary === true;
 	const retained = retainedTail(

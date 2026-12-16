@@ -10,7 +10,7 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 
 - `index.ts#createPosthorse` registers hooks, guidance, notes, and history. `src/rollover.ts#registerRollover` manages automatic boundaries and reset requests.
 - Follow `src/budget.ts` and `src/reminders.ts` for timing, `src/retained-tail.ts` and `src/recovery.ts` for the next window, and `src/provider-summary.ts` for optional host requests.
-- `src/notes.ts` → `src/note-store.ts` for durable files; `src/history.ts` → `src/history-search.ts` and `src/history-pages.ts` for journal retrieval. `src/new-context-command.ts` owns idle resets.
+- `src/notes.ts` → `src/note-store.ts` for durable files; `src/history.ts` → `src/history-search.ts` and `src/history-pages.ts` for journal retrieval. `src/new-context-command.ts` owns the shared idle `/new-context` and `/rollover` commands.
 
 ## Documentation map
 
@@ -21,6 +21,7 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 ## Invariants and gotchas
 
 - Keep the complete public official-Pi path working and probe fork-only capabilities (such as `supportsProviderSummary` and background `codemode`) from the loaded host SDK rather than inferring from version strings.
+- Both idle commands use Pi's manual compaction hook. Claim only their one-shot tokens, never request a provider summary or delegate a claimed command to native summarization, and leave `/compact` alone.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B adoption record: [`docs/quality.md`](docs/quality.md)). Maintain zero inline lint, compiler, or formatter suppressions in maintained source (`scripts/quality-policy.ts` and `scripts/quality-directives.ts` enforce this).
 
 ## Verification

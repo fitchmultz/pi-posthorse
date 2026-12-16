@@ -26,7 +26,12 @@ import type { ProjectionCache } from "./epoch-cache.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
-import { registerNewContextCommand } from "./new-context-command.ts";
+import {
+	capacityError,
+	registerContextCommands,
+	type CommandResources,
+	type ManualPlan,
+} from "./new-context-command.ts";
 import {
 	hostMakesProviderSummary,
 	messagesHeldByProviderSummary,
@@ -382,28 +387,24 @@ function thresholdFallback(
 		},
 	};
 }
-type AutomaticPreparation =
+type RolloverPreparation =
 	| Preparation<Parameters<typeof rolloverDraft>[2]>
 	| { readonly kind: "cancel" };
 function compactionCancelled(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
 	return event.signal.aborted || ctx.signal?.aborted === true;
 }
-function prepareAutomatic(
+function prepareRollover(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
-	capacity: {
-		readonly policy: SnapshotReader;
-		readonly toolTokens: () => number;
-		readonly notes: RolloverResources["notes"];
-	},
-): AutomaticPreparation {
-	if (compactionCancelled(event, ctx)) {
-		return { kind: "cancel" };
-	}
+	capacity: CommandResources & { readonly pendingMessages: readonly MessageLike[] },
+): RolloverPreparation {
 	const host = capacity.policy(ctx, event.preparation.settings);
 	const budget = budgetFor(host);
 	if (budget === undefined || budget.state === "unsupported") {
+		if (event.reason === "manual") {
+			throw new Error(capacityError("rollover", false));
+		}
 		return { kind: "delegate" };
 	}
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
@@ -415,13 +416,14 @@ function prepareAutomatic(
 		{
 			host,
 			toolTokens: capacity.toolTokens(),
+			pendingMessages: capacity.pendingMessages,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			notes: capacity.notes(ctx),
 			cwd: ctx.cwd,
 			fileOps,
-			// Pi makes no block at an overflow, so the tail keeps its usual start there.
+			// Only automatic threshold rollover may ask the provider for a block.
 			providerSummary:
-				event.reason !== "overflow" &&
+				event.reason === "threshold" &&
 				hostMakesProviderSummary(ctx.model, {
 					isUsingOAuth: isOAuthModel(ctx),
 					lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
@@ -430,7 +432,11 @@ function prepareAutomatic(
 		ownerQuestionRegistered,
 	);
 	if (recovery === undefined) {
-		throw new Error("Too little fresh context capacity for an automatic recovery record.");
+		throw new Error(
+			event.reason === "manual"
+				? capacityError("rollover", capacity.pendingMessages.length > 0)
+				: "Too little fresh context capacity for a rollover recovery record.",
+		);
 	}
 	if (compactionCancelled(event, ctx)) {
 		return { kind: "cancel" };
@@ -440,49 +446,57 @@ function prepareAutomatic(
 		value: {
 			...recovery,
 			tokensBefore: event.preparation.tokensBefore,
-			reason: event.reason,
+			reason: event.reason === "manual" ? "rollover" : event.reason,
 		},
 	};
 }
-function registerAutomaticRollover(
+function prepareCompaction(
 	pi: ExtensionAPI,
-	capacity: Parameters<typeof prepareAutomatic>[3],
-	takeCommandReset: ReturnType<typeof registerNewContextCommand>,
-): void {
+	event: SessionBeforeCompactEvent,
+	ctx: ExtensionContext,
+	capacity: CommandResources & { readonly plan: ManualPlan | undefined },
+): RolloverPreparation {
+	if (compactionCancelled(event, ctx)) {
+		return { kind: "cancel" };
+	}
+	const { plan } = capacity;
+	if (plan?.reason === "explicit") {
+		return { kind: "draft", value: { ...plan, tokensBefore: event.preparation.tokensBefore } };
+	}
+	return prepareRollover(pi, event, ctx, {
+		...capacity,
+		pendingMessages: plan?.pendingMessages ?? [],
+	});
+}
+function registerCompaction(pi: ExtensionAPI, capacity: CommandResources): void {
+	const takeCommand = registerContextCommands(pi, capacity);
 	pi.on("session_before_compact", (event, ctx) => {
+		let request: ReturnType<typeof takeCommand>;
 		try {
-			if (event.reason === "manual") {
-				const request = takeCommandReset(event, ctx);
-				if (request === undefined) {
-					return;
-				}
-				if (compactionCancelled(event, ctx)) {
-					return { cancel: true };
-				}
-				const draft = rolloverDraft(pi, ctx, {
-					handoff: request.summary,
-					tokensBefore: event.preparation.tokensBefore,
-					reason: "explicit",
-				});
-				request.markerId = draft.compaction.firstKeptEntryId;
-				return draft;
+			request = takeCommand(event, ctx);
+			if (event.reason === "manual" && request === undefined) {
+				return;
 			}
-			const preparation = prepareAutomatic(pi, event, ctx, capacity);
-			switch (preparation.kind) {
-				case "delegate":
-					return;
-				case "cancel":
-					return { cancel: true };
-				case "draft":
-					return rolloverDraft(pi, ctx, preparation.value);
-				default: {
-					const exhaustive: never = preparation;
-					return exhaustive;
-				}
+			const preparation = prepareCompaction(pi, event, ctx, {
+				...capacity,
+				plan: request?.plan,
+			});
+			if (preparation.kind !== "draft") {
+				// Only unclaimed automatic events can fall back to Pi's summarizer.
+				return preparation.kind === "delegate" ? undefined : { cancel: true };
 			}
+			const draft = rolloverDraft(pi, ctx, preparation.value);
+			if (request !== undefined) {
+				const { firstKeptEntryId, summary } = draft.compaction;
+				request.draft = { firstKeptEntryId, summary };
+			}
+			return draft;
 		} catch (error) {
 			// Hook errors are swallowed by Pi, which would run its summarizer; cancel instead.
-			if (event.reason !== "manual" && !compactionCancelled(event, ctx)) {
+			if (request !== undefined) {
+				// Pi reports only "Compaction cancelled" to the command's onError callback.
+				request.failure = error;
+			} else if (!compactionCancelled(event, ctx)) {
 				reportAutomaticFailure(ctx, error);
 			}
 			return { cancel: true };
@@ -529,7 +543,7 @@ export function registerRollover(
 		toolTokens: activeToolTokens,
 		notes: resources.notes,
 	};
-	registerAutomaticRollover(pi, capacity, registerNewContextCommand(pi, capacity));
+	registerCompaction(pi, capacity);
 	pi.on("turn_end", (event, ctx) => {
 		const { reset, terminates } = resetRequests.settle(event.toolResults, {
 			aborted: event.outcome === "aborted" || ctx.signal?.aborted === true,
