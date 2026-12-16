@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.80 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: retire old journal formats and reuse verified Posthorse CI (#288) ([01968d9](https://github.com/fitchmultz/pi-posthorse/commit/01968d9e2d7288a388b8c737ced191117df59e33))
+
+### What's Changed
+
+- refactor: retire pre-0.10.79 shims, split CI lanes with release coverage reuse, and speed up tests by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/288
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.79...v0.10.80
+
 ## 0.10.79 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
