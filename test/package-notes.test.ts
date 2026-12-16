@@ -1,13 +1,11 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { syncBuiltinESMExports } from "node:module";
-import fs, {
+import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -43,11 +41,11 @@ function packageCheckout(project: string): string {
 	);
 	return checkout;
 }
-function writeLegacy(checkout: string, content: string): string {
-	const legacy = join(checkout, ".pi", "notes");
-	mkdirSync(join(legacy, "task"), { recursive: true });
-	writeFileSync(join(legacy, "task", "state.md"), content);
-	return legacy;
+function writeCheckoutNote(checkout: string, content: string): string {
+	const local = join(checkout, ".pi", "notes");
+	mkdirSync(join(local, "task"), { recursive: true });
+	writeFileSync(join(local, "task", "state.md"), content);
+	return local;
 }
 function updateCheckout(checkout: string): void {
 	// Official Pi 1.3.0 ensureGitRef/cleanAndInstallGitDependencies use these operations
@@ -60,60 +58,18 @@ await test("project package notes migrate outside the checkout and survive Pi's 
 	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-project-package-")));
 	try {
 		const checkout = packageCheckout(project);
-		const legacy = writeLegacy(checkout, "before migration");
+		const local = writeCheckoutNote(checkout, "before migration");
 		const moved = projectStore(project);
 		assert.equal(notesDir(join(checkout, "src")), moved);
 		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "before migration");
-		assert.equal(lstatSync(legacy).isSymbolicLink(), true);
-		writeFileSync(join(legacy, "task", "older-session.md"), "through compatibility link");
+		assert.equal(existsSync(local), false);
 		updateCheckout(checkout);
-		assert.equal(existsSync(legacy), false);
+		assert.equal(existsSync(local), false);
 		assert.equal(notesDir(checkout), moved);
 		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "before migration");
-		assert.equal(
-			readFileSync(join(moved, "task", "older-session.md"), "utf8"),
-			"through compatibility link",
-		);
 		assert.equal(readFileSync(join(checkout, "tracked.txt"), "utf8"), "package source");
 	} finally {
 		rmSync(project, { recursive: true, force: true });
-	}
-});
-
-await test("a failed compatibility link preserves migrated notes and the conflicting entry", (context) => {
-	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-link-")));
-	context.after(() => rmSync(project, { recursive: true, force: true }));
-	const checkout = packageCheckout(project);
-	const legacy = writeLegacy(checkout, "migrated without link");
-	const moved = projectStore(project);
-	const rename = fs.renameSync;
-	const intercepted = context.mock.method(
-		fs,
-		"renameSync",
-		(...args: Parameters<typeof rename>) => {
-			rename(...args);
-			if (args[0] === legacy) {
-				writeFileSync(legacy, "conflicting compatibility entry");
-			}
-		},
-	);
-	syncBuiltinESMExports();
-	try {
-		assert.equal(notesDir(checkout), moved);
-		assert.equal(readFileSync(legacy, "utf8"), "conflicting compatibility entry");
-		assert.equal(
-			readFileSync(join(moved, "task", "state.md"), "utf8"),
-			"migrated without link",
-		);
-		updateCheckout(checkout);
-		assert.equal(notesDir(checkout), moved);
-		assert.equal(
-			readFileSync(join(moved, "task", "state.md"), "utf8"),
-			"migrated without link",
-		);
-	} finally {
-		intercepted.mock.restore();
-		syncBuiltinESMExports();
 	}
 });
 
@@ -144,32 +100,17 @@ await test("fresh project package notes are isolated by project, including symli
 	}
 });
 
-await test("project package migration preserves existing notes and timestamp collision entries", (context) => {
+await test("an existing package store leaves checkout-local files untouched", () => {
 	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-collision-")));
-	context.mock.method(Date, "now", () => 1234);
 	try {
 		const checkout = packageCheckout(project);
 		const moved = projectStore(project);
 		mkdirSync(join(moved, "task"), { recursive: true });
 		writeFileSync(join(moved, "task", "state.md"), "canonical");
-		mkdirSync(join(moved, "from-checkout-1234"));
-		symlinkSync("missing", join(moved, "from-checkout-1234-1"), "dir");
-		const legacy = writeLegacy(checkout, "older session one");
+		const local = writeCheckoutNote(checkout, "checkout contents");
 		assert.equal(notesDir(checkout), moved);
-		assert.equal(
-			readFileSync(join(moved, "from-checkout-1234-2", "task", "state.md"), "utf8"),
-			"older session one",
-		);
-		assert.deepEqual(readdirSync(join(moved, "from-checkout-1234")), []);
-		assert.equal(lstatSync(join(moved, "from-checkout-1234-1")).isSymbolicLink(), true);
-		updateCheckout(checkout);
-		writeLegacy(checkout, "older session two");
-		assert.equal(notesDir(checkout), moved);
-		assert.equal(
-			readFileSync(join(moved, "from-checkout-1234-3", "task", "state.md"), "utf8"),
-			"older session two",
-		);
-		assert.equal(readFileSync(join(legacy, "task", "state.md"), "utf8"), "canonical");
+		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "canonical");
+		assert.equal(readFileSync(join(local, "task", "state.md"), "utf8"), "checkout contents");
 	} finally {
 		rmSync(project, { recursive: true, force: true });
 	}
@@ -198,10 +139,10 @@ await test("linked project-package worktrees share relocated notes outside the o
 		git(checkout, "worktree", "add", "--detach", worktree);
 		assert.equal(notesDir(worktree), notesDir(checkout));
 		const nested = packageCheckout(checkout);
-		const legacy = writeLegacy(nested, "nested package notes");
+		const local = writeCheckoutNote(nested, "nested package notes");
 		const moved = projectStore(project, "github.com/acme/tool/.pi/git/github.com/acme/tool");
 		assert.equal(notesDir(nested), moved);
-		assert.equal(lstatSync(legacy).isSymbolicLink(), true);
+		assert.equal(existsSync(local), false);
 		updateCheckout(nested);
 		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "nested package notes");
 	} finally {
@@ -209,18 +150,18 @@ await test("linked project-package worktrees share relocated notes outside the o
 	}
 });
 
-await test("a blocked migration fails without modifying checkout notes or the destination", () => {
+await test("selecting an occupied destination never replaces real note contents", () => {
 	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-blocked-")));
 	try {
 		const checkout = packageCheckout(project);
-		const legacy = writeLegacy(checkout, "still local");
+		const local = writeCheckoutNote(checkout, "still local");
 		const moved = projectStore(project);
 		mkdirSync(dirname(moved), { recursive: true });
 		writeFileSync(moved, "not a directory");
-		assert.throws(() => notesDir(checkout));
-		assert.equal(readFileSync(join(legacy, "task", "state.md"), "utf8"), "still local");
+		assert.equal(notesDir(checkout), moved);
+		assert.equal(readFileSync(join(local, "task", "state.md"), "utf8"), "still local");
 		assert.equal(readFileSync(moved, "utf8"), "not a directory");
-		assert.equal(lstatSync(legacy).isDirectory(), true);
+		assert.equal(lstatSync(local).isDirectory(), true);
 	} finally {
 		rmSync(project, { recursive: true, force: true });
 	}
@@ -242,10 +183,10 @@ for (const [segment, parts] of [
 			mkdirSync(join(link, ".."), { recursive: true });
 			symlinkSync(external, link, "dir");
 			const checkout = packageCheckout(project);
-			const legacy = writeLegacy(checkout, "linked package notes");
+			const local = writeCheckoutNote(checkout, "linked package notes");
 			const moved = projectStore(project);
 			assert.equal(notesDir(join(checkout, "src")), moved);
-			assert.equal(lstatSync(legacy).isSymbolicLink(), true);
+			assert.equal(existsSync(local), false);
 			updateCheckout(checkout);
 			assert.equal(
 				readFileSync(join(moved, "task", "state.md"), "utf8"),

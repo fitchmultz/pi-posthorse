@@ -7,7 +7,7 @@ import {
 	type ProjectedEntry,
 } from "./contracts.ts";
 
-export type BoundaryKind = "fork" | "native" | "automatic" | "rollover" | "explicit" | "posthorse";
+export type BoundaryKind = "native" | "automatic" | "rollover" | "explicit" | "posthorse";
 /** Everything the app derives from one persisted context boundary, decided in one place. */
 export type Boundary = {
 	readonly kind: BoundaryKind;
@@ -19,12 +19,9 @@ export type Boundary = {
 	readonly freshGuidance: boolean;
 };
 
-export function windowHandoff(entry: EntryLike | undefined): string | undefined {
-	return entry?.type === "compaction" ? entry.summary : entry?.handoff;
-}
 /** An automatic recovery record opens with this prefix; an earlier window's walk may continue past it. */
 function automaticHandoff(entry: EntryLike): boolean {
-	return windowHandoff(entry)?.trim().startsWith(AUTO_HANDOFF_PREFIX) === true;
+	return entry.summary?.trim().startsWith(AUTO_HANDOFF_PREFIX) === true;
 }
 /**
  * A compaction with a provider summary block carries forward the previous window's leading system
@@ -46,14 +43,6 @@ function compactionKind(details: Readonly<Record<string, unknown>>): BoundaryKin
 		: "posthorse";
 }
 export function classifyBoundary(entry?: EntryLike): Boundary | undefined {
-	if (entry?.type === "context_window") {
-		return {
-			kind: "fork",
-			window: true,
-			chainsAncestry: automaticHandoff(entry),
-			freshGuidance: true,
-		};
-	}
 	if (entry?.type !== "compaction") {
 		return undefined;
 	}
@@ -129,8 +118,7 @@ export function contextStartBefore(
 		if (boundary === undefined || classifyBoundary(boundary) === undefined) {
 			continue;
 		}
-		const firstKeptId =
-			boundary.type === "compaction" ? presentText(boundary.firstKeptEntryId) : undefined;
+		const firstKeptId = presentText(boundary.firstKeptEntryId);
 		const kept =
 			firstKeptId === undefined ? -1 : keptIndexBefore(entries, end, firstKeptId, indexById);
 		return { start: kept >= 0 ? kept : index + 1, boundaryIndex: index, boundary };

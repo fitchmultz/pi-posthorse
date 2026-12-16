@@ -144,7 +144,7 @@ export function isRecoveryCall(part: unknown): boolean {
 	const block = toolCallOf(part);
 	return block !== undefined && isRecoveryTool(block.name);
 }
-/** Ten base64url characters of SHA-256; legacy whole-digest keys start with these. */
+/** Archive locators use ten base64url characters of SHA-256. */
 export function shortKey(text: string): string {
 	return hash("sha256", text, "base64url").slice(0, 10);
 }

@@ -65,7 +65,6 @@ async function execFileText(
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
 	["execution arguments", ['"executionArguments"']],
-	["no handoff", ['"type":"context_window"']],
 	["excluded from model context by pi", ['"excludeFromContext":true']],
 	["images", ['"type":"image"']],
 	["unknown type", ['"type":"image"']],
@@ -231,7 +230,6 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 			cwd: optionalString(value.cwd),
 			parentSession: optionalString(value.parentSession),
 			display: value.display === true,
-			handoff: optionalString(value.handoff),
 			firstKeptEntryId: optionalString(value.firstKeptEntryId),
 			targetId: optionalString(value.targetId),
 			replacement: value.replacement === null ? null : replacement,
@@ -243,7 +241,7 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 /** Window metadata of a Pi-ordered line that cannot open a window, without parsing it. */
 function entryHead(prefix: string): EntryLike | undefined {
 	const head = ENTRY_HEAD.exec(prefix);
-	if (head === null || head[1] === "compaction" || head[1] === "context_window") {
+	if (head === null || head[1] === "compaction") {
 		return undefined;
 	}
 	return {
@@ -316,11 +314,7 @@ export type ScopedSessionFile = {
 };
 
 export function matchesFileKey(source: string, fileKey: string | undefined): boolean {
-	if (fileKey === undefined || fileKey.startsWith(shortKey(source))) {
-		return true;
-	}
-	const winSource = source.replaceAll("/", "\\");
-	return winSource !== source && fileKey.startsWith(shortKey(winSource));
+	return fileKey === undefined || fileKey === shortKey(source);
 }
 
 /** A non-persisting or not-yet-flushed manager has no archive to supply its branch. */

@@ -681,7 +681,7 @@ await test("context summaries preserve approximation and native disabled, unsupp
 	);
 });
 
-await test("new_context remains a conditional request and only its committed message says the window started", async () => {
+await test("new_context renders a conditional request without claiming a commit", async () => {
 	const handoff = Array.from({ length: 60 }, (_, i) => `Handoff line ${i + 1}`).join("\n");
 	const args = { handoff };
 	const output = await execute("new_context", args, context(tmpdir()));
@@ -696,37 +696,6 @@ await test("new_context remains a conditional request and only its committed mes
 	assert.doesNotMatch(text(component), /committed|window started/i);
 	component.setExpanded(true);
 	assert.match(text(component), /Handoff line 60/);
-	const message = {
-		role: "custom" as const,
-		customType: "context-window",
-		display: true,
-		timestamp: 0,
-		details: { windowId: "window-2", tokensBefore: 1000 },
-		content: `Context window window-2 starts here. Earlier conversation is not available in this window.\n\nHandoff from the previous window:\n${handoff}`,
-	};
-	const renderer = renderers.messages.get("context-window");
-	assert.equal(typeof renderer, "function");
-	const committed = new CustomMessageComponent(message, renderer, undefined, 0);
-	assert.match(text(committed), /history/);
-	assert.ok(lines(committed, 40).length <= 10);
-	assert.doesNotMatch(text(committed), /Handoff line 60/);
-	assert.equal(click(committed, 80, 2)?.handled, true);
-	assert.match(text(committed), /Handoff line 60/);
-	committed.setExpanded(true);
-	committed.setExpanded(false);
-	assert.doesNotMatch(text(committed), /Handoff line 60/);
-	committed.setExpanded(true);
-	assert.match(text(committed), /Handoff line 60/);
-	assert.equal(click(committed, 80, 4)?.handled, true, "clicking the message body collapses it");
-	assert.doesNotMatch(text(committed), /Handoff line 60/);
-	committed.setOutputPad(2);
-	committed.invalidate();
-	assert.doesNotMatch(
-		text(committed),
-		/Handoff line 60/,
-		"padding/theme invalidation preserves the local choice",
-	);
-	assert.equal(message.content.endsWith(handoff), true);
 });
 
 await test("native rendering preserves theme changes and leaves drag selection to Pi", async () => {

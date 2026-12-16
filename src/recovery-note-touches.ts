@@ -107,11 +107,10 @@ const GLOBAL_NOTES_PATTERN = new RegExp(
 const RELATIVE_NOTES_PREFIX = new RegExp(`^(?:\\.\\/)?${CONFIG_DIR_PATTERN}\\/notes\\/`, "u");
 
 function matchMarkerPath(slash: string): string | undefined {
-	for (const marker of [`/${CONFIG_DIR_NAME}/notes/`, "/posthorse-notes/"]) {
-		const idx = slash.lastIndexOf(marker);
-		if (idx >= 0) {
-			return slash.slice(idx + marker.length);
-		}
+	const marker = `/${CONFIG_DIR_NAME}/notes/`;
+	const idx = slash.lastIndexOf(marker);
+	if (idx >= 0) {
+		return slash.slice(idx + marker.length);
 	}
 	if (
 		slash.startsWith(`${CONFIG_DIR_NAME}/notes/`) ||

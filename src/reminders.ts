@@ -3,7 +3,6 @@ import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { budgetFor, type Budget } from "./budget.ts";
 import {
-	LEGACY_WINDOW_TYPE,
 	isRecord,
 	isReminderType,
 	type EntryLike,
@@ -79,18 +78,6 @@ function reminderContentKey(message: {
 	// so match reminders by type, payload, and fingerprint in chronological order.
 	return JSON.stringify([message.customType, message.content, message.details]);
 }
-/** A host may project a legacy fork's display marker; its window id outranks the journal scan. */
-function contextMarker(messages: readonly ContextMessage[]): {
-	readonly present: boolean;
-	readonly windowId: unknown;
-} {
-	const marker = messages.find((message) => message.customType === LEGACY_WINDOW_TYPE);
-	if (marker === undefined) {
-		return { present: false, windowId: undefined };
-	}
-	const details = isRecord(marker.details) ? marker.details : undefined;
-	return { present: true, windowId: details?.windowId };
-}
 function fingerprintOf(windowId: string, host: PolicyContext): ReminderFingerprint {
 	const budget = budgetFor(host);
 	return {
@@ -98,17 +85,6 @@ function fingerprintOf(windowId: string, host: PolicyContext): ReminderFingerpri
 		contextWindow: budget?.contextWindow,
 		reserveTokens: budget?.reserveTokens,
 	};
-}
-/** A reminder belongs to one window and budget; undefined when no window id names it. */
-export function reminderFingerprint(
-	ctx: SessionContext,
-	host: PolicyContext,
-	reminders: ReminderLookup,
-	messages: readonly ContextMessage[] = [],
-): ReminderFingerprint | undefined {
-	const marker = contextMarker(messages);
-	const windowId = marker.present ? marker.windowId : reminders.read(ctx).windowId;
-	return typeof windowId === "string" ? fingerprintOf(windowId, host) : undefined;
 }
 type JournalReminder = { readonly id: string; readonly key: string };
 function activeJournalReminders(
@@ -227,10 +203,8 @@ export function reminderFilter(
 	const budget = budgetFor(host);
 	const compactionDisabled =
 		budget === undefined ? !host.getCompactionSettings().enabled : budget.state === "disabled";
-	const fingerprint = reminderFingerprint(ctx, host, reminders, messages);
-	if (fingerprint === undefined) {
-		return { stale: never, staleKey: "none", removable: never, newlySuppressedIds: [] };
-	}
+	const facts = reminders.read(ctx);
+	const fingerprint = fingerprintOf(facts.windowId, host);
 	const staleKey = staleKeyOf(compactionDisabled, fingerprint);
 	const stale: StaleReminderPredicate = (message) =>
 		isReminderMessage(message) &&
@@ -240,12 +214,10 @@ export function reminderFilter(
 			isReminderMessage(message) &&
 			reminderWindowMatches(message.details, fingerprint.windowId),
 	);
-	const facts = hasCurrentWindow ? reminders.read(ctx) : undefined;
-	const suppressedIds = facts?.suppressedIds ?? new Set<string>();
-	const entryIds =
-		facts === undefined
-			? new Map<number, string>()
-			: matchReminderEntryIds(messages, activeJournalReminders(ctx, reminders));
+	const suppressedIds = facts.suppressedIds;
+	const entryIds = hasCurrentWindow
+		? matchReminderEntryIds(messages, activeJournalReminders(ctx, reminders))
+		: new Map<number, string>();
 	const held = messagesHeldByProviderSummary(messages);
 	const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
 	const removable: RemovableReminderPredicate = (message, index) => {
@@ -393,14 +365,10 @@ type ScanProgress = {
 	readonly kept: boolean;
 };
 function advanceBoundary(entry: EntryLike, progress: ScanProgress): ScanProgress {
-	const boundary =
-		progress.boundary ??
-		(entry.type === "compaction" || entry.type === "context_window" ? entry : undefined);
+	const boundary = progress.boundary ?? (entry.type === "compaction" ? entry : undefined);
 	const window = progress.window ?? (isWindow(entry) ? entry : undefined);
 	const kept =
-		progress.kept ||
-		(boundary !== undefined &&
-			(boundary.type === "context_window" || entry.id === boundary.firstKeptEntryId));
+		progress.kept || (boundary !== undefined && entry.id === boundary.firstKeptEntryId);
 	return { boundary, window, kept };
 }
 function scanAncestry(

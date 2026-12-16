@@ -460,7 +460,6 @@ await test("rapid rollover advice uses only assistant turns after the previous a
 	}
 	assert.doesNotMatch(handoff(after.slice(0, 19)), /Rapid rollovers:/u);
 	for (const boundary of [
-		{ type: "context_window", id: "fork" },
 		{ type: "compaction", id: "reset", details: posthorseDetails("explicit") },
 		{ type: "compaction", id: "native" },
 		{ type: "compaction", id: "other-posthorse", details: posthorseDetails("legacy") },

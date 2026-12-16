@@ -3,7 +3,6 @@ import { test } from "node:test";
 import {
 	AUTO_HANDOFF_PREFIX,
 	BOUNDARY_TYPE,
-	LEGACY_WINDOW_TYPE,
 	NOTE_RECEIPT,
 	REMINDER_TYPE,
 	RESET_DEFERRED_TYPE,
@@ -62,7 +61,7 @@ await test("the notes directory header parses back to the directory", () => {
 	assert.equal(notesDirectoryOf(`No notes yet.`), undefined);
 });
 
-await test("journal vocabulary matches the values old journals and hosts carry", () => {
+await test("journal vocabulary matches the values persisted journals carry", () => {
 	assert.equal(NOTE_RECEIPT.wrote, "Wrote ");
 	assert.equal(NOTE_RECEIPT.appended, "Appended to ");
 	assert.equal(NOTE_RECEIPT.file, "File: ");
@@ -71,7 +70,6 @@ await test("journal vocabulary matches the values old journals and hosts carry",
 	assert.equal(RESET_DEFERRED_TYPE, "posthorse-reset-deferred");
 	assert.equal(RETAINED_TAIL_TYPE, "posthorse-retained-tail");
 	assert.equal(RETAINED_MARKER_PREFIX, "Context rolled over after entry ");
-	assert.equal(LEGACY_WINDOW_TYPE, "context-window");
 	assert.equal(REMINDER_TYPE, "posthorse-reminder");
 	assert.equal(AUTO_HANDOFF_PREFIX, "Automatic context rollover recovery record.");
 });

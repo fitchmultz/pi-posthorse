@@ -14,25 +14,6 @@ import {
 const automaticSummary = `${AUTO_HANDOFF_PREFIX}\nRecovered inputs.`;
 const block = { providerSummary: { block: { text: "one line" } } };
 
-await test("a fork context window is a window and chains only with an automatic record", () => {
-	const opened = classifyBoundary({
-		type: "context_window",
-		id: "w1",
-		handoff: automaticSummary,
-	});
-	assert.deepEqual(opened, {
-		kind: "fork",
-		window: true,
-		chainsAncestry: true,
-		freshGuidance: true,
-	});
-	assert.equal(
-		classifyBoundary({ type: "context_window", id: "w2", handoff: "Manual handoff" })
-			?.chainsAncestry,
-		false,
-	);
-});
-
 await test("a native compaction is not a Posthorse window but starts a guidance epoch", () => {
 	const plain = classifyBoundary({ type: "compaction", id: "c1", summary: "Native summary" });
 	assert.deepEqual(plain, {
@@ -145,9 +126,9 @@ await test("the active window starts after its boundary or at its retained tail"
 	];
 	assert.deepEqual(contextStart(entries), { start: 3, boundary: entries[1] });
 	assert.equal(contextStart([{ type: "message", id: "m1" }]).start, 0);
-	const fork = [
+	const reset = [
 		{ type: "message", id: "m1" },
-		{ type: "context_window", id: "w1" },
+		{ type: "compaction", id: "c2", firstKeptEntryId: null },
 	];
-	assert.deepEqual(contextStart(fork), { start: 2, boundary: fork[1] });
+	assert.deepEqual(contextStart(reset), { start: 2, boundary: reset[1] });
 });

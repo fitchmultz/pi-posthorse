@@ -3,8 +3,6 @@ name: Pi
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -32,10 +30,6 @@ on:
         description: Maintained fork commit resolved for this run; blank resolves main
         type: string
         default: ""
-      release-qualification:
-        description: True when called from npm-release.yml to qualify a release commit
-        type: boolean
-        default: false
 
 permissions:
   actions: read
@@ -47,14 +41,13 @@ concurrency:
 
 jobs:
   quality:
-    if: "${{ inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     name: Strict code quality
     uses: ./.github/workflows/release-qualification.yml
     with:
       source-ref: ${{ inputs.source-ref || github.sha }}
+      release-source: ${{ inputs.release-source }}
 
   macos:
-    if: "${{ inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     name: Apple Silicon macOS tests
     runs-on: macos-latest
     timeout-minutes: 30
@@ -70,10 +63,9 @@ jobs:
           package-manager-cache: false
       - run: brew install fd ripgrep
       - run: npm ci --ignore-scripts --no-audit
-      - run: npm run check:compat
+      - run: npm run check:runtime
 
   resolve:
-    if: "${{ inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
     with:
       official-version: ${{ inputs.official-version }}
@@ -81,10 +73,12 @@ jobs:
 
   qualify:
     needs: resolve
-    if: "${{ !cancelled() && (inputs.release-qualification == true || github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ')) }}"
+    if: ${{ !cancelled() }}
     name: Pi ${{ matrix.host }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    outputs:
+      tested-tree: ${{ steps.source.outputs.tree }}
     strategy:
       fail-fast: false
       matrix:
@@ -102,9 +96,12 @@ jobs:
           ref: ${{ inputs.source-ref || github.sha }}
           persist-credentials: false
       - name: Verify candidate source
+        id: source
         env:
           SOURCE_REF: ${{ inputs.source-ref || github.sha }}
-        run: test "$(git -C extension rev-parse HEAD)" = "$SOURCE_REF"
+        run: |
+          test "$(git -C extension rev-parse HEAD)" = "$SOURCE_REF"
+          echo "tree=$(git -C extension rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fitchmultz/.github
@@ -112,12 +109,6 @@ jobs:
           path: automation
           persist-credentials: false
       - if: matrix.host == 'fork' && inputs.fork-artifact == ''
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: fork-cache
-        with:
-          path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.fork-ref }}-${{ needs.resolve.outputs.automation-ref }}
-      - if: matrix.host == 'fork' && inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: fork
         with:
@@ -126,33 +117,22 @@ jobs:
           path: fork
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: node
         with:
           node-version: "24"
           check-latest: true
           package-manager-cache: false
-      - name: Lockfile resolves only from the public npm registry
-        working-directory: extension
-        run: |
-          ! grep '"resolved": "' package-lock.json | grep -v '"resolved": "https://registry.npmjs.org/'
-      - name: Configure backup DNS resolvers
-        run: |
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved; then
-            sudo mkdir -p /etc/systemd/resolved.conf.d
-            {
-              printf '[Resolve]\nDNS=1.1.1.1 1.0.0.1 9.9.9.9\n'
-              if resolvectl domain 2>/dev/null | grep -Eq '(^|[[:space:]])~\.($|[[:space:]])'; then
-                printf 'Domains=~.\n'
-              fi
-            } | sudo tee /etc/systemd/resolved.conf.d/ci-dns.conf >/dev/null
-            sudo systemctl restart systemd-resolved
-            sudo resolvectl flush-caches || true
-            resolvectl query archive.ubuntu.com security.ubuntu.com
-          fi
+      - if: matrix.host == 'fork' && inputs.fork-artifact == ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: fork-cache
+        with:
+          path: ${{ runner.temp }}/fork-package
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/catalog/sources.snapshot.json.br', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
       - name: Install native test prerequisites
+        timeout-minutes: 5
         run: |
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.sources
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends fd-find ripgrep attr
+          bash automation/scripts/setup-linux-dns.sh
+          bash automation/scripts/apt-install.sh fd-find ripgrep attr
       - if: matrix.host == 'fork' && inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         name: Use the reviewed npm version
         run: npm install --global "$(node -p 'require("./automation/package.json").packageManager')"
@@ -161,10 +141,12 @@ jobs:
         working-directory: fork
         env:
           PI_FORK_REF: ${{ steps.fork.outputs.commit }}
+          PI_OFFLINE: "1"
+          PI_TELEMETRY: "0"
         run: |
           npm ci --ignore-scripts --no-audit
-          npm run hydrate:model-data
-          PI_OFFLINE=1 npm run build:offline
+          npm --prefix packages/ai run hydrate-model-data -- --from-snapshot
+          npm run build:offline
           git diff --exit-code
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$PI_FORK_REF"
           git diff --exit-code
@@ -191,15 +173,13 @@ jobs:
           node automation/scripts/npm-release.mjs verify \
             --artifact "$RUNNER_TEMP/npm-candidate" --source-ref "$SOURCE_REF" \
             --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
-      - run: npm ci --ignore-scripts --no-audit
-        working-directory: extension
       - if: matrix.host == 'official'
         name: Qualify official Pi
         env:
           GH_TOKEN: ${{ github.token }}
           version: ${{ needs.resolve.outputs.official-version }}
         run: |
-          node automation/scripts/qualify.mjs \
+          node automation/scripts/qualify.mjs --runtime-only \
             --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
             --host official --target "$version" --output "$RUNNER_TEMP/posthorse-official"
       - if: matrix.host == 'official'
@@ -210,7 +190,7 @@ jobs:
           PI_COMPAT_LANE_LABEL: floor
         run: |
           # Preserve the minimum in docs/reference.md independently of the moving dev pin.
-          node automation/scripts/qualify.mjs \
+          node automation/scripts/qualify.mjs --runtime-only \
             --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
             --host official --target 1.9.0 --output "$RUNNER_TEMP/posthorse-floor"
       - if: matrix.host == 'fork'
@@ -218,7 +198,7 @@ jobs:
         env:
           PI_COMPAT_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
         run: |
-          node automation/scripts/qualify.mjs \
+          node automation/scripts/qualify.mjs --runtime-only \
             --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
             --host fork --target "$RUNNER_TEMP/fork-package" --output "$RUNNER_TEMP/posthorse-fork"
       - if: inputs.candidate-artifact != ''
@@ -255,3 +235,29 @@ jobs:
           path: ${{ runner.temp }}/posthorse-floor
           if-no-files-found: error
           retention-days: 3
+
+  receipt:
+    name: Record PR qualification
+    if: github.event_name == 'pull_request'
+    needs: [quality, macos, resolve, qualify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record tested tree and resolved inputs
+        env:
+          TREE: ${{ needs.qualify.outputs.tested-tree }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
+          FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          AUTOMATION_REF: ${{ needs.resolve.outputs.automation-ref }}
+          LANES: '[{"os":"ubuntu-26.04","host":"static","node":"24"},{"os":"macos-latest","host":"locked","node":"24"},{"os":"ubuntu-26.04","host":"official","node":"24"},{"os":"ubuntu-26.04","host":"floor","node":"24"},{"os":"ubuntu-26.04","host":"fork","node":"24"}]'
+        run: |
+          jq -n '{testedSha:env.GITHUB_SHA, testedTree:env.TREE, prHead:env.PR_HEAD, prBase:env.PR_BASE,
+            officialVersion:env.OFFICIAL_VERSION, forkRef:env.FORK_REF, automationRef:env.AUTOMATION_REF,
+            lanes:(env.LANES | fromjson), extra:{}}' > qualification-receipt.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-receipt
+          path: qualification-receipt.json
+          if-no-files-found: error
+          retention-days: 14

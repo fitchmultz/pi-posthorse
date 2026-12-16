@@ -3,36 +3,28 @@ set -euo pipefail
 
 source_root="$(git rev-parse --show-toplevel)"
 source_sha="$(git rev-parse --verify 'HEAD^{commit}')"
-if [[ -n "$(git status --porcelain)" ]]; then
-  printf '%s\n' 'Release controls require a clean candidate checkout.' >&2
-  exit 1
-fi
-
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-release-quality.XXXXXX")"
 worktree="$scratch/checkout"
 evidence="${PI_RELEASE_QUALITY_EVIDENCE:-$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-quality-evidence.XXXXXX")}"
 mkdir -p "$evidence"
 evidence="$(cd "$evidence" && pwd -P)"
-added=0
-cleanup() {
-  local status=$?
-  trap - EXIT
-  cd "$source_root" || exit 1
-  if (( added )) && ! git worktree remove --force "$worktree"; then
-    printf 'Could not remove disposable worktree: %s\n' "$worktree" >&2
-    exit 1
-  fi
-  rm -rf -- "$scratch"
-  exit "$status"
-}
-trap cleanup EXIT
+trap 'rm -rf -- "$scratch"' EXIT
 
-git -C "$source_root" worktree add --detach "$worktree" "$source_sha"
-added=1
+# Use the candidate's real verify pipeline, with one product module and one test.
+# A failed gate must not hide failures (or successes) from the remaining gates.
+mkdir -p "$worktree/src" "$worktree/test" "$worktree/.github"
+cp .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json "$worktree/"
+cp -R scripts "$worktree/"
+cp -R .github/workflows "$worktree/.github/"
+cp src/contracts.ts src/boundary.ts "$worktree/src/"
+cp test/pi-loader.ts test/boundary.test.ts "$worktree/test/"
+source_tree="$(git rev-parse 'HEAD^{tree}')"
 cd "$worktree"
-npm ci --ignore-scripts --no-audit
+git init --quiet
+git add .
+ln -s "$source_root/node_modules" node_modules
 {
-  printf 'source=%s\ntree=%s\n' "$source_sha" "$(git rev-parse 'HEAD^{tree}')"
+  printf 'source=%s\ntree=%s\n' "$source_sha" "$source_tree"
   node --version
   npm --version
   npm ls --depth=0
@@ -107,50 +99,50 @@ expect_verify_rejection() {
 }
 
 restore_controls() {
-  git restore --source="$source_sha" -- src/budget.ts test/posthorse.test.ts
+  git restore -- src/boundary.ts test/boundary.test.ts
 }
 
 inject() {
   restore_controls
-  printf '\n%s\n' "$1" >> src/budget.ts
-  control_line="$(wc -l < src/budget.ts | tr -d '[:space:]')"
+  printf '\n%s\n' "$1" >> src/boundary.ts
+  control_line="$(wc -l < src/boundary.ts | tr -d '[:space:]')"
 }
 
 expect_success baseline verify
 expect_gates baseline ''
 
 inject 'debugger;'
-expect_verify_rejection lint lint:oxlint "src/budget.ts:$control_line:" 'eslint(no-debugger)'
+expect_verify_rejection lint lint:oxlint "src/boundary.ts:$control_line:" 'eslint(no-debugger)'
 
 inject 'Promise.resolve(1);'
-expect_verify_rejection semantic lint:oxlint "src/budget.ts:$control_line:" \
+expect_verify_rejection semantic lint:oxlint "src/boundary.ts:$control_line:" \
   'promise(catch-or-return)' 'typescript(no-floating-promises)'
 
 inject 'export const releaseGateNumber: number = "not a number";'
-expect_verify_rejection compiler check "src/budget.ts($control_line,14): error TS2322:"
+expect_verify_rejection compiler check "src/boundary.ts($control_line,14): error TS2322:"
 
 inject 'export const releaseGateFormat=1;'
-expect_verify_rejection format format:check 'src/budget.ts' \
+expect_verify_rejection format format:check 'src/boundary.ts' \
   'Format issues found in above 1 files.'
 
 restore_controls
-printf '\n%s\n' $'await test("release quality control: failed assertion", () => {\n\tassert.equal(1, 2);\n});' >> test/posthorse.test.ts
-assertion_line=$(( $(wc -l < test/posthorse.test.ts) - 1 ))
+printf '\n%s\n' $'await test("release quality control: failed assertion", () => {\n\tassert.equal(1, 2);\n});' >> test/boundary.test.ts
+assertion_line=$(( $(wc -l < test/boundary.test.ts) - 1 ))
 expect_verify_rejection assertion test 'release quality control: failed assertion' \
-  'ERR_ASSERTION' "test/posthorse.test.ts:$assertion_line:"
+  'ERR_ASSERTION' "test/boundary.test.ts:$assertion_line:"
 
 inject $'// prettier-ignore\nexport const releaseGateSuppression = 1;'
-expect_verify_rejection policy 'quality:policy,test' \
-  "src/budget.ts:$(( control_line - 1 )): formatting suppressions require a recorded byte or readability contract"
+expect_verify_rejection policy 'quality:policy' \
+  "src/boundary.ts:$(( control_line - 1 )): formatting suppressions require a recorded byte or readability contract"
 
 inject $'var releaseGateValue=1;\nexport const releaseGateFix=releaseGateValue;'
 expect_success lint-fix-first lint:fix
 expect_success format-first format
-if grep -Fq 'var releaseGateValue' src/budget.ts; then
+if grep -Fq 'var releaseGateValue' src/boundary.ts; then
   printf '%s\n' 'Safe lint fix did not change the input.' >&2
   exit 1
 fi
-if [[ "$(git diff --name-only)" != 'src/budget.ts' ]]; then
+if [[ "$(git diff --name-only)" != 'src/boundary.ts' ]]; then
   printf '%s\n' 'Safe fixes changed files outside the control.' >&2
   exit 1
 fi
@@ -165,8 +157,8 @@ fi
 expect_success converged verify
 expect_gates converged ''
 restore_controls
-if [[ -n "$(git status --porcelain)" ]]; then
-  printf '%s\n' 'Disposable worktree was not restored cleanly.' >&2
+if ! git diff --quiet; then
+  printf '%s\n' 'Disposable fixture was not restored cleanly.' >&2
   exit 1
 fi
 printf '\n%s\n' 'Release quality controls passed.'

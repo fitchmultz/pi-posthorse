@@ -239,7 +239,6 @@ await test("archive search and later reads pass a nonmatching image beyond V8's 
 	const dir = mkdtempSync(join(tmpdir(), "posthorse-giant-archive-"));
 	t.diagnostic(`generated public archive: ${dir}`);
 	t.after(() => {
-		retainFile(dir, join(dir, "synthetic.jsonl"), "original");
 		rmSync(dir, { recursive: true, force: true });
 	});
 	const file = openSync(join(dir, "synthetic.jsonl"), "wx");
@@ -248,10 +247,11 @@ await test("archive search and later reads pass a nonmatching image beyond V8's 
 		writeSync(
 			file,
 			JSON.stringify({
-				type: "context_window",
+				type: "compaction",
+				details: { posthorse: 1, reason: "explicit" },
 				id: "window",
 				parentId: null,
-				handoff: "new window",
+				summary: "new window",
 			}) + "\n",
 		);
 		writeSync(

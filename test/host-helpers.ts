@@ -171,10 +171,7 @@ export interface HostFixture {
 	readonly resourceLoader: DefaultResourceLoader;
 }
 
-function isolateAgentDir(t: TestContext, agentDir: string, enabled: boolean): void {
-	if (!enabled) {
-		return;
-	}
+export function isolateAgentDir(t: TestContext, agentDir: string): void {
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	t.after(() => {
@@ -258,12 +255,17 @@ export async function hostFixture(
 	options: HostFixtureOptions = {},
 ): Promise<HostFixture> {
 	const temp = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-host-")));
+	const cleanup = new DisposableStack();
+	t.after(() => cleanup.dispose());
+	cleanup.defer(() => rmSync(temp, { recursive: true, force: true }));
 	t.diagnostic(`isolated fixture: ${temp}`);
 	const cwd = options.cwd ?? join(temp, "project");
 	const agentDir = join(temp, "agent");
 	mkdirSync(cwd, { recursive: true });
 	mkdirSync(agentDir);
-	isolateAgentDir(t, agentDir, options.fileExtension === true);
+	if (options.fileExtension === true) {
+		isolateAgentDir(t, agentDir);
+	}
 	const faux = createHostFaux(options);
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
@@ -301,17 +303,8 @@ export async function hostFixture(
 		noTools: "builtin",
 		...(options.fileTools === true ? { tools: ["+read", "+write", "+edit"] } : {}),
 	});
-	t.after(() => {
-		try {
-			session.dispose();
-		} finally {
-			try {
-				retainSession(temp, sessionManager, "final");
-			} finally {
-				rmSync(temp, { recursive: true, force: true });
-			}
-		}
-	});
+	cleanup.defer(() => retainSession(temp, sessionManager, "final"));
+	cleanup.defer(() => session.dispose());
 	await session.bindExtensions({
 		onError(error) {
 			throw new Error(error.error);

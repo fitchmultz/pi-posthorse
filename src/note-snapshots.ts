@@ -118,8 +118,6 @@ async function copyNote(note: SnapshotNote, destination: string): Promise<CopyRe
 		const [digest, destInfo] = await Promise.all([fileDigest(destination), stat(destination)]);
 		return {
 			kind: "verified",
-			// Journals written by 0.10.4 through 0.10.17 hold whole bindings in seed addresses.
-			// A new seed keeps each location only, so that data is not copied into this fork.
 			seed: {
 				path: note.path,
 				source: addressIn(note.source, note.source.path),

@@ -56,7 +56,15 @@ function sharedJobs(config: Configuration, file: string): string[] {
 		const path = `${file}:jobs.${name}`;
 		const workflowName = uses.slice(0, uses.indexOf("@"));
 		problems.push(...mismatch(`${path}.uses (track @main)`, uses, `${workflowName}@main`));
-		if (field(job, "with", "automation-ref") !== undefined) {
+		if (uses === `${SHARED_WORKFLOWS}npm-release-coverage.yml@main`) {
+			problems.push(
+				...mismatch(
+					`${path}.with.automation-ref`,
+					field(job, "with", "automation-ref"),
+					"${{ needs.plan.outputs.automation-ref }}",
+				),
+			);
+		} else if (field(job, "with", "automation-ref") !== undefined) {
 			problems.push(
 				`${path}.with.automation-ref: remove hardcoded automation-ref; shared workflows resolve their own SHA`,
 			);

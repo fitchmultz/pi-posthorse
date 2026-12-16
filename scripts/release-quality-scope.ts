@@ -6,11 +6,8 @@ import { parseArgs } from "node:util";
 const help = `Usage:
   node scripts/release-quality-scope.ts --event EVENT [--base SHA --head SHA]
 
-Decides whether a CI run executes scripts/release-quality-controls.sh. Only pull requests are
-scoped: base and head must then name immutable commits, and the controls run only when every
-path in the merge-base diff is on a fast path below. Every other event, including pushes to main,
-schedules, manual dispatches, and release qualification, runs the controls unconditionally.
-Unknown paths, empty diffs, and invalid input fail closed: the controls run.
+Compare a pull request against its merge base or a release's unversioned source against
+its parent. Without a source revision the controls run, as they do for unknown paths.
 
 Fast paths (the controls are skipped when every changed path matches one):
   product source and tests: src/**, test/**, index.ts, ui.ts
@@ -22,7 +19,7 @@ GITHUB_STEP_SUMMARY when set.
 
 Examples:
   node scripts/release-quality-scope.ts --event pull_request --base "$(git rev-parse origin/main)" --head "$(git rev-parse HEAD)"
-  node scripts/release-quality-scope.ts --event push
+  node scripts/release-quality-scope.ts --event push --head "$(git rev-parse HEAD)"
 
 Exit codes: 0 = decision recorded; 1 = invalid input or Git failure.
   -h, --help  Show this help`;
@@ -40,15 +37,17 @@ const matchesAny =
 	(path: string): boolean =>
 		patterns.some((pattern) => posix.matchesGlob(path, pattern));
 
-// Exact paths the disposable negative controls do not prove; a path missing here keeps the controls required.
+const product = matchesAny(["src/**", "test/**", "index.ts", "ui.ts"]);
+// Keep quality machinery on the controls path even when it lives under test/.
 const fastPaths: ReadonlyArray<readonly [string, (path: string) => boolean]> = [
-	["product source and tests", matchesAny(["src/**", "test/**", "index.ts", "ui.ts"])],
+	["product source and tests", (path) => !path.startsWith("test/quality") && product(path)],
 	[
 		"documentation and policy",
 		matchesAny([
 			"docs/**",
 			"ARTIFACTS/**",
 			".github/readme/**",
+			"changelog.d/**",
 			"README.md",
 			"CHANGELOG.md",
 			"AGENTS.md",
@@ -72,28 +71,24 @@ export interface ScopePlan {
 	readonly files: readonly string[];
 }
 
+function commitSha(value: string | undefined): string {
+	if (value === undefined || !/^[a-f0-9]{40}$/u.test(value)) {
+		throw new Error("base and head must be full commit SHAs");
+	}
+	return value;
+}
 export function scopeReleaseQualityControls(
 	values: ScopeValues,
 	root: string = process.cwd(),
 ): ScopePlan {
-	if (values.event !== "pull_request") {
-		return {
-			controlsRequired: true,
-			reason: "Only pull requests scope the controls; this event runs them unconditionally.",
-			files: [],
-		};
+	if (values.event !== "pull_request" && (values.head === undefined || values.head === "")) {
+		return { controlsRequired: true, reason: "No source revision was supplied.", files: [] };
 	}
-	const { base, head } = values;
-	if (
-		typeof base !== "string" ||
-		!/^[a-f0-9]{40}$/u.test(base) ||
-		typeof head !== "string" ||
-		!/^[a-f0-9]{40}$/u.test(head)
-	) {
-		throw new Error("base and head must be full commit SHAs for a pull request scope");
-	}
-	git(root, "rev-parse", "--verify", `${base}^{commit}`);
-	git(root, "rev-parse", "--verify", `${head}^{commit}`);
+	const head = commitSha(values.head);
+	const base =
+		values.event === "pull_request"
+			? commitSha(values.base)
+			: git(root, "rev-parse", "--verify", `${head}^`).trim();
 	const before = git(root, "merge-base", base, head).trim();
 	// NUL preserves unusual filenames; disabling rename detection retains deleted paths.
 	const files = git(root, "diff", "--name-only", "-z", "--no-renames", before, head, "--")

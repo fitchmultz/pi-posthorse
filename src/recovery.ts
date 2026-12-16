@@ -7,7 +7,7 @@ import {
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
-import { contextStart, rapidAutomaticRollover, windowHandoff } from "./boundary.ts";
+import { contextStart, rapidAutomaticRollover } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import { backgroundCodemodeCalls, boundedBlock, excerpt } from "./message-text.ts";
@@ -55,7 +55,7 @@ function buildRolloverPreamble(span: RetainedSpan | undefined): string {
 	return `${PREAMBLE}\n${RETAINED_MARKER_PREFIX}${span.lastId}. Earlier turns before entry ${span.firstId} left active context and remain available through history; ${range} from before this rollover. Their inputs and tool evidence are not repeated in this record; new messages follow below. Start the new context window from here.`;
 }
 function priorCheckpoint(entry: EntryLike | undefined, limit: number): string | undefined {
-	const handoff = windowHandoff(entry)?.trim();
+	const handoff = entry?.summary?.trim();
 	if (entry === undefined || handoff === undefined || handoff === "") {
 		return undefined;
 	}

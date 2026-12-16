@@ -33,9 +33,26 @@ jobs:
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
 
-  checks:
-    needs: [plan, prepare]
+  coverage:
+    needs: plan
     if: needs.plan.outputs.release == 'true'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main
+    with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
+      source-ref: ${{ needs.plan.outputs.source }}
+      release-source: ${{ needs.plan.outputs.release-source }}
+      official-version: ${{ needs.plan.outputs.official-version }}
+      fork-ref: ${{ needs.plan.outputs.fork-ref }}
+      workflow-path: .github/workflows/ci.yml
+      required-lanes: '[{"os":"ubuntu-26.04","host":"static","node":"24"},{"os":"macos-latest","host":"locked","node":"24"},{"os":"ubuntu-26.04","host":"official","node":"24"},{"os":"ubuntu-26.04","host":"floor","node":"24"},{"os":"ubuntu-26.04","host":"fork","node":"24"}]'
+
+  checks:
+    needs: [plan, prepare, coverage]
+    if: needs.plan.outputs.release == 'true' && needs.coverage.outputs.covered != 'true'
     permissions:
       actions: read
       contents: read
@@ -47,12 +64,15 @@ jobs:
       fork-artifact: npm-fork-host-${{ needs.plan.outputs.source }}
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
-      release-qualification: true
 
   qualification:
     name: Release qualification
-    needs: [plan, checks, prepare]
-    if: needs.plan.outputs.release == 'true'
+    needs: [plan, prepare, coverage, checks]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' &&
+      needs.coverage.result == 'success' && needs.plan.outputs.release == 'true' &&
+      (needs.checks.result == 'success' ||
+        (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,6 +94,14 @@ jobs:
         with:
           name: npm-fork-host-${{ needs.plan.outputs.source }}
           path: ${{ runner.temp }}/fork-package
+      - name: Check Posthorse tools and commands from both exact-tarball CLI probes
+        run: |
+          jq -e '
+            def names: map(if type == "string" then . else .name end);
+            [.hosts.official.observation, .hosts.fork.observation] | all(
+              (["new_context","get_context_remaining","notes","history"] - (.tools | names) == []) and
+              (["new-context","rollover"] - (.commands | names) == [])
+            )' "$RUNNER_TEMP/npm-candidate/release.json"
       - name: Bind package qualification to the retained candidate
         env:
           SOURCE_REF: ${{ needs.plan.outputs.source }}
@@ -95,7 +123,7 @@ jobs:
 
   publish:
     needs: [plan, qualification]
-    if: needs.plan.outputs.release == 'true'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.qualification.result == 'success' }}
     permissions:
       actions: read
       contents: write

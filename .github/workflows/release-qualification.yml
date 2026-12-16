@@ -7,6 +7,10 @@ on:
         description: Exact candidate commit to qualify
         required: true
         type: string
+      release-source:
+        description: Unversioned main commit for scoping the release controls
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -46,30 +50,19 @@ jobs:
         id: controls-scope
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
-          PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/release-quality-scope.ts --event "$EVENT_NAME" --base "$PULL_REQUEST_BASE" --head "$PULL_REQUEST_HEAD"
-      - run: npm ci --ignore-scripts --no-audit
-      - name: Configure backup DNS resolvers
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.source-ref }}
+          RELEASE_SOURCE: ${{ inputs.release-source }}
         run: |
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved; then
-            sudo mkdir -p /etc/systemd/resolved.conf.d
-            {
-              printf '[Resolve]\nDNS=1.1.1.1 1.0.0.1 9.9.9.9\n'
-              if resolvectl domain 2>/dev/null | grep -Eq '(^|[[:space:]])~\.($|[[:space:]])'; then
-                printf 'Domains=~.\n'
-              fi
-            } | sudo tee /etc/systemd/resolved.conf.d/ci-dns.conf >/dev/null
-            sudo systemctl restart systemd-resolved
-            sudo resolvectl flush-caches || true
-            resolvectl query archive.ubuntu.com security.ubuntu.com
+          # A queued bump's parent can include additional merges after the triggering source.
+          if [[ -n "$RELEASE_SOURCE" && "$RELEASE_SOURCE" != "$HEAD_SHA" ]]; then
+            HEAD_SHA="$(git rev-parse "$HEAD_SHA^")"
           fi
-      - name: Install native test prerequisites
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.sources
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends fd-find ripgrep attr
-      - run: npm run verify
+          node scripts/release-quality-scope.ts --event "$EVENT_NAME" --base "$BASE" --head "$HEAD_SHA"
+      - name: Lockfile resolves only from the public npm registry
+        run: jq -e 'all(.packages[] | .resolved? // empty; startswith("https://registry.npmjs.org/"))' package-lock.json
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm run check:static
       - name: Prove release quality controls
         if: steps.controls-scope.outputs.controls-required == 'true'
         run: bash scripts/release-quality-controls.sh
