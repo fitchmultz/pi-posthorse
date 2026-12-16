@@ -274,6 +274,22 @@ function retainedTail(
 	return start < 0 ? empty : boundedTail(entries, start, maxTokens, requiresAssistantStart);
 }
 /** Recent messages and recovery share half the fresh operational budget, leaving work headroom. */
+export function recoveryBudget({
+	host,
+	toolTokens,
+	pendingMessages,
+}: Pick<RecoveryCapacity, "host" | "toolTokens" | "pendingMessages">):
+	| { readonly payload: number; readonly limit: number }
+	| undefined {
+	const payload = freshPayloadChars(host, toolTokens, {
+		pendingMessages,
+		cap: Number.MAX_SAFE_INTEGER,
+		guidance: "effective",
+	});
+	const limit = Math.min(automaticHandoffCap(host.getContextUsage()?.contextWindow), payload);
+	return limit < MIN_PAGE_CHARS ? undefined : { payload, limit };
+}
+
 export function automaticRecovery(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectionEntry[],
@@ -287,16 +303,11 @@ export function automaticRecovery(
 			readonly fileLists: ReconciledFileLists;
 	  }
 	| undefined {
-	const payload = freshPayloadChars(capacity.host, capacity.toolTokens, {
-		pendingMessages: capacity.pendingMessages,
-		cap: Number.MAX_SAFE_INTEGER,
-		guidance: "effective",
-	});
-	const cap = automaticHandoffCap(capacity.host.getContextUsage()?.contextWindow);
-	const limit = Math.min(cap, payload);
-	if (limit < MIN_PAGE_CHARS) {
+	const budget = recoveryBudget(capacity);
+	if (budget === undefined) {
 		return undefined;
 	}
+	const { payload, limit } = budget;
 	// A summary block is counted against the tail budget before any tail is chosen.
 	const asksProvider = capacity.providerSummary === true;
 	const retained = retainedTail(

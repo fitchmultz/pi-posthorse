@@ -18,11 +18,11 @@ import {
 	type PolicyContext,
 	type SnapshotReader,
 } from "./contracts.ts";
-import { ownerQuestionRegistered, sessionBranchMetadata } from "./host.ts";
+import { sessionBranchMetadata } from "./host.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { journalRetainedIds } from "./retained-tail.ts";
-import { automaticRecovery, fitsRecentTail } from "./retention.ts";
+import { fitsRecentTail, recoveryBudget } from "./retention.ts";
 
 const commands = {
 	"new-context":
@@ -49,6 +49,7 @@ type PendingCommand = {
 	readonly plan: ManualPlan;
 	readonly token: string;
 	claimed: boolean;
+	failure?: unknown;
 	draft?: Pick<CompactionResult, "firstKeptEntryId" | "summary">;
 };
 type TakeCommand = (
@@ -168,6 +169,12 @@ function supportsRollover(ctx: ExtensionContext, host: PolicyContext): boolean {
 	return false;
 }
 
+export function capacityError(command: Command, hasFollowUp: boolean): string {
+	return hasFollowUp
+		? `Too little fresh context capacity for /${command} and this follow-up. Shorten the message or run /${command} without a message.`
+		: `Too little fresh context capacity for /${command}. Lower compaction.reserveTokens or select a larger-context model.`;
+}
+
 function preflight(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -190,37 +197,17 @@ function preflight(
 		return;
 	}
 	const pendingMessages = followUp === "" ? [] : [{ role: "user", content: followUp }];
-	const notes = resources.notes(ctx);
 	if (command === "new-context") {
-		const handoff = cleanSummary(window, notes, pendingMessages);
+		const handoff = cleanSummary(window, resources.notes(ctx), pendingMessages);
 		if (handoff !== undefined) {
 			return { reason: "explicit", handoff };
 		}
-	} else {
-		const recovery = automaticRecovery(
-			window.branch,
-			window.projected,
-			{
-				host,
-				toolTokens: window.toolTokens,
-				pendingMessages,
-				notes,
-				cwd: ctx.cwd,
-				providerSummary: false,
-			},
-			ownerQuestionRegistered(pi),
-		);
-		if (recovery !== undefined) {
-			return { reason: "rollover", pendingMessages };
-		}
+	} else if (
+		recoveryBudget({ host, toolTokens: window.toolTokens, pendingMessages }) !== undefined
+	) {
+		return { reason: "rollover", pendingMessages };
 	}
-	notify(
-		ctx,
-		followUp === ""
-			? `Too little fresh context capacity for /${command} on the active model.`
-			: `Too little fresh context capacity for /${command} and this follow-up. Shorten the message or run /${command} without a message.`,
-		"error",
-	);
+	notify(ctx, capacityError(command, followUp !== ""), "error");
 	return;
 }
 
@@ -253,7 +240,8 @@ async function commitCommand(
 			pi.sendUserMessage(followUp, { deliverAs: "followUp" });
 		}
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+		const cause = request.failure ?? error;
+		const message = cause instanceof Error ? cause.message : String(cause);
 		if (/Nothing to compact|Already compacted/.test(message)) {
 			const shortWindow =
 				"This Pi host can't reset this short window. Your context is unchanged";

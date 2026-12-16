@@ -340,13 +340,23 @@ await test("/rollover is local with zero retention and automatic compaction disa
 	assert.deepEqual(f.sent, []);
 });
 
-await test("/rollover refuses an unsupported budget and cancels if capacity changes after preflight", async () => {
+await test("/rollover rejects insufficient recovery capacity before asking Pi to compact", async () => {
 	const small = await commandFixture({ contextWindow: 20_000 });
 	small.seed();
 	await small.run("rollover", "do not send");
 	assert.match(requireValue(small.notices[0]).message, /10,000/);
 	assert.deepEqual(small.compactions, []);
 	assert.deepEqual(small.sent, []);
+
+	const f = await commandFixture({ contextWindow: 27_384 });
+	f.seed();
+	await f.run("rollover", "x".repeat(42_000));
+	assert.match(requireValue(f.notices[0]).message, /Shorten the message/);
+	assert.deepEqual(f.compactions, []);
+	assert.deepEqual(f.sent, []);
+});
+
+await test("/rollover reports how to recover when the prepared window no longer fits", async () => {
 	for (const reserveTokens of [95_000, 89_000]) {
 		const f = await commandFixture();
 		f.seed();
@@ -357,6 +367,11 @@ await test("/rollover refuses an unsupported budget and cancels if capacity chan
 		});
 		requireValue(request.onError)(new Error("Compaction cancelled"));
 		await running;
+		assert.equal(f.notices.length, 1);
+		const notice = requireValue(f.notices[0]);
+		assert.equal(notice.level, "error");
+		assert.match(notice.message, /\/rollover/);
+		assert.match(notice.message, /Shorten|larger-context model/);
 		assert.deepEqual(f.sent, []);
 	}
 });

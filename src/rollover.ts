@@ -27,6 +27,7 @@ import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
 import {
+	capacityError,
 	registerContextCommands,
 	type CommandResources,
 	type ManualPlan,
@@ -401,7 +402,10 @@ function prepareRollover(
 	const host = capacity.policy(ctx, event.preparation.settings);
 	const budget = budgetFor(host);
 	if (budget === undefined || budget.state === "unsupported") {
-		return event.reason === "manual" ? { kind: "cancel" } : { kind: "delegate" };
+		if (event.reason === "manual") {
+			throw new Error(capacityError("rollover", false));
+		}
+		return { kind: "delegate" };
 	}
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
 	const projected = ctx.sessionManager.buildSessionProjection().entries;
@@ -428,7 +432,11 @@ function prepareRollover(
 		ownerQuestionRegistered,
 	);
 	if (recovery === undefined) {
-		throw new Error("Too little fresh context capacity for a rollover recovery record.");
+		throw new Error(
+			event.reason === "manual"
+				? capacityError("rollover", capacity.pendingMessages.length > 0)
+				: "Too little fresh context capacity for a rollover recovery record.",
+		);
 	}
 	if (compactionCancelled(event, ctx)) {
 		return { kind: "cancel" };
@@ -463,8 +471,9 @@ function prepareCompaction(
 function registerCompaction(pi: ExtensionAPI, capacity: CommandResources): void {
 	const takeCommand = registerContextCommands(pi, capacity);
 	pi.on("session_before_compact", (event, ctx) => {
+		let request: ReturnType<typeof takeCommand>;
 		try {
-			const request = takeCommand(event, ctx);
+			request = takeCommand(event, ctx);
 			if (event.reason === "manual" && request === undefined) {
 				return;
 			}
@@ -484,7 +493,10 @@ function registerCompaction(pi: ExtensionAPI, capacity: CommandResources): void 
 			return draft;
 		} catch (error) {
 			// Hook errors are swallowed by Pi, which would run its summarizer; cancel instead.
-			if (event.reason !== "manual" && !compactionCancelled(event, ctx)) {
+			if (request !== undefined) {
+				// Pi reports only "Compaction cancelled" to the command's onError callback.
+				request.failure = error;
+			} else if (!compactionCancelled(event, ctx)) {
 				reportAutomaticFailure(ctx, error);
 			}
 			return { cancel: true };
