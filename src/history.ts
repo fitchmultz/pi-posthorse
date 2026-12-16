@@ -6,11 +6,18 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
+import { Check } from "typebox/value";
 import { toolCards } from "../ui.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
-import { historyMatches, historyParameters, type HistorySource } from "./history-search.ts";
+import {
+	historyMatches,
+	historyParameters,
+	prepareHistoryArguments,
+	type HistorySource,
+} from "./history-search.ts";
 import {
 	journalImageReader,
 	queryExecutionCwd,
@@ -150,6 +157,8 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 				: manager.buildSessionProjection().entries,
 	};
 }
+const historyToolParameters: TSchema = historyParameters;
+
 export function registerHistory(
 	pi: ExtensionAPI,
 	policy: (ctx: ExtensionContext) => PolicyContext,
@@ -159,15 +168,20 @@ export function registerHistory(
 	pi.registerTool({
 		name: "history",
 		label: "History",
-		...toolCards("history"),
+		...toolCards("history", prepareHistoryArguments),
 		description:
 			"Search or read earlier session entries, including previous context windows. search skips entries still in active context and lists original content before recovery echoes, newest first (all=true includes this project's other sessions and child runs); page search with cursor (limit caps result count). For read, omit limit and continue with the returned offset and imageOffset.",
 		promptSnippet: "recover earlier conversation that left the active context window",
 		promptGuidelines: [
 			"Use history search first, then history read with the entry id exactly as printed",
 		],
-		parameters: historyParameters,
-		async execute(...[, params, signal, , ctx]) {
+		parameters: historyToolParameters,
+		prepareArguments: prepareHistoryArguments,
+		async execute(...[, rawParams, signal, , ctx]) {
+			if (!Check(historyParameters, rawParams)) {
+				throw new Error("Invalid history arguments.");
+			}
+			const params = rawParams;
 			const source = historySource(pi.events, ctx);
 			if (params.op === "search") {
 				const fail = (message: string): never => pages.error(policy(ctx), message);

@@ -197,6 +197,18 @@ await test("all four native cards render static clean calls, reuse lastComponent
 					/▸ History · search · “relay”/,
 					/Scope: all project sessions/,
 				],
+				[
+					"history",
+					{ operation: "search", query: "relay", all: true },
+					/▸ History · search · “relay”/,
+					/Scope: all project sessions/,
+				],
+				[
+					"history",
+					{ operation: "read", id: "1a2f07de" },
+					/▸ History · read · 1a2f07de/,
+					null,
+				],
 				["get_context_remaining", {}, /▸ Context budget/, null],
 				["new_context", { handoff: "next station" }, /▸ New context · request/, null],
 			] as const

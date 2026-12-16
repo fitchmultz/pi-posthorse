@@ -351,17 +351,24 @@ function resultComponent(facts: ResultFacts, theme: Theme): Component {
 	};
 }
 
-export function toolCards(name: ToolName): Pick<ToolDefinition, "renderCall" | "renderResult"> {
+export function toolCards(
+	name: ToolName,
+	prepareArguments?: (args: unknown) => unknown,
+): Pick<ToolDefinition, "renderCall" | "renderResult"> {
+	const readArgs =
+		prepareArguments === undefined
+			? argsOf
+			: (rawArgs: unknown) => argsOf(prepareArguments(rawArgs));
 	return {
 		renderCall(rawArgs, theme, context) {
-			return callComponent(name, argsOf(rawArgs), theme, context);
+			return callComponent(name, readArgs(rawArgs), theme, context);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
 			return resultComponent(
 				{
 					name,
 					raw: textOf(result.content),
-					args: argsOf(context.args),
+					args: readArgs(context.args),
 					display: displayOf(result.details),
 					isError: context.isError,
 					isPartial,
