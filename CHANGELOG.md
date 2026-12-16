@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.82 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(history): normalize operation alias to op at tool boundary (#290) ([da7eccb](https://github.com/fitchmultz/pi-posthorse/commit/da7eccbd5f4a5f636f11ac2e373774da155bbcfb))
+
+### What's Changed
+
+- fix(history): normalize operation alias to op at tool boundary by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/290
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.81...v0.10.82
+
 ## 0.10.81 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
