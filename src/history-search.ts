@@ -1,6 +1,7 @@
 import { Type, type Static } from "typebox";
 import type { LineMatcher } from "./session-lines.ts";
 import {
+	isRecord,
 	isReminderType,
 	presentText,
 	requireValue,
@@ -71,6 +72,16 @@ export const historyParameters = Type.Object(
 	{ additionalProperties: false },
 );
 export type HistoryParams = Immutable<Static<typeof historyParameters>>;
+export function prepareHistoryArguments(args: unknown): unknown {
+	if (!isRecord(args) || !Object.hasOwn(args, "operation") || args.operation === undefined) {
+		return args;
+	}
+	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== args.operation) {
+		return args;
+	}
+	const { operation, ...rest } = args;
+	return { ...rest, op: operation };
+}
 export type HistorySource = {
 	readonly launchScope: SessionScope;
 	readonly projectScope: () => SessionScope;

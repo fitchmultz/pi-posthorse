@@ -13,9 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue, record, stringValue } from "../harness.ts";
+import { hostFixture, textOf, toolResults, toolTurn } from "../host-helpers.ts";
 import { flattenEntry } from "../../src/history-entries.ts";
 import { needleLines, prefilterNeedles } from "../../src/session-files.ts";
 import {
@@ -1572,4 +1573,108 @@ await test("session search and archived reads preserve modification-time orderin
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+await test("history normalizes operation to op without exposing operation or relaxing strict validation", async (t) => {
+	const { tools, toolDefinitions, context: base } = await setup();
+	const history = requireValue(toolDefinitions.find(({ name }) => name === "history"));
+	const schema = record(history.parameters);
+	const properties = record(schema.properties);
+	assert.equal(schema.additionalProperties, false);
+	assert.equal(Object.hasOwn(properties, "operation"), false);
+
+	const context = branchContext(base, {
+		branch: [
+			{
+				type: "message",
+				id: "alias-hit",
+				parentId: null,
+				timestamp: "1",
+				message: { role: "user", content: "alias needle payload" },
+			},
+		],
+	});
+	const searched = await run(
+		tools,
+		"history",
+		{ operation: "search", query: "alias needle" },
+		context,
+	);
+	assert.match(toolText(searched), /\[alias-hit\].*alias needle payload/u);
+	const entry = await run(tools, "history", { operation: "read", id: "alias-hit" }, context);
+	assert.match(toolText(entry), /alias needle payload/u);
+
+	await assert.rejects(
+		() =>
+			run(
+				tools,
+				"history",
+				{ op: "search", operation: "read", query: "alias needle" },
+				context,
+			),
+		/must satisfy the registered schema/u,
+	);
+	await assert.rejects(
+		() =>
+			run(
+				tools,
+				"history",
+				{ operation: "search", query: "alias needle", unknown: true },
+				context,
+			),
+		/must satisfy the registered schema/u,
+	);
+	await assert.rejects(
+		() =>
+			run(tools, "history", { op: "search", query: "alias needle", unknown: true }, context),
+		/must satisfy the registered schema/u,
+	);
+
+	const h = await hostFixture(t);
+	const id = h.sessionManager.appendMessage({
+		role: "user",
+		content: "ALIAS_HOST_NEEDLE",
+		timestamp: 1,
+	});
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("new_context", { handoff: "Verify history operation alias." })),
+		toolTurn(
+			fauxToolCall("history", { operation: "search", query: "ALIAS_HOST_NEEDLE" }),
+			fauxToolCall("history", { operation: "read", id }),
+			fauxToolCall("history", {
+				op: "search",
+				operation: "read",
+				query: "ALIAS_HOST_NEEDLE",
+			}),
+			fauxToolCall("history", {
+				operation: "search",
+				query: "ALIAS_HOST_NEEDLE",
+				unknown: true,
+			}),
+			fauxToolCall("history", {
+				op: "search",
+				query: "ALIAS_HOST_NEEDLE",
+				extra: 1,
+			}),
+		),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Run history alias checks.");
+	const [hostSearch, hostRead, hostConflict, hostUnknownAlias, hostUnknownOp] = toolResults(
+		h.sessionManager,
+		"history",
+	);
+	assert.equal(requireValue(hostSearch).isError, false, textOf(hostSearch));
+	assert.match(textOf(hostSearch), /ALIAS_HOST_NEEDLE/u);
+	assert.equal(requireValue(hostRead).isError, false, textOf(hostRead));
+	assert.match(textOf(hostRead), /ALIAS_HOST_NEEDLE/u);
+	assert.equal(requireValue(hostConflict).isError, true);
+	assert.match(textOf(hostConflict), /Validation failed for tool "history"/u);
+	assert.match(textOf(hostConflict), /operation/u);
+	assert.equal(requireValue(hostUnknownAlias).isError, true);
+	assert.match(textOf(hostUnknownAlias), /Validation failed for tool "history"/u);
+	assert.match(textOf(hostUnknownAlias), /unknown/u);
+	assert.equal(requireValue(hostUnknownOp).isError, true);
+	assert.match(textOf(hostUnknownOp), /Validation failed for tool "history"/u);
+	assert.match(textOf(hostUnknownOp), /extra/u);
 });

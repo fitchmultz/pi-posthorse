@@ -69,20 +69,22 @@ export async function executeFixtureTool(
 	} = {},
 ): Promise<ReturnType<typeof fixtureResult>> {
 	const { definition } = requireValue(extension.tools.get(name), `tool ${name}`);
+	const prepared =
+		definition.prepareArguments === undefined ? params : definition.prepareArguments(params);
 	assert.ok(
-		Check(definition.parameters, params),
+		Check(definition.parameters, prepared),
 		`Fixture arguments for ${name} must satisfy the registered schema`,
 	);
 	const id = options.id ?? "id";
 	for (const handler of extension.handlers.get("tool_execution_start") ?? []) {
 		await handler(
-			{ type: "tool_execution_start", toolCallId: id, toolName: name, args: params },
+			{ type: "tool_execution_start", toolCallId: id, toolName: name, args: prepared },
 			context,
 		);
 	}
 	const value: unknown = await Reflect.apply(definition.execute.bind(definition), undefined, [
 		id,
-		params,
+		prepared,
 		options.signal,
 		undefined,
 		context,
