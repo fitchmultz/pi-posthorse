@@ -330,10 +330,21 @@ function copyCheckoutFile(local: string, moved: string): void {
 }
 function mergeCheckoutFile(local: string, moved: string): void {
 	try {
-		if (!tryLinkNote(local, moved)) {
+		const linked = tryLinkNote(local, moved);
+		// The link identifies the published inode. A copy needs a snapshot before staging.
+		const original = lstatSync(linked ? moved : local, { bigint: true });
+		if (!linked) {
 			copyCheckoutFile(local, moved);
 		}
-		unlinkSync(local);
+		const current = lstatSync(local, { bigint: true });
+		if (
+			current.dev === original.dev &&
+			current.ino === original.ino &&
+			current.size === original.size &&
+			current.mtimeNs === original.mtimeNs
+		) {
+			unlinkSync(local);
+		}
 	} catch (error) {
 		const code = errorCode(error);
 		if (code !== "ENOENT" && code !== "EEXIST") {

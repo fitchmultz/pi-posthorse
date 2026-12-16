@@ -188,6 +188,48 @@ for (const linkFailure of [undefined, "EPERM", "ENOTSUP"]) {
 	});
 }
 
+for (const change of ["replace after link", "replace after copy", "edit after copy"]) {
+	await test(`package note cleanup keeps a newer checkout note: ${change}`, (t) => {
+		const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-race-")));
+		t.after(() => rmSync(project, { recursive: true, force: true }));
+		const checkout = packageCheckout(project);
+		const local = writeCheckoutNote(checkout, "old");
+		const source = join(local, "task", "state.md");
+		fs.utimesSync(source, 50, 50);
+		const moved = projectStore(project);
+		mkdirSync(join(moved, "task"), { recursive: true });
+		const target = join(moved, "task", "state.md");
+
+		const { linkSync } = fs;
+		t.mock.method(fs, "linkSync", (from: string, to: string) => {
+			if (from === source && change !== "replace after link") {
+				throw Object.assign(new Error("cross-volume"), { code: "EXDEV" });
+			}
+			linkSync(from, to);
+			assert.equal(to, target);
+			if (change === "edit after copy") {
+				// Same inode and size, with a deterministic change in modification time.
+				writeFileSync(source, "new");
+				fs.utimesSync(source, 100, 100);
+			} else {
+				const replacement = join(local, "replacement.md");
+				writeFileSync(replacement, "new");
+				fs.utimesSync(replacement, 50, 50);
+				fs.renameSync(replacement, source);
+			}
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.equal(notesDir(checkout), moved);
+			assert.equal(readFileSync(target, "utf8"), "old");
+			assert.equal(readFileSync(source, "utf8"), "new");
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
 await test("a package note collision leaves both versions untouched and still merges siblings", () => {
 	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-collision-")));
 	try {
