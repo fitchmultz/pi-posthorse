@@ -100,7 +100,6 @@ export type EntryLike = {
 	readonly data?: unknown;
 	readonly cwd?: string | undefined;
 	readonly parentSession?: string | undefined;
-	readonly handoff?: string | undefined;
 	readonly firstKeptEntryId?: string | null | undefined;
 	readonly providerSummary?: unknown;
 	readonly targetId?: string | undefined;
@@ -165,8 +164,6 @@ export const BOUNDARY_TYPE = "posthorse-boundary";
 export const RESET_DEFERRED_TYPE = "posthorse-reset-deferred";
 export const RETAINED_TAIL_TYPE = "posthorse-retained-tail";
 export const RETAINED_MARKER_PREFIX = "Context rolled over after entry ";
-/** Display marker the legacy fork's context-window extension projects into messages. */
-export const LEGACY_WINDOW_TYPE = "context-window";
 /** The details marker every compaction Posthorse drafts carries; readers reject other values. */
 export const POSTHORSE_COMPACTION = 1;
 

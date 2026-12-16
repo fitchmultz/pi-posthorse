@@ -92,6 +92,7 @@ await test("quality-machinery paths require the controls", async (t) => {
 		"tsconfig.json",
 		"scripts/verify.ts",
 		".github/workflows/ci.yml",
+		"test/quality-policy.test.ts",
 	]) {
 		await t.test(path, () => {
 			const project = fixtureRepository();
@@ -147,12 +148,25 @@ await test("unclassified paths fail closed onto the controls", () => {
 	}
 });
 
-await test("every non-pull-request event runs the controls unconditionally", () => {
-	for (const event of ["push", "schedule", "workflow_dispatch", "workflow_call"]) {
-		const plan = scopeReleaseQualityControls({ event });
-		assert.equal(plan.controlsRequired, true, event);
-		assert.deepEqual([...plan.files], []);
-		assert.match(plan.reason, /unconditionally/);
+await test("release controls follow the unversioned source, not the generated bump", () => {
+	const project = fixtureRepository();
+	try {
+		commit(project.root, { "package.json": "{}" });
+		const source = commit(project.root, { "src/change.ts": "export {};" });
+		const machinery = commit(project.root, { "scripts/verify.ts": "export {};" });
+		for (const event of ["push", "schedule", "workflow_dispatch", "workflow_call"]) {
+			assert.equal(
+				scopeReleaseQualityControls({ event, head: source }, project.root).controlsRequired,
+				false,
+			);
+			assert.equal(
+				scopeReleaseQualityControls({ event, head: machinery }, project.root)
+					.controlsRequired,
+				true,
+			);
+		}
+	} finally {
+		project.dispose();
 	}
 });
 

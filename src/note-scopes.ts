@@ -259,24 +259,14 @@ export function touchRecords(entries: readonly EntryLike[]): NoteTouchRecord[] {
 		) {
 			return [];
 		}
-		try {
-			return entry.data.files.every(
-				(file) => validScope(file) && (file.seed === undefined || validSeed(file.seed)),
-			)
-				? [
-						{
-							...entry.data,
-							// Earlier writers stored accepted aliases such as ./task.md verbatim.
-							files: entry.data.files.map((file) => ({
-								...file,
-								path: noteRelative(file.path),
-							})),
-						},
-					]
-				: [];
-		} catch {
-			return [];
-		}
+		return entry.data.files.every(
+			(file) =>
+				validScope(file) &&
+				validNoteName(file.path) &&
+				(file.seed === undefined || validSeed(file.seed)),
+		)
+			? [entry.data]
+			: [];
 	});
 }
 /** Replay journal effects oldest first so later same-path adoption seeds replace earlier ones. */

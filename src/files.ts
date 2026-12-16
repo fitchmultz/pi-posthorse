@@ -8,7 +8,6 @@ import {
 	realpathSync,
 	renameSync,
 	statSync,
-	symlinkSync,
 } from "node:fs";
 import {
 	access,
@@ -280,8 +279,6 @@ function projectPackageNotes(root: string, cwd: string): string | undefined {
 /**
  * Pi's package manager installs Git sources in <agent>/git or <project>/.pi/git and runs
  * `git clean -fdx` inside their checkouts on update. Keep notes alongside, not inside, that tree.
- * ponytail: notes a package commits under `.pi/notes` return with each update and move into
- * another `from-checkout-*` folder; skip tracked files if a package ever commits its notes.
  */
 function packageNotes(root: string, cwd: string): string | undefined {
 	// Pi cleans only the checkouts; folders that hold several of them keep their own notes.
@@ -298,50 +295,25 @@ function packageNotes(root: string, cwd: string): string | undefined {
 		? (projectPackageNotes(root, cwd) ?? projectPackageNotes(root, root))
 		: join(agentDir, "notes", path);
 }
-/** Preserve every existing entry, including empty directories and dangling links. */
-function migrationTarget(moved: string): string {
-	if (lstatSync(moved, { throwIfNoEntry: false }) === undefined) {
-		return moved;
-	}
-	const base = join(moved, `from-checkout-${Date.now()}`);
-	let target = base;
-	for (let suffix = 1; lstatSync(target, { throwIfNoEntry: false }) !== undefined; suffix++) {
-		target = `${base}-${suffix}`;
-	}
-	return target;
-}
-function migrateCheckoutNotes(local: string, moved: string): void {
-	if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() !== true) {
-		return;
-	}
-	mkdirSync(dirname(moved), { recursive: true });
-	// Notes an older Posthorse wrote here after an earlier move keep a folder of their own.
-	const target = migrationTarget(moved);
-	try {
-		renameSync(local, target);
-	} catch (error) {
-		if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
-			throw error;
-		}
-		return;
-	}
-	try {
-		// Sessions still running an older Posthorse keep reaching the notes until they reload.
-		symlinkSync(moved, local, "junction");
-	} catch (error) {
-		if (lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true) {
-			throw error;
-		}
-		// Notes are already outside the checkout; the compatibility link is optional.
-	}
-}
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
 	const root = notesRoot(cwd);
 	const local = join(root, CONFIG_DIR_NAME, "notes");
 	const moved = packageNotes(root, cwd);
-	if (moved !== undefined) {
-		migrateCheckoutNotes(local, moved);
+	if (
+		moved !== undefined &&
+		lstatSync(moved, { throwIfNoEntry: false }) === undefined &&
+		lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true
+	) {
+		mkdirSync(dirname(moved), { recursive: true });
+		try {
+			renameSync(local, moved);
+		} catch (error) {
+			// A concurrent session may have moved the same directory first.
+			if (errorCode(error) !== "ENOENT" || !existsSync(moved)) {
+				throw error;
+			}
+		}
 	}
 	return moved ?? local;
 }

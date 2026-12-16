@@ -92,8 +92,6 @@ function entryMessage(entry: EntryLike) {
 			return entry.message ?? {};
 		case "context_edit":
 			return { content: entry.replacement?.content };
-		case "context_window":
-			return { content: entry.handoff };
 		case undefined:
 			return { content: entry.content, summary: entry.summary };
 		default:

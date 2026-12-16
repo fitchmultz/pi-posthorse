@@ -194,8 +194,7 @@ Automatic rollover is not a guarantee that every provider request fits:
   handlers can affect the eager turn-end fallback; handler ordering matters. See the
   [settings reference](reference.md#settings) before combining lifecycle extensions.
 
-These boundaries depend on the exact host version. See [host compatibility](reference.md#official-pi-and-the-fork),
-including the warning about opening legacy fork `context_window` journals in official Pi.
+These boundaries depend on the exact host version. See [host compatibility](reference.md#official-pi-and-the-fork).
 
 ## Context edits are not deletion or a privacy boundary
 

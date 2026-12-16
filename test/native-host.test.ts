@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import fs, {
-	appendFileSync,
 	existsSync,
 	statSync,
 	symlinkSync,
@@ -73,6 +72,7 @@ import {
 	FIXTURE_PNG,
 	forkFixture,
 	hostFixture,
+	isolateAgentDir,
 	lastToolResult,
 	messageEntry,
 	posthorseBoundaries,
@@ -163,40 +163,6 @@ function assertStoredNoteLocations(
 	}
 	return { files: files.length, seeds: seeds.length };
 }
-
-await test("fork notes canonicalize legacy receipt aliases before resolving their source", async (t) => {
-	const parent = await fixture(t, { posthorse: false, fileTools: true });
-	const directory = join(parent.cwd, ".pi", "notes");
-	mkdirSync(directory, { recursive: true });
-	writeFileSync(join(directory, "legacy.md"), "legacy checkpoint");
-	const alias = join(dirname(parent.cwd), "alias", ".pi", "notes");
-	mkdirSync(dirname(alias), { recursive: true });
-	symlinkSync(directory, alias, "dir");
-	for (const path of [join(directory, "legacy.md"), join(alias, "legacy.md")]) {
-		const result = await nativeCall(parent, fauxToolCall("read", { path }));
-		assert.equal(result.isError, false, textOf(result));
-	}
-	const child = await forkFixture(t, parent);
-	assert.match(
-		await notesCall(child, { op: "read", path: "legacy.md" }),
-		/\/\.forks\/[^/]+\/notes\/legacy\.md\nlegacy checkpoint$/u,
-	);
-	assert.equal(readFileSync(join(directory, "legacy.md"), "utf8"), "legacy checkpoint");
-	const other = join(dirname(parent.cwd), "other", ".pi", "notes");
-	mkdirSync(other, { recursive: true });
-	writeFileSync(join(other, "legacy.md"), "different store");
-	assert.equal(
-		(await nativeCall(parent, fauxToolCall("read", { path: join(other, "legacy.md") })))
-			.isError,
-		false,
-	);
-	const ambiguous = await forkFixture(t, parent);
-	assert.match(
-		await notesCall(ambiguous, { op: "write", path: "fork.md", content: "fork checkpoint" }),
-		/^Wrote .*\/\.forks\/[^/]+\/notes\/fork\.md$/u,
-	);
-	assert.equal(existsSync(join(directory, "fork.md")), false);
-});
 
 await test("fork notes start without a missing source note and reference it once restored", async (t) => {
 	const parent = await fixture(t);
@@ -484,50 +450,6 @@ await test("resumed fork recovers ancestor scope reads after an ENOENT parent jo
 	);
 });
 
-await test("fork notes keep only locations from the oversized addresses of releases 0.10.4 through 0.10.17", async (t) => {
-	const parent = await fixture(t);
-	await notesCall(parent, { op: "write", path: "task.md", content: "shared checkpoint" });
-	const child = await forkFixture(t, parent);
-	const inherited = await notesCall(child, { op: "read", path: "task.md" });
-	const childPath = requireValue(/^File: ([^\n]+)/u.exec(inherited)?.[1]);
-	// Those releases stored the binding that owns a note inside each address of a seed.
-	const childFile = requireValue(child.sessionManager.getSessionFile());
-	const entries = readFileSync(childFile, "utf8")
-		.split("\n")
-		.filter((line) => line !== "")
-		.map((line) => record(JSON.parse(line)));
-	const bindingKind = (entry: Record<string, unknown>) =>
-		entry.customType === "posthorse-notes-scope" ? record(entry.data).kind : undefined;
-	const project = record(
-		requireValue(entries.find((entry) => bindingKind(entry) === "project")).data,
-	);
-	const oversize = (binding: Record<string, unknown>) => {
-		for (const seed of Array.isArray(binding.seeds) ? binding.seeds.map(record) : []) {
-			seed.source = { ...project, path: seed.path };
-			seed.lineage = { ...project, path: seed.path };
-		}
-		return binding;
-	};
-	rewriteSessionJsonl(dirname(child.cwd), childFile, (entry) =>
-		bindingKind(entry) === "fork" ? { ...entry, data: oversize(record(entry.data)) } : entry,
-	);
-	const manifest = join(dirname(dirname(childPath)), "manifest.json");
-	writeFileSync(
-		manifest,
-		JSON.stringify(oversize(record(JSON.parse(readFileSync(manifest, "utf8"))))),
-	);
-	const grandchild = await forkFixture(t, parent, { sourceFile: childFile });
-	const copied = await notesCall(grandchild, { op: "read", path: "task.md" });
-	const grandchildPath = requireValue(/^File: ([^\n]+)/u.exec(copied)?.[1]);
-	assert.notEqual(grandchildPath, childPath);
-	assert.ok(copied.endsWith("shared checkpoint"));
-	assert.equal(
-		assertStoredNoteLocations(grandchild.sessionManager, dirname(grandchildPath)).seeds,
-		2,
-		"the journal binding and the manifest each hold the inherited note's seed",
-	);
-});
-
 await test("fork notes keep ownership across tree navigation, adoption, deletion, and resume", async (t) => {
 	const parent = await fixture(t, { fileTools: true });
 	await notesCall(parent, {
@@ -542,7 +464,7 @@ await test("fork notes keep ownership across tree navigation, adoption, deletion
 		content: "original reference",
 	});
 	await notesCall(parent, { op: "write", path: "append.md", content: "inherited prefix" });
-	for (const path of ["write-alias.md", "append-alias.md", "legacy-alias.md"]) {
+	for (const path of ["write-alias.md", "append-alias.md"]) {
 		await notesCall(parent, { op: "write", path, content: "parent alias reference" });
 	}
 	const otherBranch = requireValue(parent.sessionManager.getLeafId());
@@ -637,25 +559,6 @@ await test("fork notes keep ownership across tree navigation, adoption, deletion
 		assert.equal(missing.isError, true, `${op} must record normalized ownership`);
 		assert.match(textOf(missing), /No note/u);
 	}
-	const header = requireValue(child.sessionManager.getHeader());
-	child.sessionManager.appendCustomEntry("posthorse-note-touch", {
-		version: 1,
-		owner: { id: header.id, timestamp: header.timestamp },
-		scope: {
-			root: join(parent.cwd, ".pi", "notes"),
-			scope: relative(join(parent.cwd, ".pi", "notes"), childDirectory),
-		},
-		rootToolCallId: "legacy-write",
-		toolCallId: "legacy-write",
-		files: [
-			{
-				root: join(parent.cwd, ".pi", "notes"),
-				scope: relative(join(parent.cwd, ".pi", "notes"), childDirectory),
-				path: "./legacy-alias.md",
-				kind: "write",
-			},
-		],
-	});
 	const stored = assertStoredNoteLocations(child.sessionManager, childDirectory);
 	assert.ok(stored.files >= 5, `file-tool and notes-tool touches: ${stored.files}`);
 	assert.ok(stored.seeds >= 3, `fork and adoption seeds: ${stored.seeds}`);
@@ -666,7 +569,7 @@ await test("fork notes keep ownership across tree navigation, adoption, deletion
 	);
 	assert.equal(stillDeleted.isError, true);
 	assert.match(textOf(stillDeleted), /No note/u);
-	for (const path of ["write-alias.md", "append-alias.md", "legacy-alias.md"]) {
+	for (const path of ["write-alias.md", "append-alias.md"]) {
 		const missing = await nativeCall(resumed, fauxToolCall("notes", { op: "read", path }));
 		assert.equal(missing.isError, true, `resume must preserve ownership of ${path}`);
 		assert.match(textOf(missing), /No note/u);
@@ -1599,7 +1502,6 @@ await test("native page reads estimate current active schemas only when usage is
 			});
 		},
 	});
-	t.after(() => rmSync(dirname(h.cwd), { recursive: true, force: true }));
 	const runner = h.session.extensionRunner;
 	assert.ok(runner instanceof ExtensionRunner);
 	const tools = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
@@ -2011,7 +1913,7 @@ await test("native loaded history reads only the selected content and preserves 
 	const branch = await h.call(persisted, { op: "search", query: "ABANDONED_NEEDLE" });
 	assert.match(textOf(branch), /No history matches/);
 	const source = relative(persisted.getSessionDir(), requireValue(persisted.getSessionFile()));
-	const qualified = `${abandoned}@${hash("sha256", source, "base64url").slice(0, 10)}`;
+	const qualified = `${abandoned}@${hash("sha256", source.replaceAll("\\", "/"), "base64url").slice(0, 10)}`;
 	let unselectedArguments = 0;
 	const stringify = JSON.stringify;
 	const serialization = t.mock.method(
@@ -2038,50 +1940,6 @@ await test("native loaded history reads only the selected content and preserves 
 	);
 	const all = await h.call(persisted, { op: "search", query: "ABANDONED_NEEDLE", all: true });
 	assert.ok(textOf(all).includes(`[window ${abandonedWindow}] [${qualified}]`));
-});
-
-await test("official resume keeps legacy saved window data recoverable after a public reset", async (t) => {
-	let ownerId: string | undefined;
-	const h = await fixture(t, {
-		seed(manager) {
-			ownerId = manager.appendMessage({
-				role: "user",
-				content: "LEGACY_OWNER_INPUT",
-				timestamp: 1,
-			});
-			manager.appendMessage(fauxAssistantMessage("Saved response."));
-			const file = requireValue(manager.getSessionFile());
-			appendFileSync(
-				file,
-				`${JSON.stringify({ type: "context_window", id: "legacy-window", parentId: manager.getLeafId(), timestamp: "2026-09-01T00:00:00Z", handoff: "LEGACY_SAVED_HANDOFF" })}\n`,
-			);
-			retainFile(dirname(manager.getCwd()), file, "before-reload");
-			manager.setSessionFile(file);
-		},
-	});
-	h.faux.setResponses([
-		toolTurn(fauxToolCall("new_context", { handoff: "Public fresh context" })),
-		toolTurn(
-			fauxToolCall("history", { op: "search", query: "LEGACY_OWNER_INPUT" }),
-			fauxToolCall("history", { op: "read", id: "legacy-window" }),
-		),
-		fauxAssistantMessage("Recovered saved data."),
-	]);
-	await h.session.prompt("Reset using public compaction, then recover the legacy record.");
-	const results = toolResults(h.sessionManager, "history");
-	assert.equal(results.length, 2);
-	assert.ok(results.every((result) => !result.isError));
-	assert.match(textOf(results[0]), /LEGACY_OWNER_INPUT/);
-	assert.match(textOf(results[1]), /\[window legacy-window\].*Handoff: LEGACY_SAVED_HANDOFF/);
-	const reopened = SessionManager.open(requireValue(h.sessionManager.getSessionFile()));
-	assert.match(JSON.stringify(reopened.getEntry(requireValue(ownerId))), /LEGACY_OWNER_INPUT/);
-	assert.match(JSON.stringify(reopened.getEntry("legacy-window")), /LEGACY_SAVED_HANDOFF/);
-	assert.ok(
-		!reopened
-			.buildSessionProjection()
-			.entries.some(({ sourceEntry }) => [ownerId, "legacy-window"].includes(sourceEntry.id)),
-		"raw legacy inputs leave active context; only explicitly recovered tool receipts return",
-	);
 });
 
 await test("all-session history scopes project sessions and their nested subagents", async (t) => {
@@ -2115,7 +1973,7 @@ await test("all-session history scopes project sessions and their nested subagen
 				const file = requireValue(other.getSessionFile());
 				const source = relative(options.sourceBase ?? manager.getSessionDir(), file);
 				return {
-					id: `${id}@${hash("sha256", source, "base64url")}`,
+					id: `${id}@${hash("sha256", source.replaceAll("\\", "/"), "base64url").slice(0, 10)}`,
 					file,
 					sessionId: other.getSessionId(),
 				};
@@ -4771,6 +4629,7 @@ for (const kind of ["fork", "agent-run"]) {
 		const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-scope-")));
 		t.after(() => rmSync(workspace, { recursive: true, force: true }));
 		const repoA = join(workspace, "repo-a");
+		isolateAgentDir(t, join(workspace, "agent"));
 		const repoB = join(workspace, "repo-b");
 		for (const [cwd, text] of [
 			[repoA, "PEER_SCOPE_NEEDLE: launch project"],
@@ -4780,7 +4639,6 @@ for (const kind of ["fork", "agent-run"]) {
 			execFileSync("git", ["init", "-q"], { cwd, stdio: "ignore" });
 			const peer = await fixture(t, {
 				cwd,
-				fileExtension: cwd === repoA,
 				manager: (project) => SessionManager.create(project),
 			});
 			peer.faux.setResponses([fauxAssistantMessage("Peer reply.")]);
@@ -4874,7 +4732,6 @@ await test("history recovers current-session entries after change_dir is removed
 	const unavailable = `Working directory is no longer available: ${selected}`;
 	const h = await fixture(t, {
 		cwd: launch,
-		manager: (cwd) => SessionManager.create(cwd),
 		seed(manager) {
 			manager.appendMessage({ role: "user", content: message, timestamp: 1 });
 			manager.appendMessage(fauxAssistantMessage("Saved reply."));
@@ -4944,9 +4801,9 @@ await test("notes and history honor active change_dir execution cwd, fail closed
 	execFileSync("git", ["init", "-q"], { cwd: launchDir, stdio: "ignore" });
 	execFileSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
 
+	isolateAgentDir(t, join(workspace, "agent"));
 	const repoBSession = await fixture(t, {
 		cwd: repoB,
-		fileExtension: true,
 		manager: (cwd) => SessionManager.create(cwd),
 	});
 	repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);

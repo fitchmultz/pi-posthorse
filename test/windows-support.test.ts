@@ -183,7 +183,7 @@ await test("Windows path comparison and directory matching fold case while prese
 	);
 });
 
-await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, and legacy history fileKey hashes hold", () => {
+await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, and portable history fileKey hashes hold", () => {
 	assert.equal(
 		matchNoteDirectory(
 			"C:\\Users\\ProWeb\\repo\\.pi\\notes\\.FORKS\\child\\notes\\Task.md",
@@ -252,7 +252,7 @@ await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, a
 	const portableSource = "agent-runs/owner-1/run-2/2026-12-10_child.jsonl";
 	const legacyWinSource = "agent-runs\\owner-1\\run-2\\2026-12-10_child.jsonl";
 	assert.equal(matchesFileKey(portableSource, shortKey(portableSource)), true);
-	assert.equal(matchesFileKey(portableSource, shortKey(legacyWinSource)), true);
+	assert.equal(matchesFileKey(portableSource, shortKey(legacyWinSource)), false);
 });
 
 await test("archived Windows note receipts reconcile mixed drive casing and separators in session recovery", () => {

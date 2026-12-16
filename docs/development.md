@@ -16,6 +16,6 @@ npm run check:compat
 
 ## Host qualification and automatic npm releases
 
-CI verifies the locked development cohort (`npm run verify` plus `scripts/release-quality-controls.sh` when scoped by `scripts/release-quality-scope.ts`). It also qualifies the [minimum supported Pi version](reference.md#install), latest stable official Pi, and Fitch Pi `main` in isolated environments.
+CI runs `npm run check:static` once on the locked cohort for policy, config, lint, formatting and host-independent tests. Changes to quality machinery exercise the actual verification commands against a small disposable project. `npm run check:runtime` runs the compiler and SDK/platform tests against the [minimum supported Pi version](reference.md#install), latest official Pi, Fitch Pi `main`, and the locked cohort on Apple Silicon macOS. The full local commands still run both sets of tests.
 
-Merged user-facing changes on `main` publish automatically through the [shared release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) after full CI and retained-candidate qualification pass; CI/test/tooling-only merges ship with the next package change. Set `NPM_RELEASE_ENABLED` away from `true` to pause new release plans.
+The [shared release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) checks the version bump against the successful PR's tested tree, selected hosts, automation revision and lanes. A mismatch or unavailable receipt reruns CI with the prepared fork and package. Every release checks the actual tarball through both Pi CLIs and binds their results to publication. CI/test/tooling-only merges ship with the next package change. Set `NPM_RELEASE_ENABLED` away from `true` to pause new release plans.

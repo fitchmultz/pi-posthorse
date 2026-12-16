@@ -30,6 +30,7 @@ export function fixture(options: FixtureOptions): {
 			"@types",
 			"@tsrs",
 			"@earendil-works",
+			"oxlint",
 			"typescript",
 			"typebox",
 			"tsrs",

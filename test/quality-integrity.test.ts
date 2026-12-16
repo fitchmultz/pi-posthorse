@@ -1,37 +1,26 @@
 import assert from "node:assert/strict";
-import {
-	cpSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { checkPolicy } from "../scripts/quality-policy.ts";
 import { sourcePolicies } from "../scripts/quality-source.ts";
 import { changeConfiguration, fixture, repository } from "./quality-support.ts";
 
-function completeFixture() {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-integrity-"));
-	try {
-		cpSync(repository, root, {
-			recursive: true,
-			filter: (path) => ![".git", "node_modules"].includes(basename(path)),
-		});
-		symlinkSync(join(repository, "node_modules"), join(root, "node_modules"), "junction");
-		return { root, dispose: () => rmSync(root, { recursive: true, force: true }) };
-	} catch (error) {
-		rmSync(root, { recursive: true, force: true });
-		throw error;
+function policyFixture() {
+	const files: Record<string, string> = {
+		"index.ts": "export {};\n",
+		"AGENTS.md": "",
+		"src/control.ts": "export {};\n",
+		"test/control.ts": "export {};\n",
+	};
+	for (const file of ["package.json", "tsconfig.json", ".oxlintrc.json", ".oxfmtrc.json"]) {
+		files[file] = readFileSync(join(repository, file), "utf8");
 	}
+	return fixture({ files });
 }
 
 await test("the real policy rejects configuration, composition and acceptance downgrades", async (t) => {
-	const project = completeFixture();
+	const project = policyFixture();
 	const cases = [
 		{
 			file: ".oxfmtrc.json",
@@ -89,14 +78,13 @@ await test("the real policy rejects configuration, composition and acceptance do
 				rmSync(join(project.root, "CLAUDE.md"));
 			}
 		});
-		assert.deepEqual(checkPolicy(project.root), []);
 	} finally {
 		project.dispose();
 	}
 });
 
 await test("native JSONC lint config can add strict rules without weakening gates or source profiles", () => {
-	const project = completeFixture();
+	const project = policyFixture();
 	const config = {
 		options: {
 			typeAware: true,
@@ -235,7 +223,7 @@ await test("handwritten declarations cannot inherit the application's dependency
 });
 
 await test("filesystem inventory and compiler-resolved imports preserve profile boundaries", () => {
-	const project = completeFixture();
+	const project = policyFixture();
 	try {
 		writeFileSync(join(project.root, "test/policy-control.ts"), "export const value = 1;\n");
 		writeFileSync(join(project.root, "src/policy-control.ts"), "export const value = 1;\n");

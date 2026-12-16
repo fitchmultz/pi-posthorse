@@ -7,7 +7,7 @@ import {
 	type Text,
 } from "@earendil-works/pi-tui";
 import { clean, hint, leadingRows, textBlock, textOf } from "./src/ui/text.ts";
-import { LEGACY_WINDOW_TYPE, REMINDER_TYPE } from "./src/contracts.ts";
+import { REMINDER_TYPE } from "./src/contracts.ts";
 
 export type { PosthorseDisplay } from "./src/ui/display.ts";
 export { toolCards } from "./src/ui/cards.ts";
@@ -36,34 +36,20 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 	const renderer: MessageRenderer = (message, options, theme) => {
 		const nativeToggle = "compactView" in options && options.compactView !== undefined;
 		const view = nativeToggle ? undefined : localExpansion(states, message, options.expanded);
-		const window = message.customType === LEGACY_WINDOW_TYPE;
 		const raw = textOf(message.content);
-		const handoffLabel = "\n\nHandoff from the previous window:\n";
-		const handoffAt = raw.indexOf(handoffLabel);
-		const preview = window
-			? raw.slice(handoffAt < 0 ? raw.length : handoffAt + handoffLabel.length)
-			: raw;
-		const previewRows = window ? 2 : 3;
-		const previewText = leadingRows(preview, theme, "toolOutput", previewRows);
+		const previewRows = 3;
+		const previewText = leadingRows(raw, theme, "toolOutput", previewRows);
 		const expandHint = options.keyHint("app.tools.expand", "to expand");
 		let fullText: Text | undefined;
 		let cached:
 			| { readonly width: number; readonly lines: ReturnType<Component["render"]> }
 			| undefined;
-		const historyText = textBlock("Earlier conversation remains in history.", theme, "muted");
 		const messageLines = (inner: number, expanded: boolean): string[] => {
-			const title = `${expanded ? "▾" : "▸"} ${window ? "Context window started" : "Checkpoint reminder"}`;
-			const heading = truncateToWidth(
-				theme.fg(window ? "customMessageLabel" : "warning", theme.bold(clean(title))),
-				inner,
-			);
+			const title = `${expanded ? "▾" : "▸"} Checkpoint reminder`;
+			const heading = truncateToWidth(theme.fg("warning", theme.bold(clean(title))), inner);
 			const body = expanded
 				? (fullText ??= textBlock(raw, theme)).render(inner)
-				: [
-						...(window ? historyText.render(inner).slice(0, 2) : []),
-						...previewText(inner).slice(0, previewRows),
-						hint(theme, inner, expandHint),
-					];
+				: [...previewText(inner).slice(0, previewRows), hint(theme, inner, expandHint)];
 			return [heading, ...body];
 		};
 		const content: Component = {
@@ -105,7 +91,5 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 			return { handled: true };
 		});
 	};
-	for (const type of [LEGACY_WINDOW_TYPE, REMINDER_TYPE]) {
-		pi.registerMessageRenderer(type, renderer);
-	}
+	pi.registerMessageRenderer(REMINDER_TYPE, renderer);
 }

@@ -137,8 +137,7 @@ Adoption is performed while holding the destination file's native mutation queue
 acquire that queue recursively. Manifest updates acquire a different queue after the note queue;
 no path acquires those locks in reverse order.
 
-`notesDir()` can migrate package-checkout notes and create a compatibility link. It is not a pure
-path lookup. Migration preserves existing destination data rather than replacing it.
+`notesDir()` moves a checkout-local notes directory outside a Pi package on first use. An existing relocated store takes precedence; Posthorse leaves other checkout files alone.
 
 Notes read, list, and search offsets refer to live content, not a frozen snapshot. Each call
 reads current data; edits between pages can shift content or ordering. Start again at offset
@@ -158,8 +157,7 @@ eligible for the regular history reader.
 
 Tool names are not a sandbox or proof of authorship. Extensions execute with host trust.
 Posthorse owns `notes`, `history`, `new_context`, and `get_context_remaining`; integrations must
-respect the host's effective registrations and namespace rules. The legacy `context-window`
-renderer is a compatibility format, not a second rollover policy.
+respect the host's effective registrations and namespace rules.
 
 Owner-answer recovery requires a successful result linked to a projected unnamespaced
 `ask_question` call and an effective unnamespaced registration. A registration is a host trust

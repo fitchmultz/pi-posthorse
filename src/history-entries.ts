@@ -57,8 +57,6 @@ export function flattenEntry(entry: EntryLike): string | undefined {
 		case "compaction":
 		case "branch_summary":
 			return `[${entry.type}] ${entry.summary ?? ""}`;
-		case "context_window":
-			return `[context_window] ${entry.handoff === undefined || entry.handoff === "" ? "No handoff" : `Handoff: ${entry.handoff}`}`;
 		case "custom_message":
 			return `[custom:${entry.customType ?? "unknown"}] ${entryBodyText(entry.content)}`;
 		case "context_edit":
@@ -101,11 +99,7 @@ function ownAssistantText(message: MessageLike, images: WindowedEntry["images"])
 	return originals;
 }
 function echoPriority(entry: EntryLike): 0 | 1 {
-	if (
-		entry.type === "context_window" ||
-		entry.type === "compaction" ||
-		entry.type === "branch_summary"
-	) {
+	if (entry.type === "compaction" || entry.type === "branch_summary") {
 		return 1;
 	}
 	if (entry.type === "custom_message" && isReminderType(entry.customType)) {

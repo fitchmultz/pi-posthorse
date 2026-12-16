@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkPolicy } from "../scripts/quality-policy.ts";
 import { inspectSuppressions } from "../scripts/quality-directives.ts";
 import { sourcePolicies } from "../scripts/quality-source.ts";
 import { fixture, repository, runCli } from "./quality-support.ts";
@@ -170,8 +169,4 @@ await test("only described dedicated negative type tests may use expect-error", 
 	} finally {
 		project.dispose();
 	}
-});
-
-await test("the real repository has complete source, project, profile and exception coverage", () => {
-	assert.deepEqual(checkPolicy(repository), []);
 });
