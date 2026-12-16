@@ -11,7 +11,7 @@ const requiredScripts = {
 	check: "tsc --noEmit",
 	"quality:policy": "node scripts/quality-policy.ts",
 	"quality:config": "node scripts/config-policy.ts",
-	"quality:probes": "node --test test/quality*.test.ts",
+	"quality:probes": 'node --test "test/quality/**/*.test.ts"',
 	lint: "node scripts/verify.ts quality:policy quality:config lint:oxlint",
 	"lint:agent": "node scripts/verify.ts quality:policy quality:config lint:agent:oxlint",
 	"lint:fix": "node scripts/verify.ts quality:policy quality:config lint:fix:oxlint",

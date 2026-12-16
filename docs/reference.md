@@ -148,7 +148,7 @@ Whole-project symlinks and logical project-package paths through a linked `.pi/g
 
 This follows the [official Pi 1.9.0 package manager](https://unpkg.com/@earendil-works/pi-coding-agent@1.9.0/dist/core/package-manager.js): `getGitInstallRoot` selects `<agent>/git` or `<cwd>/.pi/git`, `getGitInstallPath` appends the source host/path, and `ensureGitRef` resets changed commits before `cleanAndInstallGitDependencies` runs `git clean -fdx` inside the checkout. An unchanged commit normally repairs missing dependencies without cleaning, except when retrying an interrupted update.
 
-On first use, Posthorse moves a checkout-local `.pi/notes/` directory outside the package if the relocated store does not exist. An existing store takes precedence. Posthorse neither merges checkout files into it nor creates a link inside the checkout. Pi package updates can delete untracked files left in the checkout.
+On first use, Posthorse moves a checkout-local `.pi/notes/` directory outside the package. If an older session recreates the directory, Posthorse merges missing notes into the relocated store and removes empty checkout directories. Where paths conflict, the relocated note takes precedence and the checkout copy stays in place. Pi package updates can delete untracked files left in the checkout.
 
 Migration is not coordinated across processes or with `pi update`; avoid running those operations concurrently. This relocation protects against package cleanup, not deletion of the containing project or agent directory. Add both `.pi/notes/` and `.pi/package-notes/` to the containing project's `.gitignore` when notes must not be committed.
 

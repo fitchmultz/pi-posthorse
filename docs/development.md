@@ -11,6 +11,7 @@ npm run check:compat
 ```
 
 - `npm run verify` verifies the invoking Node (24 or 26) and exact `packageManager` npm binary via `scripts/toolchain-policy.ts`, then runs `quality:policy`, `quality:config`, `lint:oxlint`, `format:check`, `check` (`tsc --noEmit`), `test`, and `build` (`npm pack --dry-run`) without stopping early on the first failure.
+- Put `*.test.ts` files in `test/static/` for host-independent tests, `test/quality/` for quality probes, `test/runtime/` for SDK or platform tests, or `test/native/` for real-host tests. `test:static` includes quality probes and `test:runtime` includes native tests. The runner discovers tests recursively and starts larger files first. Shared helpers stay in `test/`.
 - `test:native` exercises real-SDK loading, prompt composition, automatic and explicit no-summary rollover, owner-provenance safety, notes, and history against the selected host graph (`PI_COMPAT_HOST`, `PI_HOST_INDEX`, `PI_COMPAT_EXPECTED_PACKAGE_DIR`, `PI_COMPAT_EXPECTED_VERSION`). Native fixtures must run offline in an isolated `HOME`/agent directory and short `TMPDIR` outside real-home ancestry without provider credentials.
 - Update `typebox` alongside the locked `@earendil-works/*` development cohort so declarations match the host's companion version.
 

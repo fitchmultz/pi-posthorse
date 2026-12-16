@@ -1,58 +1,27 @@
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { globSync, statSync } from "node:fs";
 import { run } from "node:test";
 import { spec } from "node:test/reporters";
 
-// Node's CLI sorts globs alphabetically. Give the slowest suites workers first instead.
-const native = ["native-host", "official-host"];
-const runtime = new Set([
-	...native,
-	"notes",
-	"history",
-	"history-scope",
-	"package-notes",
-	"renderers",
-	"compaction-retention-recovery",
-	"deferred-session-images",
-	"host-facts",
-	"guidance-lifecycle",
-	"new-context-command",
-	"paging",
-	"rollover-policy",
-	"rollover-cost",
-	"reminder-lifecycle",
-]);
-const priority = [
-	...native,
-	"quality-integrity",
-	"archive",
-	"notes",
-	"quality-policy",
-	"quality-scope",
-	"history-scope",
-	"package-notes",
-];
-const rank = new Map(priority.map((name, index) => [name, index]));
-const suite = process.argv[2];
-const files = readdirSync("test")
-	.filter((file) => file.endsWith(".test.ts"))
-	.map((file) => file.slice(0, -".test.ts".length))
-	.filter((name) => {
-		switch (suite) {
-			case "native":
-				return native.includes(name);
-			case "static":
-				return !runtime.has(name);
-			case "runtime":
-				return runtime.has(name);
-			case undefined:
-				return true;
-			default:
-				throw new Error(`Unknown test suite: ${suite}`);
-		}
-	})
-	.sort((a, b) => (rank.get(a) ?? priority.length) - (rank.get(b) ?? priority.length))
-	.map((name) => join("test", `${name}.test.ts`));
+function testPattern(suite: string | undefined): string {
+	switch (suite) {
+		case "static":
+			return "test/{static,quality}/**/*.test.ts";
+		case "runtime":
+			return "test/{runtime,native}/**/*.test.ts";
+		case "native":
+			return "test/native/**/*.test.ts";
+		case undefined:
+			return "test/**/*.test.ts";
+		default:
+			throw new Error(`Unknown test suite: ${suite}`);
+	}
+}
+
+// Use file size as a proxy for run time so larger suites get workers first.
+const files = globSync(testPattern(process.argv[2]))
+	.map((path) => ({ path, size: statSync(path).size }))
+	.sort((a, b) => b.size - a.size)
+	.map(({ path }) => path);
 if (files.length === 0) {
 	throw new Error("No test files selected");
 }

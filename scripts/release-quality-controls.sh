@@ -12,12 +12,13 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 # Use the candidate's real verify pipeline, with one product module and one test.
 # A failed gate must not hide failures (or successes) from the remaining gates.
-mkdir -p "$worktree/src" "$worktree/test" "$worktree/.github"
+mkdir -p "$worktree/src" "$worktree/test/static" "$worktree/.github"
 cp .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json "$worktree/"
 cp -R scripts "$worktree/"
 cp -R .github/workflows "$worktree/.github/"
 cp src/contracts.ts src/boundary.ts "$worktree/src/"
-cp test/pi-loader.ts test/boundary.test.ts "$worktree/test/"
+cp test/pi-loader.ts "$worktree/test/"
+cp test/static/boundary.test.ts "$worktree/test/static/"
 source_tree="$(git rev-parse 'HEAD^{tree}')"
 cd "$worktree"
 git init --quiet
@@ -99,7 +100,7 @@ expect_verify_rejection() {
 }
 
 restore_controls() {
-  git restore -- src/boundary.ts test/boundary.test.ts
+  git restore -- src/boundary.ts test/static/boundary.test.ts
 }
 
 inject() {
@@ -126,10 +127,10 @@ expect_verify_rejection format format:check 'src/boundary.ts' \
   'Format issues found in above 1 files.'
 
 restore_controls
-printf '\n%s\n' $'await test("release quality control: failed assertion", () => {\n\tassert.equal(1, 2);\n});' >> test/boundary.test.ts
-assertion_line=$(( $(wc -l < test/boundary.test.ts) - 1 ))
+printf '\n%s\n' $'await test("release quality control: failed assertion", () => {\n\tassert.equal(1, 2);\n});' >> test/static/boundary.test.ts
+assertion_line=$(( $(wc -l < test/static/boundary.test.ts) - 1 ))
 expect_verify_rejection assertion test 'release quality control: failed assertion' \
-  'ERR_ASSERTION' "test/boundary.test.ts:$assertion_line:"
+  'ERR_ASSERTION' "test/static/boundary.test.ts:$assertion_line:"
 
 inject $'// prettier-ignore\nexport const releaseGateSuppression = 1;'
 expect_verify_rejection policy 'quality:policy' \

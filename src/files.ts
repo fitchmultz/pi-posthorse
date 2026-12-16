@@ -1,13 +1,18 @@
 import { hash, randomUUID } from "node:crypto";
 import {
+	copyFileSync,
 	createReadStream,
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
+	rmdirSync,
 	statSync,
+	unlinkSync,
 } from "node:fs";
 import {
 	access,
@@ -92,6 +97,9 @@ export function isPublicationTemporaryName(name: string): boolean {
 		name,
 	);
 }
+function publicationTemporaryPath(target: string): string {
+	return join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
+}
 /** Same-directory replacement; pre-rename failures preserve the old note and its metadata. */
 export async function publishFile(
 	path: string,
@@ -101,7 +109,7 @@ export async function publishFile(
 	signal?.throwIfAborted();
 	const target = await resolveFileTarget(path);
 	const previous = await existingNote(target);
-	const temporary = join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
+	const temporary = publicationTemporaryPath(target);
 	const file = await open(temporary, "wx", previous === undefined ? 0o666 : 0o600);
 	try {
 		await file.writeFile(content, { signal });
@@ -295,6 +303,99 @@ function packageNotes(root: string, cwd: string): string | undefined {
 		? (projectPackageNotes(root, cwd) ?? projectPackageNotes(root, root))
 		: join(agentDir, "notes", path);
 }
+/** A hard link publishes a complete note without replacing a concurrent writer's file. */
+function tryLinkNote(source: string, target: string): boolean {
+	try {
+		linkSync(source, target);
+		return true;
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
+			return false;
+		}
+		throw error;
+	}
+}
+function copyCheckoutFile(local: string, moved: string): void {
+	const temporary = publicationTemporaryPath(moved);
+	copyFileSync(local, temporary, constants.COPYFILE_EXCL);
+	try {
+		// Some destination volumes do not support even same-directory hard links.
+		if (!tryLinkNote(temporary, moved)) {
+			copyFileSync(temporary, moved, constants.COPYFILE_EXCL);
+		}
+	} finally {
+		unlinkSync(temporary);
+	}
+}
+function mergeCheckoutFile(local: string, moved: string): void {
+	try {
+		const linked = tryLinkNote(local, moved);
+		// The link identifies the published inode. A copy needs a snapshot before staging.
+		const original = lstatSync(linked ? moved : local, { bigint: true });
+		if (!linked) {
+			copyCheckoutFile(local, moved);
+		}
+		const current = lstatSync(local, { bigint: true });
+		if (
+			current.dev === original.dev &&
+			current.ino === original.ino &&
+			current.size === original.size &&
+			current.mtimeNs === original.mtimeNs
+		) {
+			unlinkSync(local);
+		}
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "EEXIST") {
+			throw error;
+		}
+	}
+}
+function moveCheckoutNotes(local: string, moved: string): void {
+	let destination = lstatSync(moved, { throwIfNoEntry: false });
+	if (destination === undefined) {
+		mkdirSync(dirname(moved), { recursive: true });
+		try {
+			renameSync(local, moved);
+			return;
+		} catch (error) {
+			const code = errorCode(error);
+			if (code === "ENOENT") {
+				return;
+			}
+			if (code === "EXDEV") {
+				mkdirSync(moved, { recursive: true });
+			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
+				throw error;
+			}
+			destination = lstatSync(moved, { throwIfNoEntry: false });
+		}
+	}
+	if (destination?.isDirectory() === true) {
+		mergeCheckoutNotes(local, moved);
+	}
+}
+function mergeCheckoutNotes(local: string, moved: string): void {
+	try {
+		for (const entry of readdirSync(local, { withFileTypes: true })) {
+			const source = join(local, entry.name);
+			const target = join(moved, entry.name);
+			if (entry.isDirectory()) {
+				moveCheckoutNotes(source, target);
+			} else if (entry.isFile() && !isPublicationTemporaryName(entry.name)) {
+				mergeCheckoutFile(source, target);
+			}
+		}
+		rmdirSync(local);
+	} catch (error) {
+		// Another session may have moved the directory, or conflicts may still be there.
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
+			throw error;
+		}
+	}
+}
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
 	const root = notesRoot(cwd);
@@ -302,18 +403,9 @@ export function notesDir(cwd: string): string {
 	const moved = packageNotes(root, cwd);
 	if (
 		moved !== undefined &&
-		lstatSync(moved, { throwIfNoEntry: false }) === undefined &&
 		lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true
 	) {
-		mkdirSync(dirname(moved), { recursive: true });
-		try {
-			renameSync(local, moved);
-		} catch (error) {
-			// A concurrent session may have moved the same directory first.
-			if (errorCode(error) !== "ENOENT" || !existsSync(moved)) {
-				throw error;
-			}
-		}
+		moveCheckoutNotes(local, moved);
 	}
 	return moved ?? local;
 }
