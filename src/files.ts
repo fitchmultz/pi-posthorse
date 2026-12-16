@@ -2,12 +2,16 @@ import { hash, randomUUID } from "node:crypto";
 import {
 	createReadStream,
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
+	rmdirSync,
 	statSync,
+	unlinkSync,
 } from "node:fs";
 import {
 	access,
@@ -295,6 +299,64 @@ function packageNotes(root: string, cwd: string): string | undefined {
 		? (projectPackageNotes(root, cwd) ?? projectPackageNotes(root, root))
 		: join(agentDir, "notes", path);
 }
+function mergeCheckoutFile(local: string, moved: string): void {
+	try {
+		// Unlike rename, link never overwrites a note published by another session.
+		linkSync(local, moved);
+		const source = lstatSync(local);
+		const target = lstatSync(moved);
+		if (source.dev === target.dev && source.ino === target.ino) {
+			unlinkSync(local);
+		}
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "EEXIST") {
+			throw error;
+		}
+	}
+}
+function moveCheckoutNotes(local: string, moved: string): void {
+	let destination = lstatSync(moved, { throwIfNoEntry: false });
+	if (destination === undefined) {
+		mkdirSync(dirname(moved), { recursive: true });
+		try {
+			renameSync(local, moved);
+			return;
+		} catch (error) {
+			const code = errorCode(error);
+			if (code === "ENOENT") {
+				return;
+			}
+			if (code !== "EEXIST" && code !== "ENOTEMPTY") {
+				throw error;
+			}
+			destination = lstatSync(moved, { throwIfNoEntry: false });
+		}
+	}
+	if (destination?.isDirectory() === true) {
+		mergeCheckoutNotes(local, moved);
+	}
+}
+function mergeCheckoutNotes(local: string, moved: string): void {
+	try {
+		for (const entry of readdirSync(local, { withFileTypes: true })) {
+			const source = join(local, entry.name);
+			const target = join(moved, entry.name);
+			if (entry.isDirectory()) {
+				moveCheckoutNotes(source, target);
+			} else if (entry.isFile() && !isPublicationTemporaryName(entry.name)) {
+				mergeCheckoutFile(source, target);
+			}
+		}
+		rmdirSync(local);
+	} catch (error) {
+		// Another session may have moved the directory, or conflicts may still be there.
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
+			throw error;
+		}
+	}
+}
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
 	const root = notesRoot(cwd);
@@ -302,18 +364,9 @@ export function notesDir(cwd: string): string {
 	const moved = packageNotes(root, cwd);
 	if (
 		moved !== undefined &&
-		lstatSync(moved, { throwIfNoEntry: false }) === undefined &&
 		lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true
 	) {
-		mkdirSync(dirname(moved), { recursive: true });
-		try {
-			renameSync(local, moved);
-		} catch (error) {
-			// A concurrent session may have moved the same directory first.
-			if (errorCode(error) !== "ENOENT" || !existsSync(moved)) {
-				throw error;
-			}
-		}
+		moveCheckoutNotes(local, moved);
 	}
 	return moved ?? local;
 }

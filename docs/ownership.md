@@ -137,7 +137,7 @@ Adoption is performed while holding the destination file's native mutation queue
 acquire that queue recursively. Manifest updates acquire a different queue after the note queue;
 no path acquires those locks in reverse order.
 
-`notesDir()` moves a checkout-local notes directory outside a Pi package on first use. An existing relocated store takes precedence; Posthorse leaves other checkout files alone.
+`notesDir()` moves a checkout-local notes directory outside a Pi package on first use. If the directory reappears, missing files move into the existing store. Conflicting files stay in place and the relocated store takes precedence.
 
 Notes read, list, and search offsets refer to live content, not a frozen snapshot. Each call
 reads current data; edits between pages can shift content or ordering. Start again at offset
