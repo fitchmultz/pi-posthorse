@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.10.81 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+
+- Notes written by older sessions after a package's notes have moved now join the relocated store without overwriting existing notes.
+
+<!-- npm-release:unreleased:end -->
+
+- Recover package notes written after migration and discover tests by lane (#289) ([a2d2e16](https://github.com/fitchmultz/pi-posthorse/commit/a2d2e16895e29cdb71b3f53d3c9d267f42f261d6))
+
+### What's Changed
+
+- Recover package notes written after migration and discover tests by lane by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/289
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.80...v0.10.81
+
 ## 0.10.80 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->

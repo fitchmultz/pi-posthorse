@@ -1,1 +1,0 @@
-- Notes written by older sessions after a package's notes have moved now join the relocated store without overwriting existing notes.
