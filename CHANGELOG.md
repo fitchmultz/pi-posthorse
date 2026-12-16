@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.79 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat: add /rollover command and unify idle context commands (#287) ([cee5a90](https://github.com/fitchmultz/pi-posthorse/commit/cee5a901bcbcc9d239a7895fbdf5b697db0f0157))
+
+### What's Changed
+
+- feat: add /rollover command and unify idle context commands by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/287
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.78...v0.10.79
+
 ## 0.10.78 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
