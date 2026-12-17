@@ -83,7 +83,12 @@ expect_gates() {
   for gate in quality:policy quality:config lint:oxlint format:check check test build; do
     status=0
     if [[ ",$failed," == *",$gate,"* ]]; then
-      status=1
+      # TypeScript 7.1 reports a failed type check with exit 2.
+      if [[ "$gate" == check ]]; then
+        status=2
+      else
+        status=1
+      fi
     fi
     if ! grep -Fxq "Gate $gate: exit $status" "$evidence/$name.log"; then
       printf '%s: %s did not run with expected exit %s.\n' "$name" "$gate" "$status" >&2

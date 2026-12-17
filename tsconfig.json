@@ -5,6 +5,8 @@
 		"module": "nodenext",
 		"types": ["node"],
 		"strict": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
 		"noImplicitReturns": true,
 		"allowJs": true,
 		"checkJs": true,

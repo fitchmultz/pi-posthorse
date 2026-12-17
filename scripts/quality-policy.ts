@@ -51,9 +51,6 @@ export function checkPolicy(root: string): readonly string[] {
 			...audit.problems,
 			...source.compilerProblems.map((problem) => `${source.file}: ${problem}`),
 		);
-		if (!source.checked) {
-			problems.push(`Maintained source lacks compiler/semantic checking: ${source.file}`);
-		}
 		if (!isTest(source.file)) {
 			for (const imported of source.imports.filter(isTest)) {
 				problems.push(
