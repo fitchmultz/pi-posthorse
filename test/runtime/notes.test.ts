@@ -201,6 +201,16 @@ await test("fork appends reuse validated manifests and refresh adopted copy grou
 	await assert.rejects(write("blocked"), /Preserving unexpected notes manifest/u);
 });
 
+await test("long ASCII queries find matching lines without exceeding regex limits", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-long-query-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const query = "a".repeat(50_000);
+	await notes(cwd, { op: "write", path: "long", content: `first\n${query.toUpperCase()}` });
+	assert.match(toolText(await notes(cwd, { op: "search", query })), /^long:2: A+/u);
+});
+
 await test("dense ASCII partial matches use native search for misses and hits", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-dense-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));

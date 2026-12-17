@@ -60,6 +60,8 @@ type NotesAccess = {
 };
 /** Larger files are logs or evidence rather than notes; reading them would dominate a search. */
 const SEARCH_FILE_BYTES = 1024 * 1024;
+// V8 can reject large escaped literals on the first RegExp.test call.
+const MAX_ASCII_REGEX_QUERY = 2048;
 /** Overlapping reads cut a full search of a 212,000-file notes tree from 39 s to 14 s. */
 const SEARCH_BATCH = 16;
 /** Formatting all 212,751 rows of one listing at once stalled Pi for 156-163 ms. */
@@ -310,7 +312,10 @@ async function appendNote(
 	return textResult(noteAppendReceipt(path), [], { kind: "note-append" });
 }
 function searchFilter(query: string) {
-	const ascii = isAscii(Buffer.from(query)) ? new RegExp(RegExp.escape(query), "i") : undefined;
+	const ascii =
+		query.length <= MAX_ASCII_REGEX_QUERY && isAscii(Buffer.from(query))
+			? new RegExp(RegExp.escape(query), "i")
+			: undefined;
 	return { lower: query.toLowerCase(), ascii };
 }
 /** One note's matching lines as `path:line: excerpt` rows. */
