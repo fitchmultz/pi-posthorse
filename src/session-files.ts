@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
+import type { FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	errorCode,
 	isRecord,
@@ -28,6 +28,7 @@ import {
 	resolveProjectLayout,
 	searchRootFor,
 	sessionFiles,
+	sessionListing,
 	type HeaderReader,
 	type ProjectLayout,
 	type SessionFile,
@@ -38,7 +39,8 @@ export type { SessionScope } from "./session-project-scope.ts";
 export { commandGroups } from "./archive-filter.ts";
 
 /** Newest archive bytes searched before the rest; common queries finish within them. */
-const FIRST_SEARCH_BYTES = 256 * 1024 * 1024;
+const FIRST_SEARCH_BYTES = 4 * 1024 * 1024;
+const MAX_SEARCH_BYTES = 256 * 1024 * 1024;
 /** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
 const ENTRY_HEAD = /^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(null|"[^"\\]*")[,}]/u;
 /** Label text normalization adds, and raw JSONL that every entry showing it contains. */
@@ -218,10 +220,11 @@ async function* searchPhases(files: readonly SessionFile[], root: string, scope:
 		scope.needles === undefined ? undefined : ripgrepFilter(root, scope.needles, scope.signal);
 	let phase: SessionFile[] = [];
 	let bytes = 0;
+	let budget = FIRST_SEARCH_BYTES;
 	for (const file of files) {
 		phase.push(file);
 		bytes += file.info.size;
-		if (bytes < FIRST_SEARCH_BYTES && file !== files.at(-1)) {
+		if (bytes < budget && file !== files.at(-1)) {
 			continue;
 		}
 		const matches = await prefilter?.(phase);
@@ -232,6 +235,7 @@ async function* searchPhases(files: readonly SessionFile[], root: string, scope:
 		}
 		phase = [];
 		bytes = 0;
+		budget = Math.min(MAX_SEARCH_BYTES, budget * 4);
 	}
 }
 
@@ -248,13 +252,14 @@ export function matchesFileKey(source: string, fileKey: string | undefined): boo
 	return fileKey === undefined || fileKey === shortKey(source);
 }
 
-/** A non-persisting or not-yet-flushed manager has no archive to supply its branch. */
-export async function hasReadableJournal(
-	file: string | undefined,
-	signal?: AbortSignal,
-): Promise<boolean> {
+/** One search shares the active-journal probe, membership checks and modification-time sort. */
+export function sessionScan(signal?: AbortSignal): {
+	readonly known: Map<string, FileStatFingerprint>;
+	readonly readHeader: HeaderReader;
+} {
 	signal?.throwIfAborted();
-	return file !== undefined && (await headerReader(signal)(file)) !== undefined;
+	const known = new Map<string, FileStatFingerprint>();
+	return { known, readHeader: headerReader(signal, known) };
 }
 /** Locate only the journal Pi already opened, using its launch or detached locator. */
 export async function currentSessionFile(
@@ -295,8 +300,7 @@ type AgentRunDiscovery = {
 
 async function agentRunOwnerDirs(agentRunsDir: string): Promise<Set<string>> {
 	try {
-		const entries = await readdir(agentRunsDir, { withFileTypes: true });
-		return new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+		return new Set((await sessionListing(agentRunsDir)).dirs);
 	} catch (error) {
 		if (errorCode(error) === "ENOENT") {
 			return new Set();
@@ -415,15 +419,13 @@ async function siblingSessionDirs(layout: ProjectLayout): Promise<string[]> {
 			.map((dir) => pathComparisonKey(dir)),
 	);
 	try {
-		const entries = await readdir(layout.sessionsRoot, { withFileTypes: true });
-		return entries
+		const { dirs } = await sessionListing(layout.sessionsRoot);
+		return dirs
 			.filter(
-				(entry) =>
-					entry.isDirectory() &&
-					!isSubagentRunsDir(entry.name) &&
-					(!requireEncoded || isEncodedSessionDir(entry.name)),
+				(name) =>
+					!isSubagentRunsDir(name) && (!requireEncoded || isEncodedSessionDir(name)),
 			)
-			.map((entry) => resolve(join(layout.sessionsRoot, entry.name)))
+			.map((name) => join(layout.sessionsRoot, name))
 			.filter((dir) => !excluded.has(pathComparisonKey(dir)));
 	} catch (error) {
 		if (errorCode(error) === "ENOENT") {
@@ -601,9 +603,11 @@ function sessionFileCandidates(
 }
 
 /** Newest modified project session files, optionally limited by file key or needles. */
-export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<ScopedSessionFile> {
+export async function* scopedSessionFiles(
+	scope: SessionScope,
+	{ known, readHeader } = sessionScan(scope.signal),
+): AsyncGenerator<ScopedSessionFile> {
 	scope.signal?.throwIfAborted();
-	const readHeader = headerReader(scope.signal);
 	const layout = await resolveProjectLayout(scope, readHeader);
 	const ownerByFile = new Map<string, string>();
 	const directOwnerFiles = new Set<string>();
@@ -642,7 +646,10 @@ export async function* scopedSessionFiles(scope: SessionScope): AsyncGenerator<S
 		detachedFile !== undefined && samePath(file, detachedFile)
 			? (await readHeader(file)) !== undefined
 			: belongs(file);
-	const selected = await newestFirst(sessionFileCandidates(files, detachedFile, fileKeyMatch));
+	const selected = await newestFirst(
+		sessionFileCandidates(files, detachedFile, fileKeyMatch),
+		known,
+	);
 	const selectedPaths = selected.map(({ file }) => file);
 	const searchRoot = searchRootFor(layout, selectedPaths);
 	for await (const { file, candidates } of searchPhases(selected, searchRoot, scope)) {

@@ -16,7 +16,6 @@ export type PageRequest = {
 	readonly headerChars?: number;
 };
 export type NotesPage = {
-	readonly rows: readonly string[];
 	readonly notices: readonly string[];
 	readonly maxRows: number;
 	readonly offset: number;
@@ -24,8 +23,17 @@ export type NotesPage = {
 	/** Rows stop before the last match, so their joined length is only a lower bound. */
 	readonly more?: boolean;
 } & (
-	| { readonly kind: "notes-list"; readonly header: string }
-	| { readonly kind: "notes-search"; readonly skipped: number }
+	| {
+			readonly kind: "notes-list";
+			readonly header: string;
+			/** Absolute position of the first formatted row and length of the entire listing. */
+			readonly window: (chars: number) => {
+				readonly start: number;
+				readonly total: number;
+				readonly rows: readonly string[];
+			};
+	  }
+	| { readonly kind: "notes-search"; readonly skipped: number; readonly rows: readonly string[] }
 );
 export type PageAccess = {
 	/** Reconcile, build synchronously, and reserve before another page can be admitted. */
@@ -110,50 +118,64 @@ export class PageReservations {
 		throw new Error(message);
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {
-		const { rows, notices, kind, empty, more } = page;
+		const { notices, kind, more } = page;
 		const skipped = kind === "notes-search" && page.skipped > 0 ? page.skipped : undefined;
 		const prefix = kind === "notes-list" ? page.header : "";
 		const header =
 			prefix +
 			(skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`) +
 			discoveryHeader(notices);
-		const text = rows.length > 0 ? rows.join("\n") : empty;
-		const offset = codePointBoundary(text, page.offset);
 		return this.deliver(ctx, { headerChars: header.length }, (chars) => {
+			const { base, rows, text, total } = notesWindow(page, chars);
+			const local = codePointBoundary(text, page.offset - base);
+			const offset = base + local;
 			const footer = (end: number) =>
-				`\n[chars ${offset}-${end}${more === true ? "; more matches follow" : ` of ${text.length}`}; continue with offset ${end}]`;
-			if (offset > 0 && offset >= text.length) {
+				`\n[chars ${offset}-${end}${more === true ? "; more matches follow" : ` of ${total}`}; continue with offset ${end}]`;
+			if (offset > 0 && offset >= total) {
 				return textResult(
-					`Offset ${offset} is at or past the end (${text.length} chars); no more entries. Restart with offset 0.`,
+					`Offset ${offset} is at or past the end (${total} chars); no more entries. Restart with offset 0.`,
 				);
 			}
 			const range = notesRange(rows, {
-				offset,
-				end: Math.min(text.length, offset + chars),
+				offset: local,
+				end: Math.min(text.length, local + chars),
 				maxRows: page.maxRows,
 			});
-			const end = pageEnd(
-				text,
-				offset,
-				range.end < text.length
-					? Math.min(range.end, offset + chars - footer(text.length).length)
-					: range.end,
-			);
+			const end =
+				base +
+				pageEnd(
+					text,
+					local,
+					base + range.end < total
+						? Math.min(range.end, local + chars - footer(total).length)
+						: range.end,
+				);
 			return textResult(
-				header + text.slice(offset, end) + (end < text.length ? footer(end) : ""),
+				header + text.slice(local, end - base) + (end < total ? footer(end) : ""),
 				[],
 				{
 					kind,
 					headerLength: header.length,
 					...(skipped === undefined ? {} : { skipped }),
 					...(notices.length > 0 ? { warningCount: notices.length } : {}),
-					count: range.starts.filter((start) => start < end).length,
-					page: { offset, end, total: text.length },
+					count: range.starts.filter((start) => base + start < end).length,
+					page: { offset, end, total },
 					...(more === true ? { more } : {}),
 				},
 			);
 		});
 	}
+}
+function notesWindow(page: NotesPage, chars: number) {
+	const window =
+		page.kind === "notes-list" ? page.window(chars) : { rows: page.rows, start: 0, total: 0 };
+	const text = window.rows.length > 0 ? window.rows.join("\n") : page.empty;
+	return {
+		base: window.start,
+		rows: window.rows,
+		text,
+		total: window.total === 0 ? text.length : window.total,
+	};
 }
 /** Warnings repeat outside the row offsets, so keep their cost bounded even near rollover. */
 function discoveryHeader(notices: readonly string[]): string {
