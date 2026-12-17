@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
@@ -118,6 +118,35 @@ await test("truncation, replaced heads and pruning remove both line and trigram 
 	checkRows(db, 3);
 	db.exec("DELETE FROM journals");
 	checkRows(db, 0);
+});
+
+await test("removing a run tree prunes all descendants without deleting a similarly named neighbor", async (t) => {
+	const { scope, search, database, journal } = fixture(t);
+	const removed = join(scope.dir, "run");
+	const kept = join(scope.dir, "run-next");
+	for (const dir of [removed, kept]) {
+		mkdirSync(join(dir, "nested"), { recursive: true });
+		writeFileSync(join(dir, "root.jsonl"), journal("parent", "shared-marker"));
+		writeFileSync(join(dir, "nested", "child.jsonl"), journal("child", "shared-marker"));
+	}
+	assert.equal((await search("shared-marker")).hits.length, 4);
+	const db = inspect(database);
+	t.after(() => db.close());
+	checkRows(db, 12);
+	rmSync(removed, { recursive: true });
+	assert.equal((await search("shared-marker")).hits.length, 2);
+	checkRows(db, 6);
+	for (const table of ["listings", "headers", "journals"]) {
+		const paths = db
+			.prepare(`SELECT path FROM ${table}`)
+			.all()
+			.map((row) => String(row.path));
+		assert.equal(
+			paths.some((path) => path === removed || path.startsWith(removed + sep)),
+			false,
+		);
+		assert.ok(paths.some((path) => path.startsWith(kept)));
+	}
 });
 
 // Count real child-process and journal I/O in a fresh module graph. Never inherit the user's agent directory.

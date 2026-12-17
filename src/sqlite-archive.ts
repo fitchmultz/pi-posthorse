@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import { optionalString } from "./contracts.ts";
@@ -29,6 +29,11 @@ function statements(db: DatabaseSync) {
 		prune: db.prepare(
 			`DELETE FROM headers WHERE dir=? AND path NOT IN (SELECT value FROM json_each(?))`,
 		),
+		removedDirs:
+			db.prepare(`SELECT value FROM json_each((SELECT dirs FROM listings WHERE path=?))
+			EXCEPT SELECT value FROM json_each(?)`),
+		pruneHeaders: db.prepare("DELETE FROM headers WHERE dir=? OR instr(dir,?)=1"),
+		pruneListings: db.prepare("DELETE FROM listings WHERE path=? OR instr(path,?)=1"),
 	};
 }
 
@@ -177,6 +182,13 @@ class SqliteArchive implements ArchiveCache {
 		}
 		try {
 			const files = JSON.stringify(listing.files);
+			const dirs = JSON.stringify(listing.dirs);
+			// Missing subtrees won't be visited. Include the separator to keep prefix neighbors.
+			for (const row of this.sql.removedDirs.all(path, dirs)) {
+				const child = join(path, String(row.value));
+				this.sql.pruneHeaders.run(child, child + sep);
+				this.sql.pruneListings.run(child, child + sep);
+			}
 			this.sql.saveListing.run(
 				path,
 				info.dev,
@@ -184,7 +196,7 @@ class SqliteArchive implements ArchiveCache {
 				info.size,
 				info.mtimeMs,
 				info.ctimeMs,
-				JSON.stringify(listing.dirs),
+				dirs,
 				files,
 			);
 			this.sql.prune.run(path, files);
