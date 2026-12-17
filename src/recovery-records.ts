@@ -1,4 +1,4 @@
-import { isReminderType, OWNER_QUESTION_TOOL, type EntryLike } from "./contracts.ts";
+import { isReminderType, type EntryLike } from "./contracts.ts";
 import { boundedBlock, contentText, graphemes, imageSummary, imagesOf } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
@@ -17,20 +17,9 @@ type RecordSource = {
 	readonly label: string;
 	readonly content: unknown;
 };
-function ownerAnswer(entry: EntryLike, ownerQuestion: boolean): boolean {
-	const message = entry.message;
-	return (
-		ownerQuestion &&
-		entry.type === "message" &&
-		message?.role === "toolResult" &&
-		message.toolName === OWNER_QUESTION_TOOL &&
-		message.namespace === undefined &&
-		message.isError !== true
-	);
-}
 type InputOrigin = {
 	readonly delegated: boolean;
-	readonly ownerQuestion: boolean;
+	readonly answer: string | undefined;
 	readonly supersededBy?: Supersession | undefined;
 };
 function visibleCoordination(entry: EntryLike): boolean {
@@ -47,11 +36,11 @@ function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | und
 			? { kind: "delegated", label: "parent task", content: entry.message.content }
 			: { kind: "owner", label: "owner input", content: entry.message.content };
 	}
-	if (ownerAnswer(entry, origin.ownerQuestion)) {
+	if (origin.answer !== undefined) {
 		return {
 			kind: "owner",
 			label: "owner answer via ask_question",
-			content: entry.message?.content,
+			content: origin.answer,
 		};
 	}
 	if (visibleCoordination(entry)) {

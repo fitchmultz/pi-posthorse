@@ -2164,7 +2164,12 @@ for (const { callEdit, callNamespace } of [
 					async execute() {
 						return {
 							content: [{ type: "text", text: "SURVEY_OUTPUT: deployment approved" }],
-							details: {},
+							details: {
+								questions: [{ id: "q", question: "Deploy?" }],
+								answers: [{ id: "q", question: "Deploy?", answer: "Yes" }],
+								cancelled: false,
+								timedOut: false,
+							},
 						};
 					},
 				});
@@ -2226,7 +2231,7 @@ for (const { callEdit, callNamespace } of [
 	});
 }
 
-for (const outcome of ["answer", "cancelled", "error"]) {
+for (const outcome of ["answer", "cancelled", "timeout", "error"]) {
 	await test(`automatic rollover preserves bare owner question provenance (${outcome})`, async (t) => {
 		const h = await fixture(t, {
 			seed(manager) {
@@ -2247,17 +2252,21 @@ for (const outcome of ["answer", "cancelled", "error"]) {
 						if (outcome === "error") {
 							throw new Error("OWNER_QUESTION_FAILURE");
 						}
+						const question = { id: "inspect", question: "Inspect?" };
 						return {
-							content: [
-								{
-									type: "text",
-									text:
-										outcome === "cancelled"
-											? "Question cancelled by owner"
-											: "OWNER_APPROVED_INSPECTION",
-								},
-							],
-							details: {},
+							content: [{ type: "text", text: "QUESTION_RECEIPT" }],
+							details: {
+								questions: [question],
+								answers: [
+									{
+										...question,
+										answer: "OWNER_APPROVED_INSPECTION",
+										wasCustom: true,
+									},
+								],
+								cancelled: outcome === "cancelled",
+								timedOut: outcome === "timeout",
+							},
 						};
 					},
 				});
@@ -2280,30 +2289,29 @@ for (const outcome of ["answer", "cancelled", "error"]) {
 		const boundary = posthorseBoundaries(h.sessionManager);
 		assert.equal(boundary.length, 2);
 		for (const text of [requireValue(boundary[0]).summary, requireValue(nextRequest)]) {
-			if (outcome === "error") {
-				assert.doesNotMatch(text, /owner answer via ask_question/);
-				assert.match(text, /OWNER_QUESTION_FAILURE/);
-			} else {
+			if (outcome === "answer") {
 				assert.match(text, /owner answer via ask_question/);
+				assert.match(text, /OWNER_APPROVED_INSPECTION/);
+			} else {
+				assert.doesNotMatch(
+					text,
+					/owner answer via ask_question|OWNER_APPROVED_INSPECTION/,
+				);
 				assert.match(
 					text,
-					outcome === "cancelled"
-						? /Question cancelled by owner/
-						: /OWNER_APPROVED_INSPECTION/,
+					outcome === "error" ? /OWNER_QUESTION_FAILURE/ : /QUESTION_RECEIPT/,
 				);
 			}
 		}
 		for (const text of [requireValue(boundary[1]).summary, requireValue(chainedRequest)]) {
 			assert.match(text, /carried from an earlier window/);
-			if (outcome === "error") {
-				assert.doesNotMatch(text, /owner answer via ask_question|OWNER_QUESTION_FAILURE/);
-			} else {
+			if (outcome === "answer") {
 				assert.match(text, /owner answer via ask_question; carried from an earlier window/);
-				assert.match(
+				assert.match(text, /OWNER_APPROVED_INSPECTION/);
+			} else {
+				assert.doesNotMatch(
 					text,
-					outcome === "cancelled"
-						? /Question cancelled by owner/
-						: /OWNER_APPROVED_INSPECTION/,
+					/owner answer via ask_question|OWNER_QUESTION_FAILURE|OWNER_APPROVED_INSPECTION/,
 				);
 			}
 		}

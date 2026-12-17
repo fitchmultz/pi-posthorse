@@ -187,6 +187,10 @@ respect the host's effective registrations and namespace rules.
 Owner-answer recovery requires a successful result linked to a projected unnamespaced
 `ask_question` call and an effective unnamespaced registration. A registration is a host trust
 decision, not cryptographic proof that a particular extension produced the answer.
+Fitch Kit supplies completed question and answer pairs in structured details. With deferred
+delivery the pending result and later visible `fitch-kit-question-reply` share the request
+ID. Posthorse joins them in branch order across automatic windows. Context edits cannot revive
+the original answer from stale details. A question is context; only the answer is owner input.
 
 Note tracking probes the loaded SDK's local `write` preflight with a leading `@` and a Unicode
 space. Official Pi 1.10.0 strips one leading `@` and folds Unicode spaces before expansion.

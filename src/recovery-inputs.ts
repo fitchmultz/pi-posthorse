@@ -1,13 +1,13 @@
 import {
-	OWNER_QUESTION_TOOL,
 	isRecord,
 	presentText,
+	unknownArray,
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { chainsAncestry, contextStartBefore } from "./boundary.ts";
 import { contextEdits } from "./history-entries.ts";
-import { toolCalls } from "./message-text.ts";
+import { ownerAnswers } from "./owner-answers.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import {
 	formatRecord,
@@ -23,7 +23,7 @@ const MAX_ROOT_MISSION_CHARS = 1_000;
 
 type BranchLookup = {
 	readonly edits: ReturnType<typeof contextEdits>;
-	readonly ownerQuestionRegistered: boolean;
+	readonly answers: ReadonlyMap<string, string>;
 	readonly delegated: ReadonlySet<string>;
 	readonly omittedIds: ReadonlySet<string | undefined>;
 	readonly indexById: ReadonlyMap<string, number>;
@@ -45,8 +45,7 @@ function delegationPatch(entry: EntryLike): boolean | undefined {
 function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
-	ownerQuestionRegistered: boolean,
-): BranchLookup {
+): Omit<BranchLookup, "answers"> {
 	const omittedIds = new Set(
 		projected
 			.filter(({ messages }) => messages.length === 0)
@@ -68,7 +67,7 @@ function createBranchLookup(
 			delegated.add(edits.get(id)?.id ?? id);
 		}
 	}
-	return { edits, delegated, omittedIds, indexById, ownerQuestionRegistered };
+	return { edits, delegated, omittedIds, indexById };
 }
 
 function formatModelRef(
@@ -196,27 +195,13 @@ function projectedSlice(
 }
 function inputRecords(
 	entries: readonly EntryLike[],
-	projected: readonly ProjectedEntry[],
 	lookup: BranchLookup,
 	superseded?: ReadonlyMap<string, Supersession>,
 ): RecoveryRecord[] {
-	const calls = new Map(
-		projected.flatMap(({ messages }) =>
-			messages.flatMap((message) =>
-				message.role === "assistant"
-					? toolCalls(message.content).map((call) => [call.id, call] as const)
-					: [],
-			),
-		),
-	);
 	return entries.flatMap((entry) => {
-		const call = calls.get(entry.message?.toolCallId);
 		const record = recoveryRecord(entry, {
 			delegated: lookup.delegated.has(entry.id ?? ""),
-			ownerQuestion:
-				lookup.ownerQuestionRegistered &&
-				call?.name === OWNER_QUESTION_TOOL &&
-				call.namespace === undefined,
+			answer: lookup.answers.get(entry.id ?? ""),
 			supersededBy: entry.id === undefined ? undefined : superseded?.get(entry.id),
 		});
 		return record === undefined ? [] : [record];
@@ -242,19 +227,85 @@ function anchors(records: readonly RecoveryRecord[]): {
 		others: records.filter((record) => !selected.has(record)),
 	};
 }
+function hasVisibleText(content: unknown): boolean {
+	if (typeof content === "string") {
+		return content !== "";
+	}
+	return (
+		unknownArray(content)?.some(
+			(part) =>
+				isRecord(part) && part.type === "text" && presentText(part.text) !== undefined,
+		) === true
+	);
+}
+function conversational(entry: EntryLike): boolean {
+	if (entry.type === "message") {
+		return entry.message?.role !== "system";
+	}
+	return entry.type === "custom_message" || entry.type === "branch_summary";
+}
+function ownerReplyId(
+	entry: EntryLike,
+	lookup: BranchLookup,
+	replies: ReadonlySet<string>,
+): string | undefined {
+	if (entry.message?.role !== "user" || entry.id === undefined) {
+		return undefined;
+	}
+	const id = lookup.edits.get(entry.id)?.id ?? entry.id;
+	if (lookup.delegated.has(id) || !(replies.has(id) || replies.has(entry.id))) {
+		return undefined;
+	}
+	return id;
+}
+/** Only selected direct replies and replies straddling the tail cut need pointers. */
+function replyLinks(
+	entries: readonly EntryLike[],
+	lookup: BranchLookup,
+	selected: readonly RecoveryRecord[],
+	options: { readonly retained: ReadonlySet<string>; readonly chainStart: number },
+): string[] {
+	const replies = new Set([...selected.map(({ id }) => id), ...options.retained]);
+	const links: string[] = [];
+	let previous: EntryLike | undefined;
+	for (let i = options.chainStart; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry === undefined || !conversational(entry)) {
+			continue;
+		}
+		const before = previous;
+		previous = entry;
+		const id = ownerReplyId(entry, lookup, replies);
+		if (before !== undefined && id !== undefined) {
+			const [assistant] = projectedSlice([before], lookup, options.retained);
+			const link = assistantLink(id, assistant);
+			if (link !== undefined) {
+				links.push(link);
+			}
+		}
+	}
+	return links.reverse();
+}
+function assistantLink(id: string, before: EntryLike | undefined): string | undefined {
+	const message = before?.message;
+	if (
+		before?.id === undefined ||
+		message?.role !== "assistant" ||
+		message.stopReason !== "stop"
+	) {
+		return undefined;
+	}
+	return hasVisibleText(message.content)
+		? `Assistant context only (not owner input) before ${id}: history read id ${before.id}`
+		: undefined;
+}
 function windowDirectives(
 	entries: readonly EntryLike[],
 	bounds: { readonly start: number; readonly end: number },
 	lookup: BranchLookup,
 ): RecoveryRecord[] {
 	const restored = projectedSlice(entries.slice(bounds.start, bounds.end), lookup);
-	const historical = restored.map((sourceEntry) => ({
-		sourceEntry,
-		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
-	}));
-	return inputRecords(restored, historical, lookup).filter(
-		(record) => record.kind !== "coordination",
-	);
+	return inputRecords(restored, lookup).filter((record) => record.kind !== "coordination");
 }
 type EarlierWindow = {
 	readonly closedBy: EntryLike;
@@ -444,16 +495,23 @@ export function recoveryInputs(
 	readonly checkpoint?: EntryLike | undefined;
 	readonly skipped: readonly string[];
 	readonly chainStart: number;
+	readonly links: readonly string[];
 } {
 	const { ownerQuestionRegistered, retained, maxChars } = options;
-	const lookup = createBranchLookup(entries, projected, ownerQuestionRegistered);
+	const branch = createBranchLookup(entries, projected);
 	const { currentStart, currentBoundary, chainStart, windows } = earlierWindowSlices(
 		entries,
-		lookup.indexById,
+		branch.indexById,
 	);
+	const lookup: BranchLookup = {
+		...branch,
+		answers: ownerQuestionRegistered
+			? ownerAnswers(entries, projected, currentStart, branch.edits)
+			: new Map(),
+	};
 	const currentSlice = entries.slice(currentStart);
 	const { carried, checkpoint, skipped } = recoveryAncestry(entries, lookup, {
-		current: inputRecords(projectedSlice(currentSlice, lookup), projected, lookup),
+		current: inputRecords(projectedSlice(currentSlice, lookup), lookup),
 		currentBoundary,
 		windows,
 		retained,
@@ -461,7 +519,9 @@ export function recoveryInputs(
 	});
 	const superseded = supersededCoordinationMap(entries, projected, { retained });
 	const { fixed, others } = anchors(
-		inputRecords(projectedSlice(currentSlice, lookup, retained), projected, lookup, superseded),
+		inputRecords(projectedSlice(currentSlice, lookup, retained), lookup, superseded),
 	);
-	return { fixed: [...carried, ...fixed], others, checkpoint, skipped, chainStart };
+	const selected = [...carried, ...fixed];
+	const links = replyLinks(entries, lookup, selected, { retained, chainStart });
+	return { fixed: selected, others, checkpoint, skipped, chainStart, links };
 }
