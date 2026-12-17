@@ -68,34 +68,24 @@ function roll(manager: SessionManager, kept: string | null = null) {
 	);
 }
 
-await test("legacy blocking question text survives rollover, but status notices do not become answers", () => {
+await test("a successful bare blocking answer survives rollover without interpreting the owner's words", () => {
 	const manager = SessionManager.inMemory();
-	const call = fauxToolCall("ask_question", { question: "Which color?" });
-	const id = manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
-	for (const text of [
-		"Blue",
-		"Question cancelled by owner",
-		"User cancelled the question.",
-		"Timed out after 5 minutes.",
-		"Question pending.",
-	]) {
-		manager.branch(id);
-		manager.appendMessage({
-			role: "toolResult",
-			toolCallId: call.id,
-			toolName: call.name,
-			isError: false,
-			timestamp: 2,
-			content: [{ type: "text", text }],
-			details: {},
-		});
-		roll(manager);
-		if (text === "Blue") {
-			assert.match(recover(manager), /owner answer via ask_question[^\n]+\nBlue/);
-		} else {
-			assert.doesNotMatch(recover(manager), /owner answer via/);
-		}
-	}
+	const call = fauxToolCall("ask_question", { question: "What should stay running?" });
+	manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	const text = "Cancelled the rollout; keep staging running";
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		isError: false,
+		timestamp: 2,
+		content: [{ type: "text", text }],
+		details: {},
+	});
+	roll(manager);
+	const handoff = recover(manager);
+	assert.match(handoff, /owner answer via ask_question; carried/);
+	assert.ok(handoff.includes(text));
 });
 
 await test("a delayed answer survives an intervening rollover, later coordination and another rollover", () => {

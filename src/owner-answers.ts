@@ -57,12 +57,7 @@ function blockingAnswer(message: MessageLike, call: ToolCallLike): string | unde
 	if (isRecord(args) && args.delivery === "steer") {
 		return undefined;
 	}
-	const text = contentText(message.content).trim();
-	return /^(?:(?:user |question )?cancelled|question pending|timed out|a timeout does not answer)\b/iu.test(
-		text,
-	)
-		? undefined
-		: presentText(text);
+	return presentText(contentText(message.content).trim());
 }
 function resultAnswer(
 	message: MessageLike | undefined,

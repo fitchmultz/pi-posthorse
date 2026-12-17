@@ -187,7 +187,8 @@ respect the host's effective registrations and namespace rules.
 Owner-answer recovery requires a successful result linked to a projected unnamespaced
 `ask_question` call and an effective unnamespaced registration. A registration is a host trust
 decision, not cryptographic proof that a particular extension produced the answer.
-Blocking tools may return plain text. Fitch Kit supplies structured answers. With deferred
+For a plain-text blocking tool, success means the text is the answer. Report cancellations
+and timeouts as structured flags or errors. Fitch Kit supplies structured answers. With deferred
 delivery the pending result and later visible `fitch-kit-question-reply` share the request
 ID. Posthorse joins them in branch order across automatic windows. Context edits cannot revive
 the original answer from stale details. A question is context; only the answer is owner input.
