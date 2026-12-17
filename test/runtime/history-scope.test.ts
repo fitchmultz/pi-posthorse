@@ -16,8 +16,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, mock } from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { requireValue, record, stringValue } from "../harness.ts";
+import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import { fixtureAgentDir, requireValue, record, stringValue } from "../harness.ts";
 import {
 	type TestContext,
 	emptyProjection,
@@ -54,6 +54,7 @@ await test("repeated project searches reuse listings, but discover nested moves 
 	writeSmallBoundedJournal(main, { id: "main", cwd: root }, "m", "scope-token main", 1_000);
 	writeSmallBoundedJournal(sibling, { id: "fork", cwd: nested }, "f", "scope-token fork", 2_000);
 	const { tools, context } = await setup();
+	assert.equal(getAgentDir(), fixtureAgentDir, "history must not use the caller's Pi cache");
 	const ctx = {
 		...context,
 		cwd: root,
@@ -70,6 +71,7 @@ await test("repeated project searches reuse listings, but discover nested moves 
 	syncBuiltinESMExports();
 	try {
 		const initial = await search();
+		assert.ok(existsSync(join(fixtureAgentDir, "cache", "posthorse")));
 		assert.match(initial, /scope-token main/u);
 		assert.doesNotMatch(initial, /scope-token fork/u);
 		assert.equal(

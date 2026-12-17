@@ -32,6 +32,7 @@ function fixture(t: TestContext) {
 	const search = (query: string, cursor?: string, active: readonly ProjectedEntry[] = []) => {
 		const source: HistorySource = {
 			launchScope: scope,
+			agentDir: () => dir,
 			projectScope: () => scope,
 			projection: () => active,
 			branch: () => [],
