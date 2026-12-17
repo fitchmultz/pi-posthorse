@@ -3,6 +3,13 @@ import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
+import { replyContent } from "../../src/message-text.ts";
+import {
+	formatQuote,
+	formatRecord,
+	indexLine,
+	type RecoveryRecord,
+} from "../../src/recovery-records.ts";
 import { buildAutoHandoff } from "../../src/recovery.ts";
 
 const { buildSessionProjection, SessionManager } = sdk;
@@ -226,6 +233,64 @@ await test("a selected passage stays separate from the owner's reply through edi
 	manager.appendContextEdit(id, { content: "Wait for me." });
 	assert.doesNotMatch(recover(manager), /Publish|Do not publish/u);
 	assert.ok(recover(manager).includes(`history read id ${adjacent}`));
+});
+
+await test("a reply with an introduction keeps each decision paired with its selection across rollovers", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "Review the release.", timestamp: 1 });
+	const text =
+		"Intro.\n\nReplying to:\n> Publish now.\n\nWait.\n\nReplying to:\n> Cancel tests.\n\nKeep testing.";
+	const id = manager.appendMessage({ role: "user", content: text, timestamp: 2 });
+	const first = recover(manager);
+	manager.appendMessage({ role: "user", content: "What changed?", timestamp: 3 });
+	const indexed = recover(manager);
+	roll(manager);
+	const carried = recover(manager);
+	const host: typeof sdk & { parseReplyBlock?: (input: string) => unknown } = sdk;
+	if (host.parseReplyBlock === undefined || host.parseReplyBlock(text) === null) {
+		assert.ok(first.includes(`entry ${id}]\n${text}`));
+		assert.ok(carried.includes(`entry ${id}]\n${text}`));
+		return;
+	}
+	const paired =
+		"Intro.\n[1] Wait.\n[2] Keep testing.\nQuoted context only:\n[1] Publish now.\n[2] Cancel tests.";
+	assert.ok(first.includes(`entry ${id}]\n${paired}`));
+	assert.ok(carried.includes(`entry ${id}]\n${paired}`));
+	assert.ok(indexed.includes(`entry ${id}] ${paired.replaceAll("\n", " ")}`));
+});
+
+await test("clipped selections keep their reply numbers even when an answer is empty", () => {
+	const first = `Publish ${"x".repeat(5000)}`;
+	const second = `Deploy ${"y".repeat(5000)}`;
+	const record: RecoveryRecord = {
+		id: "reply",
+		timestamp: "now",
+		label: "owner input",
+		kind: "owner",
+		...replyContent({
+			quote: `${first}\n\n${second}`,
+			reply: "Intro.\n\nWait.",
+			parts: [
+				{ quote: null, reply: "Intro." },
+				{ quote: first, reply: "Wait." },
+				{ quote: second, reply: "" },
+			],
+		}),
+	};
+	const input = formatRecord(record, 4000);
+	assert.equal(
+		input,
+		"[owner input | now | entry reply]\nIntro.\n[1] Wait.\n[2] (no reply text)",
+	);
+	const quote = formatQuote(record, input, 200);
+	assert.match(quote, /^\nQuoted context only:\n\[1\] Publish/u);
+	assert.match(quote, /\n\[2\] Deploy/u);
+	assert.ok(quote.length <= 200);
+	assert.equal(formatQuote(record, input, 0), "");
+	assert.match(
+		indexLine(record),
+		/Intro\. \[1\] Wait\. \[2\] \(no reply text\) Quoted context only: \[1\] Publish.*\[2\] Deploy/u,
+	);
 });
 
 await test("a long quote with no owner text neither becomes a directive nor crowds out an earlier hold", () => {

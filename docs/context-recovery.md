@@ -117,7 +117,9 @@ carried instructions and task notes through `/rollover`. Both `/new-context` and
 end that chain and deliberately keep no recent tail.
 
 When Pi provides `parseReplyBlock`, the recovery record puts your reply first and labels the
-selected passage as context only. It uses the latest edit and skips the link to the immediately
+selected passage as context only. If Pi returns separate parts for a message, matching numbers
+link each answer to its passage, even if one answer is blank. Your introduction stays first.
+The record uses the latest edit and skips the link to the immediately
 preceding assistant message, which may be unrelated. History keeps the original entry and its
 edits. On hosts without the parser, the whole message remains ordinary text.
 

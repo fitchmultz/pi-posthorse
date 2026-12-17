@@ -9,6 +9,7 @@ import {
 	type MessageLike,
 	type ToolCallLike,
 } from "./contracts.ts";
+import type { ReplyBlock } from "./host.ts";
 
 export const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -117,6 +118,25 @@ export function contentText(content: unknown): string {
 		.map(blockText)
 		.filter((text) => text !== "")
 		.join("\n");
+}
+/** Keep owner words and quoted context separate, using matching numbers for sequential replies. */
+export function replyContent(block: ReplyBlock): {
+	text: string;
+	quote: string | readonly string[];
+} {
+	if (block.parts === undefined) {
+		return { text: block.reply, quote: block.quote };
+	}
+	const quote: string[] = [];
+	const replies = block.parts.map((part) => {
+		if (part.quote === null) {
+			return part.reply;
+		}
+		quote.push(part.quote);
+		const text = part.reply.trim();
+		return `[${quote.length}] ${text === "" ? "(no reply text)" : text}`;
+	});
+	return { text: replies.join("\n"), quote };
 }
 export function textOf(message: MessageLike): string {
 	const text = contentText(message.content);

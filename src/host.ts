@@ -17,7 +17,11 @@ const INVALID_EXECUTION_CWD =
 // Fitch Pi leaves journal images on disk. Official Pi ignores the extra argument.
 const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
 
-type ReplyBlock = { readonly quote: string; readonly reply: string };
+export type ReplyBlock = {
+	readonly quote: string;
+	readonly reply: string;
+	readonly parts?: readonly { readonly quote: string | null; readonly reply: string }[];
+};
 function isReplyParser(value: unknown): value is (text: string) => ReplyBlock | null {
 	return typeof value === "function";
 }
