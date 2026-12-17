@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.91 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep sequential replies paired with their quoted passages across rollover (PIF-399) (#299) ([4e4160b](https://github.com/fitchmultz/pi-posthorse/commit/4e4160b6cc481b0b0cf8bf685b85fa6eb4b9e2e3))
+
+### What's Changed
+
+- Keep each reply paired with its selection across rollover (PIF-399) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/299
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.90...v0.10.91
+
 ## 0.10.90 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
