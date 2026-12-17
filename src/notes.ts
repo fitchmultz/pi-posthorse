@@ -309,58 +309,9 @@ async function appendNote(
 	});
 	return textResult(noteAppendReceipt(path), [], { kind: "note-append" });
 }
-/** Native byte search can reject a missing literal portion of an ID, path or error code. */
-function invariantBytes(lower: string) {
-	let literal = "";
-	for (const [part] of lower.matchAll(/[^a-z]+/gu)) {
-		if (part.length > literal.length) {
-			literal = part;
-		}
-	}
-	return literal.length === 0 ? undefined : Buffer.from(literal);
-}
-/** Both cases share a Horspool skip distance. Candidates and expensive partial
- * matches go through the exact JS matcher. */
-function asciiFilter(lower: string) {
-	const needle = invariantBytes(lower);
-	const prefix = lower.slice(0, 32);
-	const upper = prefix.toUpperCase();
-	const last = prefix.length - 1;
-	const skip = new Uint8Array(128).fill(prefix.length);
-	for (let i = 0; i < last; i++) {
-		skip[prefix.charCodeAt(i)] = last - i;
-		skip[upper.charCodeAt(i)] = last - i;
-	}
-	return (data: Buffer) => {
-		if (needle !== undefined && !data.includes(needle)) {
-			return false;
-		}
-		// Repeated suffixes can match almost the whole prefix at every one-byte shift.
-		let remaining = data.length * 2;
-		for (let end = last; end < data.length;) {
-			let index = last;
-			while (index >= 0) {
-				if (remaining-- === 0) {
-					return true;
-				}
-				const value = data[end - last + index];
-				if (value !== prefix.charCodeAt(index) && value !== upper.charCodeAt(index)) {
-					break;
-				}
-				index--;
-			}
-			if (index < 0) {
-				return true;
-			}
-			end += skip[data.readUInt8(end)] ?? 1;
-		}
-		return false;
-	};
-}
 function searchFilter(query: string) {
-	const lower = query.toLowerCase();
-	const possible = isAscii(Buffer.from(query)) ? asciiFilter(lower) : undefined;
-	return { lower, possible };
+	const ascii = isAscii(Buffer.from(query)) ? new RegExp(RegExp.escape(query), "i") : undefined;
+	return { lower: query.toLowerCase(), ascii };
 }
 /** One note's matching lines as `path:line: excerpt` rows. */
 function matchingLines(
@@ -368,17 +319,22 @@ function matchingLines(
 	bytes: Buffer,
 	filter: ReturnType<typeof searchFilter>,
 ): string[] {
-	// Even ASCII queries can match Unicode (İ or K). Never byte-filter Unicode.
-	if (
-		isBinary(bytes) ||
-		(filter.possible !== undefined && isAscii(bytes) && !filter.possible(bytes))
-	) {
+	if (isBinary(bytes)) {
 		return [];
 	}
-	const text = bytes.toString("utf8");
 	const query = filter.lower;
-	if (!text.toLowerCase().includes(query)) {
-		return [];
+	let text: string;
+	if (filter.ascii !== undefined && isAscii(bytes)) {
+		text = bytes.toString("latin1");
+		if (!filter.ascii.test(text)) {
+			return [];
+		}
+	} else {
+		// Even ASCII queries can match Unicode (İ or K) after lowercasing.
+		text = bytes.toString("utf8");
+		if (!text.toLowerCase().includes(query)) {
+			return [];
+		}
 	}
 	const label = name();
 	return text.split("\n").flatMap((line, index) => {
