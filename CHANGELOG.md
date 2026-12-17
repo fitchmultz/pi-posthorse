@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.87 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Use native literal regex search for ASCII notes (#296) ([e6cb8c4](https://github.com/fitchmultz/pi-posthorse/commit/e6cb8c4cf322f30f46dd4b539e8ecf170017fe1f))
+
+### What's Changed
+
+- Use native literal regex search for ASCII notes by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/296
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.86...v0.10.87
+
 ## 0.10.86 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
