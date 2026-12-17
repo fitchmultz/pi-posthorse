@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { searchIndexed } from "../../src/archive-index.ts";
 import type { HistoryHit, ProjectedEntry } from "../../src/contracts.ts";
 import { cursorFor } from "../../src/history-cursor.ts";
 import { historyHit } from "../../src/history-entries.ts";
@@ -257,3 +258,37 @@ await test(
 		}
 	},
 );
+
+await test("searchIndexed rejects a journal replaced between stat and open so streaming runs instead", async (t) => {
+	const { file, write } = fixture(t);
+	write([user("old", null, "beacon alpha")]);
+	utimesSync(file, new Date(1000), new Date(1000));
+	const staleStat = await fs.stat(file);
+	const firstOffset = (await fs.readFile(file, "utf8")).indexOf("\r\n") + 2;
+	const seenFirst: string[] = [];
+	assert.equal(
+		await searchIndexed(file, { info: staleStat, starts: [firstOffset] }, undefined, {
+			needed: () => "all",
+			match: (entry) => {
+				seenFirst.push(entry.entry.id ?? "");
+			},
+		}),
+		true,
+	);
+	assert.deepEqual(seenFirst, ["old"]);
+
+	// Replace the file after capturing staleStat; searchIndexed must validate handle.stat() and bail.
+	write([user("new", null, "completely different replacement text")]);
+	utimesSync(file, new Date(2000), new Date(2000));
+	const seenStale: string[] = [];
+	assert.equal(
+		await searchIndexed(file, { info: staleStat, starts: [firstOffset] }, undefined, {
+			needed: () => "all",
+			match: (entry) => {
+				seenStale.push(entry.entry.id ?? "");
+			},
+		}),
+		false,
+	);
+	assert.deepEqual(seenStale, []);
+});

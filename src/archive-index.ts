@@ -1,6 +1,6 @@
 import { open, type FileHandle } from "node:fs/promises";
 import { MAX_INDEX_ROWS, type ArchiveOffsets } from "./archive-filter.ts";
-import { StatCache } from "./bounded-cache.ts";
+import { matchesStat, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
@@ -174,6 +174,10 @@ export async function searchIndexed(
 	const handle = await open(file, "r");
 	try {
 		const { info, starts } = candidates;
+		if (!matchesStat(await handle.stat(), info)) {
+			indexes.delete(file);
+			return false;
+		}
 		const cached = indexes.get(file, info);
 		const rows =
 			cached === undefined ? await buildIndex(handle, info.size, signal) : cached.value;
