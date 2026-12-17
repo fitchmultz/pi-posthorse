@@ -7,6 +7,7 @@ import {
 	graphemes,
 	imageSummary,
 	imagesOf,
+	replyContent,
 } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
@@ -17,7 +18,7 @@ export type RecoveryRecord = {
 	readonly kind: "owner" | "delegated" | "coordination";
 	readonly label: string;
 	readonly text: string;
-	readonly quote?: string | undefined;
+	readonly quote?: string | readonly string[] | undefined;
 	readonly supersededBy?: Supersession | undefined;
 	readonly maxChars?: number | undefined;
 };
@@ -73,8 +74,9 @@ function recordLabel(source: RecordSource, supersededBy: Supersession | undefine
 }
 function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
 	const raw = contentText(source.content);
-	const block = source.label === "owner input" ? parseReplyBlock(raw) : null;
-	const text = (block?.reply ?? raw).trim();
+	const parsed = source.label === "owner input" ? parseReplyBlock(raw) : null;
+	const block = parsed === null ? null : replyContent(parsed);
+	const text = (block?.text ?? raw).trim();
 	const summary =
 		source.label === "owner answer via ask_question"
 			? ""
@@ -82,10 +84,9 @@ function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "tex
 	const body = [text, summary === "" ? "" : `${summary} — recover with history read id ${id}`]
 		.filter((part) => part !== "")
 		.join("\n");
-	if (block !== null) {
-		return { text: body === "" ? "(no reply text)" : body, quote: block.quote };
-	}
-	return { text: body === "" ? "(non-text content; recover the entry from history)" : body };
+	const empty =
+		block === null ? "(non-text content; recover the entry from history)" : "(no reply text)";
+	return { text: body === "" ? empty : body, quote: block?.quote };
 }
 export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
 	const source = recordSource(entry, origin);
@@ -110,6 +111,40 @@ function recordHeader(record: RecoveryRecord): string {
 	return `[${record.label} | ${record.timestamp} | entry ${record.id}]`;
 }
 const QUOTE_LABEL = "Quoted context only:";
+/** The per-block limit at which the blocks fit the budget together; short blocks leave room to long ones. */
+export function sharedLimit(lengths: readonly number[], budget: number): number {
+	let remaining = budget;
+	const ascending = lengths
+		.map((length) => Math.min(length, MAX_RECOVERY_RECORD_CHARS))
+		.toSorted((a, b) => a - b);
+	for (const [index, length] of ascending.entries()) {
+		const share = Math.floor(remaining / (ascending.length - index));
+		if (length > share) {
+			return share;
+		}
+		remaining -= length;
+	}
+	return MAX_RECOVERY_RECORD_CHARS;
+}
+/** Clip each passage independently so truncation never drops the number linking it to its reply. */
+function quoteText(quotes: RecoveryRecord["quote"], room: number, clip: typeof excerpt): string {
+	if (quotes === undefined || room <= 0) {
+		return "";
+	}
+	if (typeof quotes === "string") {
+		return clip(quotes, room);
+	}
+	const parts = quotes.map((quote, index) => ({ quote, label: `[${index + 1}] ` }));
+	const available = room - parts.reduce((cost, { label }) => cost + label.length + 1, -1);
+	if (available < quotes.length) {
+		return "";
+	}
+	const limit = sharedLimit(
+		quotes.map((quote) => quote.length),
+		available,
+	);
+	return parts.map(({ quote, label }) => label + clip(quote, limit)).join("\n");
+}
 export function formatRecord(record: RecoveryRecord, limit: number): string {
 	return boundedBlock(
 		recordHeader(record),
@@ -121,22 +156,25 @@ export function formatQuote(record: RecoveryRecord, input: string, limit: number
 	const cap = record.maxChars ?? MAX_RECOVERY_RECORD_CHARS;
 	const prefix = `\n${QUOTE_LABEL}\n`;
 	const room = Math.min(limit, cap - input.length) - prefix.length;
-	return record.quote === undefined || room <= 0 ? "" : prefix + excerpt(record.quote, room);
+	const text = quoteText(record.quote, room, excerpt);
+	return text === "" ? "" : prefix + text;
+}
+function preview(text: string, limit: number): string {
+	const line = text.replace(/\s+/g, " ").trim();
+	if (line.length <= limit) {
+		return line;
+	}
+	const end = graphemes.segment(line).containing(limit - 1)?.index ?? 0;
+	return `${line.slice(0, end)}…`;
 }
 export function indexLine(record: RecoveryRecord): string {
 	const header = recordHeader(record);
 	if (record.kind === "coordination") {
 		return header;
 	}
-	const input = record.text.replace(/\s+/g, " ").trim();
 	const limit = 120;
-	const preview =
-		record.quote !== undefined && input.length + QUOTE_LABEL.length + 2 < limit
-			? `${input} ${QUOTE_LABEL} ${record.quote.replace(/\s+/g, " ").trim()}`
-			: input;
-	if (preview.length <= limit) {
-		return `${header} ${preview}`;
-	}
-	const end = graphemes.segment(preview).containing(limit - 1)?.index ?? 0;
-	return `${header} ${preview.slice(0, end)}…`;
+	const input = preview(record.text, limit);
+	const room = limit - input.length - QUOTE_LABEL.length - 2;
+	const context = quoteText(record.quote, room, preview).replaceAll("\n", " ");
+	return context === "" ? `${header} ${input}` : `${header} ${input} ${QUOTE_LABEL} ${context}`;
 }

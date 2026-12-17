@@ -17,6 +17,7 @@ import {
 	formatRecord,
 	indexLine,
 	MAX_RECOVERY_RECORD_CHARS,
+	sharedLimit,
 	type RecoveryRecord,
 } from "./recovery-records.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
@@ -272,21 +273,6 @@ function renderIndex(records: readonly RecoveryRecord[], available: number): str
 			: []),
 		...listed,
 	].join("\n");
-}
-/** The per-block limit at which the blocks fit the budget together; short blocks leave room to long ones. */
-function sharedLimit(lengths: readonly number[], budget: number): number {
-	let remaining = budget;
-	const ascending = lengths
-		.map((length) => Math.min(length, MAX_RECOVERY_RECORD_CHARS))
-		.toSorted((a, b) => a - b);
-	for (const [index, length] of ascending.entries()) {
-		const share = Math.floor(remaining / (ascending.length - index));
-		if (length > share) {
-			return share;
-		}
-		remaining -= length;
-	}
-	return MAX_RECOVERY_RECORD_CHARS;
 }
 type ChainNotes = ReturnType<typeof sessionNotesEvidence> & {
 	readonly span: RetainedSpan | undefined;
