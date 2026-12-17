@@ -109,18 +109,19 @@ export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryR
 function recordHeader(record: RecoveryRecord): string {
 	return `[${record.label} | ${record.timestamp} | entry ${record.id}]`;
 }
-/** Quoted context must not displace earlier directives from the carry budget. */
-export function inputLength(record: RecoveryRecord): number {
-	return recordHeader(record).length + 1 + record.text.length;
-}
 const QUOTE_LABEL = "Quoted context only:";
 export function formatRecord(record: RecoveryRecord, limit: number): string {
-	const effectiveLimit = Math.min(limit, record.maxChars ?? limit);
-	const input = boundedBlock(recordHeader(record), record.text, effectiveLimit);
-	const room = effectiveLimit - input.length - QUOTE_LABEL.length - 2;
-	return record.quote === undefined || room <= 0
-		? input
-		: `${input}\n${QUOTE_LABEL}\n${excerpt(record.quote, room)}`;
+	return boundedBlock(
+		recordHeader(record),
+		record.text,
+		Math.min(limit, record.maxChars ?? limit),
+	);
+}
+export function formatQuote(record: RecoveryRecord, input: string, limit: number): string {
+	const cap = record.maxChars ?? MAX_RECOVERY_RECORD_CHARS;
+	const prefix = `\n${QUOTE_LABEL}\n`;
+	const room = Math.min(limit, cap - input.length) - prefix.length;
+	return record.quote === undefined || room <= 0 ? "" : prefix + excerpt(record.quote, room);
 }
 export function indexLine(record: RecoveryRecord): string {
 	const header = recordHeader(record);

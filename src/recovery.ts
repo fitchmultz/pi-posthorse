@@ -13,6 +13,7 @@ import { contextEdits } from "./history-entries.ts";
 import { backgroundCodemodeCalls, boundedBlock, excerpt } from "./message-text.ts";
 import { recoveryInputs } from "./recovery-inputs.ts";
 import {
+	formatQuote,
 	formatRecord,
 	indexLine,
 	MAX_RECOVERY_RECORD_CHARS,
@@ -415,7 +416,18 @@ export function buildAutoRecovery(
 		priorCheckpoint(priorWindow, fixedLimit),
 		skippedRecords(history.skipped, fixedLimit),
 	]);
-	const fixedInputs = [inputHeader, ...fixed.map((record) => formatRecord(record, fixedLimit))];
+	// Reserve every directive before sharing the remaining room among selected passages.
+	const inputs = fixed.map((record) => ({ record, text: formatRecord(record, fixedLimit) }));
+	const quoteLimit = sharedLimit(
+		inputs.map(
+			({ record, text }) => formatQuote(record, text, MAX_RECOVERY_RECORD_CHARS).length,
+		),
+		Math.max(0, fixedBudget - joined([...inputs.map(({ text }) => text), prior]).length),
+	);
+	const fixedInputs = [
+		inputHeader,
+		...inputs.map(({ record, text }) => text + formatQuote(record, text, quoteLimit)),
+	];
 	const fixedParts = [preamble, ...fixedInputs];
 	const renderedBatch = renderBatch(plan, fixedParts, prior, maxChars);
 	const indexHeader = "Other current-window inputs, oldest first (recover with history read):";

@@ -246,6 +246,29 @@ await test("a long quote with no owner text neither becomes a directive nor crow
 	assert.ok(carried.length <= MAX_HANDOFF_CHARS);
 });
 
+await test("carried replies share only the space left after other owner directives", () => {
+	const manager = SessionManager.inMemory();
+	const instruction = `${"a".repeat(990)} Keep the staging database. ${"b".repeat(990)}`;
+	manager.appendMessage({ role: "user", content: instruction, timestamp: 1 });
+	for (let index = 0; index < 10; index++) {
+		manager.appendMessage({
+			role: "user",
+			content: `Replying to:\n> ${"x".repeat(4000)}\n\nCheck ${index}.`,
+			timestamp: index + 2,
+		});
+	}
+	roll(manager);
+	const carried = recover(manager);
+	assert.ok(carried.length <= MAX_HANDOFF_CHARS);
+	assert.match(carried, /Check 9\./u);
+	if ("parseReplyBlock" in sdk) {
+		assert.ok(carried.includes(instruction));
+		assert.equal(carried.split("Quoted context only:").length - 1, 10);
+	} else {
+		assert.match(carried, /Replying to:\n> xxx/u);
+	}
+});
+
 await test("adjacent context never takes room from the mission or directives and never crosses a reset", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({

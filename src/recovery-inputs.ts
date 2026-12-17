@@ -10,7 +10,7 @@ import { contextEdits } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import {
-	inputLength,
+	formatRecord,
 	MAX_RECOVERY_RECORD_CHARS,
 	recoveryRecord,
 	type RecoveryRecord,
@@ -378,7 +378,7 @@ function newestThatFit(
 		};
 		context.seen.add(directive.id);
 		records.unshift(record);
-		used += inputLength(record);
+		used += formatRecord(record, Number.MAX_SAFE_INTEGER).length;
 	}
 	return { records, used };
 }
