@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.85 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf(history): cache session headers and directory listings across processes (#293) ([07b7b4d](https://github.com/fitchmultz/pi-posthorse/commit/07b7b4d42e752c734b84df4b1042c4cb96dd83d1))
+
+### What's Changed
+
+- perf(history): cache session headers and directory listings across processes by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/293
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.84...v0.10.85
+
 ## 0.10.84 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
