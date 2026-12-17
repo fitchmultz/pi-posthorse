@@ -1,5 +1,6 @@
 import { readdir, realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { BoundedCache, matchesStat } from "./bounded-cache.ts";
 import { errorCode, presentText } from "./contracts.ts";
 import { isPublicationTemporaryName } from "./files.ts";
 import {
@@ -27,7 +28,11 @@ async function statIfPresent(path: string) {
 	}
 }
 /** Preserve depth-first listing order and recheck later entries after visiting each folder. */
-async function* folderEntries(directory: string, signal: AbortSignal | undefined) {
+async function* folderEntries(
+	directory: string,
+	signal: AbortSignal | undefined,
+	aliases: Map<string, string | undefined>,
+) {
 	const entries = (await readdir(directory, { withFileTypes: true })).filter(
 		(entry) => !isPublicationTemporaryName(entry.name),
 	);
@@ -48,6 +53,9 @@ async function* folderEntries(directory: string, signal: AbortSignal | undefined
 		);
 		for (const { path, info, alias } of listed) {
 			start += 1;
+			if (alias) {
+				aliases.set(path, info === undefined ? undefined : canonicalPath(path));
+			}
 			if (info !== undefined) {
 				yield { path, info, alias };
 			}
@@ -58,6 +66,8 @@ async function* folderEntries(directory: string, signal: AbortSignal | undefined
 	}
 }
 type WalkState = {
+	readonly directories: NoteFile[];
+	readonly aliases: Map<string, string | undefined>;
 	readonly ancestors: readonly string[];
 	readonly scope: NoteScope;
 	readonly notice: (text: string) => void;
@@ -85,8 +95,9 @@ async function walk(
 	}
 	const next: WalkState = { ...state, ancestors: [...state.ancestors, root] };
 	const files: NoteFile[] = [];
-	for await (const { path, info, alias } of folderEntries(directory, signal)) {
+	for await (const { path, info, alias } of folderEntries(directory, signal, state.aliases)) {
 		if (info.isDirectory()) {
+			state.directories.push({ path, ...fileIdentity(info) });
 			for (const file of await walk(path, signal, next)) {
 				files.push(file);
 			}
@@ -96,27 +107,116 @@ async function walk(
 	}
 	return files;
 }
-export async function notesUnder(
-	scope: NoteScope,
-	folder: string | undefined,
-	options: { readonly signal: AbortSignal | undefined; readonly notice: (text: string) => void },
-): Promise<NoteFile[]> {
-	const requested = presentText(folder);
-	const target =
-		requested === undefined || requested === "."
-			? scopeDirectory(scope)
-			: notePath(scope, requested);
-	if (isPublicationTemporaryName(basename(target))) {
-		return [];
+type Inventory = {
+	readonly directories: readonly NoteFile[];
+	readonly files: readonly NoteFile[];
+	readonly aliases: ReadonlyMap<string, string | undefined>;
+};
+
+/** A dangling link can become readable, or an ancestor link retargeted, without touching the scope. */
+async function unchangedAliases(aliases: Inventory["aliases"]): Promise<boolean> {
+	for (const [path, target] of aliases) {
+		if (
+			target === undefined
+				? (await statIfPresent(path)) !== undefined
+				: canonicalPath(path) !== target
+		) {
+			return false;
+		}
 	}
-	const info = await statIfPresent(target);
-	options.signal?.throwIfAborted();
-	if (info === undefined) {
-		return [];
+	return true;
+}
+
+/** A directory timestamp covers names, not in-place writes or changes below a child directory. */
+async function unchanged(
+	items: readonly NoteFile[],
+	signal: AbortSignal | undefined,
+): Promise<boolean> {
+	for (let start = 0; start < items.length; start += WALK_BATCH) {
+		signal?.throwIfAborted();
+		const batch = items.slice(start, start + WALK_BATCH);
+		const current = await Promise.all(batch.map((item) => statIfPresent(item.path)));
+		if (
+			!batch.every((item, index) => {
+				const info = current[index];
+				return info !== undefined && matchesStat(item, info);
+			})
+		) {
+			return false;
+		}
 	}
-	const files = info.isDirectory()
-		? await walk(target, options.signal, { scope, ancestors: [], notice: options.notice })
-		: [{ path: target, ...fileIdentity(info) }];
-	options.signal?.throwIfAborted();
-	return files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	return true;
+}
+
+export class NoteInventory {
+	readonly #scopes = new BoundedCache<string, Inventory>({ maxEntries: 64 });
+
+	invalidate(scope: NoteScope): void {
+		this.#scopes.delete(scopeDirectory(scope));
+	}
+
+	async #lookup(target: string, signal: AbortSignal | undefined, full: boolean) {
+		if (!full) {
+			return;
+		}
+		const cached = this.#scopes.get(target);
+		if (
+			cached !== undefined &&
+			(await unchanged(cached.directories, signal)) &&
+			(await unchangedAliases(cached.aliases)) &&
+			(await unchanged(cached.files, signal))
+		) {
+			signal?.throwIfAborted();
+			return cached.files;
+		}
+		this.#scopes.delete(target);
+		return;
+	}
+
+	async under(
+		scope: NoteScope,
+		folder: string | undefined,
+		options: {
+			readonly signal: AbortSignal | undefined;
+			readonly notice: (text: string) => void;
+		},
+	): Promise<readonly NoteFile[]> {
+		const requested = presentText(folder);
+		const full = requested === undefined || requested === ".";
+		const target = full ? scopeDirectory(scope) : notePath(scope, requested);
+		if (isPublicationTemporaryName(basename(target))) {
+			return [];
+		}
+		const cached = await this.#lookup(target, options.signal, full);
+		if (cached !== undefined) {
+			return cached;
+		}
+		const info = await statIfPresent(target);
+		options.signal?.throwIfAborted();
+		if (info === undefined) {
+			return [];
+		}
+		let cacheable = full;
+		const directories = [{ path: target, ...fileIdentity(info) }];
+		const aliases = new Map<string, string | undefined>();
+		const notice = (text: string) => {
+			cacheable = false;
+			options.notice(text);
+		};
+		const files = info.isDirectory()
+			? await walk(target, options.signal, {
+					scope,
+					ancestors: [],
+					notice,
+					directories,
+					aliases,
+				})
+			: [{ path: target, ...fileIdentity(info) }];
+		options.signal?.throwIfAborted();
+		files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+		if (cacheable) {
+			this.#scopes.set(target, { directories, files, aliases });
+		}
+		return files;
+	}
 }

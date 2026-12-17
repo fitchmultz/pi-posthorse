@@ -5,6 +5,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	utimesSync,
@@ -25,6 +26,83 @@ import {
 	archivedId,
 	run,
 } from "../posthorse-helpers.ts";
+
+await test("repeated project searches reuse listings, but discover nested moves and in-place fork changes", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-live-scope-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessions = join(root, "sessions");
+	const project = join(sessions, "project");
+	const nested = join(sessions, "sibling", "nested");
+	mkdirSync(project, { recursive: true });
+	mkdirSync(nested, { recursive: true });
+	const artifacts = ["background-commands", ".pi-agent-browser-artifacts"].map((name) =>
+		join(project, name),
+	);
+	for (const directory of artifacts) {
+		mkdirSync(directory);
+	}
+	const main = join(project, "main.jsonl");
+	const sibling = join(nested, "fork.jsonl");
+	const writeFork = () =>
+		writeSmallBoundedJournal(
+			sibling,
+			{ id: "fork", cwd: nested, parentSession: main },
+			"f",
+			"scope-token fork",
+			2_000,
+		);
+	writeSmallBoundedJournal(main, { id: "main", cwd: root }, "m", "scope-token main", 1_000);
+	writeSmallBoundedJournal(sibling, { id: "fork", cwd: nested }, "f", "scope-token fork", 2_000);
+	const { tools, context } = await setup();
+	const ctx = {
+		...context,
+		cwd: root,
+		sessionManager: {
+			...context.sessionManager,
+			getSessionDir: () => project,
+			getSessionFile: () => main,
+		},
+	};
+	const params = { op: "search", query: "scope-token", all: true };
+	const search = async () => toolText(await run(tools, "history", params, ctx));
+	const listing = mock.method(fsPromises, "readdir");
+	const stats = mock.method(fsPromises, "stat");
+	syncBuiltinESMExports();
+	try {
+		const initial = await search();
+		assert.match(initial, /scope-token main/u);
+		assert.doesNotMatch(initial, /scope-token fork/u);
+		assert.equal(
+			listing.mock.calls.some(({ arguments: args }) => artifacts.includes(String(args[0]))),
+			false,
+		);
+		listing.mock.resetCalls();
+		stats.mock.resetCalls();
+		assert.equal(await search(), initial);
+		assert.equal(stats.mock.calls.filter(({ arguments: args }) => args[0] === main).length, 1);
+		assert.equal(
+			listing.mock.calls.some(({ arguments: args }) => args[0] === nested),
+			false,
+		);
+	} finally {
+		listing.mock.restore();
+		stats.mock.restore();
+		syncBuiltinESMExports();
+	}
+	writeFork();
+	const found = await search();
+	assert.match(found, /scope-token fork/u);
+	const moved = join(sessions, "new-project", "moved.jsonl");
+	mkdirSync(join(sessions, "new-project"));
+	renameSync(sibling, moved);
+	const relocated = await search();
+	assert.match(relocated, /scope-token fork/u);
+	assert.notEqual(relocated, found);
+	rmSync(moved);
+	assert.doesNotMatch(await search(), /scope-token fork/u);
+	writeFork();
+	assert.match(await search(), /scope-token fork/u);
+});
 
 await test("all-session history discovers project agent-runs children, excludes other projects, and works from child sessions", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-agent-runs-"));
@@ -1240,7 +1318,7 @@ function writeBoundedHeaderFixture(root: string): {
 		forkAFile,
 		{ id: "fork-a", cwd: wtACwd, parentSession: mainFile },
 		"e-fork-a",
-		"BOUNDED_HEADER_NEEDLE worktree fork a",
+		`BOUNDED_HEADER_NEEDLE worktree fork a ${"p".repeat(4 * 1024 * 1024)}`,
 		2_000,
 	);
 	writeSmallBoundedJournal(
@@ -1378,6 +1456,17 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 			assert.doesNotMatch(coldHits, /unforked sibling body/u);
 
 			const rgRuns = parseLoggedRgRuns(rgLog);
+			const first = requireValue(rgRuns[0]);
+			assert.ok(first.args.some((arg) => arg.endsWith("_fork-a.jsonl")));
+			assert.ok(
+				!first.args.some((arg) => arg.endsWith("_main.jsonl")),
+				"the newest 4 MiB are checked before prefiltering older sessions",
+			);
+			assert.ok(
+				rgRuns
+					.slice(1)
+					.some((entry) => entry.args.some((arg) => arg.endsWith("_main.jsonl"))),
+			);
 			assert.equal(
 				rgRuns.some((entry) => entry.args.some((arg) => arg.includes("parentSession"))),
 				false,

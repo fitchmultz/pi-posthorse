@@ -1,4 +1,4 @@
-import { type Dirent, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
@@ -10,7 +10,9 @@ import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
 
 const HEADER_CHUNK_BYTES = 4 * 1024;
 const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
-const MAX_CACHED_HEADERS = 4_096;
+// A full cyclic pass over a large sessions root can include tens of thousands of nested
+// journals. A smaller LRU than the pass opens every unrelated header on every search.
+const MAX_CACHED_HEADERS = 65_536;
 const MAX_SIBLING_LAYOUTS = 256;
 
 export type SessionFile = {
@@ -62,12 +64,40 @@ function isIgnorableDiscoveryError(error: unknown): boolean {
 	);
 }
 
-async function readDirEntries(path: string): Promise<Dirent[]> {
+type SessionListing = { readonly dirs: string[]; readonly files: string[] };
+const listings = new StatCache<SessionListing>(MAX_CACHED_HEADERS);
+
+/** Cache only direct names. Descendant changes need not touch an ancestor's timestamps. */
+export async function sessionListing(path: string): Promise<SessionListing> {
+	const info = await stat(path);
+	const cached = listings.get(path, info);
+	if (cached !== undefined) {
+		return cached.value;
+	}
+	const dirs: string[] = [];
+	const files: string[] = [];
+	for (const entry of await readdir(path, { withFileTypes: true })) {
+		if (entry.isDirectory()) {
+			dirs.push(entry.name);
+		} else if (
+			entry.isFile() &&
+			entry.name.endsWith(".jsonl") &&
+			!entry.name.includes(".intent.")
+		) {
+			files.push(join(path, entry.name));
+		}
+	}
+	const listing = { dirs, files };
+	listings.set(path, info, listing);
+	return listing;
+}
+
+async function readDirEntries(path: string): Promise<SessionListing> {
 	try {
-		return await readdir(path, { withFileTypes: true });
+		return await sessionListing(path);
 	} catch (error) {
 		if (isIgnorableDiscoveryError(error)) {
-			return [];
+			return { dirs: [], files: [] };
 		}
 		throw error;
 	}
@@ -78,29 +108,56 @@ export async function sessionFiles(dir: string): Promise<string[]> {
 	const files: string[] = [];
 	let level = [dir];
 	while (level.length > 0) {
-		const listings = await Promise.all(level.map(readDirEntries));
-		level = [];
-		for (const entry of listings.flat()) {
-			const path = join(entry.parentPath, entry.name);
-			if (entry.isDirectory()) {
-				level.push(path);
-			} else if (
-				entry.isFile() &&
-				entry.name.endsWith(".jsonl") &&
-				!entry.name.includes(".intent.")
-			) {
-				files.push(path);
+		const next: string[] = [];
+		const entries = await Promise.all(level.map(readDirEntries));
+		for (const [index, directory] of level.entries()) {
+			const listing = entries[index];
+			if (listing === undefined) {
+				continue;
+			}
+			for (const file of listing.files) {
+				files.push(file);
+			}
+			// Detached job control/log directories and browser captures aren't session trees.
+			for (const name of listing.dirs.filter(
+				(child) =>
+					child !== "background-commands" && child !== ".pi-agent-browser-artifacts",
+			)) {
+				next.push(join(directory, name));
 			}
 		}
+		level = next;
 	}
 	return files;
 }
 
-export async function newestFirst(files: readonly string[]): Promise<SessionFile[]> {
+type JournalStats = Map<string, FileStatFingerprint>;
+
+/** Reuse a stat only inside one search. An in-place header rewrite leaves the directory alone. */
+async function journalStat(
+	file: string,
+	known?: JournalStats,
+): Promise<FileStatFingerprint | undefined> {
+	const cached = known?.get(file);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const info = await stat(file);
+	if (!info.isFile()) {
+		return;
+	}
+	known?.set(file, info);
+	return info;
+}
+
+export async function newestFirst(
+	files: readonly string[],
+	known?: JournalStats,
+): Promise<SessionFile[]> {
 	const stats = await mapBatch(files, async (file): Promise<SessionFile | undefined> => {
 		try {
-			const info = await stat(file);
-			return { file, info };
+			const info = await journalStat(file, known);
+			return info === undefined ? undefined : { file, info };
 		} catch (error) {
 			if (errorCode(error) === "ENOENT") {
 				return undefined;
@@ -234,11 +291,12 @@ async function readSessionHeader(
 	file: string,
 	key: string,
 	signal?: AbortSignal,
+	known?: JournalStats,
 ): Promise<SessionHeaderInfo | undefined> {
 	signal?.throwIfAborted();
 	try {
-		const info = await stat(file);
-		if (!info.isFile()) {
+		const info = await journalStat(file, known);
+		if (info === undefined) {
 			return undefined;
 		}
 		const cached = cachedHeaders.get(key, info);
@@ -258,14 +316,14 @@ async function readSessionHeader(
 	}
 }
 
-export function headerReader(signal?: AbortSignal): HeaderReader {
+export function headerReader(signal?: AbortSignal, known?: JournalStats): HeaderReader {
 	const cache = new Map<string, Promise<SessionHeaderInfo | undefined>>();
 	return (file) => {
 		const resolved = resolve(file);
 		const key = pathComparisonKey(resolved);
 		let pending = cache.get(key);
 		if (pending === undefined) {
-			pending = readSessionHeader(resolved, key, signal);
+			pending = readSessionHeader(resolved, key, signal, known);
 			cache.set(key, pending);
 		}
 		return pending;
@@ -419,10 +477,10 @@ async function listSiblingSessionFiles(
 ): Promise<string[]> {
 	const excludedKey = excludedDir === undefined ? undefined : pathComparisonKey(excludedDir);
 	try {
-		const entries = await readdir(sessionsRoot, { withFileTypes: true });
-		const siblingDirs = entries
-			.filter((entry) => entry.isDirectory() && !isSubagentRunsDir(entry.name))
-			.map((entry) => join(sessionsRoot, entry.name))
+		const { dirs } = await sessionListing(sessionsRoot);
+		const siblingDirs = dirs
+			.filter((name) => !isSubagentRunsDir(name))
+			.map((name) => join(sessionsRoot, name))
 			.filter((dir) => excludedKey === undefined || pathComparisonKey(dir) !== excludedKey);
 		return (await mapBatch(siblingDirs, sessionFiles)).flat();
 	} catch (error) {

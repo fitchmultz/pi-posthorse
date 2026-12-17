@@ -24,7 +24,12 @@ import { textResult, type TextResult } from "./ui/display.ts";
 import { publishFile, readNoteWindow, readText } from "./files.ts";
 import { notePath, scopeDirectory } from "./note-scopes.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
-import { NoteDiscovery, noteLabel } from "./note-discovery.ts";
+import {
+	NoteDiscovery,
+	noteLabel,
+	noteLabelLength,
+	type DiscoveredNote,
+} from "./note-discovery.ts";
 import { excerpt, excerptAround, pageEnd } from "./message-text.ts";
 import type { PageAccess } from "./paging.ts";
 
@@ -50,6 +55,68 @@ const SEARCH_BATCH = 16;
 const FORMAT_BATCH = 10_000;
 /** Search rescans up to the requested offset, so this also caps the matches one call keeps. */
 const SEARCH_OFFSET_LIMIT = 1_000_000;
+type Listing = {
+	readonly files: readonly DiscoveredNote[];
+	readonly session: SessionNotes;
+	readonly labeled: boolean;
+};
+// Discovery shares the result array only for an unchanged inventory and the same session.
+const listingEnds = new WeakMap<readonly DiscoveredNote[], readonly number[]>();
+async function rowEnds({ files, session, labeled }: Listing, signal: AbortSignal | undefined) {
+	const cached = listingEnds.get(files);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const ends: number[] = [];
+	let total = -1;
+	for (const file of files) {
+		if (ends.length % FORMAT_BATCH === 0) {
+			await setImmediate();
+			signal?.throwIfAborted();
+		}
+		total +=
+			1 +
+			noteLabelLength(file, session, labeled) +
+			formatSize(file.size).length +
+			"    YYYY-MM-DDTHH:mmZ".length;
+		ends.push(total);
+	}
+	listingEnds.set(files, ends);
+	return ends;
+}
+
+function listingWindow(
+	listing: Listing,
+	ends: readonly number[],
+	page: { offset: number; maxRows: number },
+	chars: number,
+) {
+	const total = ends.at(-1) ?? 0;
+	const rows: string[] = [];
+	const first = ends.findIndex((end) => end >= page.offset);
+	if (first < 0) {
+		return { rows, start: 0, total };
+	}
+	// A page ending at a row boundary leaves the newline for the following page.
+	const separator = ends[first] === page.offset;
+	let start = (ends[first - 1] ?? -1) + 1;
+	if (separator) {
+		start = page.offset;
+		rows.push("");
+	}
+	const from = first + Number(separator);
+	for (let index = from; index < from + page.maxRows; index++) {
+		const file = listing.files[index];
+		if (file === undefined || (ends[index - 1] ?? -1) + 1 >= page.offset + chars) {
+			break;
+		}
+		rows.push(
+			`${noteLabel(file, listing.session, listing.labeled)}  ${formatSize(file.size)}  ${new Date(file.mtimeMs).toISOString().slice(0, 16)}Z`,
+		);
+	}
+	return { rows, start, total };
+}
+
 async function listNotes(
 	session: SessionNotes,
 	params: NotesParams,
@@ -68,22 +135,13 @@ async function listNotes(
 	]);
 	const { files } = inventory;
 	const dir = selectedScope === undefined ? session.directory : scopeDirectory(selectedScope);
-	const rows: string[] = [];
-	for (let start = 0; start < files.length; start += FORMAT_BATCH) {
-		// Pi gets an event-loop turn before each batch of rows.
-		await setImmediate();
-		signal?.throwIfAborted();
-		for (const file of files.slice(start, start + FORMAT_BATCH)) {
-			rows.push(
-				`${noteLabel(file, session, inventory.labeled)}  ${formatSize(file.size)}  ${new Date(file.mtimeMs).toISOString().slice(0, 16)}Z`,
-			);
-		}
-	}
+	const listing = { files, session, labeled: inventory.labeled };
+	const ends = await rowEnds(listing, signal);
+	const page = { offset: params.offset ?? 0, maxRows: params.limit ?? 100 };
 	return pages.notes(host(), {
-		rows,
+		...page,
+		window: (chars) => listingWindow(listing, ends, page, chars),
 		notices: inventory.notices,
-		offset: params.offset ?? 0,
-		maxRows: params.limit ?? 100,
 		kind: "notes-list",
 		empty: folder === undefined ? "(no notes yet)" : `(no notes in ${folder})`,
 		header: notesDirectoryHeader(dir),
@@ -224,6 +282,8 @@ function matchingLines(name: string, text: string, query: string): string[] {
 			: [`${name}:${index + 1}: ${excerptAround(trimmed, match, 50, 200)}`];
 	});
 }
+// Keep no note content. Discovery replaces these keys on any file/lineage change.
+const lastMiss = new WeakMap<DiscoveredNote, string>();
 /** Keep one extra match to prove the page has a continuation. */
 async function noteHits(
 	session: SessionNotes,
@@ -247,17 +307,23 @@ async function noteHits(
 		signal?.throwIfAborted();
 		// Batches keep note order, so a search stops within one batch of the page limit.
 		const batch = await Promise.all(
-			notes
-				.slice(start, start + SEARCH_BATCH)
-				.map(async (note) =>
-					note.size > SEARCH_FILE_BYTES
-						? undefined
-						: matchingLines(
-								noteLabel(note, session, inventory.labeled),
-								(await readText(note.path, signal)) ?? "",
-								query,
-							),
-				),
+			notes.slice(start, start + SEARCH_BATCH).map(async (note) => {
+				if (note.size > SEARCH_FILE_BYTES) {
+					return;
+				}
+				if (lastMiss.get(note) === query) {
+					return [];
+				}
+				const hits = matchingLines(
+					noteLabel(note, session, inventory.labeled),
+					(await readText(note.path, signal)) ?? "",
+					query,
+				);
+				if (hits.length === 0) {
+					lastMiss.set(note, query);
+				}
+				return hits;
+			}),
 		);
 		skipped += batch.filter((found) => found === undefined).length;
 		for (const row of batch.flatMap((found) => found ?? [])) {

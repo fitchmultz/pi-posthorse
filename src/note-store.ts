@@ -14,6 +14,7 @@ import {
 	sessionEntriesMetadata,
 	type EventHost,
 } from "./host.ts";
+import { NoteInventory } from "./note-inventory.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
 	loadNotesBinding,
@@ -121,6 +122,7 @@ export type NoteAccess =
 	| { readonly kind: "own"; readonly address: NoteAddress; readonly path: string }
 	| { readonly kind: "inherited"; readonly address: NoteAddress; readonly path: string };
 export class SessionNotes {
+	readonly inventory = new NoteInventory();
 	readonly #pi: NotesApi;
 	readonly binding: NoteBinding;
 	readonly #manager: NotesManager;
@@ -194,6 +196,8 @@ export class SessionNotes {
 		const normalized = files.map((file) => ({ ...file, path: noteRelative(file.path) }));
 		for (const file of normalized) {
 			if (file.kind !== "read" && sameScope(file, this.binding)) {
+				// Includes append (no directory change) and verified edits through other tools.
+				this.inventory.invalidate(this.binding);
 				this.#owned.add(noteLookupKey(file.path));
 				const path = canonicalPath(notePath(file, file.path));
 				this.#revisions.set(path, this.revision(path) + 1);

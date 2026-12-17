@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { execFile, execFileSync } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -26,6 +27,53 @@ import { createEditTool, SessionManager } from "@earendil-works/pi-coding-agent"
 import { isCallable, requireValue, record, stringValue } from "../harness.ts";
 import { forkScope, NOTES_BINDING } from "../../src/note-scopes.ts";
 import { setup, toolText, run, notesIn } from "../posthorse-helpers.ts";
+
+await test("cached notes listings stay live across nested changes, appends and alias retargets", async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-live-notes-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const root = join(dir, ".pi", "notes");
+	const nested = join(root, "nested");
+	const file = join(nested, "one.md");
+	mkdirSync(nested, { recursive: true });
+	writeFileSync(file, "old");
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const list = async () => toolText(await notes(dir, { op: "list" }));
+	const first = await list();
+	assert.match(first, /one\.md  3B/u);
+	const listing = mock.method(fsPromises, "readdir");
+	syncBuiltinESMExports();
+	try {
+		assert.equal(await list(), first);
+		assert.equal(
+			listing.mock.calls.some(({ arguments: args }) => args[0] === nested),
+			false,
+		);
+	} finally {
+		listing.mock.restore();
+		syncBuiltinESMExports();
+	}
+	const search = async () => toolText(await notes(dir, { op: "search", query: "match" }));
+	assert.doesNotMatch(await search(), /one\.md/u);
+	appendFileSync(file, " match");
+	assert.match(await list(), /one\.md  9B/u);
+	assert.match(await search(), /one\.md:1: old match/u);
+	await notes(dir, { op: "append", path: "nested/one.md", content: "more" });
+	assert.match(await list(), /one\.md  15B/u);
+	await notes(dir, { op: "write", path: "nested/two.md", content: "new" });
+	assert.match(await list(), /two\.md  3B/u);
+	rmSync(file);
+	assert.doesNotMatch(await list(), /one\.md/u);
+	const alias = join(root, "alias.md");
+	symlinkSync(join(nested, "two.md"), alias);
+	assert.match(await list(), /alias\.md  3B/u);
+	unlinkSync(alias);
+	const outside = join(dir, "outside.md");
+	symlinkSync(outside, alias);
+	assert.doesNotMatch(await list(), /alias\.md/u);
+	writeFileSync(outside, "restored");
+	assert.match(await list(), /alias\.md  8B/u);
+});
 
 await test("notes explains when a path must be relative", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "notes-path-")));

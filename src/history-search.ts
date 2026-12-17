@@ -18,7 +18,7 @@ import { contextEdits, historyHit, seenText, reverseWindowEntries } from "./hist
 import { journalImages, shortKey } from "./message-text.ts";
 import { samePath } from "./paths.ts";
 import {
-	hasReadableJournal,
+	sessionScan,
 	needleLines,
 	prefilterNeedles,
 	scopedSessionFiles,
@@ -342,17 +342,22 @@ async function archivedMatches(
 	const currentFile = scope.detachedCurrentFile ?? scope.currentFile;
 	const current = presentText(currentFile);
 	let skipped = 0;
-	if (!(await hasReadableJournal(current, search.signal))) {
+	const scan = sessionScan(search.signal);
+	// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
+	if (current === undefined || (await scan.readHeader(current)) === undefined) {
 		skipped = branchMatches(source, search.query, search.active.inContext, accumulator);
 		if (accumulator.enough()) {
 			return skipped;
 		}
 	}
-	for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles({
-		...scope,
-		signal: search.signal,
-		needles,
-	})) {
+	for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles(
+		{
+			...scope,
+			signal: search.signal,
+			needles,
+		},
+		scan,
+	)) {
 		const inCurrent = current !== undefined && samePath(file, current);
 		skipped += await scanArchive(
 			file,

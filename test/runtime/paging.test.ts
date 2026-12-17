@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { forkScope } from "../../src/note-scopes.ts";
 import { requireValue, record, stringValue } from "../harness.ts";
 import { Check } from "typebox/value";
 import {
@@ -210,6 +211,45 @@ await test("note and history pages share a batch budget without double-counting 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+await test("paged listings measure escaped fork selectors and split only between code points", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-list-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, ".pi", "notes");
+	const owner = { id: "fork", timestamp: "2026-01-01T00:00:00Z" };
+	const scope = forkScope(owner);
+	const directory = join(root, scope);
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(
+		join(directory, "..", "manifest.json"),
+		JSON.stringify({
+			kind: "fork",
+			version: 1,
+			root,
+			scope,
+			owner,
+			seeds: [],
+			absent: [],
+			source: null,
+		}),
+	);
+	const name = process.platform === "win32" ? "😀.md" : '😀"quoted".md';
+	const note = join(directory, name);
+	writeFileSync(note, "one");
+	writeFileSync(join(root, "project.md"), "two");
+	utimesSync(note, 1, 1);
+	const { tools, context } = await setup();
+	const listing = async (offset: number, limit: number) =>
+		run(tools, "notes", { op: "list", offset, limit }, { ...context, cwd });
+	const header = `Notes directory: ${root}\n`;
+	const text = toolText(await listing(0, 2)).slice(header.length);
+	assert.ok(text.includes(JSON.stringify({ scope: directory, path: name })));
+	const page = await listing(0, 1);
+	assert.ok(page.details?.kind === "notes-list");
+	assert.equal(page.details.page?.total, text.length);
+	const offset = text.indexOf(name);
+	assert.equal(toolText(await listing(offset + 1, 1)), header + text.slice(offset));
 });
 
 await test("notes list and search page every result through the shared budget, including oversized paths", async () => {

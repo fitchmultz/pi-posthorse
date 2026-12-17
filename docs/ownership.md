@@ -42,6 +42,17 @@ and reserves the returned text and images before returning. Callers finish their
 reads before entering this operation. Page sizing is private, so a caller cannot hold an
 unreserved size across an await or forget to reserve the completed result.
 
+Session discovery caches immediate directory listings and parsed journal headers separately.
+Every search checks each nested directory and file again: a new grandchild or an in-place
+header rewrite does not update the top-level directory timestamp. Membership and sorting
+share file metadata only inside that search. Detached `background-commands` job trees and
+`.pi-agent-browser-artifacts` captures are not journal directories.
+
+Session notes validate the directories, file identities and alias targets of each cached scope.
+Recorded writes also invalidate the writable scope. Only unchanged, warning-free inventories
+without live ancestor references can reuse a collapsed listing, its UTF-16 row offsets and
+known search misses. The page builder formats just the window it can deliver.
+
 ## Journal ownership
 
 Pi alone appends, reparents, and persists session entries. Posthorse appends custom entries through
