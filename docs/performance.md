@@ -2,6 +2,33 @@
 
 Historical benchmark workloads, medians, and caveats referenced by [`CHANGELOG.md`](../CHANGELOG.md).
 
+## Project archive search, 2026-12-17 (PPH-231)
+
+The persisted SQLite index reduced median search time on a snapshot of 2,500 real journals in
+317 directories (6.24 GB total; 25 eligible journals, 244.8 MB). **Only the warm median met
+the 15 ms target.** The first search with no database took 17.29 s to populate it on a miss.
+That one-time build is excluded from the table. The resulting contentless index occupied 97 MiB.
+
+| Process state                   | p50, ms | p95, ms | p99, ms | Range of run medians, ms |
+| ------------------------------- | ------: | ------: | ------: | -----------------------: |
+| Fresh, before                   |   82.96 |  298.94 |  324.03 |             74.11–119.19 |
+| Fresh, persisted index          |   25.26 |  107.37 |  168.34 |              23.97–35.21 |
+| Repeated query, before          |   18.68 |  164.54 |  189.17 |              18.47–22.11 |
+| Repeated query, persisted index |   14.64 |   87.44 |  149.07 |              13.82–19.98 |
+
+On Apple Silicon macOS (APFS, Node 26.15.0), eight runs of 25 queries alternated the order
+of the base (`d31e2b3`) and indexed versions. Each pair started two fresh processes and repeated
+the same query once in each. Timings include project discovery, search and first-page rendering
+with an empty active projection, not Node startup or module loading. All 400 paired page
+comparisons matched byte for byte. Percentiles are nearest ranks across 200 requests per row;
+p99 has only two observations above it. File-system caches were not flushed. This was a shared
+machine, not an isolated latency test.
+
+Checking unrelated files for in-place fork changes still costs one stat per journal. In a separate
+probe, stat alone took 80–91 ms across 21,264 files on a larger live tree. An unchanged directory
+does not establish an unchanged header. Common fragments also select many lines for exact
+verification. Neither warm nor fresh timing here predicts a sub-15 ms search on that larger tree.
+
 ## Active-history search, 2026-10-24
 
 Registered `history` avoids re-converting unrelated active entries: on a generated 37.2 MB v3 session (12,290 entries, 5 alternating process pairs on Linux x64, Node 24.22.1, official Pi 1.4.0), median executor times dropped from `284.27` → `158.57` ms (no match), `211.49` → `126.12` ms (first matching page), and `210.13` → `116.77` ms (second matching page), with no-match live-heap growth at return dropping from `90.6` → `50.4` MB ([final evidence `32230f5`](https://github.com/fitchmultz/pi-posthorse/blob/32230f506403a6b17732e5f9d78fb661523ea17b/.evidence/issue-102-final-measurements.tar.gz), [initial evidence `1ac8258`](https://github.com/fitchmultz/pi-posthorse/blob/1ac82580b08b91cbee16113dda44cede9b76687b/.evidence/issue-102-measurements.tar.gz)). Branch scanning remains linear without a persistent cache, and synthetic Linux numbers do not predict macOS or private-journal timings.

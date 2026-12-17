@@ -134,6 +134,7 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 	};
 	return {
 		launchScope,
+		agentDir: () => sessionAgentDir(manager),
 		projectScope: () => {
 			const queried = queryExecutionCwd(events, ctx);
 			const cwd = queried.active

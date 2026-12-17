@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
+import { setImmediate } from "node:timers/promises";
+import { ripgrepFilter } from "./archive-filter.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	errorCode,
@@ -17,6 +18,7 @@ import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, uniquePaths } from "./paths.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
 import { membership } from "./session-membership.ts";
+import type { ArchiveCache, ArchiveOffsets } from "./archive-types.ts";
 import {
 	destinationHistoryDir,
 	fileSource,
@@ -214,10 +216,25 @@ export async function* sessionWindowEntries(
 		}
 	}
 }
+function archiveFilter(root: string, { needles, signal }: SessionScope, archive?: ArchiveCache) {
+	if (needles === undefined) {
+		return;
+	}
+	const fallback = ripgrepFilter(root, needles, signal);
+	return async (files: readonly SessionFile[]) => {
+		const indexed = await archive?.filter(files, needles, signal);
+		signal?.throwIfAborted();
+		return indexed ?? fallback(files);
+	};
+}
 /** Bound each prefilter batch while preserving the order chosen by newestFirst. */
-async function* searchPhases(files: readonly SessionFile[], root: string, scope: SessionScope) {
-	const prefilter =
-		scope.needles === undefined ? undefined : ripgrepFilter(root, scope.needles, scope.signal);
+async function* searchPhases(
+	files: readonly SessionFile[],
+	root: string,
+	scope: SessionScope,
+	archive?: ArchiveCache,
+) {
+	const prefilter = archiveFilter(root, scope, archive);
 	let phase: SessionFile[] = [];
 	let bytes = 0;
 	let budget = FIRST_SEARCH_BYTES;
@@ -253,13 +270,16 @@ export function matchesFileKey(source: string, fileKey: string | undefined): boo
 }
 
 /** One search shares the active-journal probe, membership checks and modification-time sort. */
-export function sessionScan(signal?: AbortSignal): {
+export function sessionScan(
+	signal?: AbortSignal,
+	archive?: ArchiveCache,
+): {
 	readonly known: Map<string, FileStatFingerprint>;
 	readonly readHeader: HeaderReader;
 } {
 	signal?.throwIfAborted();
 	const known = new Map<string, FileStatFingerprint>();
-	return { known, readHeader: headerReader(signal, known) };
+	return { known, readHeader: headerReader(signal, known, archive) };
 }
 /** Locate only the journal Pi already opened, using its launch or detached locator. */
 export async function currentSessionFile(
@@ -298,9 +318,12 @@ type AgentRunDiscovery = {
 	readonly directOwnerFiles: Set<string>;
 };
 
-async function agentRunOwnerDirs(agentRunsDir: string): Promise<Set<string>> {
+async function agentRunOwnerDirs(
+	agentRunsDir: string,
+	archive?: ArchiveCache,
+): Promise<Set<string>> {
 	try {
-		return new Set((await sessionListing(agentRunsDir)).dirs);
+		return new Set((await sessionListing(agentRunsDir, archive)).dirs);
 	} catch (error) {
 		if (errorCode(error) === "ENOENT") {
 			return new Set();
@@ -370,7 +393,7 @@ async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]
 	if (agentRunsDir === undefined) {
 		return [];
 	}
-	const ownerDirs = await agentRunOwnerDirs(agentRunsDir);
+	const ownerDirs = await agentRunOwnerDirs(agentRunsDir, input.readHeader.archive);
 	if (ownerDirs.size === 0) {
 		return [];
 	}
@@ -378,7 +401,7 @@ async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]
 	const groups = await Promise.all(
 		targets.map(async (target) => ({
 			target,
-			files: await sessionFiles(join(agentRunsDir, target.id)),
+			files: await sessionFiles(join(agentRunsDir, target.id), input.readHeader.archive),
 		})),
 	);
 	const discovered: string[] = [];
@@ -407,7 +430,10 @@ function hasSiblingSessionContainer(layout: ProjectLayout): boolean {
 	);
 }
 
-async function siblingSessionDirs(layout: ProjectLayout): Promise<string[]> {
+async function siblingSessionDirs(
+	layout: ProjectLayout,
+	archive?: ArchiveCache,
+): Promise<string[]> {
 	if (!hasSiblingSessionContainer(layout)) {
 		return [];
 	}
@@ -419,7 +445,7 @@ async function siblingSessionDirs(layout: ProjectLayout): Promise<string[]> {
 			.map((dir) => pathComparisonKey(dir)),
 	);
 	try {
-		const { dirs } = await sessionListing(layout.sessionsRoot);
+		const { dirs } = await sessionListing(layout.sessionsRoot, archive);
 		return dirs
 			.filter(
 				(name) =>
@@ -449,10 +475,15 @@ type ProjectFileDiscovery = {
 async function collectBaseProjectFiles(
 	layout: ProjectLayout,
 	currentFile: string | undefined,
+	archive?: ArchiveCache,
 ): Promise<string[]> {
 	const [primary, local] = await Promise.all([
-		layout.projectDir === undefined ? Promise.resolve([]) : sessionFiles(layout.projectDir),
-		layout.localDir === undefined ? Promise.resolve([]) : sessionFiles(layout.localDir),
+		layout.projectDir === undefined
+			? Promise.resolve([])
+			: sessionFiles(layout.projectDir, archive),
+		layout.localDir === undefined
+			? Promise.resolve([])
+			: sessionFiles(layout.localDir, archive),
 	]);
 	const resolvedCurrent = presentText(currentFile);
 	const currentDisk =
@@ -462,11 +493,29 @@ async function collectBaseProjectFiles(
 	return uniquePaths([...primary, ...local, ...layout.ancestorFiles, ...currentDisk]);
 }
 
+async function possibleForks(files: readonly string[], archive: ArchiveCache | undefined) {
+	if (archive === undefined) {
+		return files;
+	}
+	const candidates: string[] = [];
+	// Avoid one async job and a materialized header for every unchanged, unrelated root.
+	// Yield between batches on large archives so cancellation can run.
+	for (const [index, file] of files.entries()) {
+		if (index > 0 && index % 1024 === 0) {
+			await setImmediate();
+		}
+		if (!archive.unchangedRoot(file)) {
+			candidates.push(file);
+		}
+	}
+	return candidates;
+}
 async function indexSiblingParents(
 	siblingFiles: readonly string[],
 	readHeader: HeaderReader,
 ): Promise<Map<string, string[]>> {
-	const headers = await mapBatch(siblingFiles, async (file) => ({
+	const files = await possibleForks(siblingFiles, readHeader.archive);
+	const headers = await mapBatch(files, async (file) => ({
 		file,
 		header: await readHeader(file),
 	}));
@@ -551,15 +600,16 @@ async function hasEligibleCandidate(
 }
 
 async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise<string[]> {
-	const baseFiles = await collectBaseProjectFiles(input.layout, input.currentFile);
+	const archive = input.readHeader.archive;
+	const baseFiles = await collectBaseProjectFiles(input.layout, input.currentFile, archive);
 	if (input.fileKeyMatch !== undefined) {
 		const directBase = baseFiles.filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(directBase, input.belongs)) {
 			return uniquePaths(directBase);
 		}
 	}
-	const siblingDirs = await siblingSessionDirs(input.layout);
-	const siblingFiles = (await mapBatch(siblingDirs, sessionFiles)).flat();
+	const siblingDirs = await siblingSessionDirs(input.layout, archive);
+	const siblingFiles = (await mapBatch(siblingDirs, (dir) => sessionFiles(dir, archive))).flat();
 	if (input.fileKeyMatch !== undefined) {
 		const direct = [...baseFiles, ...siblingFiles].filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(direct, input.belongs)) {
@@ -650,17 +700,26 @@ export async function* scopedSessionFiles(
 		sessionFileCandidates(files, detachedFile, fileKeyMatch),
 		known,
 	);
-	const selectedPaths = selected.map(({ file }) => file);
-	const searchRoot = searchRootFor(layout, selectedPaths);
-	for await (const { file, candidates } of searchPhases(selected, searchRoot, scope)) {
-		// Close each header stream before opening another.
-		if (await canScan(file)) {
-			yield {
-				file,
-				candidates,
-				source: fileSource(file, layout),
-				subagent: isSubagentFile(file, layout),
-			};
+	const eligible: SessionFile[] = [];
+	for (const item of selected) {
+		if (await canScan(item.file)) {
+			eligible.push(item);
 		}
+	}
+	readHeader.archive?.finishDiscovery();
+	const selectedPaths = eligible.map(({ file }) => file);
+	const searchRoot = searchRootFor(layout, selectedPaths);
+	for await (const { file, candidates } of searchPhases(
+		eligible,
+		searchRoot,
+		scope,
+		readHeader.archive,
+	)) {
+		yield {
+			file,
+			candidates,
+			source: fileSource(file, layout),
+			subagent: isSubagentFile(file, layout),
+		};
 	}
 }

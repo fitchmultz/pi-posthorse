@@ -1,5 +1,9 @@
 import { Type, type Static } from "typebox";
-import type { ArchiveOffsets } from "./archive-filter.ts";
+import { dirname } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { destinationHistoryDir } from "./session-project-scope.ts";
+import { openArchive } from "./sqlite-archive.ts";
+import type { ArchiveOffsets } from "./archive-types.ts";
 import { searchIndexed } from "./archive-index.ts";
 import type { LineMatcher } from "./session-lines.ts";
 import {
@@ -87,6 +91,7 @@ export function prepareHistoryArguments(args: unknown): unknown {
 }
 export type HistorySource = {
 	readonly launchScope: SessionScope;
+	readonly agentDir?: () => string;
 	readonly projectScope: () => SessionScope;
 	/** Pi's parent-before-child branch order, not message timestamp order. */
 	readonly branch: () => readonly EntryLike[];
@@ -327,6 +332,16 @@ async function scanArchive(
 	}
 	return skipped;
 }
+function archiveCurrent(scope: SessionScope) {
+	return scope.detachedCurrentFile ?? scope.currentFile;
+}
+function searchCache(source: HistorySource, scope: SessionScope, signal?: AbortSignal) {
+	signal?.throwIfAborted();
+	return openArchive(
+		source.agentDir?.() ?? getAgentDir(),
+		dirname(destinationHistoryDir(scope, scope.cwd)),
+	);
+}
 async function archivedMatches(
 	source: HistorySource,
 	search: {
@@ -339,44 +354,49 @@ async function archivedMatches(
 	const needles = prefilterNeedles(search.query);
 	const wanted = needles === undefined ? undefined : needleLines(needles);
 	const scope = source.projectScope();
-	const currentFile = scope.detachedCurrentFile ?? scope.currentFile;
+	const currentFile = archiveCurrent(scope);
 	const current = presentText(currentFile);
 	let skipped = 0;
-	const scan = sessionScan(search.signal);
-	// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
-	if (current === undefined || (await scan.readHeader(current)) === undefined) {
-		skipped = branchMatches(source, search.query, search.active.inContext, accumulator);
-		if (accumulator.enough()) {
-			return skipped;
+	const archive = searchCache(source, scope, search.signal);
+	try {
+		const scan = sessionScan(search.signal, archive);
+		// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
+		if (current === undefined || (await scan.readHeader(current)) === undefined) {
+			skipped = branchMatches(source, search.query, search.active.inContext, accumulator);
+			if (accumulator.enough()) {
+				return skipped;
+			}
 		}
-	}
-	for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles(
-		{
-			...scope,
-			signal: search.signal,
-			needles,
-		},
-		scan,
-	)) {
-		const inCurrent = current !== undefined && samePath(file, current);
-		skipped += await scanArchive(
-			file,
+		for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles(
 			{
-				source: entrySource,
-				subagent,
-				query: search.query,
+				...scope,
 				signal: search.signal,
-				wanted,
-				candidates,
-				active: inCurrent ? search.active : undefined,
+				needles,
 			},
-			accumulator,
-		);
-		if (accumulator.enough()) {
-			break;
+			scan,
+		)) {
+			const inCurrent = current !== undefined && samePath(file, current);
+			skipped += await scanArchive(
+				file,
+				{
+					source: entrySource,
+					subagent,
+					query: search.query,
+					signal: search.signal,
+					wanted,
+					candidates,
+					active: inCurrent ? search.active : undefined,
+				},
+				accumulator,
+			);
+			if (accumulator.enough()) {
+				break;
+			}
 		}
+		return skipped;
+	} finally {
+		archive?.close();
 	}
-	return skipped;
 }
 function branchMatches(
 	source: HistorySource,

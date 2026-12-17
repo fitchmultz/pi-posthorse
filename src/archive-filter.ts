@@ -3,10 +3,11 @@ import { hash } from "node:crypto";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
+import { StatCache } from "./bounded-cache.ts";
 import { isRecord } from "./contracts.ts";
 import { ripgrepArgumentBudget, ripgrepBinaryName } from "./paths.ts";
 import type { SessionFile } from "./session-project-scope.ts";
+import type { Candidates } from "./archive-types.ts";
 
 /** File-list characters per ripgrep run, within Windows' 32,767 and POSIX ARG_MAX limits. */
 const ARGUMENT_CHARS = ripgrepArgumentBudget();
@@ -32,12 +33,6 @@ export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHAR
 export const MAX_INDEX_ROWS = 65_536;
 const misses = new StatCache<boolean>(4096);
 const matches = new StatCache<readonly number[]>(32);
-export type ArchiveOffsets = {
-	readonly starts: readonly number[];
-	readonly info: FileStatFingerprint;
-};
-type Candidates = Map<string, ArchiveOffsets | undefined>;
-
 /**
  * --null separates paths (which can contain newlines) from byte offsets. --max-columns 1
  * suppresses the matching JSON, even for inline images. Never treat partial output as a miss.
