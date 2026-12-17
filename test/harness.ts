@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	DefaultResourceLoader,
+	getAgentDir,
 	SettingsManager,
 	type ExtensionContext,
 	type ExtensionFactory,
@@ -12,6 +15,12 @@ import { Check } from "typebox/value";
 
 import { isRecord, type CompactionPolicy } from "../src/contracts.ts";
 import { fixtureResult } from "./results.ts";
+
+// Each test file runs in its own process. Managers without getAgentDir use Pi's environment.
+const agent = mkdtempDisposableSync(join(tmpdir(), "posthorse-agent-"));
+export const fixtureAgentDir = agent.path;
+process.env.PI_CODING_AGENT_DIR = fixtureAgentDir;
+process.once("exit", () => agent.remove());
 
 export const ISOLATED_LOADER_FLAGS = {
 	noExtensions: true,
@@ -46,7 +55,7 @@ export async function loadFixture(
 ): Promise<{ readonly extension: Extension; readonly runtime: ExtensionRuntime }> {
 	const loader = new DefaultResourceLoader({
 		cwd: process.cwd(),
-		agentDir: tmpdir(),
+		agentDir: getAgentDir(),
 		settingsManager: SettingsManager.inMemory(),
 		...ISOLATED_LOADER_FLAGS,
 		extensionFactories: [factory],

@@ -1,13 +1,11 @@
 import { hash } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import type { SessionHeaderInfo, SessionListing } from "./archive-types.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import { optionalString } from "./contracts.ts";
-import { canonicalPath, inside } from "./paths.ts";
 
 const SCHEMA_VERSION = 1;
 
@@ -217,10 +215,6 @@ export class ArchiveCache {
 export function openArchive(agentDir: string, root: string): ArchiveCache | undefined {
 	let db: DatabaseSync | undefined;
 	try {
-		const temp = canonicalPath(tmpdir());
-		if (inside(temp, canonicalPath(root)) && !inside(temp, canonicalPath(agentDir))) {
-			return;
-		}
 		const sqlite = process.getBuiltinModule("node:sqlite");
 		const dir = join(agentDir, "cache", "posthorse");
 		mkdirSync(dir, { recursive: true, mode: 0o700 });

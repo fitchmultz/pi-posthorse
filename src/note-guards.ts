@@ -20,7 +20,6 @@ import {
 	recordedTarget,
 } from "./core-tool-paths.ts";
 import {
-	canonicalPath,
 	hasWindowsDrivePrefix,
 	isFullyQualifiedWindowsPath,
 	platformPath,
@@ -29,6 +28,7 @@ import {
 import {
 	addressOf,
 	addressOfResolved,
+	canonicalPath,
 	sameScope,
 	type NoteAddress,
 	type NoteTouchRecord,
