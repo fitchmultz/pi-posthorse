@@ -5,7 +5,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { BoundedCache } from "./bounded-cache.ts";
+import { BoundedCache, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { notesDir } from "./files.ts";
 import {
@@ -39,6 +39,7 @@ import {
 	scopeDirectory,
 	scopeNoteRelative,
 	scopesOf,
+	type ForkBinding,
 	type NoteAddress,
 	type NoteBinding,
 	type NoteOwner,
@@ -123,6 +124,7 @@ export type NoteAccess =
 	| { readonly kind: "inherited"; readonly address: NoteAddress; readonly path: string };
 export class SessionNotes {
 	readonly inventory = new NoteInventory();
+	readonly manifests = new StatCache<ForkBinding>(64);
 	readonly #pi: NotesApi;
 	readonly binding: NoteBinding;
 	readonly #manager: NotesManager;
@@ -197,7 +199,7 @@ export class SessionNotes {
 		for (const file of normalized) {
 			if (file.kind !== "read" && sameScope(file, this.binding)) {
 				// Includes append (no directory change) and verified edits through other tools.
-				this.inventory.invalidate(this.binding);
+				this.inventory.invalidate(this.binding, file.path);
 				this.#owned.add(noteLookupKey(file.path));
 				const path = canonicalPath(notePath(file, file.path));
 				this.#revisions.set(path, this.revision(path) + 1);
@@ -268,7 +270,7 @@ export class SessionNotes {
 		if (known !== undefined) {
 			return known.scope;
 		}
-		const manifest = await readManifest(directory);
+		const manifest = await readManifest(directory, this.manifests);
 		if (
 			manifest !== undefined &&
 			manifest.root === this.binding.root &&
@@ -397,7 +399,7 @@ export class SessionNotes {
 		return "adopted";
 	}
 	async prepareWrite(): Promise<void> {
-		await ensureManifest(this.binding);
+		await ensureManifest(this.binding, this.manifests);
 	}
 }
 function sessionKey(ctx: ExtensionContext): string {

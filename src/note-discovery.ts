@@ -1,6 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
-import { basename, dirname, join, relative, sep } from "node:path";
-import { StatCache } from "./bounded-cache.ts";
+import { basename, join, relative, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { errorCode, presentText, type EntryLike } from "./contracts.ts";
 import { isPublicationTemporaryName } from "./files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
@@ -46,7 +46,6 @@ type DigestCache = {
 async function projectScopes(
 	session: SessionNotes,
 	notice: (message: string) => void,
-	manifestsByPath: StatCache<ForkBinding>,
 ): Promise<ScopeInventory[]> {
 	const scopes: ScopeInventory[] = [
 		{ scope: { root: session.binding.root, scope: "" }, manifest: undefined },
@@ -65,7 +64,7 @@ async function projectScopes(
 	const manifests = await mapBatch(candidates, async (entry) => ({
 		entry,
 		manifest: entry.isDirectory()
-			? await discoverManifest(join(directory, entry.name, "notes"), manifestsByPath)
+			? await readManifest(join(directory, entry.name, "notes"), session.manifests)
 			: undefined,
 	}));
 	for (const { entry, manifest } of manifests) {
@@ -83,42 +82,6 @@ async function projectScopes(
 		});
 	}
 	return scopes;
-}
-async function discoverManifest(directory: string, cache: StatCache<ForkBinding>) {
-	const path = join(dirname(directory), "manifest.json");
-	const info = await stat(path).catch((error: unknown) => {
-		if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") {
-			throw error;
-		}
-	});
-	if (info === undefined) {
-		cache.delete(directory);
-		return;
-	}
-	const known = cache.get(directory, info);
-	if (known !== undefined) {
-		return known.value;
-	}
-	const manifest = await readManifest(directory);
-	if (manifest !== undefined) {
-		cache.set(directory, info, manifest);
-	}
-	return manifest;
-}
-
-function scopedFiles(inventory: ScopeInventory, files: readonly NoteFile[]): DiscoveredNote[] {
-	const seeds = new Map(inventory.manifest?.seeds.map((seed) => [seed.path, seed]));
-	return files.map((file) => {
-		const path = relative(scopeDirectory(inventory.scope), file.path).replaceAll(sep, "/");
-		const address = { root: inventory.scope.root, scope: inventory.scope.scope, path };
-		const seed = seeds.get(path);
-		return Object.assign({}, file, {
-			address,
-			seed,
-			lineage: seed?.lineage ?? address,
-			copies: [],
-		});
-	});
 }
 function noteKey(address: NoteAddress): string {
 	return JSON.stringify([address.root, address.scope, address.path]);
@@ -223,7 +186,39 @@ function sameGroups(groups: readonly ScopedFiles[], previous: readonly ScopedFil
 }
 
 export class NoteDiscovery {
-	readonly #manifests = new StatCache<ForkBinding>(64);
+	readonly #records = new WeakMap<NoteFile, DiscoveredNote>();
+	readonly #seeds = new WeakMap<ForkBinding, ReadonlyMap<string, NoteSeed>>();
+	readonly #groups = new WeakMap<
+		DiscoveredNote,
+		{
+			readonly members: readonly DiscoveredNote[];
+			readonly selected: readonly DiscoveredNote[];
+		}
+	>();
+	#scopedFiles({ inventory: { scope, manifest }, files }: ScopedFiles): DiscoveredNote[] {
+		let seeds = manifest === undefined ? undefined : this.#seeds.get(manifest);
+		if (manifest !== undefined && seeds === undefined) {
+			seeds = new Map(manifest.seeds.map((seed) => [seed.path, seed]));
+			this.#seeds.set(manifest, seeds);
+		}
+		const directory = scopeDirectory(scope);
+		return files.map((file) => {
+			const prior = this.#records.get(file);
+			const path = prior?.address.path ?? relative(directory, file.path).replaceAll(sep, "/");
+			const seed = seeds?.get(path);
+			// Adoption republishes the entire manifest, including unchanged seeds.
+			if (
+				prior !== undefined &&
+				(prior.seed === seed || isDeepStrictEqual(prior.seed, seed))
+			) {
+				return prior;
+			}
+			const address = { root: scope.root, scope: scope.scope, path };
+			const note = { ...file, address, seed, lineage: seed?.lineage ?? address, copies: [] };
+			this.#records.set(file, note);
+			return note;
+		});
+	}
 	#last: LastListing | undefined;
 	#previous(
 		session: SessionNotes,
@@ -278,48 +273,87 @@ export class NoteDiscovery {
 			return;
 		}
 	}
+	async #compare(
+		group: readonly DiscoveredNote[],
+		first: DiscoveredNote,
+		session: SessionNotes,
+		options: ComparisonOptions,
+	) {
+		const matches = new Map<string, DiscoveredNote>();
+		const preferred = group.toSorted(
+			(a, b) =>
+				Number(sameScope(b.address, session.binding)) -
+				Number(sameScope(a.address, session.binding)),
+		);
+		const results = await mapBatch(preferred, async (file) => {
+			const fileNotices: string[] = [];
+			const digest = await this.#digest(file, session, {
+				...options,
+				notice: (text) => {
+					fileNotices.push(text);
+				},
+			});
+			return { file, digest, fileNotices };
+		});
+		for (const { file, digest, fileNotices } of results) {
+			fileNotices.forEach(options.notice);
+			// Only same-lineage, same-size candidates need content comparison.
+			const previous = digest === undefined ? undefined : matches.get(digest);
+			if (previous === undefined || digest === undefined) {
+				matches.set(digest ?? noteKey(file.address), file);
+			} else {
+				matches.set(digest, {
+					...previous,
+					copies: [...previous.copies, file.address],
+				});
+			}
+		}
+		const collapsed = [...matches.values()];
+		if (
+			results.every(
+				({ digest, fileNotices }) => digest !== undefined && fileNotices.length === 0,
+			)
+		) {
+			this.#groups.set(first, { members: group, selected: collapsed });
+		}
+		return collapsed;
+	}
 	async #collapse(
 		files: readonly DiscoveredNote[],
 		session: SessionNotes,
 		options: ComparisonOptions,
 	): Promise<DiscoveredNote[]> {
-		const groups = Map.groupBy(files, (file) => `${noteKey(file.lineage)}\0${file.size}`);
+		// Only a seed can give two distinct addresses the same lineage. Unrelated
+		// paths keep their exact position in the stable, newest-first merge.
+		const lineages = new Set<string>();
+		for (const file of files) {
+			if (file.seed !== undefined) {
+				lineages.add(file.lineage.path);
+			}
+		}
+		if (lineages.size === 0) {
+			return files.slice();
+		}
+		const groups = Map.groupBy(files, (file) =>
+			lineages.has(file.lineage.path) ? `${noteKey(file.lineage)}\0${file.size}` : file,
+		);
 		const selected: DiscoveredNote[] = [];
 		for (const group of groups.values()) {
-			if (group.length === 1) {
+			const first = group[0];
+			if (group.length === 1 || first === undefined) {
 				selected.push(...group);
 				continue;
 			}
-			const matches = new Map<string, DiscoveredNote>();
-			group.sort(
-				(a, b) =>
-					Number(sameScope(b.address, session.binding)) -
-					Number(sameScope(a.address, session.binding)),
-			);
-			const results = await mapBatch(group, async (file) => {
-				const fileNotices: string[] = [];
-				const digest = await this.#digest(file, session, {
-					...options,
-					notice: (text) => {
-						fileNotices.push(text);
-					},
-				});
-				return { file, digest, fileNotices };
-			});
-			for (const { file, digest, fileNotices } of results) {
-				fileNotices.forEach(options.notice);
-				// Only same-lineage, same-size candidates need content comparison.
-				const previous = digest === undefined ? undefined : matches.get(digest);
-				if (previous === undefined || digest === undefined) {
-					matches.set(digest ?? noteKey(file.address), file);
-				} else {
-					matches.set(digest, {
-						...previous,
-						copies: [...previous.copies, file.address],
-					});
-				}
+			const cached = this.#groups.get(first);
+			if (
+				cached !== undefined &&
+				cached.members.length === group.length &&
+				group.every((member, index) => cached.members[index] === member)
+			) {
+				selected.push(...cached.selected);
+				continue;
 			}
-			selected.push(...matches.values());
+			selected.push(...(await this.#compare(group, first, session, options)));
 		}
 		return selected;
 	}
@@ -381,11 +415,11 @@ export class NoteDiscovery {
 		const requestedScope = options.scope;
 		const [scopes, references] = await Promise.all([
 			requestedScope === undefined
-				? projectScopes(session, notice, this.#manifests)
+				? projectScopes(session, notice)
 				: (async () => [
 						{
 							scope: await session.selectScope(requestedScope),
-							manifest: await discoverManifest(requestedScope, this.#manifests),
+							manifest: await readManifest(requestedScope, session.manifests),
 						},
 					])(),
 			this.#references(session, options, notice),
@@ -407,7 +441,7 @@ export class NoteDiscovery {
 		if (previous !== undefined) {
 			return { files: previous, notices, labeled };
 		}
-		const files = scoped.flatMap((group) => scopedFiles(group.inventory, group.files));
+		const files = scoped.flatMap((group) => this.#scopedFiles(group));
 		for (const reference of references) {
 			if (!files.some((file) => noteKey(file.address) === noteKey(reference.address))) {
 				files.push(reference);

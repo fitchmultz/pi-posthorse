@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { execFile, execFileSync } from "node:child_process";
-import {
+import fs, {
 	appendFileSync,
 	chmodSync,
 	existsSync,
@@ -27,6 +27,255 @@ import { createEditTool, SessionManager } from "@earendil-works/pi-coding-agent"
 import { isCallable, requireValue, record, stringValue } from "../harness.ts";
 import { forkScope, NOTES_BINDING } from "../../src/note-scopes.ts";
 import { setup, toolText, run, notesIn } from "../posthorse-helpers.ts";
+
+await test("append reads only the final byte, including queued appends to an unterminated note", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-append-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const append = (content: string) => notes(cwd, { op: "append", path: "log", content });
+	const path = join(cwd, ".pi", "notes", "log");
+	await append("missing");
+	assert.equal(readFileSync(path, "utf8"), "missing\n");
+	writeFileSync(path, "");
+	await append("empty\n");
+	assert.equal(readFileSync(path, "utf8"), "empty\n");
+	const body = "x".repeat(500 * 1024);
+	writeFileSync(path, body);
+	const whole = mock.method(fs, "readFileSync");
+	const reads = mock.method(fs, "readSync");
+	syncBuiltinESMExports();
+	try {
+		await Promise.all([append("A"), append("B\n")]);
+		assert.equal(
+			whole.mock.calls.some(({ arguments: args }) => args[0] === path),
+			false,
+		);
+		assert.deepEqual(
+			reads.mock.calls.map(({ arguments: args }) => args.slice(3)),
+			[
+				[1, body.length - 1],
+				[1, body.length + 2],
+			],
+		);
+	} finally {
+		whole.mock.restore();
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.equal(readFileSync(path, "utf8"), `${body}\nA\nB\n`);
+});
+
+await test("folder pages and local writes reuse siblings, including their search misses", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-siblings-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, ".pi", "notes");
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const list = async (path?: string) => toolText(await notes(cwd, { op: "list", path }));
+	const search = async () => toolText(await notes(cwd, { op: "search", query: "found" }));
+	for (const name of ["left/a", "left/b", "right/deep/😀", "right/deep/z"]) {
+		await notes(cwd, { op: "write", path: name, content: "old" });
+		utimesSync(join(root, name), 1, 1);
+	}
+	const first = await list();
+	const folder = [first.split("\n")[0], ...first.split("\n").slice(3)].join("\n");
+	assert.match(await search(), /No notes match/u);
+	const listing = mock.method(fsPromises, "readdir");
+	const reads = mock.method(fsPromises, "readFile");
+	syncBuiltinESMExports();
+	try {
+		assert.equal(await list("right"), folder);
+		await notes(cwd, { op: "write", path: "left/a", content: "new" });
+		await list();
+		await notes(cwd, { op: "append", path: "left/a", content: "found" });
+		assert.equal(await search(), "left/a:2: found");
+		assert.equal(await list("right"), folder);
+		assert.equal(
+			listing.mock.calls.some(({ arguments: [path] }) =>
+				String(path).startsWith(join(root, "right")),
+			),
+			false,
+		);
+		assert.deepEqual(
+			reads.mock.calls.map(({ arguments: [path] }) => path),
+			[join(root, "left/a")],
+		);
+	} finally {
+		listing.mock.restore();
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
+	writeFileSync(join(root, "right/deep/z"), "found");
+	assert.match(await search(), /right\/deep\/z:1: found/u);
+	const cold = await setup();
+	for (const offset of [0, 1, folder.indexOf("😀") - folder.indexOf("\n")]) {
+		const params = { op: "list", path: "right", offset, limit: 1 };
+		assert.deepEqual(
+			await notes(cwd, params),
+			await notesIn(cold.tools, cold.context)(cwd, params),
+		);
+	}
+});
+
+await test("fork appends reuse validated manifests and refresh adopted copy groups", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-adopt-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	writeFileSync(join(root, "task"), "parent");
+	const sessionManager = SessionManager.inMemory(cwd);
+	sessionManager.newSession({ parentSession: join(cwd, "parent.jsonl") });
+	const owner = requireValue(sessionManager.getHeader());
+	const scope = forkScope(owner);
+	sessionManager.appendCustomEntry(NOTES_BINDING, {
+		version: 1,
+		kind: "fork",
+		owner,
+		root,
+		scope,
+		source: { root, scope: "" },
+		seeds: [],
+		absent: [],
+	});
+	const { tools, context } = await setup();
+	const notes = (params: Readonly<Record<string, unknown>>) =>
+		run(tools, "notes", params, { ...context, cwd, sessionManager });
+	const list = async () => toolText(await notes({ op: "list" }));
+	const write = (content: string) => notes({ op: "write", path: "task", content });
+	const manifest = join(root, scope, "..", "manifest.json");
+	await list();
+	await notes({ op: "append", path: "task", content: "child" });
+	assert.equal(readFileSync(join(root, scope, "task"), "utf8"), "parent\nchild\n");
+	assert.equal(readFileSync(join(root, "task"), "utf8"), "parent");
+	await write("parent");
+	assert.match(await list(), /task \[current; read .+; identical copies:/u);
+	const search = async () => toolText(await notes({ op: "search", query: "updated" }));
+	assert.match(await search(), /No notes match/u);
+	const reads = mock.method(fsPromises, "readFile");
+	syncBuiltinESMExports();
+	try {
+		await notes({ op: "append", path: "log", content: "first" });
+		assert.match(await search(), /No notes match/u);
+		assert.deepEqual(
+			reads.mock.calls
+				.map(({ arguments: [path] }) => path)
+				.filter((path) => typeof path === "string" && path.startsWith(root)),
+			[join(root, scope, "log")],
+		);
+		await write("edited");
+		assert.doesNotMatch(await list(), /identical copies/u);
+		assert.equal(
+			reads.mock.calls.some(({ arguments: [path] }) => path === manifest),
+			false,
+		);
+	} finally {
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
+	writeFileSync(join(root, "task"), "edited");
+	const failed = mock.method(fs, "createReadStream", () => {
+		throw new Error("transient read failure");
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.match(await list(), /Duplicate comparison unavailable.+transient read failure/u);
+		assert.match(await list(), /Duplicate comparison unavailable.+transient read failure/u);
+	} finally {
+		failed.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.match(await list(), /task \[current; read .+; identical copies:/u);
+	const alias = join(root, scope, "alias");
+	const outside = join(cwd, "redirect");
+	symlinkSync(join(root, scope, "task"), outside);
+	symlinkSync(outside, alias);
+	assert.match(await list(), /alias \[current/u);
+	unlinkSync(outside);
+	symlinkSync(join(root, "task"), outside);
+	assert.match(await list(), /Not indexed: alias outside private notes scope/u);
+	unlinkSync(outside);
+	symlinkSync(join(root, scope, "task"), outside);
+	assert.doesNotMatch(await list(), /Not indexed/u);
+	writeFileSync(manifest, "{}");
+	await assert.rejects(write("blocked"), /Preserving unexpected notes manifest/u);
+});
+
+await test("dense ASCII partial matches hand off to native search before scanning every suffix", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-dense-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const query = `b${"a".repeat(31)}`;
+	const search = async () => toolText(await notes(cwd, { op: "search", query }));
+	const body = "A".repeat(524_288);
+	await notes(cwd, { op: "write", path: "dense", content: body });
+	// A full Horspool scan rejects this miss without decoding. Observe the early
+	// handoff instead of imposing a wall-clock deadline on shared CI machines.
+	const prototype: unknown = Buffer.prototype;
+	assert.ok(prototype instanceof Uint8Array);
+	const decode = mock.method(prototype, "toString");
+	try {
+		assert.equal(await search(), `No notes match "${query}".`);
+		assert.ok(
+			decode.mock.calls.some(
+				(call) => Buffer.isBuffer(call.this) && call.this.length === body.length,
+			),
+		);
+	} finally {
+		decode.mock.restore();
+	}
+	await notes(cwd, { op: "append", path: "dense", content: query.toUpperCase() });
+	assert.equal(await search(), `dense:2: ${query.toUpperCase()}`);
+});
+
+await test("ASCII misses avoid decoding; Unicode folds, binary sampling and size limits stay exact", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-ascii-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	const ascii = `-${"A".repeat(511_999)}`;
+	const files = [
+		["miss", ascii],
+		["mixed", "aBc-XYz\nİ\nK\nſ"],
+		["ascii", "ABc-XyZ\nK\ni"],
+		["binary", `${" ".repeat(7999)}\0abc-xyz`],
+		["later", `${" ".repeat(8000)}\0\nAbC-XyZ`],
+		["limit", `${" ".repeat(1024 * 1024 - 2)}\nK`],
+		["over", `${" ".repeat(1024 * 1024)}K`],
+	] as const;
+	for (const [index, [name, content]] of files.entries()) {
+		writeFileSync(join(root, name), content);
+		utimesSync(join(root, name), index + 1, index + 1);
+	}
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const search = async (query: string) => toolText(await notes(cwd, { op: "search", query }));
+	const header = "[Not searched: 1 note over 1 MiB.]\n";
+	const prototype: unknown = Buffer.prototype;
+	assert.ok(prototype instanceof Uint8Array);
+	const decode = mock.method(prototype, "toString");
+	try {
+		assert.equal(
+			await search("ABC-xyz"),
+			`${header}later:2: AbC-XyZ\nascii:1: ABc-XyZ\nmixed:1: aBc-XYz`,
+		);
+		assert.equal(
+			decode.mock.calls.some(
+				(call) => Buffer.isBuffer(call.this) && call.this.length === ascii.length,
+			),
+			false,
+		);
+	} finally {
+		decode.mock.restore();
+	}
+	assert.equal(await search("i"), `${header}ascii:3: i\nmixed:2: İ`);
+	assert.equal(await search("k"), `${header}limit:2: K\nascii:2: K\nmixed:3: K`);
+	assert.equal(await search("İ"), `${header}mixed:2: İ`);
+	assert.equal(await search("K"), await search("k"));
+	assert.doesNotMatch(await search("s"), /mixed:/u);
+	assert.equal(await search("ſ"), `${header}mixed:4: ſ`);
+});
 
 await test("cached notes listings stay live across nested changes, appends and alias retargets", async (t) => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-live-notes-")));

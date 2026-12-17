@@ -19,7 +19,6 @@ import {
 	constants,
 	lstat,
 	open,
-	readFile,
 	readlink,
 	realpath,
 	rename,
@@ -214,10 +213,8 @@ export async function readNoteWindow(
 		await file.close();
 	}
 }
-/** A whole file as UTF-8 text, or undefined for binary content. */
-export async function readText(path: string, signal?: AbortSignal): Promise<string | undefined> {
-	const bytes = await readFile(path, { signal });
-	return bytes.subarray(0, BINARY_SAMPLE_BYTES).includes(0) ? undefined : bytes.toString("utf8");
+export function isBinary(bytes: Buffer): boolean {
+	return bytes.subarray(0, BINARY_SAMPLE_BYTES).includes(0);
 }
 function gitRoot(dir: string, marker: string): string {
 	let target = marker;

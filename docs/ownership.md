@@ -61,10 +61,11 @@ database is unavailable, corrupt or busy, discovery can proceed from the filesys
 waiting for a writer. Ripgrep remains the sole full-text prefilter. No journal bodies, search
 terms or line offsets are persisted.
 
-Session notes validate the directories, file identities and alias targets of each cached scope.
-Recorded writes also invalidate the writable scope. Only unchanged, warning-free inventories
-without live ancestor references can reuse a collapsed listing, its UTF-16 row offsets and
-known search misses. The page builder formats just the window it can deliver.
+Session notes share directory entries between full and folder listings. Each lookup rechecks
+directory and file identities and resolves aliases in the requested tree. A recorded write
+invalidates its leaf; unchanged records retain their search misses, UTF-16 row lengths and
+copy comparisons. Whole listings are reused only without warnings or live ancestor references.
+The page builder formats just the window it can deliver.
 
 ## Journal ownership
 
