@@ -52,7 +52,7 @@ function fixture(t: TestContext) {
 				output !== null &&
 				"spawns" in output &&
 				"result" in output &&
-				"opens" in output &&
+				"discoveryOpens" in output &&
 				"listings" in output,
 		);
 		return output;
@@ -74,7 +74,7 @@ await test("only project searches persist discovery; a new process skips every u
 	const miss = await search("unrelated");
 	const replay = cold("unrelated");
 	assert.deepEqual(replay.result, JSON.parse(JSON.stringify(miss)));
-	assert.equal(replay.opens, 0);
+	assert.equal(replay.discoveryOpens, 0);
 	assert.equal(replay.listings, 0);
 	assert.ok(Number(replay.spawns) > 0);
 	const db = new DatabaseSync(database);
@@ -95,6 +95,7 @@ await test("only project searches persist discovery; a new process skips every u
 	assert.equal((await search("shared-marker")).hits.length, 1);
 	writeFileSync(sibling, journal("other", main));
 	const changed = cold("shared-marker");
+	assert.equal(changed.discoveryOpens, 1);
 	assert.equal(changed.listings, 0);
 	assert.equal(
 		db.prepare("SELECT parent_session FROM headers WHERE header_id='other'").get()
@@ -155,7 +156,7 @@ await test("a fresh process replaces an obsolete schema and preserves the rebuil
 		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
 		2,
 	);
-	assert.equal(cold("absent").opens, 0);
+	assert.equal(cold("absent").discoveryOpens, 0);
 });
 
 await test("a busy writer or corrupt database cannot hide a changed journal", async (t) => {

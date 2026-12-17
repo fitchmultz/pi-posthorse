@@ -10,18 +10,18 @@ assert.ok(dir !== undefined && cwd !== undefined && query !== undefined);
 const scope = { dir, cwd };
 const list = mock.method(fs, "readdir");
 const open = fs.open.bind(fs);
-let opens = 0;
+let spawns = 0;
+let discoveryOpens = 0;
 mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
-	const handle = await open(...args);
-	if (String(args[0]).endsWith(".jsonl")) {
-		opens++;
+	// After the first ripgrep attempt a host without rg opens eligible files for streaming.
+	if (spawns === 0 && String(args[0]).endsWith(".jsonl")) {
+		discoveryOpens++;
 	}
-	return handle;
+	return open(...args);
 });
 syncBuiltinESMExports();
 
 const { historyMatches } = await import("../src/history-search.ts");
-let spawns = 0;
 subscribe("child_process", () => {
 	spawns++;
 });
@@ -44,7 +44,7 @@ console.log(
 	JSON.stringify({
 		spawns,
 		listings: list.mock.callCount(),
-		opens,
+		discoveryOpens,
 		result,
 	}),
 );
