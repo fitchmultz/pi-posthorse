@@ -1,17 +1,15 @@
-import { API, type Project, type Snapshot, type CompilerOptions } from "typescript/unstable/sync";
-import type { SourceFile } from "typescript/unstable/ast";
+import { API, type Project, type Snapshot, type CompilerOptions } from "typescript/sync";
+import type { SourceFile } from "typescript/ast";
 import { parseSync } from "oxc-parser";
 import { relative, resolve } from "node:path";
 
 export interface SourceComment {
 	readonly text: string;
-	readonly offset: number;
 	readonly line: number;
 }
 export interface SourcePolicy {
 	readonly file: string;
 	readonly comments: readonly SourceComment[];
-	readonly checked: boolean;
 	readonly compilerProblems: readonly string[];
 	readonly imports: readonly string[];
 }
@@ -19,6 +17,8 @@ export interface SourcePolicy {
 // Section 4.2; strict-family flags inherit true from strict unless explicitly disabled.
 const required = [
 	"strict",
+	"noUnusedLocals",
+	"noUnusedParameters",
 	"noImplicitReturns",
 	"noFallthroughCasesInSwitch",
 	"noImplicitOverride",
@@ -41,7 +41,7 @@ const strictFamily = [
 ] as const satisfies readonly (keyof CompilerOptions)[];
 
 function compilerProblems(project: Project, source: SourceFile): readonly string[] {
-	const options = project.compilerOptions;
+	const options = project.program.getCompilerOptions();
 	const problems = required.flatMap((name) =>
 		options[name] === true ? [] : [`${name} must be true`],
 	);
@@ -69,28 +69,8 @@ function parsedComments(file: string, source: SourceFile): readonly SourceCommen
 	}
 	return parsed.comments.map((comment) => ({
 		text: source.text.slice(comment.start, comment.end),
-		offset: comment.start,
 		line: source.getLineAndCharacterOfPosition(comment.start).line,
 	}));
-}
-
-function checked(
-	file: string,
-	project: Project,
-	source: SourceFile,
-	comments: readonly SourceComment[],
-): boolean {
-	const prologueEnd = source.statements.at(0)?.getStart(source) ?? source.text.length;
-	const directive = comments.findLast(
-		(comment) =>
-			comment.offset < prologueEnd && /^[/*\s]*@ts-(?:check|nocheck)\b/u.test(comment.text),
-	);
-	return (
-		/\.[cm]?tsx?$/u.test(file) ||
-		(directive === undefined
-			? project.compilerOptions.checkJs === true
-			: /@ts-check\b/u.test(directive.text))
-	);
 }
 
 function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy {
@@ -100,10 +80,7 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 	if (source === undefined || project === undefined) {
 		throw new Error(`Compiler could not assign maintained source ${file}`);
 	}
-	const canonical = snapshot.getProject(resolve(root, "tsconfig.json"));
-	const membership =
-		relative(root, project.configFileName).replaceAll("\\", "/") === "tsconfig.json" &&
-		canonical?.program.getSourceFile(absolute)?.path === source.path;
+	const canonical = snapshot.getConfiguredProject(resolve(root, "tsconfig.json"));
 	const comments = parsedComments(file, source);
 	const imports = source.imports.flatMap(
 		(node) =>
@@ -118,28 +95,20 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 	return {
 		file,
 		comments,
-		checked: checked(file, project, source, comments),
-		compilerProblems: membership
-			? compilerProblems(project, source)
-			: ["source is not assigned to the canonical tsconfig.json compiler gate"],
+		compilerProblems:
+			project.id === canonical?.id
+				? compilerProblems(project, source)
+				: ["source is not assigned to the canonical tsconfig.json compiler gate"],
 		imports,
 	};
 }
 
 /** The native compiler owns canonical project membership, including inferred projects. */
 export function sourcePolicies(root: string, files: readonly string[]): readonly SourcePolicy[] {
-	const api = new API({ cwd: root });
-	try {
-		const snapshot = api.updateSnapshot({
-			openProjects: [resolve(root, "tsconfig.json")],
-			openFiles: files.map((file) => resolve(root, file)),
-		});
-		try {
-			return files.map((file) => oneSource(root, file, snapshot));
-		} finally {
-			snapshot.dispose();
-		}
-	} finally {
-		api.close();
-	}
+	using api = new API({ cwd: root });
+	using snapshot = api.createSnapshot({
+		openProjects: [resolve(root, "tsconfig.json")],
+		openFiles: files.map((file) => resolve(root, file)),
+	});
+	return files.map((file) => oneSource(root, file, snapshot));
 }

@@ -133,7 +133,7 @@ export function settingsProblems(
 	}
 	for (const file of inventory) {
 		if (
-			/(?:^|\/)(?:\.oxlintrc(?:\.[\w]+)?|oxlint\.config\.[\w]+|\.oxfmtrc(?:\.[\w]+)?|oxfmt\.config\.[\w]+|\.eslintignore|\.prettierignore|\.gitignore)$/u.test(
+			/(?:^|\/)(?:\.oxlintrc(?:\.[\w]+)?|oxlint\.config\.[\w]+|oxlint-suppressions\.json|\.oxfmtrc(?:\.[\w]+)?|oxfmt\.config\.[\w]+|\.eslintignore|\.prettierignore|\.gitignore)$/u.test(
 				file,
 			) &&
 			file !== ".oxlintrc.json" &&

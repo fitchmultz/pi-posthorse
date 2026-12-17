@@ -147,13 +147,45 @@ await test("used next-line directives cannot borrow an old exception in any file
 	}
 });
 
+await test("compiler-recognized JavaScript suppressions cannot bypass the policy", async () => {
+	const files = {
+		"unchecked.mjs": "// @TS-NOCHECK\nmissing();\n",
+		"ignored.js": "// @ts-ignoreReason\nmissing();\n",
+		"multiline.cjs": "/* reason\n * @ts-expect-error */\nmissing();\n",
+	};
+	const project = fixture({ files });
+	try {
+		const compile = await runCli(
+			process.execPath,
+			[join(repository, "node_modules/typescript/bin/tsc"), "--noEmit"],
+			project.root,
+		);
+		assert.equal(compile.status, 0, compile.stdout + compile.stderr);
+		assert.deepEqual(
+			sourcePolicies(project.root, Object.keys(files)).flatMap(
+				(source) => inspectSuppressions(source).problems,
+			),
+			[
+				"unchecked.mjs:1: compiler suppression is forbidden",
+				"ignored.js:1: compiler suppression is forbidden",
+				"multiline.cjs:1: expected compiler errors belong in described dedicated type tests",
+			],
+		);
+	} finally {
+		project.dispose();
+	}
+});
+
 await test("only described dedicated negative type tests may use expect-error", () => {
 	const files = {
 		"production.ts":
 			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
-		"types.test-d.ts":
+		"test/types.test-d.ts":
 			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
-		"short.test-d.ts": "// @ts-expect-error short\nexport const value: number = 'wrong';\n",
+		"test/types.spec-d.mts":
+			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
+		"test/short.test-d.ts":
+			"// @ts-expect-error short\nexport const value: number = 'wrong';\n",
 	};
 	const project = fixture({ files });
 	try {
@@ -162,8 +194,8 @@ await test("only described dedicated negative type tests may use expect-error", 
 				(source) => inspectSuppressions(source).problems,
 			),
 			[
-				"production.ts:1: expected compiler errors belong in described dedicated .test-d.ts tests",
-				"short.test-d.ts:1: expected compiler errors belong in described dedicated .test-d.ts tests",
+				"production.ts:1: expected compiler errors belong in described dedicated type tests",
+				"test/short.test-d.ts:1: expected compiler errors belong in described dedicated type tests",
 			],
 		);
 	} finally {

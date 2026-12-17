@@ -1,21 +1,25 @@
 import type { SourcePolicy } from "./quality-source.ts";
 
 function compilerProblem(file: string, text: string): string | undefined {
-	if (/^@ts-(?:ignore|nocheck)\b/u.test(text)) {
+	// TypeScript folds file pragmas to lowercase and matches line directives by prefix.
+	if (/^@ts-nocheck(?![a-z-])/iu.test(text) || text.startsWith("@ts-ignore")) {
 		return "compiler suppression is forbidden";
 	}
 	if (
-		/^@ts-expect-error\b/u.test(text) &&
-		(!/\.test-d\.[cm]?ts$/u.test(file) ||
+		text.startsWith("@ts-expect-error") &&
+		(!/^test\/.*\.(?:test|spec)-d\.[cm]?ts$/u.test(file) ||
 			text.replace(/^@ts-expect-error\s*:?\s*/u, "").length < 10)
 	) {
-		return "expected compiler errors belong in described dedicated .test-d.ts tests";
+		return "expected compiler errors belong in described dedicated type tests";
 	}
 	return;
 }
 
 function directiveProblem(file: string, text: string): string | undefined {
-	const compiler = compilerProblem(file, text);
+	// The compiler also scans the final line of a multiline block comment.
+	const compiler =
+		compilerProblem(file, text) ??
+		compilerProblem(file, text.replace(/^.*[\n\r\u2028\u2029][/*\s]*/su, ""));
 	if (compiler !== undefined) {
 		return compiler;
 	}

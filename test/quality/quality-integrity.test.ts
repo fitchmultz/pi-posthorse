@@ -54,7 +54,7 @@ await test("the real policy rejects configuration, composition and acceptance do
 				}
 			});
 		}
-		for (const file of ["src/.oxlintrc.json", ".prettierignore"]) {
+		for (const file of ["src/.oxlintrc.json", ".prettierignore", "oxlint-suppressions.json"]) {
 			await t.test(file, () => {
 				try {
 					writeFileSync(
@@ -124,6 +124,8 @@ await test("all effective compiler minimums remain enforced", async (t) => {
 		assert.deepEqual(sourcePolicies(project.root, ["checked.ts"])[0]?.compilerProblems, []);
 		for (const option of [
 			"strict",
+			"noUnusedLocals",
+			"noUnusedParameters",
 			"noImplicitReturns",
 			"noFallthroughCasesInSwitch",
 			"noImplicitOverride",
@@ -226,15 +228,15 @@ await test("handwritten declarations cannot inherit the application's dependency
 await test("filesystem inventory and compiler-resolved imports preserve profile boundaries", () => {
 	const project = policyFixture();
 	try {
-		writeFileSync(join(project.root, "test/policy-control.ts"), "export const value = 1;\n");
+		writeFileSync(join(project.root, "test/static/helper.mjs"), "export const value = 1;\n");
 		writeFileSync(join(project.root, "src/policy-control.ts"), "export const value = 1;\n");
 		assert.deepEqual(checkPolicy(project.root), []);
 		writeFileSync(
 			join(project.root, "src/policy-control.ts"),
-			"import { value } from '../test/policy-control.ts';\nexport const result = value;\n",
+			"import { value } from '../test/static/helper.mjs';\nexport const result = value;\n",
 		);
 		assert.deepEqual(checkPolicy(project.root), [
-			"Production source imports test-only support: src/policy-control.ts -> test/policy-control.ts",
+			"Production source imports test-only support: src/policy-control.ts -> test/static/helper.mjs",
 		]);
 		writeFileSync(join(project.root, "src/policy-control.ts"), "export const value = 1;\n");
 		mkdirSync(join(project.root, "omitted"));
