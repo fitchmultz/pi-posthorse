@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.88 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Recover completed owner answers and link replies to discarded assistant context (#297) ([c0b9b9c](https://github.com/fitchmultz/pi-posthorse/commit/c0b9b9ce10c284e51c230366f19f3c6ff8bafddd))
+
+### What's Changed
+
+- Recover completed owner answers and link replies to discarded assistant context by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/297
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.87...v0.10.88
+
 ## 0.10.87 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
