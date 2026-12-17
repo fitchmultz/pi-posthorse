@@ -201,7 +201,17 @@ await test("fork appends reuse validated manifests and refresh adopted copy grou
 	await assert.rejects(write("blocked"), /Preserving unexpected notes manifest/u);
 });
 
-await test("dense ASCII partial matches hand off to native search before scanning every suffix", async (t) => {
+await test("long ASCII queries find matching lines without exceeding regex limits", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-long-query-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const query = "a".repeat(50_000);
+	await notes(cwd, { op: "write", path: "long", content: `first\n${query.toUpperCase()}` });
+	assert.match(toolText(await notes(cwd, { op: "search", query })), /^long:2: A+/u);
+});
+
+await test("dense ASCII partial matches use native search for misses and hits", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-dense-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const { tools, context } = await setup();
@@ -210,8 +220,6 @@ await test("dense ASCII partial matches hand off to native search before scannin
 	const search = async () => toolText(await notes(cwd, { op: "search", query }));
 	const body = "A".repeat(524_288);
 	await notes(cwd, { op: "write", path: "dense", content: body });
-	// A full Horspool scan rejects this miss without decoding. Observe the early
-	// handoff instead of imposing a wall-clock deadline on shared CI machines.
 	const prototype: unknown = Buffer.prototype;
 	assert.ok(prototype instanceof Uint8Array);
 	const decode = mock.method(prototype, "toString");
@@ -229,16 +237,17 @@ await test("dense ASCII partial matches hand off to native search before scannin
 	assert.equal(await search(), `dense:2: ${query.toUpperCase()}`);
 });
 
-await test("ASCII misses avoid decoding; Unicode folds, binary sampling and size limits stay exact", async (t) => {
+await test("ASCII notes decode once; Unicode folds, binary sampling and size limits stay exact", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-ascii-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const root = join(cwd, ".pi", "notes");
 	mkdirSync(root, { recursive: true });
 	const ascii = `-${"A".repeat(511_999)}`;
+	const hit = "ABc-XyZ\nK\ni";
 	const files = [
 		["miss", ascii],
 		["mixed", "aBc-XYz\nİ\nK\nſ"],
-		["ascii", "ABc-XyZ\nK\ni"],
+		["ascii", hit],
 		["binary", `${" ".repeat(7999)}\0abc-xyz`],
 		["later", `${" ".repeat(8000)}\0\nAbC-XyZ`],
 		["limit", `${" ".repeat(1024 * 1024 - 2)}\nK`],
@@ -260,15 +269,18 @@ await test("ASCII misses avoid decoding; Unicode folds, binary sampling and size
 			await search("ABC-xyz"),
 			`${header}later:2: AbC-XyZ\nascii:1: ABc-XyZ\nmixed:1: aBc-XYz`,
 		);
-		assert.equal(
-			decode.mock.calls.some(
-				(call) => Buffer.isBuffer(call.this) && call.this.length === ascii.length,
-			),
-			false,
-		);
+		for (const size of [ascii.length, hit.length]) {
+			assert.deepEqual(
+				decode.mock.calls
+					.filter((call) => Buffer.isBuffer(call.this) && call.this.length === size)
+					.map((call) => call.arguments),
+				[["latin1"]],
+			);
+		}
 	} finally {
 		decode.mock.restore();
 	}
+	assert.equal(await search("["), `${header}No notes match "[".`);
 	assert.equal(await search("i"), `${header}ascii:3: i\nmixed:2: İ`);
 	assert.equal(await search("k"), `${header}limit:2: K\nascii:2: K\nmixed:3: K`);
 	assert.equal(await search("İ"), `${header}mixed:2: İ`);
