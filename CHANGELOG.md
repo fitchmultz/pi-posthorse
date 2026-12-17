@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.90 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Adopt strict Oxlint and Oxfmt v6 and TypeScript 7.1 (PPH-232) (#300) ([b1d1fa9](https://github.com/fitchmultz/pi-posthorse/commit/b1d1fa90117eb6fe24f68ebd3c70c74fdd0ca99c))
+
+### What's Changed
+
+- Adopt strict Oxlint and Oxfmt v6 and TypeScript 7.1 (PPH-232) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/300
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.89...v0.10.90
+
 ## 0.10.89 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
