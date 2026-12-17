@@ -1,4 +1,14 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { isAscii } from "node:buffer";
+import {
+	appendFileSync,
+	closeSync,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readSync,
+	statSync,
+} from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
@@ -11,6 +21,7 @@ import { Type, type Static } from "typebox";
 import { toolCards } from "../ui.ts";
 import {
 	MAX_PAGE_CHARS,
+	errorCode,
 	noteAppendReceipt,
 	noteReadHeader,
 	noteWriteReceipt,
@@ -21,7 +32,7 @@ import {
 	type PolicyContext,
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
-import { publishFile, readNoteWindow, readText } from "./files.ts";
+import { isBinary, publishFile, readNoteWindow } from "./files.ts";
 import { notePath, scopeDirectory } from "./note-scopes.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import {
@@ -62,6 +73,22 @@ type Listing = {
 };
 // Discovery shares the result array only for an unchanged inventory and the same session.
 const listingEnds = new WeakMap<readonly DiscoveredNote[], readonly number[]>();
+const rowLengths = new WeakMap<
+	DiscoveredNote,
+	{ readonly labeled: boolean; readonly length: number }
+>();
+function rowLength(file: DiscoveredNote, session: SessionNotes, labeled: boolean): number {
+	const cached = rowLengths.get(file);
+	if (cached?.labeled === labeled) {
+		return cached.length;
+	}
+	const length =
+		noteLabelLength(file, session, labeled) +
+		formatSize(file.size).length +
+		"    YYYY-MM-DDTHH:mmZ".length;
+	rowLengths.set(file, { labeled, length });
+	return length;
+}
 async function rowEnds({ files, session, labeled }: Listing, signal: AbortSignal | undefined) {
 	const cached = listingEnds.get(files);
 	if (cached !== undefined) {
@@ -74,11 +101,7 @@ async function rowEnds({ files, session, labeled }: Listing, signal: AbortSignal
 			await setImmediate();
 			signal?.throwIfAborted();
 		}
-		total +=
-			1 +
-			noteLabelLength(file, session, labeled) +
-			formatSize(file.size).length +
-			"    YYYY-MM-DDTHH:mmZ".length;
+		total += 1 + rowLength(file, session, labeled);
 		ends.push(total);
 	}
 	listingEnds.set(files, ends);
@@ -236,6 +259,24 @@ async function writeNote(
 	});
 	return textResult(noteWriteReceipt(path), [], { kind: "note-write" });
 }
+function appendSeparator(path: string): string {
+	let fd: number;
+	try {
+		fd = openSync(path, "r");
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") {
+			return "";
+		}
+		throw error;
+	}
+	try {
+		const { size } = fstatSync(fd);
+		const last = Buffer.alloc(1);
+		return size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10 ? "\n" : "";
+	} finally {
+		closeSync(fd);
+	}
+}
 async function appendNote(
 	session: SessionNotes,
 	params: NotesParams,
@@ -250,8 +291,7 @@ async function appendNote(
 		access.signal?.throwIfAborted();
 		await session.prepareWrite();
 		mkdirSync(dirname(path), { recursive: true });
-		const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
-		const separator = existing !== "" && !existing.endsWith("\n") ? "\n" : "";
+		const separator = appendSeparator(path);
 		// One O_APPEND write keeps records separate across processes. A racing
 		// unterminated write can at worst introduce an extra blank separator.
 		appendFileSync(path, `${separator}${content.replace(/\n?$/, "\n")}`);
@@ -269,17 +309,79 @@ async function appendNote(
 	});
 	return textResult(noteAppendReceipt(path), [], { kind: "note-append" });
 }
+/** Native byte search can reject a missing literal portion of an ID, path or error code. */
+function invariantBytes(lower: string) {
+	let literal = "";
+	for (const [part] of lower.matchAll(/[^a-z]+/gu)) {
+		if (part.length > literal.length) {
+			literal = part;
+		}
+	}
+	return literal.length === 0 ? undefined : Buffer.from(literal);
+}
+/** Both cases share a Horspool skip distance. Bound the prefix comparison on repeated
+ * characters; positive candidates still go through the exact JS matcher. */
+function asciiFilter(lower: string) {
+	const needle = invariantBytes(lower);
+	const prefix = lower.slice(0, 32);
+	const upper = prefix.toUpperCase();
+	const last = prefix.length - 1;
+	const skip = new Uint8Array(128).fill(prefix.length);
+	for (let i = 0; i < last; i++) {
+		skip[prefix.charCodeAt(i)] = last - i;
+		skip[upper.charCodeAt(i)] = last - i;
+	}
+	return (data: Buffer) => {
+		if (needle !== undefined && !data.includes(needle)) {
+			return false;
+		}
+		for (let end = last; end < data.length;) {
+			let index = last;
+			while (index >= 0) {
+				const value = data[end - last + index];
+				if (value !== prefix.charCodeAt(index) && value !== upper.charCodeAt(index)) {
+					break;
+				}
+				index--;
+			}
+			if (index < 0) {
+				return true;
+			}
+			end += skip[data[end] ?? 0] ?? 1;
+		}
+		return false;
+	};
+}
+function searchFilter(query: string) {
+	const lower = query.toLowerCase();
+	const possible = isAscii(Buffer.from(query)) ? asciiFilter(lower) : undefined;
+	return { lower, possible };
+}
 /** One note's matching lines as `path:line: excerpt` rows. */
-function matchingLines(name: string, text: string, query: string): string[] {
+function matchingLines(
+	name: () => string,
+	bytes: Buffer,
+	filter: ReturnType<typeof searchFilter>,
+): string[] {
+	// Even ASCII queries can match Unicode (İ or K). Never byte-filter Unicode.
+	if (
+		isBinary(bytes) ||
+		(filter.possible !== undefined && isAscii(bytes) && !filter.possible(bytes))
+	) {
+		return [];
+	}
+	const text = bytes.toString("utf8");
+	const query = filter.lower;
 	if (!text.toLowerCase().includes(query)) {
 		return [];
 	}
+	const label = name();
 	return text.split("\n").flatMap((line, index) => {
 		const trimmed = line.trim();
 		const match = trimmed.toLowerCase().indexOf(query);
 		return match === -1
 			? []
-			: [`${name}:${index + 1}: ${excerptAround(trimmed, match, 50, 200)}`];
+			: [`${label}:${index + 1}: ${excerptAround(trimmed, match, 50, 200)}`];
 	});
 }
 // Keep no note content. Discovery replaces these keys on any file/lineage change.
@@ -298,6 +400,7 @@ async function noteHits(
 	const { signal } = access;
 	const inventory = await access.discovery.list(session, { scope: options.scope, signal });
 	const notes = inventory.files;
+	const filter = searchFilter(query);
 	const rows: string[] = [];
 	let length = -1;
 	let pageRows = 0;
@@ -311,16 +414,16 @@ async function noteHits(
 				if (note.size > SEARCH_FILE_BYTES) {
 					return;
 				}
-				if (lastMiss.get(note) === query) {
+				if (lastMiss.get(note) === filter.lower) {
 					return [];
 				}
 				const hits = matchingLines(
-					noteLabel(note, session, inventory.labeled),
-					(await readText(note.path, signal)) ?? "",
-					query,
+					() => noteLabel(note, session, inventory.labeled),
+					await readFile(note.path, { signal }),
+					filter,
 				);
 				if (hits.length === 0) {
-					lastMiss.set(note, query);
+					lastMiss.set(note, filter.lower);
 				}
 				return hits;
 			}),
@@ -354,12 +457,7 @@ async function searchNotes(
 		);
 	}
 	const maxRows = params.limit ?? 20;
-	const hits = await noteHits(
-		session,
-		query.toLowerCase(),
-		{ offset, maxRows, scope: params.scope },
-		access,
-	);
+	const hits = await noteHits(session, query, { offset, maxRows, scope: params.scope }, access);
 	return pages.notes(host(), {
 		...hits,
 		maxRows,

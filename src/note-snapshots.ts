@@ -15,6 +15,7 @@ import {
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import type { StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
 import { publishFile } from "./files.ts";
 import {
@@ -54,18 +55,34 @@ export async function fileDigest(path: string, signal?: AbortSignal): Promise<st
 	await pipeline(createReadStream(path, { signal }), hasher);
 	return hasher.digest("hex");
 }
-export async function readManifest(directory: string): Promise<ForkBinding | undefined> {
+async function parseManifest(directory: string, path: string): Promise<ForkBinding | undefined> {
+	const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+	const binding = parseBinding(raw);
+	return binding?.kind === "fork" && scopeDirectory(binding) === directory ? binding : undefined;
+}
+export async function readManifest(
+	directory: string,
+	cache?: StatCache<ForkBinding>,
+): Promise<ForkBinding | undefined> {
+	const path = join(dirname(directory), "manifest.json");
 	try {
-		const raw: unknown = JSON.parse(
-			await readFile(join(dirname(directory), "manifest.json"), "utf8"),
-		);
-		const binding = parseBinding(raw);
-		return binding?.kind === "fork" && scopeDirectory(binding) === directory
-			? binding
-			: undefined;
+		if (cache === undefined) {
+			return await parseManifest(directory, path);
+		}
+		const info = await stat(path);
+		const cached = cache.get(directory, info);
+		if (cached !== undefined) {
+			return cached.value;
+		}
+		const binding = await parseManifest(directory, path);
+		if (binding !== undefined) {
+			cache.set(directory, info, binding);
+		}
+		return binding;
 	} catch (error) {
 		const code = errorCode(error);
 		if (error instanceof SyntaxError || code === "ENOENT" || code === "ENOTDIR") {
+			cache?.delete(directory);
 			return;
 		}
 		throw error;
@@ -206,11 +223,21 @@ export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promi
 	return copyNote(note, notePath(binding, note.path));
 }
 /** Empty initialized scopes publish their manifest when the first note is created. */
-export async function ensureManifest(binding: NoteBinding): Promise<void> {
+export async function ensureManifest(
+	binding: NoteBinding,
+	cache?: StatCache<ForkBinding>,
+): Promise<void> {
 	if (binding.kind !== "fork") {
 		return;
 	}
-	const path = join(dirname(scopeDirectory(binding)), "manifest.json");
+	const directory = scopeDirectory(binding);
+	const path = join(dirname(directory), "manifest.json");
+	if (cache !== undefined) {
+		const existing = await readManifest(directory, cache);
+		if (existing !== undefined && sameOwner(existing.owner, binding.owner)) {
+			return;
+		}
+	}
 	await mkdir(dirname(path), { recursive: true });
 	try {
 		await writeFile(path, JSON.stringify(binding), { flag: "wx" });
@@ -218,7 +245,7 @@ export async function ensureManifest(binding: NoteBinding): Promise<void> {
 		if (errorCode(error) !== "EEXIST") {
 			throw error;
 		}
-		const existing = await readManifest(scopeDirectory(binding));
+		const existing = await readManifest(directory, cache);
 		if (existing === undefined || !sameOwner(existing.owner, binding.owner)) {
 			throw new Error(`Preserving unexpected notes manifest at ${path}.`, { cause: error });
 		}
