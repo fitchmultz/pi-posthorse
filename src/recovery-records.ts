@@ -1,5 +1,13 @@
 import { isReminderType, type EntryLike } from "./contracts.ts";
-import { boundedBlock, contentText, graphemes, imageSummary, imagesOf } from "./message-text.ts";
+import { parseReplyBlock } from "./host.ts";
+import {
+	boundedBlock,
+	contentText,
+	excerpt,
+	graphemes,
+	imageSummary,
+	imagesOf,
+} from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
 export const MAX_RECOVERY_RECORD_CHARS = 4_000;
@@ -9,6 +17,7 @@ export type RecoveryRecord = {
 	readonly kind: "owner" | "delegated" | "coordination";
 	readonly label: string;
 	readonly text: string;
+	readonly quote?: string | undefined;
 	readonly supersededBy?: Supersession | undefined;
 	readonly maxChars?: number | undefined;
 };
@@ -62,8 +71,10 @@ function recordLabel(source: RecordSource, supersededBy: Supersession | undefine
 		? source.label
 		: `${source.label}${supersessionSuffix(supersededBy)}`;
 }
-function recordBody(source: RecordSource, id: string): string {
-	const text = contentText(source.content).trim();
+function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
+	const raw = contentText(source.content);
+	const block = source.label === "owner input" ? parseReplyBlock(raw) : null;
+	const text = (block?.reply ?? raw).trim();
 	const summary =
 		source.label === "owner answer via ask_question"
 			? ""
@@ -71,7 +82,10 @@ function recordBody(source: RecordSource, id: string): string {
 	const body = [text, summary === "" ? "" : `${summary} — recover with history read id ${id}`]
 		.filter((part) => part !== "")
 		.join("\n");
-	return body === "" ? "(non-text content; recover the entry from history)" : body;
+	if (block !== null) {
+		return { text: body === "" ? "(no reply text)" : body, quote: block.quote };
+	}
+	return { text: body === "" ? "(non-text content; recover the entry from history)" : body };
 }
 export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
 	const source = recordSource(entry, origin);
@@ -86,27 +100,40 @@ export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryR
 		timestamp: entry.timestamp?.slice(0, 80) ?? "unknown time",
 		kind: source.kind,
 		label: recordLabel(source, coordinationSupersession),
-		text: recordBody(source, id),
+		...recordBody(source, id),
 		...(coordinationSupersession === undefined
 			? {}
 			: { supersededBy: coordinationSupersession }),
 	};
 }
+function recordHeader(record: RecoveryRecord): string {
+	return `[${record.label} | ${record.timestamp} | entry ${record.id}]`;
+}
+const QUOTE_LABEL = "Quoted context only:";
 export function formatRecord(record: RecoveryRecord, limit: number): string {
-	const effectiveLimit = record.maxChars === undefined ? limit : Math.min(limit, record.maxChars);
 	return boundedBlock(
-		`[${record.label} | ${record.timestamp} | entry ${record.id}]`,
+		recordHeader(record),
 		record.text,
-		effectiveLimit,
+		Math.min(limit, record.maxChars ?? limit),
 	);
 }
+export function formatQuote(record: RecoveryRecord, input: string, limit: number): string {
+	const cap = record.maxChars ?? MAX_RECOVERY_RECORD_CHARS;
+	const prefix = `\n${QUOTE_LABEL}\n`;
+	const room = Math.min(limit, cap - input.length) - prefix.length;
+	return record.quote === undefined || room <= 0 ? "" : prefix + excerpt(record.quote, room);
+}
 export function indexLine(record: RecoveryRecord): string {
-	const header = formatRecord(record, 0);
+	const header = recordHeader(record);
 	if (record.kind === "coordination") {
 		return header;
 	}
-	const preview = record.text.replace(/\s+/g, " ").trim();
+	const input = record.text.replace(/\s+/g, " ").trim();
 	const limit = 120;
+	const preview =
+		record.quote !== undefined && input.length + QUOTE_LABEL.length + 2 < limit
+			? `${input} ${QUOTE_LABEL} ${record.quote.replace(/\s+/g, " ").trim()}`
+			: input;
 	if (preview.length <= limit) {
 		return `${header} ${preview}`;
 	}
