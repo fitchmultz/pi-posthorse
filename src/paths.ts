@@ -1,4 +1,6 @@
-import { posix, win32 } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
+import { errorCode } from "./contracts.ts";
 
 /** Select `node:path` rules for `platform` (defaults to the running OS). */
 export function platformPath(platform: NodeJS.Platform = process.platform): typeof posix {
@@ -18,6 +20,35 @@ export function hasWindowsDrivePrefix(path: string): boolean {
 /** True when `path` is already rooted with a Windows drive (`C:\...`) or UNC prefix (`\\server\share...`). */
 export function isFullyQualifiedWindowsPath(path: string): boolean {
 	return /^[A-Za-z]:[/\\]/u.test(path) || path.startsWith("\\\\") || path.startsWith("//");
+}
+
+/** Use on-disk spelling for existing ancestors, leaving missing segments unchanged. */
+export function canonicalPath(path: string): string {
+	let absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+	if (
+		process.platform === "win32" &&
+		(hasWindowsDrivePrefix(path) || isAbsolute(path)) &&
+		!isFullyQualifiedWindowsPath(path)
+	) {
+		absolute = resolve(path);
+	}
+	try {
+		return realpathSync.native(absolute);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTDIR") {
+			throw error;
+		}
+		const parent = dirname(absolute);
+		return parent === absolute
+			? absolute
+			: join(canonicalPath(parent), relative(parent, absolute));
+	}
+}
+
+export function inside(directory: string, path: string): boolean {
+	const part = relative(directory, path);
+	return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part));
 }
 
 /**

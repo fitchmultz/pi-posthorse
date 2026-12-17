@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -40,11 +40,11 @@ function fixture(t: TestContext) {
 			}),
 			"",
 		].join("\n");
-	const cold = (query: string) => {
+	const cold = (query: string, tempDir = tmpdir()) => {
 		const probe = fileURLToPath(new URL("../archive-probe.ts", import.meta.url));
 		const text = execFileSync(process.execPath, [probe, dir, root, query], {
 			encoding: "utf8",
-			env: { ...process.env, PI_CODING_AGENT_DIR: root },
+			env: { ...process.env, PI_CODING_AGENT_DIR: root, TMPDIR: tempDir, TEMP: tempDir },
 		});
 		const output: unknown = JSON.parse(text);
 		assert.ok(
@@ -59,6 +59,17 @@ function fixture(t: TestContext) {
 	};
 	return { root, dir, sessions, database, search, cold, journal };
 }
+
+await test("temporary sessions stay searchable without creating a cache outside the temp directory", async (t) => {
+	const { root, dir, sessions, cold, search, journal } = fixture(t);
+	writeFileSync(join(dir, "archive.jsonl"), journal("archive"));
+	// Narrow the child process's temp directory so the fixture's agent directory is outside it.
+	const uncached = cold("shared-marker", realpathSync(sessions));
+	assert.equal(statSync(join(root, "cache"), { throwIfNoEntry: false }), undefined);
+	const cached = await search("shared-marker");
+	assert.equal(cached.hits.length, 1);
+	assert.deepEqual(uncached.result, JSON.parse(JSON.stringify(cached)));
+});
 
 await test("only project searches persist discovery; a new process skips every unchanged directory read and header open but still uses ripgrep", async (t) => {
 	const { root, dir, sessions, database, search, cold, journal } = fixture(t);

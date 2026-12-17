@@ -1,11 +1,11 @@
-import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { errorCode, type EntryLike, type Immutable } from "./contracts.ts";
+import type { EntryLike, Immutable } from "./contracts.ts";
 import {
+	canonicalPath,
 	hasWindowsDrivePrefix,
-	isFullyQualifiedWindowsPath,
+	inside,
 	platformPath,
 	samePath,
 	isManagedForksPath,
@@ -93,10 +93,6 @@ export function addressIn(scope: NoteScope, path: string): NoteAddress {
 export function sameScope(left: NoteScope, right: NoteScope): boolean {
 	return samePath(left.root, right.root) && left.scope === right.scope;
 }
-export function inside(directory: string, path: string): boolean {
-	const part = relative(directory, path);
-	return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part));
-}
 function isDisallowedNoteInput(path: string, platform: NodeJS.Platform): boolean {
 	if (path === "" || path.includes("\0") || platformPath(platform).isAbsolute(path)) {
 		return true;
@@ -150,29 +146,6 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 		}
 	}
 	return noteRelative(path);
-}
-/** Use on-disk spelling for existing ancestors, leaving missing segments unchanged. */
-export function canonicalPath(path: string): string {
-	let absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
-	if (
-		process.platform === "win32" &&
-		(hasWindowsDrivePrefix(path) || isAbsolute(path)) &&
-		!isFullyQualifiedWindowsPath(path)
-	) {
-		absolute = resolve(path);
-	}
-	try {
-		return realpathSync.native(absolute);
-	} catch (error) {
-		const code = errorCode(error);
-		if (code !== "ENOENT" && code !== "ENOTDIR") {
-			throw error;
-		}
-		const parent = dirname(absolute);
-		return parent === absolute
-			? absolute
-			: join(canonicalPath(parent), relative(parent, absolute));
-	}
 }
 export function notePath(scope: NoteScope, path: string): string {
 	const directory = scopeDirectory(scope);

@@ -28,8 +28,6 @@ import {
 	NOTES_TOUCH,
 	addressIn,
 	bindingsOf,
-	canonicalPath,
-	inside,
 	notePath,
 	noteRelative,
 	ownedPaths,
@@ -46,7 +44,7 @@ import {
 	type NoteTouchRecord,
 	type ResolvedNoteScope,
 } from "./note-scopes.ts";
-import { noteLookupKey, samePath, toPosixSlashes } from "./paths.ts";
+import { canonicalPath, inside, noteLookupKey, samePath, toPosixSlashes } from "./paths.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];

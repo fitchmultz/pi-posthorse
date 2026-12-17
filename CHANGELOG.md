@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Searching temporary sessions no longer leaves cache files in your regular Pi agent directory.
+
 ## 0.10.85 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->

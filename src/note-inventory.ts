@@ -3,15 +3,9 @@ import { basename, join } from "node:path";
 import { BoundedCache, matchesStat } from "./bounded-cache.ts";
 import { errorCode, presentText } from "./contracts.ts";
 import { isPublicationTemporaryName } from "./files.ts";
-import {
-	canonicalPath,
-	inside,
-	notePath,
-	scopeDirectory,
-	type NoteIdentity,
-	type NoteScope,
-} from "./note-scopes.ts";
+import { notePath, scopeDirectory, type NoteIdentity, type NoteScope } from "./note-scopes.ts";
 import { fileIdentity } from "./note-snapshots.ts";
+import { canonicalPath, inside } from "./paths.ts";
 
 export type NoteFile = NoteIdentity & { readonly path: string };
 /** Maximum overlapped stats; 16, 64 and 256 were equivalent on the measured 212,751-note tree. */
