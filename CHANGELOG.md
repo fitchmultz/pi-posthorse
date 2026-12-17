@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.89 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep the owner’s reply ahead of quoted context across rollover (PIF-398) (#298) ([122f050](https://github.com/fitchmultz/pi-posthorse/commit/122f0503fd42d30bea59a75964b40a890ecb2962))
+
+### What's Changed
+
+- Keep the owner’s reply ahead of quoted context across rollover (PIF-398) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/298
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.88...v0.10.89
+
 ## 0.10.88 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
