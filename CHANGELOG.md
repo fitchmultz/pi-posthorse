@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.84 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: reuse validated journal and note inventories and page listings lazily (#292) ([f8b0000](https://github.com/fitchmultz/pi-posthorse/commit/f8b00009da22b7ebe8a5866b69adf333c0879518))
+
+### What's Changed
+
+- perf: reuse validated journal and note inventories and page listings lazily by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/292
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.83...v0.10.84
+
 ## 0.10.83 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
