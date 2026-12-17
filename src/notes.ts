@@ -319,8 +319,8 @@ function invariantBytes(lower: string) {
 	}
 	return literal.length === 0 ? undefined : Buffer.from(literal);
 }
-/** Both cases share a Horspool skip distance. Bound the prefix comparison on repeated
- * characters; positive candidates still go through the exact JS matcher. */
+/** Both cases share a Horspool skip distance. Candidates and expensive partial
+ * matches go through the exact JS matcher. */
 function asciiFilter(lower: string) {
 	const needle = invariantBytes(lower);
 	const prefix = lower.slice(0, 32);
@@ -335,9 +335,14 @@ function asciiFilter(lower: string) {
 		if (needle !== undefined && !data.includes(needle)) {
 			return false;
 		}
+		// Repeated suffixes can match almost the whole prefix at every one-byte shift.
+		let remaining = data.length * 2;
 		for (let end = last; end < data.length;) {
 			let index = last;
 			while (index >= 0) {
+				if (remaining-- === 0) {
+					return true;
+				}
 				const value = data[end - last + index];
 				if (value !== prefix.charCodeAt(index) && value !== upper.charCodeAt(index)) {
 					break;
@@ -347,7 +352,7 @@ function asciiFilter(lower: string) {
 			if (index < 0) {
 				return true;
 			}
-			end += skip[data[end] ?? 0] ?? 1;
+			end += skip[data.readUInt8(end)] ?? 1;
 		}
 		return false;
 	};
