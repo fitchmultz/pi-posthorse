@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.83 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf(history): index archived JSONL byte offsets for instant search (#291) ([f55849c](https://github.com/fitchmultz/pi-posthorse/commit/f55849cc72f3c599e91bbd84b378987012db9ead))
+
+### What's Changed
+
+- perf(history): index archive byte offsets for newest-first search by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/291
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.82...v0.10.83
+
 ## 0.10.82 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
