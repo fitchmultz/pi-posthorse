@@ -442,8 +442,16 @@ export function buildAutoRecovery(
 		fileTargets: fileTargets(entries),
 		cwd: options.cwd,
 	});
+	let handoff = joined([preamble, advisory, body, index]);
+	// Optional history pointers use only slack; never shorten directives, notes or evidence for them.
+	for (const link of history.links) {
+		if (handoff.length + link.length + 2 > maxChars) {
+			break;
+		}
+		handoff += `\n\n${link}`;
+	}
 	return {
-		handoff: joined([preamble, advisory, body, index]),
+		handoff,
 		primaryNotePath: notes.primaryNotePath,
 		fileLists,
 	};
