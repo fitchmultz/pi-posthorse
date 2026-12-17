@@ -7,7 +7,7 @@ import type { SessionHeaderInfo, SessionListing } from "./archive-types.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import { optionalString } from "./contracts.ts";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 1;
 
 function statements(db: DatabaseSync) {
 	return {
@@ -224,9 +224,6 @@ export function openArchive(agentDir: string, root: string): ArchiveCache | unde
 		db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
 		if (db.prepare("PRAGMA user_version").get()?.user_version !== SCHEMA_VERSION) {
 			db.exec(`BEGIN IMMEDIATE;
-				DROP TABLE IF EXISTS trigrams;
-				DROP TABLE IF EXISTS lines;
-				DROP TABLE IF EXISTS journals;
 				DROP TABLE IF EXISTS headers;
 				DROP TABLE IF EXISTS listings;
 				CREATE TABLE headers(name TEXT,dev,ino,size,mtime_ms,ctime_ms,dir TEXT,header_id,header_cwd,parent_session,PRIMARY KEY(dir,name)) WITHOUT ROWID;

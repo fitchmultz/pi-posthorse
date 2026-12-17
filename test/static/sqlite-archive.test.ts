@@ -144,13 +144,12 @@ await test("a fresh process replaces an obsolete schema and preserves the rebuil
 	const db = new DatabaseSync(database);
 	t.after(() => db.close());
 	db.exec(`DROP TABLE headers;
+		DROP TABLE listings;
 		CREATE TABLE headers(path TEXT PRIMARY KEY);
-		CREATE VIRTUAL TABLE trigrams USING fts5(text, tokenize='trigram');
-		CREATE TABLE journals(file_id INTEGER PRIMARY KEY);
-		CREATE TABLE lines(file_id REFERENCES journals ON DELETE CASCADE);
-		PRAGMA user_version=1;`);
+		CREATE TABLE listings(path TEXT PRIMARY KEY);
+		PRAGMA user_version=0;`);
 	assert.deepEqual(cold("absent").result, JSON.parse(JSON.stringify(miss)));
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
 	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
 	assert.equal(
 		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
