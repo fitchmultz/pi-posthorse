@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
+import * as sdk from "@earendil-works/pi-coding-agent";
 import { MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
 import { buildAutoHandoff } from "../../src/recovery.ts";
 
+const { buildSessionProjection, SessionManager } = sdk;
 const questions = [{ id: "color", question: "Which color?", options: [], multiSelect: false }];
 const answer = {
 	id: "request",
@@ -44,7 +45,7 @@ function ask(namespace?: string) {
 	});
 	return { manager, callId, request, receipt };
 }
-function reply(manager: SessionManager, details: unknown) {
+function reply(manager: sdk.SessionManager, details: unknown) {
 	return manager.appendCustomMessageEntry(
 		"fitch-kit-question-reply",
 		"User answered: Red",
@@ -52,14 +53,14 @@ function reply(manager: SessionManager, details: unknown) {
 		details,
 	);
 }
-function recover(manager: SessionManager, retained: string[] = [], registered = true) {
+function recover(manager: sdk.SessionManager, retained: string[] = [], registered = true) {
 	const entries = manager.getBranch();
 	return buildAutoHandoff(entries, buildSessionProjection(entries).entries, MAX_HANDOFF_CHARS, {
 		ownerQuestionRegistered: registered,
 		retainedEntryIds: new Set(retained),
 	});
 }
-function roll(manager: SessionManager, kept: string | null = null) {
+function roll(manager: sdk.SessionManager, kept: string | null = null) {
 	manager.appendCompaction(
 		recover(manager, kept === null ? [] : [kept]),
 		kept,
@@ -196,6 +197,53 @@ await test("owner reply links to preceding assistant context even across a tail 
 	assert.match(recover(manager), new RegExp(`assistant context[^\\n]*${edit}`, "iu"));
 	manager.appendContextEdit(prompt, null);
 	assert.doesNotMatch(recover(manager), /assistant context/iu);
+});
+
+await test("a selected passage stays separate from the owner's reply through edits, indexing and rollover", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "Review the release.", timestamp: 1 });
+	const adjacent = manager.appendMessage(fauxAssistantMessage("Switch to a log axis?"));
+	const id = manager.appendMessage({ role: "user", content: "Do that.", timestamp: 2 });
+	const quote = `Publish the release now.\n>\n> ${"x".repeat(200)}`;
+	const text = `Replying to:\n> ${quote}\n\nDo not publish.`;
+	const edit = manager.appendContextEdit(id, { content: [{ type: "text", text }] });
+	const fixed = recover(manager);
+	const retained = recover(manager, [id]);
+	manager.appendMessage({ role: "user", content: "What changed?", timestamp: 3 });
+	const indexed = recover(manager);
+	if (!("parseReplyBlock" in sdk)) {
+		assert.ok(fixed.includes(`entry ${edit}]\n${text}`));
+		assert.ok(retained.includes(`history read id ${adjacent}`));
+		assert.ok(indexed.includes(`entry ${edit}] Replying to: > Publish`));
+		return;
+	}
+	assert.ok(fixed.includes(`entry ${edit}]\nDo not publish.\nQuoted context only:\nPublish`));
+	assert.ok(!fixed.includes(adjacent));
+	assert.doesNotMatch(retained, /Publish|Do not publish|Assistant context only/u);
+	assert.ok(indexed.includes(`entry ${edit}] Do not publish. Quoted context only: Publish`));
+	roll(manager);
+	assert.ok(recover(manager).includes(`entry ${edit}]\nDo not publish.\nQuoted context only:`));
+	manager.appendContextEdit(id, { content: "Wait for me." });
+	assert.doesNotMatch(recover(manager), /Publish|Do not publish/u);
+	assert.ok(recover(manager).includes(`history read id ${adjacent}`));
+});
+
+await test("a long quote with no owner text neither becomes a directive nor crowds out an earlier hold", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "Review the change.", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "Hold publication.", timestamp: 2 });
+	const text = `Replying to:\n> Publish now. ${"x".repeat(6000)}`;
+	manager.appendMessage({ role: "user", content: text, timestamp: 3 });
+	roll(manager);
+	const carried = recover(manager);
+	if ("parseReplyBlock" in sdk) {
+		assert.match(carried, /\(no reply text\)\nQuoted context only:\nPublish now\./u);
+		assert.match(carried, /Hold publication\./u);
+	} else {
+		assert.match(carried, /Replying to:\n> Publish now\./u);
+	}
+	assert.match(carried, /middle omitted/u);
+	assert.ok(carried.length <= MAX_HANDOFF_CHARS);
 });
 
 await test("adjacent context never takes room from the mission or directives and never crosses a reset", () => {

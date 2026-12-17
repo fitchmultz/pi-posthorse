@@ -116,6 +116,11 @@ IDs rather than the full discarded conversation. Later rollovers can trace the o
 carried instructions and task notes through `/rollover`. Both `/new-context` and `new_context`
 end that chain and deliberately keep no recent tail.
 
+When Pi provides `parseReplyBlock`, the recovery record puts your reply first and labels the
+selected passage as context only. It uses the latest edit and skips the link to the immediately
+preceding assistant message, which may be unrelated. History keeps the original entry and its
+edits. On hosts without the parser, the whole message remains ordinary text.
+
 Earlier material remains recoverable from the saved journal, subject to the tool's scope and
 normalization. That does not mean all of it is in the next request, will be searched for, will match
 the chosen query, or will be interpreted correctly. A carried owner request may already be handled;

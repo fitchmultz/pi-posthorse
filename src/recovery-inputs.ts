@@ -10,7 +10,7 @@ import { contextEdits } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import {
-	formatRecord,
+	inputLength,
 	MAX_RECOVERY_RECORD_CHARS,
 	recoveryRecord,
 	type RecoveryRecord,
@@ -265,7 +265,9 @@ function replyLinks(
 	selected: readonly RecoveryRecord[],
 	options: { readonly retained: ReadonlySet<string>; readonly chainStart: number },
 ): string[] {
-	const replies = new Set([...selected.map(({ id }) => id), ...options.retained]);
+	const replies = new Set(
+		selected.filter((record) => record.quote === undefined).map(({ id }) => id),
+	);
 	const links: string[] = [];
 	let previous: EntryLike | undefined;
 	for (let i = options.chainStart; i < entries.length; i++) {
@@ -376,7 +378,7 @@ function newestThatFit(
 		};
 		context.seen.add(directive.id);
 		records.unshift(record);
-		used += formatRecord(record, Number.MAX_SAFE_INTEGER).length;
+		used += inputLength(record);
 	}
 	return { records, used };
 }
@@ -510,18 +512,28 @@ export function recoveryInputs(
 			: new Map(),
 	};
 	const currentSlice = entries.slice(currentStart);
+	const superseded = supersededCoordinationMap(entries, projected, { retained });
+	const discarded = inputRecords(
+		projectedSlice(currentSlice, lookup, retained),
+		lookup,
+		superseded,
+	);
+	const kept = inputRecords(
+		projectedSlice(
+			currentSlice.filter((entry) => retained.has(entry.id ?? "")),
+			lookup,
+		),
+		lookup,
+	);
 	const { carried, checkpoint, skipped } = recoveryAncestry(entries, lookup, {
-		current: inputRecords(projectedSlice(currentSlice, lookup), lookup),
+		current: [...discarded, ...kept],
 		currentBoundary,
 		windows,
 		retained,
 		maxChars,
 	});
-	const superseded = supersededCoordinationMap(entries, projected, { retained });
-	const { fixed, others } = anchors(
-		inputRecords(projectedSlice(currentSlice, lookup, retained), lookup, superseded),
-	);
+	const { fixed, others } = anchors(discarded);
 	const selected = [...carried, ...fixed];
-	const links = replyLinks(entries, lookup, selected, { retained, chainStart });
+	const links = replyLinks(entries, lookup, [...selected, ...kept], { retained, chainStart });
 	return { fixed: selected, others, checkpoint, skipped, chainStart, links };
 }
