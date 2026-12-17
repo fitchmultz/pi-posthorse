@@ -48,6 +48,19 @@ header rewrite does not update the top-level directory timestamp. Membership and
 share file metadata only inside that search. Detached `background-commands` job trees and
 `.pi-agent-browser-artifacts` captures are not journal directories.
 
+Only a project-wide `history` search opens the SQLite cache in the host agent directory's
+`cache/posthorse`. Each sessions root has its own database with two tables: immediate directory
+listings and session headers, including sibling fork edges. On an in-memory cache miss, the
+search loads the corresponding table once and checks its entries against fresh asynchronous
+file stats. A changed directory listing also prunes deleted files and vanished subtrees. The
+cache contains private paths and session identifiers; it can be discarded between searches.
+Turns, compactions and archive reads never maintain it.
+
+Discovery writes run in a short transaction while ripgrep scans the eligible files. If the
+database is unavailable, corrupt or busy, discovery can proceed from the filesystem without
+waiting for a writer. Ripgrep remains the sole full-text prefilter. No journal bodies, search
+terms or line offsets are persisted.
+
 Session notes validate the directories, file identities and alias targets of each cached scope.
 Recorded writes also invalidate the writable scope. Only unchanged, warning-free inventories
 without live ancestor references can reuse a collapsed listing, its UTF-16 row offsets and

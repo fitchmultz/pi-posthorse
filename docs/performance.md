@@ -2,6 +2,44 @@
 
 Historical benchmark workloads, medians, and caveats referenced by [`CHANGELOG.md`](../CHANGELOG.md).
 
+## Project archive search, 2026-12-17 (PPH-231)
+
+Project-wide searches persist directory listings and session headers, including fork edges.
+Ripgrep still does the full-text search. An experimental trigram index took 17.29 seconds to
+build on a first miss and occupied 97 MiB for 244.8 MB of eligible journals. It saved only
+about 4 ms on a repeated query in that experiment, so it was removed.
+
+The discovery-only benchmark used a snapshot of 2,500 real journals across 317 directories
+(6.24 GB total; 25 eligible journals). The empty-cache case includes creating the database
+and saving metadata, while the populated case starts another process with no in-memory
+discovery state. Both paths recheck file and directory stats: an in-place change to a fork's
+parent need not change its directory's timestamp.
+
+| Process  | Initial cache      | p50, ms | p95, ms | p99, ms | Run median range, ms |
+| -------- | ------------------ | ------: | ------: | ------: | -------------------: |
+| Fresh    | Base               |   76.93 |  265.18 |  321.50 |          75.89–92.83 |
+| Fresh    | Empty database     |   77.00 |  267.37 |  322.61 |          75.32–97.89 |
+| Fresh    | Populated database |   50.47 |  245.19 |  297.77 |          49.65–54.73 |
+| Repeated | Base               |   19.12 |  152.25 |  186.93 |          18.85–19.38 |
+| Repeated | Empty database     |   19.08 |  152.07 |  187.55 |          18.78–19.44 |
+| Repeated | Populated database |   19.22 |  151.92 |  188.46 |          18.81–19.39 |
+
+A fresh process with cached discovery was faster in 199 of 200 comparisons. First use was
+effectively unchanged: the two medians differed by 0.07 ms, and the empty-cache run was
+faster in 122 of 200 pairs. Repeated searches showed no measurable improvement. All 1,200
+rendered pages matched byte for byte within their query groups. The 15 ms target was not met.
+
+The database occupied 1.18 MiB on the snapshot. Size scales with the number of files and
+directories, not transcript bytes. A separate live search cached 21,264 headers and 25,885
+listings in about 16 MiB.
+
+On Apple Silicon macOS (APFS, Node 26.15.0), eight runs of 25 queries rotated the order of
+three fresh processes per query: base (`d31e2b3`), empty cache and populated cache. Each
+process repeated its query once. Measurements include discovery, search and first-page
+rendering with an empty active projection, excluding Node startup and module loading.
+Nearest-rank percentiles cover 200 requests per row, with just two observations above p99.
+The shared host's filesystem caches were not flushed.
+
 ## Active-history search, 2026-10-24
 
 Registered `history` avoids re-converting unrelated active entries: on a generated 37.2 MB v3 session (12,290 entries, 5 alternating process pairs on Linux x64, Node 24.22.1, official Pi 1.4.0), median executor times dropped from `284.27` → `158.57` ms (no match), `211.49` → `126.12` ms (first matching page), and `210.13` → `116.77` ms (second matching page), with no-match live-heap growth at return dropping from `90.6` → `50.4` MB ([final evidence `32230f5`](https://github.com/fitchmultz/pi-posthorse/blob/32230f506403a6b17732e5f9d78fb661523ea17b/.evidence/issue-102-final-measurements.tar.gz), [initial evidence `1ac8258`](https://github.com/fitchmultz/pi-posthorse/blob/1ac82580b08b91cbee16113dda44cede9b76687b/.evidence/issue-102-measurements.tar.gz)). Branch scanning remains linear without a persistent cache, and synthetic Linux numbers do not predict macOS or private-journal timings.

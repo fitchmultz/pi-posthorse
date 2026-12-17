@@ -82,11 +82,12 @@ const NOTE_IO_BATCH = 16;
 export async function mapBatch<Input, Output>(
 	items: readonly Input[],
 	fn: (item: Input) => Promise<Output>,
+	batchSize = NOTE_IO_BATCH,
 ): Promise<Output[]> {
 	const results: Output[] = [];
-	for (let start = 0; start < items.length; start += NOTE_IO_BATCH) {
+	for (let start = 0; start < items.length; start += batchSize) {
 		const settled = await Promise.allSettled(
-			items.slice(start, start + NOTE_IO_BATCH).map((item) => fn(item)),
+			items.slice(start, start + batchSize).map((item) => fn(item)),
 		);
 		for (const item of settled) {
 			if (item.status === "rejected") {

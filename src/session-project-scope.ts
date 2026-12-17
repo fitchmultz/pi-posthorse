@@ -7,6 +7,14 @@ import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts
 import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
+import type { ArchiveCache } from "./sqlite-archive.ts";
+import type {
+	SessionScope,
+	SessionFile,
+	SessionHeaderInfo,
+	SessionListing,
+} from "./archive-types.ts";
+export type { SessionScope, SessionHeaderInfo, SessionFile } from "./archive-types.ts";
 
 const HEADER_CHUNK_BYTES = 4 * 1024;
 const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
@@ -14,17 +22,6 @@ const MAX_HEADER_SCAN_BYTES = 1024 * 1024;
 // journals. A smaller LRU than the pass opens every unrelated header on every search.
 const MAX_CACHED_HEADERS = 65_536;
 const MAX_SIBLING_LAYOUTS = 256;
-
-export type SessionFile = {
-	readonly info: FileStatFingerprint;
-	readonly file: string;
-};
-
-export type SessionHeaderInfo = {
-	readonly id: string;
-	readonly cwd?: string | undefined;
-	readonly parentSession?: string | undefined;
-};
 
 export type ProjectLayout = {
 	readonly projectDir?: string | undefined;
@@ -37,20 +34,8 @@ export type ProjectLayout = {
 	readonly ancestorFiles: readonly string[];
 };
 
-export type HeaderReader = (file: string) => Promise<SessionHeaderInfo | undefined>;
-
-export type SessionScope = {
-	readonly dir: string;
-	readonly cwd: string;
-	readonly currentFile?: string | undefined;
-	/** Scan this journal without using its location, parent or descendants to discover peers. */
-	readonly detachedCurrentFile?: string | undefined;
-	readonly currentSessionId?: string | undefined;
-	readonly parentSession?: string | undefined;
-	readonly signal?: AbortSignal | undefined;
-	readonly fileKey?: string | undefined;
-	/** Raw-text needles; files without any of them are skipped. */
-	readonly needles?: readonly string[] | undefined;
+export type HeaderReader = ((file: string) => Promise<SessionHeaderInfo | undefined>) & {
+	readonly archive?: ArchiveCache | undefined;
 };
 
 function isIgnorableDiscoveryError(error: unknown): boolean {
@@ -64,16 +49,27 @@ function isIgnorableDiscoveryError(error: unknown): boolean {
 	);
 }
 
-type SessionListing = { readonly dirs: string[]; readonly files: string[] };
 const listings = new StatCache<SessionListing>(MAX_CACHED_HEADERS);
 
 /** Cache only direct names. Descendant changes need not touch an ancestor's timestamps. */
-export async function sessionListing(path: string): Promise<SessionListing> {
+export async function sessionListing(
+	path: string,
+	archive?: ArchiveCache,
+): Promise<SessionListing> {
 	const info = await stat(path);
 	const cached = listings.get(path, info);
 	if (cached !== undefined) {
 		return cached.value;
 	}
+	const persisted = archive?.listing(path, info);
+	const listing = persisted ?? (await readListing(path));
+	listings.set(path, info, listing);
+	if (persisted === undefined) {
+		archive?.saveListing(path, info, listing);
+	}
+	return listing;
+}
+async function readListing(path: string): Promise<SessionListing> {
 	const dirs: string[] = [];
 	const files: string[] = [];
 	for (const entry of await readdir(path, { withFileTypes: true })) {
@@ -87,14 +83,12 @@ export async function sessionListing(path: string): Promise<SessionListing> {
 			files.push(join(path, entry.name));
 		}
 	}
-	const listing = { dirs, files };
-	listings.set(path, info, listing);
-	return listing;
+	return { dirs, files };
 }
 
-async function readDirEntries(path: string): Promise<SessionListing> {
+async function readDirEntries(path: string, archive?: ArchiveCache): Promise<SessionListing> {
 	try {
-		return await sessionListing(path);
+		return await sessionListing(path, archive);
 	} catch (error) {
 		if (isIgnorableDiscoveryError(error)) {
 			return { dirs: [], files: [] };
@@ -104,12 +98,12 @@ async function readDirEntries(path: string): Promise<SessionListing> {
 }
 
 /** Breadth-first, like readdirSync's recursive order, reading each level concurrently. */
-export async function sessionFiles(dir: string): Promise<string[]> {
+export async function sessionFiles(dir: string, archive?: ArchiveCache): Promise<string[]> {
 	const files: string[] = [];
 	let level = [dir];
 	while (level.length > 0) {
 		const next: string[] = [];
-		const entries = await Promise.all(level.map(readDirEntries));
+		const entries = await Promise.all(level.map((path) => readDirEntries(path, archive)));
 		for (const [index, directory] of level.entries()) {
 			const listing = entries[index];
 			if (listing === undefined) {
@@ -290,8 +284,15 @@ async function scanSessionHeader(
 async function readSessionHeader(
 	file: string,
 	key: string,
-	signal?: AbortSignal,
-	known?: JournalStats,
+	{
+		signal,
+		known,
+		archive,
+	}: {
+		signal: AbortSignal | undefined;
+		known: JournalStats | undefined;
+		archive: ArchiveCache | undefined;
+	},
 ): Promise<SessionHeaderInfo | undefined> {
 	signal?.throwIfAborted();
 	try {
@@ -303,8 +304,14 @@ async function readSessionHeader(
 		if (cached !== undefined) {
 			return cached.value;
 		}
+		const persisted = archive?.header(file, info);
+		if (persisted !== undefined) {
+			cachedHeaders.set(key, info, persisted.value);
+			return persisted.value;
+		}
 		const header = await scanSessionHeader(file, signal);
 		cachedHeaders.set(key, info, header);
+		archive?.saveHeader(file, info, header);
 		return header;
 	} catch (error) {
 		signal?.throwIfAborted();
@@ -316,18 +323,26 @@ async function readSessionHeader(
 	}
 }
 
-export function headerReader(signal?: AbortSignal, known?: JournalStats): HeaderReader {
+export function headerReader(
+	signal?: AbortSignal,
+	known?: JournalStats,
+	archive?: ArchiveCache,
+): HeaderReader {
 	const cache = new Map<string, Promise<SessionHeaderInfo | undefined>>();
-	return (file) => {
-		const resolved = resolve(file);
-		const key = pathComparisonKey(resolved);
-		let pending = cache.get(key);
-		if (pending === undefined) {
-			pending = readSessionHeader(resolved, key, signal, known);
-			cache.set(key, pending);
-		}
-		return pending;
-	};
+	const context = { signal, known, archive };
+	return Object.assign(
+		(file: string) => {
+			const resolved = resolve(file);
+			const key = pathComparisonKey(resolved);
+			let pending = cache.get(key);
+			if (pending === undefined) {
+				pending = readSessionHeader(resolved, key, context);
+				cache.set(key, pending);
+			}
+			return pending;
+		},
+		{ archive },
+	);
 }
 
 /** Recognizes `<sessionsRoot>/agent-runs/<ownerId>/<runId>` (or deeper under `<ownerId>`). */
@@ -473,16 +488,17 @@ export function isSubagentFile(file: string, layout: ProjectLayout): boolean {
 
 async function listSiblingSessionFiles(
 	sessionsRoot: string,
+	archive: ArchiveCache | undefined,
 	excludedDir?: string,
 ): Promise<string[]> {
 	const excludedKey = excludedDir === undefined ? undefined : pathComparisonKey(excludedDir);
 	try {
-		const { dirs } = await sessionListing(sessionsRoot);
+		const { dirs } = await sessionListing(sessionsRoot, archive);
 		const siblingDirs = dirs
 			.filter((name) => !isSubagentRunsDir(name))
 			.map((name) => join(sessionsRoot, name))
 			.filter((dir) => excludedKey === undefined || pathComparisonKey(dir) !== excludedKey);
-		return (await mapBatch(siblingDirs, sessionFiles)).flat();
+		return (await mapBatch(siblingDirs, (dir) => sessionFiles(dir, archive))).flat();
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
 			throw error;
@@ -617,7 +633,9 @@ async function findSiblingProjectLayout(
 	readHeader: HeaderReader,
 ): Promise<CachedSiblingLayout | undefined> {
 	const expectedDir = join(runCtx.sessionsRoot, encodedCwd(cwd));
-	const expectedFiles = existsSync(expectedDir) ? await sessionFiles(expectedDir) : [];
+	const expectedFiles = existsSync(expectedDir)
+		? await sessionFiles(expectedDir, readHeader.archive)
+		: [];
 	if (expectedFiles.length > 0) {
 		const ownerInExpected = await matchOwnerSiblingLayout({
 			cwd,
@@ -631,6 +649,7 @@ async function findSiblingProjectLayout(
 	}
 	const remainingFiles = await listSiblingSessionFiles(
 		runCtx.sessionsRoot,
+		readHeader.archive,
 		expectedFiles.length > 0 ? expectedDir : undefined,
 	);
 	const allFiles = [...expectedFiles, ...remainingFiles];
