@@ -243,8 +243,8 @@ await test("archive search and later reads pass a nonmatching image beyond V8's 
 	});
 	const file = openSync(join(dir, "synthetic.jsonl"), "wx");
 	try {
-		writeSync(file, header(dir));
-		writeSync(
+		let position = writeSync(file, header(dir));
+		position += writeSync(
 			file,
 			JSON.stringify({
 				type: "compaction",
@@ -254,6 +254,9 @@ await test("archive search and later reads pass a nonmatching image beyond V8's 
 				summary: "new window",
 			}) + "\n",
 		);
+		// Split even the image's metadata across blocks. Missing the prefix would try to
+		// materialize the entire >V8-limit record just to resolve its children's window.
+		writeSync(file, " ".repeat(1024 * 1024 - position - 9) + "\n");
 		writeSync(
 			file,
 			'{"type":"message","id":"large001","parentId":"window","message":{"role":"toolResult","toolCallId":"fake","toolName":"read","content":[{"type":"image","mimeType":"image/png","data":"',

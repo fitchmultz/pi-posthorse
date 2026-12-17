@@ -79,7 +79,7 @@ type StatEntry<Value> = FileStatFingerprint & {
 	readonly value: Value;
 };
 
-function matchesStat(entry: StatEntry<unknown>, info: FileStatFingerprint): boolean {
+export function matchesStat(entry: FileStatFingerprint, info: FileStatFingerprint): boolean {
 	return (
 		entry.dev === info.dev &&
 		entry.ino === info.ino &&

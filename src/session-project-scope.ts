@@ -2,7 +2,7 @@ import { type Dirent, existsSync } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
-import { BoundedCache, StatCache } from "./bounded-cache.ts";
+import { BoundedCache, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
 import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
@@ -14,9 +14,8 @@ const MAX_CACHED_HEADERS = 4_096;
 const MAX_SIBLING_LAYOUTS = 256;
 
 export type SessionFile = {
+	readonly info: FileStatFingerprint;
 	readonly file: string;
-	readonly size: number;
-	readonly mtime: number;
 };
 
 export type SessionHeaderInfo = {
@@ -101,7 +100,7 @@ export async function newestFirst(files: readonly string[]): Promise<SessionFile
 	const stats = await mapBatch(files, async (file): Promise<SessionFile | undefined> => {
 		try {
 			const info = await stat(file);
-			return { file, size: info.size, mtime: info.mtimeMs };
+			return { file, info };
 		} catch (error) {
 			if (errorCode(error) === "ENOENT") {
 				return undefined;
@@ -111,7 +110,7 @@ export async function newestFirst(files: readonly string[]): Promise<SessionFile
 	});
 	return stats
 		.filter((item): item is SessionFile => item !== undefined)
-		.sort((a, b) => b.mtime - a.mtime);
+		.sort((a, b) => b.info.mtimeMs - a.info.mtimeMs);
 }
 
 function insideDir(dir: string, file: string): boolean {
@@ -536,7 +535,9 @@ async function matchFallbackCwdLayout(
 		return undefined;
 	}
 	const sorted = (await newestFirst(matchingFiles)).sort((a, b) =>
-		b.mtime !== a.mtime ? b.mtime - a.mtime : a.file.localeCompare(b.file),
+		b.info.mtimeMs !== a.info.mtimeMs
+			? b.info.mtimeMs - a.info.mtimeMs
+			: a.file.localeCompare(b.file),
 	);
 	const best = sorted[0];
 	if (best === undefined) {

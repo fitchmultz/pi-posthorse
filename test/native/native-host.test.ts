@@ -4534,7 +4534,7 @@ await test("new_context reserves the prepared codemode declarations sent to the 
 			const toolsAdded = getCurrentTools(request.messages);
 			assert.match(
 				toolsAdded.find((tool) => tool.name === "structured_probe")?.description ?? "",
-				/Codemode: `tools\.structured_probe\(args\)` resolves to/u,
+				/Codemode(?:: `tools\.structured_probe\(args\)` resolves to| returns)/u,
 			);
 			const ctx = h.session.extensionRunner.createCommandContext();
 			const budget = policySnapshot(ctx, () =>

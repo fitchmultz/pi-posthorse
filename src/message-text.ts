@@ -137,8 +137,9 @@ export function assistantFailure(message: MessageLike): string {
 	}
 	return `[${message.stopReason ?? "error"}]${error === "" ? "" : ` ${error}`}`;
 }
+export const RECOVERY_TOOLS = ["history", "notes", "new_context"] as const;
 export function isRecoveryTool(name: unknown): boolean {
-	return name === "history" || name === "notes" || name === "new_context";
+	return RECOVERY_TOOLS.some((tool) => tool === name);
 }
 export function isRecoveryCall(part: unknown): boolean {
 	const block = toolCallOf(part);

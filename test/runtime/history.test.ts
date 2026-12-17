@@ -1377,7 +1377,7 @@ await test("all-session search finds the same entries with or without ripgrep, i
 		// JSON escapes quotes and lone surrogates, the renderer adds image counts, and İ folds to two characters.
 		const queries = ["needle", '"needle"', "1 image", "İstanbul", "half \ud83d"];
 		const expected = [["plain", "quoted"], ["quoted"], ["image"], ["dotted"], ["lone"]];
-		assert.deepEqual(await Promise.all(queries.map(hits)), expected);
+		// Run without rg first so a stat-cached offset list cannot bypass the streaming path.
 		const { PATH, PI_CODING_AGENT_DIR } = process.env;
 		process.env.PATH = "";
 		process.env.PI_CODING_AGENT_DIR = dir;
@@ -1399,6 +1399,7 @@ await test("all-session search finds the same entries with or without ripgrep, i
 				process.env.PI_CODING_AGENT_DIR = PI_CODING_AGENT_DIR;
 			}
 		}
+		assert.deepEqual(await Promise.all(queries.map(hits)), expected);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
