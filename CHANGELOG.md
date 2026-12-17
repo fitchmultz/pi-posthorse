@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.86 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep Posthorse tests out of the caller’s Pi cache (#294) ([e4ba3a8](https://github.com/fitchmultz/pi-posthorse/commit/e4ba3a8655395210754216b81fbbe7a23ad08f18))
+
+### What's Changed
+
+- Keep Posthorse tests out of the caller’s Pi cache by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/294
+- perf(notes): incremental directory inventory, O(1) append probe, and raw-buffer ASCII search pre-filter by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/295
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.85...v0.10.86
+
 ## 0.10.85 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
