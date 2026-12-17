@@ -1,42 +1,54 @@
 import { hash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
-import { dirname, join, sep } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { closeSync, mkdirSync, openSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { setImmediate } from "node:timers/promises";
+import type { SessionHeaderInfo, SessionListing } from "./archive-types.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import { optionalString } from "./contracts.ts";
-import type {
-	ArchiveCache,
-	SessionHeaderInfo,
-	SessionListing,
-	Candidates,
-} from "./archive-types.ts";
-import { createIndex, filterIndex } from "./sqlite-archive-index.ts";
+
+const SCHEMA_VERSION = 2;
 
 function statements(db: DatabaseSync) {
 	return {
-		root: db.prepare(
-			`SELECT 1 FROM headers WHERE path=? AND dev=? AND ino=? AND size=? AND mtime_ms=? AND ctime_ms=? AND parent_session IS NULL`,
-		),
-		header: db.prepare(`SELECT header_id, header_cwd, parent_session FROM headers
-			WHERE path=? AND dev=? AND ino=? AND size=? AND mtime_ms=? AND ctime_ms=?`),
-		saveHeader: db.prepare(`INSERT INTO headers VALUES (?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(path) DO UPDATE SET dev=excluded.dev,ino=excluded.ino,size=excluded.size,
-			mtime_ms=excluded.mtime_ms,ctime_ms=excluded.ctime_ms,header_id=excluded.header_id,
-			header_cwd=excluded.header_cwd,parent_session=excluded.parent_session`),
-		listing: db.prepare(`SELECT dirs, files FROM listings
-			WHERE path=? AND dev=? AND ino=? AND size=? AND mtime_ms=? AND ctime_ms=?`),
+		saveHeader: db.prepare(`INSERT OR REPLACE INTO headers VALUES (?,?,?,?,?,?,?,?,?,?)`),
 		saveListing: db.prepare(`INSERT OR REPLACE INTO listings VALUES (?,?,?,?,?,?,?,?)`),
 		prune: db.prepare(
-			`DELETE FROM headers WHERE dir=? AND path NOT IN (SELECT value FROM json_each(?))`,
+			`DELETE FROM headers WHERE dir=? AND name NOT IN (SELECT value FROM json_each(?))`,
 		),
-		removedDirs:
-			db.prepare(`SELECT value FROM json_each((SELECT dirs FROM listings WHERE path=?))
-			EXCEPT SELECT value FROM json_each(?)`),
 		pruneHeaders: db.prepare("DELETE FROM headers WHERE dir=? OR instr(dir,?)=1"),
 		pruneListings: db.prepare("DELETE FROM listings WHERE path=? OR instr(path,?)=1"),
 	};
 }
 
+type Row = Record<string, SQLOutputValue>;
+function snapshot(db: DatabaseSync, table: "headers" | "listings"): Map<string, Row> {
+	const rows = new Map<string, Row>();
+	const query =
+		table === "headers"
+			? "SELECT dir,name,dev,ino,size,mtime_ms,ctime_ms,header_id,header_cwd,parent_session FROM headers"
+			: "SELECT * FROM listings";
+	for (const row of db.prepare(query).iterate()) {
+		if (typeof row.dir === "string" && typeof row.name === "string") {
+			rows.set(join(row.dir, row.name), row);
+		} else if (typeof row.path === "string") {
+			rows.set(row.path, row);
+		} else {
+			throw new Error("Invalid archive path");
+		}
+	}
+	return rows;
+}
+function valid(row: Row | undefined, info: FileStatFingerprint): row is Row {
+	return (
+		row !== undefined &&
+		row.dev === info.dev &&
+		row.ino === info.ino &&
+		row.size === info.size &&
+		row.mtime_ms === info.mtimeMs &&
+		row.ctime_ms === info.ctimeMs
+	);
+}
 function names(json: unknown): string[] {
 	if (typeof json === "string") {
 		const value: unknown = JSON.parse(json);
@@ -47,71 +59,63 @@ function names(json: unknown): string[] {
 	throw new Error("Invalid archive listing");
 }
 
-/** One search owns the connection. A failed cache operation disables it for the rest of that search. */
-class SqliteArchive implements ArchiveCache {
+/** One bulk read per inventory. Stat validation stays in the asynchronous discovery walk. */
+export class ArchiveCache {
 	private db: DatabaseSync | undefined;
 	private readonly sql: ReturnType<typeof statements>;
+	private readonly writes: (() => void)[] = [];
+	private headers?: Map<string, Row>;
+	private listings?: Map<string, Row>;
 	constructor(db: DatabaseSync) {
 		this.db = db;
 		this.sql = statements(db);
-		db.exec("BEGIN");
 	}
-	close(): void {
+	private disable(): void {
 		const db = this.db;
 		this.db = undefined;
 		try {
 			db?.close();
 		} catch {
-			/* The cache is disposable. */
+			/* Never fail a search on cache cleanup. */
 		}
 	}
-	/** The directory timestamp cannot certify that a journal is still unforked. */
-	unchangedRoot(file: string): boolean {
-		if (this.db === undefined) {
-			return false;
-		}
-		let info;
-		try {
-			info = statSync(file, { throwIfNoEntry: false });
-		} catch {
-			return false;
-		}
-		if (info === undefined) {
-			return false;
+	private commit(): void {
+		if (this.db === undefined || this.writes.length === 0) {
+			return;
 		}
 		try {
-			return (
-				this.sql.root.get(
-					file,
-					info.dev,
-					info.ino,
-					info.size,
-					info.mtimeMs,
-					info.ctimeMs,
-				) !== undefined
-			);
+			this.db.exec("BEGIN IMMEDIATE");
+			for (const write of this.writes) {
+				write();
+			}
+			this.db.exec("COMMIT");
+			this.writes.length = 0;
 		} catch {
-			this.close();
-			return false;
+			this.disable();
 		}
+	}
+	/** Let the ripgrep child start before persisting discovery; never hold the writer lock over I/O. */
+	async persist(): Promise<void> {
+		if (this.writes.length > 0) {
+			await setImmediate();
+			this.commit();
+		}
+	}
+	close(): void {
+		this.commit();
+		this.disable();
 	}
 	header(
 		path: string,
 		info: FileStatFingerprint,
 	): { value: SessionHeaderInfo | undefined } | undefined {
-		if (!this.db) {
+		if (this.db === undefined) {
 			return;
 		}
 		try {
-			const row = this.sql.header.get(
-				path,
-				info.dev,
-				info.ino,
-				info.size,
-				info.mtimeMs,
-				info.ctimeMs,
-			);
-			if (!row) {
+			this.headers ??= snapshot(this.db, "headers");
+			const row = this.headers.get(path);
+			if (!valid(row, info)) {
 				return;
 			}
 			const id = optionalString(row.header_id);
@@ -126,7 +130,7 @@ class SqliteArchive implements ArchiveCache {
 							},
 			};
 		} catch {
-			this.close();
+			this.disable();
 			return;
 		}
 	}
@@ -135,12 +139,12 @@ class SqliteArchive implements ArchiveCache {
 		info: FileStatFingerprint,
 		header: SessionHeaderInfo | undefined,
 	): void {
-		if (!this.db) {
+		if (this.db === undefined) {
 			return;
 		}
-		try {
+		this.writes.push(() => {
 			this.sql.saveHeader.run(
-				path,
+				basename(path),
 				info.dev,
 				info.ino,
 				info.size,
@@ -151,43 +155,37 @@ class SqliteArchive implements ArchiveCache {
 				header?.cwd ?? null,
 				header?.parentSession ?? null,
 			);
-		} catch {
-			this.close();
-		}
+		});
 	}
 	listing(path: string, info: FileStatFingerprint): SessionListing | undefined {
-		if (!this.db) {
+		if (this.db === undefined) {
 			return;
 		}
 		try {
-			const row = this.sql.listing.get(
-				path,
-				info.dev,
-				info.ino,
-				info.size,
-				info.mtimeMs,
-				info.ctimeMs,
-			);
-			return row === undefined
-				? undefined
-				: { dirs: names(row.dirs), files: names(row.files) };
+			this.listings ??= snapshot(this.db, "listings");
+			const row = this.listings.get(path);
+			if (!valid(row, info)) {
+				return;
+			}
+			return {
+				dirs: names(row.dirs),
+				files: names(row.files).map((name) => join(path, name)),
+			};
 		} catch {
-			this.close();
+			this.disable();
 			return;
 		}
 	}
 	saveListing(path: string, info: FileStatFingerprint, listing: SessionListing): void {
-		if (!this.db) {
+		if (this.db === undefined) {
 			return;
 		}
-		try {
-			const files = JSON.stringify(listing.files);
-			const dirs = JSON.stringify(listing.dirs);
-			// Missing subtrees won't be visited. Include the separator to keep prefix neighbors.
-			for (const row of this.sql.removedDirs.all(path, dirs)) {
-				const child = join(path, String(row.value));
-				this.sql.pruneHeaders.run(child, child + sep);
-				this.sql.pruneListings.run(child, child + sep);
+		this.writes.push(() => {
+			const files = JSON.stringify(listing.files.map((file) => basename(file)));
+			const previous = this.listings?.get(path);
+			if (previous !== undefined) {
+				this.prune(path, names(previous.dirs), listing.dirs);
+				this.sql.prune.run(path, files);
 			}
 			this.sql.saveListing.run(
 				path,
@@ -196,30 +194,20 @@ class SqliteArchive implements ArchiveCache {
 				info.size,
 				info.mtimeMs,
 				info.ctimeMs,
-				dirs,
+				JSON.stringify(listing.dirs),
 				files,
 			);
-			this.sql.prune.run(path, files);
-		} catch {
-			this.close();
-		}
+		});
 	}
-	finishDiscovery(): void {
-		try {
-			this.db?.exec("COMMIT");
-		} catch {
-			this.close();
-		}
-	}
-	async filter(...args: Parameters<ArchiveCache["filter"]>): Promise<Candidates | undefined> {
-		if (!this.db) {
-			return;
-		}
-		try {
-			return await filterIndex(this.db)(...args);
-		} catch {
-			this.close();
-			return;
+	private prune(path: string, previous: readonly string[], current: readonly string[]): void {
+		const present = new Set(current);
+		for (const name of previous) {
+			if (!present.has(name)) {
+				// Missing subtrees won't be visited. Keep similarly named siblings.
+				const child = join(path, name);
+				this.sql.pruneHeaders.run(child, child + sep);
+				this.sql.pruneListings.run(child, child + sep);
+			}
 		}
 	}
 }
@@ -228,24 +216,25 @@ export function openArchive(agentDir: string, root: string): ArchiveCache | unde
 	let db: DatabaseSync | undefined;
 	try {
 		const sqlite = process.getBuiltinModule("node:sqlite");
-
 		const dir = join(agentDir, "cache", "posthorse");
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const file = join(dir, `${hash("sha256", root)}.sqlite`);
 		closeSync(openSync(file, "a", 0o600));
 		db = new sqlite.DatabaseSync(file);
-		db.exec(
-			`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=250; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;`,
-		);
-		if (db.prepare("PRAGMA user_version").get()?.user_version === 0) {
+		db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		if (db.prepare("PRAGMA user_version").get()?.user_version !== SCHEMA_VERSION) {
 			db.exec(`BEGIN IMMEDIATE;
-				CREATE TABLE IF NOT EXISTS headers(path TEXT PRIMARY KEY,dev,ino,size,mtime_ms,ctime_ms,dir,header_id,header_cwd,parent_session) WITHOUT ROWID;
-				CREATE INDEX IF NOT EXISTS header_dir ON headers(dir);
-				CREATE TABLE IF NOT EXISTS listings(path TEXT PRIMARY KEY,dev,ino,size,mtime_ms,ctime_ms,dirs,files) WITHOUT ROWID;`);
-			createIndex(db);
-			db.exec("PRAGMA user_version=1; COMMIT");
+				DROP TABLE IF EXISTS trigrams;
+				DROP TABLE IF EXISTS lines;
+				DROP TABLE IF EXISTS journals;
+				DROP TABLE IF EXISTS headers;
+				DROP TABLE IF EXISTS listings;
+				CREATE TABLE headers(name TEXT,dev,ino,size,mtime_ms,ctime_ms,dir TEXT,header_id,header_cwd,parent_session,PRIMARY KEY(dir,name)) WITHOUT ROWID;
+				CREATE TABLE listings(path TEXT PRIMARY KEY,dev,ino,size,mtime_ms,ctime_ms,dirs,files) WITHOUT ROWID;
+				PRAGMA user_version=${SCHEMA_VERSION};
+				COMMIT;`);
 		}
-		return new SqliteArchive(db);
+		return new ArchiveCache(db);
 	} catch {
 		try {
 			db?.close();

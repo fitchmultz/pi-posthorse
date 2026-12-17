@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
-import { historyHit } from "../../src/history-entries.ts";
-import { sessionWindowEntries } from "../../src/session-files.ts";
 
 function fixture(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-cache-"));
@@ -17,7 +15,6 @@ function fixture(t: TestContext) {
 	const sessions = join(root, "sessions");
 	const dir = join(sessions, "project");
 	mkdirSync(dir, { recursive: true });
-	const path = join(dir, "archive.jsonl");
 	const scope = { dir, cwd: root };
 	const source: HistorySource = {
 		launchScope: scope,
@@ -27,118 +24,105 @@ function fixture(t: TestContext) {
 		branch: () => [],
 		entry: () => undefined,
 	};
-	const search = (query: string) =>
-		historyMatches(source, { op: "search", all: true, query }, undefined, (message) => {
+	const search = (query: string, all = true) =>
+		historyMatches(source, { op: "search", all, query }, undefined, (message) => {
 			throw new Error(message);
 		});
 	const database = join(root, "cache", "posthorse", `${hash("sha256", sessions)}.sqlite`);
-	const journal = (window: string, content: unknown) =>
+	const journal = (id: string, parentSession?: string) =>
 		[
-			{ type: "session", version: 3, id: "archive", cwd: root },
-			{
-				type: "compaction",
-				id: window,
+			JSON.stringify({ type: "session", version: 3, id, cwd: root, parentSession }),
+			JSON.stringify({
+				type: "message",
+				id,
 				parentId: null,
-				details: { posthorse: 1, reason: "explicit" },
-				summary: "checkpoint",
-			},
-			user("message", window, content),
-		]
-			.map((line) => JSON.stringify(line) + "\n")
-			.join("");
-	return { scope, root, path, database, search, journal };
-}
-function user(id: string, parentId: string, content: unknown) {
-	return { type: "message", id, parentId, message: { role: "user", content } };
-}
-function inspect(file: string) {
-	const db = new DatabaseSync(file);
-	db.exec("PRAGMA foreign_keys=ON");
-	return db;
-}
-function checkRows(db: DatabaseSync, expected: number) {
-	const count = (table: string) => db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n;
-	assert.equal(count("lines"), expected);
-	assert.equal(count("trigrams"), expected);
-	assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-	assert.deepEqual(
-		db.prepare("SELECT rowid FROM trigrams EXCEPT SELECT line_id FROM lines").all(),
-		[],
-	);
-	assert.deepEqual(
-		db.prepare("SELECT line_id FROM lines EXCEPT SELECT rowid FROM trigrams").all(),
-		[],
-	);
-}
-async function oracle(path: string, query: string) {
-	const hits = [];
-	for await (const entry of sessionWindowEntries(path)) {
-		const hit = historyHit(entry, query.toLowerCase(), { source: "archive.jsonl" });
-		if (hit !== undefined) {
-			hits.push(hit);
-		}
-	}
-	return hits.reverse();
+				message: { role: "user", content: `shared-marker ${id}` },
+			}),
+			"",
+		].join("\n");
+	const cold = (query: string) => {
+		const probe = fileURLToPath(new URL("../archive-probe.ts", import.meta.url));
+		const text = execFileSync(process.execPath, [probe, dir, root, query], {
+			encoding: "utf8",
+			env: { ...process.env, PI_CODING_AGENT_DIR: root },
+		});
+		const output: unknown = JSON.parse(text);
+		assert.ok(
+			typeof output === "object" &&
+				output !== null &&
+				"spawns" in output &&
+				"result" in output &&
+				"opens" in output &&
+				"listings" in output,
+		);
+		return output;
+	};
+	return { root, dir, sessions, database, search, cold, journal };
 }
 
-await test("truncation, replaced heads and pruning remove both line and trigram rows without recycling journal ids", async (t) => {
-	const { path, scope, database, search, journal } = fixture(t);
-	writeFileSync(path, journal("old-window", "qzx-marker".repeat(512)));
-	assert.deepEqual((await search("qzx-marker")).hits, await oracle(path, "qzx-marker"));
-	const db = inspect(database);
+await test("only project searches persist discovery; a new process skips every unchanged directory read and header open but still uses ripgrep", async (t) => {
+	const { root, dir, sessions, database, search, cold, journal } = fixture(t);
+	const other = join(sessions, "sibling");
+	mkdirSync(other);
+	const main = join(dir, "main.jsonl");
+	const sibling = join(other, "sibling.jsonl");
+	writeFileSync(main, journal("main"));
+	writeFileSync(sibling, journal("other"));
+	writeFileSync(join(other, "malformed.jsonl"), "not a session\n");
+	await search("unrelated", false);
+	assert.equal(statSync(database, { throwIfNoEntry: false }), undefined);
+	const miss = await search("unrelated");
+	const replay = cold("unrelated");
+	assert.deepEqual(replay.result, JSON.parse(JSON.stringify(miss)));
+	assert.equal(replay.opens, 0);
+	assert.equal(replay.listings, 0);
+	assert.ok(Number(replay.spawns) > 0);
+	const db = new DatabaseSync(database);
 	t.after(() => db.close());
-	const id = () => db.prepare("SELECT file_id FROM journals").get()?.file_id;
-	const original = id();
-	assert.equal(typeof original, "number");
-	checkRows(db, 3);
-	for (const [window, marker] of [
-		["short", "short-marker"],
-		["grown", "grown-marker-longer"],
-	] as const) {
-		writeFileSync(path, journal(window, marker));
-		const result = await search(marker);
-		assert.deepEqual(result.hits, await oracle(path, marker));
-		assert.equal(result.hits[0]?.text.includes(`[window ${window}]`), true);
-		assert.equal(id(), original);
-		checkRows(db, 3);
-		assert.deepEqual(
-			db.prepare(`SELECT rowid FROM trigrams WHERE trigrams MATCH 'qzx' AND rowid=3`).all(),
-			[],
-		);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 3);
+	assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+	assert.deepEqual(
+		db
+			.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+			.all()
+			.map((row) => row.name),
+		["headers", "listings"],
+	);
+	if (process.platform !== "win32") {
+		assert.equal(statSync(database).mode & 0o777, 0o600);
+		assert.equal(statSync(join(root, "cache", "posthorse")).mode & 0o777, 0o700);
 	}
-	rmSync(path);
-	assert.deepEqual((await search("grown-marker")).hits, []);
-	assert.equal(id(), undefined);
-	checkRows(db, 0);
-	const next = join(scope.dir, "another.jsonl");
-	writeFileSync(next, journal("fresh", "new-marker"));
-	const result = await search("new-marker");
-	assert.equal(result.hits[0]?.text.includes("[window fresh]"), true);
-	assert.ok(Number(id()) > Number(original));
-	checkRows(db, 3);
-	db.exec("DELETE FROM journals");
-	checkRows(db, 0);
+	assert.equal((await search("shared-marker")).hits.length, 1);
+	writeFileSync(sibling, journal("other", main));
+	const changed = cold("shared-marker");
+	assert.equal(changed.listings, 0);
+	assert.equal(
+		db.prepare("SELECT parent_session FROM headers WHERE header_id='other'").get()
+			?.parent_session,
+		main,
+	);
+	const result = await search("shared-marker");
+	assert.equal(result.hits.length, 2);
+	assert.deepEqual(changed.result, JSON.parse(JSON.stringify(result)));
 });
 
 await test("removing a run tree prunes all descendants without deleting a similarly named neighbor", async (t) => {
-	const { scope, search, database, journal } = fixture(t);
-	const removed = join(scope.dir, "run");
-	const kept = join(scope.dir, "run-next");
-	for (const dir of [removed, kept]) {
-		mkdirSync(join(dir, "nested"), { recursive: true });
-		writeFileSync(join(dir, "root.jsonl"), journal("parent", "shared-marker"));
-		writeFileSync(join(dir, "nested", "child.jsonl"), journal("child", "shared-marker"));
+	const { dir, search, database, journal } = fixture(t);
+	const removed = join(dir, "run");
+	const kept = join(dir, "run-next");
+	for (const path of [removed, kept]) {
+		mkdirSync(join(path, "nested"), { recursive: true });
+		writeFileSync(join(path, "root.jsonl"), journal("parent"));
+		writeFileSync(join(path, "nested", "child.jsonl"), journal("child"));
 	}
 	assert.equal((await search("shared-marker")).hits.length, 4);
-	const db = inspect(database);
+	const db = new DatabaseSync(database);
 	t.after(() => db.close());
-	checkRows(db, 12);
 	rmSync(removed, { recursive: true });
 	assert.equal((await search("shared-marker")).hits.length, 2);
-	checkRows(db, 6);
-	for (const table of ["listings", "headers", "journals"]) {
+	for (const query of ["SELECT path FROM listings", "SELECT dir AS path FROM headers"]) {
 		const paths = db
-			.prepare(`SELECT path FROM ${table}`)
+			.prepare(query)
 			.all()
 			.map((row) => String(row.path));
 		assert.equal(
@@ -147,137 +131,51 @@ await test("removing a run tree prunes all descendants without deleting a simila
 		);
 		assert.ok(paths.some((path) => path.startsWith(kept)));
 	}
+	rmSync(join(kept, "root.jsonl"));
+	assert.equal((await search("shared-marker")).hits.length, 1);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
 });
 
-// Count real child-process and journal I/O in a fresh module graph. Never inherit the user's agent directory.
-function cold(scope: { dir: string; cwd: string }, query: string) {
-	const probe = fileURLToPath(new URL("../archive-probe.ts", import.meta.url));
-	const text = execFileSync(process.execPath, [probe, scope.dir, scope.cwd, query], {
-		encoding: "utf8",
-		env: { ...process.env, PI_CODING_AGENT_DIR: scope.cwd },
-	});
-	const output: unknown = JSON.parse(text);
-	assert.ok(
-		typeof output === "object" &&
-			output !== null &&
-			"spawns" in output &&
-			"result" in output &&
-			"starts" in output,
+await test("a fresh process replaces an obsolete schema and preserves the rebuilt discovery cache", async (t) => {
+	const { dir, database, search, cold, journal } = fixture(t);
+	writeFileSync(join(dir, "archive.jsonl"), journal("archive"));
+	const miss = await search("absent");
+	const db = new DatabaseSync(database);
+	t.after(() => db.close());
+	db.exec(`DROP TABLE headers;
+		CREATE TABLE headers(path TEXT PRIMARY KEY);
+		CREATE VIRTUAL TABLE trigrams USING fts5(text, tokenize='trigram');
+		CREATE TABLE journals(file_id INTEGER PRIMARY KEY);
+		CREATE TABLE lines(file_id REFERENCES journals ON DELETE CASCADE);
+		PRAGMA user_version=1;`);
+	assert.deepEqual(cold("absent").result, JSON.parse(JSON.stringify(miss)));
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
+	assert.equal(
+		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
+		2,
 	);
-	return output;
-}
-
-await test("new processes reuse listings and offsets, then index only appended lines and preserve the previous window", async (t) => {
-	const { path, root, database, search, journal, scope } = fixture(t);
-	const other = join(root, "sessions", "other");
-	mkdirSync(other);
-	writeFileSync(join(other, "unrelated.jsonl"), journal("foreign", "unrelated"));
-	writeFileSync(path, journal("window", "before".repeat(2000)));
-	const miss = await search("unrelated");
-	assert.deepEqual(miss.hits, []);
-	assert.deepEqual(cold(scope, "unrelated"), {
-		spawns: 0,
-		opens: 0,
-		listings: 0,
-		starts: [],
-		result: JSON.parse(JSON.stringify(miss)) as unknown,
-	});
-	const db = inspect(database);
-	t.after(() => db.close());
-	const bytes = () => db.prepare("SELECT indexed_bytes FROM journals").get()?.indexed_bytes;
-	const initial = statSync(path).size;
-	assert.equal(bytes(), initial);
-	assert.equal(db.prepare("SELECT count(*) AS n FROM journals").get()?.n, 1);
-	assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
-	if (process.platform !== "win32") {
-		assert.equal(statSync(database).mode & 0o777, 0o600);
-		assert.equal(statSync(join(root, "cache", "posthorse")).mode & 0o777, 0o700);
-	}
-	appendFileSync(path, JSON.stringify(user("second", "message", "😀 pi-package-rollout")) + "\n");
-	const appended = cold(scope, "pi-package-rollout");
-	assert.deepEqual(appended.starts, [initial]);
-	assert.equal(appended.spawns, 0);
-	assert.equal(bytes(), statSync(path).size);
-	const result = await search("pi-package-rollout");
-	assert.deepEqual(result.hits, await oracle(path, "pi-package-rollout"));
-	assert.deepEqual(appended.result, JSON.parse(JSON.stringify(result)));
-	assert.equal(result.hits[0]?.text.includes("[window window]"), true);
+	assert.equal(cold("absent").opens, 0);
 });
 
-await test("trigrams preserve rendered image labels, tool arguments and Unicode without retaining large inline payloads", async (t) => {
-	const { path, database, search, journal } = fixture(t);
-	const image = { type: "image", mimeType: "image/png", data: "QUJD".repeat(1024 * 1024) };
-	writeFileSync(
-		path,
-		journal("unicode", [
-			{ type: "text", text: 'İSTANBUL Kelvin ſail ΟΣΑ "type":"image"' },
-			image,
-			image,
-			{
-				type: "toolCall",
-				id: "id",
-				name: "demo",
-				arguments: { data: "searchable".repeat(50) },
-			},
-		]),
-	);
-	for (const query of [
-		"images",
-		"2 images",
-		"image/png",
-		'"type":"image"',
-		"İstanbul",
-		"ſail",
-		"kelvin",
-		"οσα",
-		"call id",
-		"searchable",
-	]) {
-		const expected = await oracle(path, query);
-		assert.ok(expected.length > 0, query);
-		assert.deepEqual((await search(query)).hits, expected, query);
-	}
-	const db = inspect(database);
-	t.after(() => db.close());
-	checkRows(db, 3);
-	assert.deepEqual(db.prepare(`SELECT rowid FROM trigrams WHERE trigrams MATCH 'quj'`).all(), []);
-	assert.ok(statSync(database).size < statSync(path).size / 10);
-});
-
-await test("an unterminated last record stays searchable and is replaced rather than duplicated on append", async (t) => {
-	const { path, database, search, journal } = fixture(t);
-	const original = journal("window", "α first").trimEnd();
-	writeFileSync(path, original);
-	assert.deepEqual((await search("first")).hits, await oracle(path, "first"));
-	const db = inspect(database);
-	t.after(() => db.close());
-	const offset = () => db.prepare("SELECT indexed_bytes FROM journals").get()?.indexed_bytes;
-	assert.equal(offset(), Buffer.byteLength(original.slice(0, original.lastIndexOf("\n") + 1)));
-	appendFileSync(path, `\r\n${JSON.stringify(user("next", "message", "α second"))}\r\n`);
-	assert.deepEqual((await search("second")).hits, await oracle(path, "second"));
-	assert.deepEqual((await search("first")).hits, await oracle(path, "first"));
-	assert.equal(offset(), statSync(path).size);
-	checkRows(db, 4);
-});
-
-await test("short needles, a locked writer and a corrupt sidecar fall back to ripgrep", async (t) => {
-	const { path, database, search, journal, scope } = fixture(t);
-	writeFileSync(path, journal("test", "pi needle"));
-	const first = await search("needle");
-	const fallback = (query: string) => {
-		const result = cold(scope, query);
-		assert.ok(Number(result.spawns) > 0);
-		return result.result;
-	};
-	assert.deepEqual(fallback("pi"), JSON.parse(JSON.stringify(await search("pi"))));
-	const db = inspect(database);
+await test("a busy writer or corrupt database cannot hide a changed journal", async (t) => {
+	const { dir, database, search, journal, cold } = fixture(t);
+	const path = join(dir, "archive.jsonl");
+	writeFileSync(path, journal("old"));
+	assert.equal((await search("new-marker")).hits.length, 0);
+	const db = new DatabaseSync(database);
+	let busy: unknown;
 	try {
 		db.exec("BEGIN IMMEDIATE");
-		appendFileSync(path, "\n");
-		assert.deepEqual(fallback("needle"), JSON.parse(JSON.stringify(first)));
+		writeFileSync(path, journal("new-marker"));
+		busy = cold("new-marker").result;
+		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "old");
 	} finally {
 		db.close();
 	}
 	writeFileSync(database, "corrupt");
-	assert.deepEqual(fallback("needle"), JSON.parse(JSON.stringify(first)));
+	assert.deepEqual(cold("new-marker").result, busy);
+	const live = await search("new-marker");
+	assert.equal(live.hits.length, 1);
+	assert.deepEqual(busy, JSON.parse(JSON.stringify(live)));
 });

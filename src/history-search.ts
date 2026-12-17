@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { destinationHistoryDir } from "./session-project-scope.ts";
 import { openArchive } from "./sqlite-archive.ts";
-import type { ArchiveOffsets } from "./archive-types.ts";
+import type { ArchiveOffsets } from "./archive-filter.ts";
 import { searchIndexed } from "./archive-index.ts";
 import type { LineMatcher } from "./session-lines.ts";
 import {

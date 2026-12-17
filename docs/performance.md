@@ -4,30 +4,41 @@ Historical benchmark workloads, medians, and caveats referenced by [`CHANGELOG.m
 
 ## Project archive search, 2026-12-17 (PPH-231)
 
-The persisted SQLite index reduced median search time on a snapshot of 2,500 real journals in
-317 directories (6.24 GB total; 25 eligible journals, 244.8 MB). **Only the warm median met
-the 15 ms target.** The first search with no database took 17.29 s to populate it on a miss.
-That one-time build is excluded from the table. The resulting contentless index occupied 97 MiB.
+Project-wide searches persist directory listings and session headers, including fork edges.
+Ripgrep still does the full-text search. An experimental trigram index took 17.29 seconds to
+build on a first miss and occupied 97 MiB for 244.8 MB of eligible journals. It saved only
+about 4 ms on a repeated query in that experiment, so it was removed.
 
-| Process state                   | p50, ms | p95, ms | p99, ms | Range of run medians, ms |
-| ------------------------------- | ------: | ------: | ------: | -----------------------: |
-| Fresh, before                   |   82.96 |  298.94 |  324.03 |             74.11–119.19 |
-| Fresh, persisted index          |   25.26 |  107.37 |  168.34 |              23.97–35.21 |
-| Repeated query, before          |   18.68 |  164.54 |  189.17 |              18.47–22.11 |
-| Repeated query, persisted index |   14.64 |   87.44 |  149.07 |              13.82–19.98 |
+The discovery-only benchmark used a snapshot of 2,500 real journals across 317 directories
+(6.24 GB total; 25 eligible journals). The empty-cache case includes creating the database
+and saving metadata, while the populated case starts another process with no in-memory
+discovery state. Both paths recheck file and directory stats: an in-place change to a fork's
+parent need not change its directory's timestamp.
 
-On Apple Silicon macOS (APFS, Node 26.15.0), eight runs of 25 queries alternated the order
-of the base (`d31e2b3`) and indexed versions. Each pair started two fresh processes and repeated
-the same query once in each. Timings include project discovery, search and first-page rendering
-with an empty active projection, not Node startup or module loading. All 400 paired page
-comparisons matched byte for byte. Percentiles are nearest ranks across 200 requests per row;
-p99 has only two observations above it. File-system caches were not flushed. This was a shared
-machine, not an isolated latency test.
+| Process  | Initial cache      | p50, ms | p95, ms | p99, ms | Run median range, ms |
+| -------- | ------------------ | ------: | ------: | ------: | -------------------: |
+| Fresh    | Base               |   76.93 |  265.18 |  321.50 |          75.89–92.83 |
+| Fresh    | Empty database     |   77.00 |  267.37 |  322.61 |          75.32–97.89 |
+| Fresh    | Populated database |   50.47 |  245.19 |  297.77 |          49.65–54.73 |
+| Repeated | Base               |   19.12 |  152.25 |  186.93 |          18.85–19.38 |
+| Repeated | Empty database     |   19.08 |  152.07 |  187.55 |          18.78–19.44 |
+| Repeated | Populated database |   19.22 |  151.92 |  188.46 |          18.81–19.39 |
 
-Checking unrelated files for in-place fork changes still costs one stat per journal. In a separate
-probe, stat alone took 80–91 ms across 21,264 files on a larger live tree. An unchanged directory
-does not establish an unchanged header. Common fragments also select many lines for exact
-verification. Neither warm nor fresh timing here predicts a sub-15 ms search on that larger tree.
+A fresh process with cached discovery was faster in 199 of 200 comparisons. First use was
+effectively unchanged: the two medians differed by 0.07 ms, and the empty-cache run was
+faster in 122 of 200 pairs. Repeated searches showed no measurable improvement. All 1,200
+rendered pages matched byte for byte within their query groups. The 15 ms target was not met.
+
+The database occupied 1.18 MiB on the snapshot. Size scales with the number of files and
+directories, not transcript bytes. A separate live search cached 21,264 headers and 25,885
+listings in about 16 MiB.
+
+On Apple Silicon macOS (APFS, Node 26.15.0), eight runs of 25 queries rotated the order of
+three fresh processes per query: base (`d31e2b3`), empty cache and populated cache. Each
+process repeated its query once. Measurements include discovery, search and first-page
+rendering with an empty active projection, excluding Node startup and module loading.
+Nearest-rank percentiles cover 200 requests per row, with just two observations above p99.
+The shared host's filesystem caches were not flushed.
 
 ## Active-history search, 2026-10-24
 

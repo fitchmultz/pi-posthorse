@@ -1384,8 +1384,6 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 		const rgLog = join(root, "rg-calls.jsonl");
 		mkdirSync(agentWithoutRg, { recursive: true });
 		writeRgRecorder(join(agentWithRg, "bin"));
-		// Exercise the ripgrep phases even when the host supports SQLite.
-		writeFileSync(join(agentWithRg, "cache"), "cache unavailable");
 		const fixtureData = writeBoundedHeaderFixture(root);
 
 		const { tools, context: base } = await setup();

@@ -1,7 +1,6 @@
 import { open, type FileHandle } from "node:fs/promises";
-import { MAX_INDEX_ROWS } from "./archive-filter.ts";
+import { MAX_INDEX_ROWS, type ArchiveOffsets } from "./archive-filter.ts";
 import { matchesStat, StatCache } from "./bounded-cache.ts";
-import type { ArchiveRow, ArchiveOffsets } from "./archive-types.ts";
 import type { EntryLike, WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
@@ -12,7 +11,13 @@ const BLOCK = 1024 * 1024;
 const HEAD = 512;
 const MAX_ID_CHARS = 1024 * 1024;
 type Range = { readonly start: number; readonly end: number };
-type Index = ReadonlyMap<number, ArchiveRow>;
+type Row = Range & {
+	readonly window: string;
+	readonly message: boolean;
+	/** Edits may target a visible entry not named in their prefix. */
+	readonly visibleId: string | undefined;
+};
+type Index = ReadonlyMap<number, Row>;
 const indexes = new StatCache<Index | undefined>(8);
 
 // Once originals fill their lookahead, only a recovery call or result can make another
@@ -33,7 +38,7 @@ async function splitEntry(handle: FileHandle, range: Range, signal?: AbortSignal
 }
 function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 	const project = windowProjection();
-	const rows = new Map<number, ArchiveRow>();
+	const rows = new Map<number, Row>();
 	let ids = 0;
 	let start = 0;
 	const add = (entry: EntryLike, range: Range) => {
@@ -105,7 +110,7 @@ function rowReader(handle: FileHandle, size: number, signal?: AbortSignal) {
 	const buffer = Buffer.alloc(Math.min(size, 128 * 1024));
 	let from = 0;
 	let to = 0;
-	return async (row: ArchiveRow) => {
+	return async (row: Row) => {
 		signal?.throwIfAborted();
 		if (row.end - row.start > buffer.length) {
 			return rangeText(handle, row, signal);
@@ -126,7 +131,7 @@ type Visit = {
 	readonly needed: (id: string | undefined) => "all" | "echoes" | "done" | "skip";
 	readonly match: (item: WindowedEntry) => void;
 };
-function windowedLine(line: string, row: ArchiveRow) {
+function windowedLine(line: string, row: Row) {
 	const entry = parseSessionLine(line);
 	return entry === undefined ? undefined : toWindowedEntry(entry, row.window);
 }
@@ -172,15 +177,6 @@ export async function searchIndexed(
 		if (!matchesStat(await handle.stat(), info)) {
 			indexes.delete(file);
 			return false;
-		}
-		if (candidates.rows !== undefined) {
-			await newestMatches(
-				candidates.rows,
-				starts,
-				rowReader(handle, info.size, signal),
-				visit,
-			);
-			return true;
 		}
 		const cached = indexes.get(file, info);
 		const rows =

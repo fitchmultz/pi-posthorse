@@ -193,9 +193,8 @@ export function toWindowedEntry(
  * Feed parents before children, including entries that do not match a search. Labels follow
  * ancestry, not timestamps. A fresh projection belongs to one forward journal traversal.
  */
-export function windowProjection(
-	windows = new Map<string, string>(),
-): (entry: EntryLike) => string {
+export function windowProjection(): (entry: EntryLike) => string {
+	const windows = new Map<string, string>();
 	return (entry) => {
 		const inherited = windows.get(entry.parentId ?? "") ?? "initial";
 		const windowId = isWindow(entry) ? (entry.id ?? inherited) : inherited;

@@ -7,8 +7,8 @@ import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts
 import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
+import type { ArchiveCache } from "./sqlite-archive.ts";
 import type {
-	ArchiveCache,
 	SessionScope,
 	SessionFile,
 	SessionHeaderInfo,
@@ -57,18 +57,16 @@ export async function sessionListing(
 	archive?: ArchiveCache,
 ): Promise<SessionListing> {
 	const info = await stat(path);
-	const persisted = archive?.listing(path, info);
-	if (persisted !== undefined) {
-		return persisted;
-	}
 	const cached = listings.get(path, info);
 	if (cached !== undefined) {
-		archive?.saveListing(path, info, cached.value);
 		return cached.value;
 	}
-	const listing = await readListing(path);
+	const persisted = archive?.listing(path, info);
+	const listing = persisted ?? (await readListing(path));
 	listings.set(path, info, listing);
-	archive?.saveListing(path, info, listing);
+	if (persisted === undefined) {
+		archive?.saveListing(path, info, listing);
+	}
 	return listing;
 }
 async function readListing(path: string): Promise<SessionListing> {
@@ -302,12 +300,16 @@ async function readSessionHeader(
 		if (info === undefined) {
 			return undefined;
 		}
+		const cached = cachedHeaders.get(key, info);
+		if (cached !== undefined) {
+			return cached.value;
+		}
 		const persisted = archive?.header(file, info);
 		if (persisted !== undefined) {
+			cachedHeaders.set(key, info, persisted.value);
 			return persisted.value;
 		}
-		const cached = cachedHeaders.get(key, info);
-		const header = cached === undefined ? await scanSessionHeader(file, signal) : cached.value;
+		const header = await scanSessionHeader(file, signal);
 		cachedHeaders.set(key, info, header);
 		archive?.saveHeader(file, info, header);
 		return header;

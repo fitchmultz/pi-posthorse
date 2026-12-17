@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { setImmediate } from "node:timers/promises";
-import { ripgrepFilter } from "./archive-filter.ts";
+import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	errorCode,
@@ -18,7 +17,7 @@ import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, uniquePaths } from "./paths.ts";
 import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
 import { membership } from "./session-membership.ts";
-import type { ArchiveCache, ArchiveOffsets } from "./archive-types.ts";
+import type { ArchiveCache } from "./sqlite-archive.ts";
 import {
 	destinationHistoryDir,
 	fileSource,
@@ -216,17 +215,6 @@ export async function* sessionWindowEntries(
 		}
 	}
 }
-function archiveFilter(root: string, { needles, signal }: SessionScope, archive?: ArchiveCache) {
-	if (needles === undefined) {
-		return;
-	}
-	const fallback = ripgrepFilter(root, needles, signal);
-	return async (files: readonly SessionFile[]) => {
-		const indexed = await archive?.filter(files, needles, signal);
-		signal?.throwIfAborted();
-		return indexed ?? fallback(files);
-	};
-}
 /** Bound each prefilter batch while preserving the order chosen by newestFirst. */
 async function* searchPhases(
 	files: readonly SessionFile[],
@@ -234,7 +222,10 @@ async function* searchPhases(
 	scope: SessionScope,
 	archive?: ArchiveCache,
 ) {
-	const prefilter = archiveFilter(root, scope, archive);
+	const prefilter =
+		scope.needles === undefined
+			? () => undefined
+			: ripgrepFilter(root, scope.needles, scope.signal);
 	let phase: SessionFile[] = [];
 	let bytes = 0;
 	let budget = FIRST_SEARCH_BYTES;
@@ -244,7 +235,7 @@ async function* searchPhases(
 		if (bytes < budget && file !== files.at(-1)) {
 			continue;
 		}
-		const matches = await prefilter?.(phase);
+		const [matches] = await Promise.all([prefilter(phase), archive?.persist()]);
 		for (const item of phase) {
 			if (matches === undefined || matches.has(item.file)) {
 				yield { file: item.file, candidates: matches?.get(item.file) };
@@ -493,35 +484,15 @@ async function collectBaseProjectFiles(
 	return uniquePaths([...primary, ...local, ...layout.ancestorFiles, ...currentDisk]);
 }
 
-async function possibleForks(files: readonly string[], archive: ArchiveCache | undefined) {
-	if (archive === undefined) {
-		return files;
-	}
-	const candidates: string[] = [];
-	// Avoid one async job and a materialized header for every unchanged, unrelated root.
-	// Yield between batches on large archives so cancellation can run.
-	for (const [index, file] of files.entries()) {
-		if (index > 0 && index % 1024 === 0) {
-			await setImmediate();
-		}
-		if (!archive.unchangedRoot(file)) {
-			candidates.push(file);
-		}
-	}
-	return candidates;
-}
 async function indexSiblingParents(
 	siblingFiles: readonly string[],
 	readHeader: HeaderReader,
 ): Promise<Map<string, string[]>> {
-	const files = await possibleForks(siblingFiles, readHeader.archive);
-	const headers = await mapBatch(files, async (file) => ({
-		file,
-		header: await readHeader(file),
-	}));
+	// A header probe holds a single descriptor, not a note copy's source and destination.
+	const headers = await mapBatch(siblingFiles, readHeader, 64);
 	const childrenByParent = new Map<string, string[]>();
-	for (const { file, header } of headers) {
-		const parent = presentText(header?.parentSession);
+	for (const [index, file] of siblingFiles.entries()) {
+		const parent = presentText(headers[index]?.parentSession);
 		if (parent === undefined) {
 			continue;
 		}
@@ -700,26 +671,22 @@ export async function* scopedSessionFiles(
 		sessionFileCandidates(files, detachedFile, fileKeyMatch),
 		known,
 	);
-	const eligible: SessionFile[] = [];
-	for (const item of selected) {
-		if (await canScan(item.file)) {
-			eligible.push(item);
-		}
-	}
-	readHeader.archive?.finishDiscovery();
-	const selectedPaths = eligible.map(({ file }) => file);
+	const selectedPaths = selected.map(({ file }) => file);
 	const searchRoot = searchRootFor(layout, selectedPaths);
 	for await (const { file, candidates } of searchPhases(
-		eligible,
+		selected,
 		searchRoot,
 		scope,
 		readHeader.archive,
 	)) {
-		yield {
-			file,
-			candidates,
-			source: fileSource(file, layout),
-			subagent: isSubagentFile(file, layout),
-		};
+		// Close each header stream before opening another.
+		if (await canScan(file)) {
+			yield {
+				file,
+				candidates,
+				source: fileSource(file, layout),
+				subagent: isSubagentFile(file, layout),
+			};
+		}
 	}
 }

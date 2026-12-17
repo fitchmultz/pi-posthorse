@@ -10,21 +10,11 @@ assert.ok(dir !== undefined && cwd !== undefined && query !== undefined);
 const scope = { dir, cwd };
 const list = mock.method(fs, "readdir");
 const open = fs.open.bind(fs);
-const starts: Array<number | undefined> = [];
 let opens = 0;
 mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
 	const handle = await open(...args);
 	if (String(args[0]).endsWith(".jsonl")) {
 		opens++;
-		const stream = handle.createReadStream.bind(handle);
-		mock.method(
-			handle,
-			"createReadStream",
-			(...params: Parameters<typeof handle.createReadStream>) => {
-				starts.push(params[0]?.start);
-				return stream(...params);
-			},
-		);
 	}
 	return handle;
 });
@@ -55,7 +45,6 @@ console.log(
 		spawns,
 		listings: list.mock.callCount(),
 		opens,
-		starts,
 		result,
 	}),
 );

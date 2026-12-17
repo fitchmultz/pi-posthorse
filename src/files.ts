@@ -1,6 +1,7 @@
 import { hash, randomUUID } from "node:crypto";
 import {
 	copyFileSync,
+	createReadStream,
 	existsSync,
 	linkSync,
 	lstatSync,
@@ -134,16 +135,15 @@ export async function publishFile(
 }
 /** Bounded LF-delimited segments; end also closes an unterminated final line at EOF. */
 export async function* lfChunks(
-	handle: Readonly<Pick<FileHandle, "createReadStream">>,
+	file: string,
 	signal?: AbortSignal,
-	range?: { readonly start: number; readonly end: number },
+	highWaterMark = 64 * 1024,
+	handle?: Readonly<Pick<FileHandle, "createReadStream">>,
 ): AsyncGenerator<{ readonly bytes: Buffer; readonly end: boolean }> {
-	const stream = handle.createReadStream({
-		signal,
-		highWaterMark: 1024 * 1024,
-		autoClose: false,
-		...range,
-	});
+	const stream =
+		handle === undefined
+			? createReadStream(file, { signal, highWaterMark })
+			: handle.createReadStream({ signal, highWaterMark, autoClose: false });
 	let openLine = false;
 	for await (const chunk of stream) {
 		if (!Buffer.isBuffer(chunk)) {
