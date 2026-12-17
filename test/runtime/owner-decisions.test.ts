@@ -68,6 +68,36 @@ function roll(manager: SessionManager, kept: string | null = null) {
 	);
 }
 
+await test("legacy blocking question text survives rollover, but status notices do not become answers", () => {
+	const manager = SessionManager.inMemory();
+	const call = fauxToolCall("ask_question", { question: "Which color?" });
+	const id = manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	for (const text of [
+		"Blue",
+		"Question cancelled by owner",
+		"User cancelled the question.",
+		"Timed out after 5 minutes.",
+		"Question pending.",
+	]) {
+		manager.branch(id);
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			isError: false,
+			timestamp: 2,
+			content: [{ type: "text", text }],
+			details: {},
+		});
+		roll(manager);
+		if (text === "Blue") {
+			assert.match(recover(manager), /owner answer via ask_question[^\n]+\nBlue/);
+		} else {
+			assert.doesNotMatch(recover(manager), /owner answer via/);
+		}
+	}
+});
+
 await test("a delayed answer survives an intervening rollover, later coordination and another rollover", () => {
 	const { manager } = ask();
 	assert.doesNotMatch(recover(manager), /owner answer via/);
@@ -99,7 +129,7 @@ await test("reply provenance requires this branch's visible unnamespaced call, r
 		{ ...answer, cancelled: true },
 		{ ...answer, timedOut: true },
 		{ ...answer, answers: [] },
-		{ ...answer, questions: [] },
+		{ ...answer, answers: [{ answer: " " }] },
 	]) {
 		manager.branch(receipt);
 		reply(manager, details);
@@ -123,14 +153,40 @@ await test("reply provenance requires this branch's visible unnamespaced call, r
 	assert.doesNotMatch(recover(manager), /Blue|Red/);
 	manager.appendContextEdit(id, null);
 	assert.doesNotMatch(recover(manager), /owner answer via|Blue|Red/);
+	manager.branch(receipt);
+	roll(manager);
+	manager.appendContextEdit(receipt, null);
+	reply(manager, answer);
+	assert.doesNotMatch(recover(manager), /owner answer via|Blue/);
 });
 
 await test("a cancellation closes the request and neither a duplicate nor an old display string becomes an answer", () => {
 	const { manager } = ask();
-	reply(manager, { ...answer, cancelled: true });
+	const cancelled = reply(manager, { ...answer, cancelled: true });
 	reply(manager, answer);
+	manager.appendContextEdit(cancelled, null);
+	assert.doesNotMatch(recover(manager), /owner answer via|Blue/);
 	roll(manager);
 	assert.doesNotMatch(recover(manager), /owner answer via|Blue|Red/);
+});
+
+await test("deferred answers use structured free text or selections without requiring redundant question metadata", () => {
+	const { manager, receipt } = ask();
+	reply(manager, { id: answer.id, answers: [{ answer: "Cyan", selectedOptions: [] }] });
+	assert.match(recover(manager), /Owner answer: Cyan/);
+	manager.branch(receipt);
+	reply(manager, { id: answer.id, answers: [{ selectedOptions: ["Blue, green", "Slate"] }] });
+	assert.match(recover(manager), /Owner answer: \["Blue, green","Slate"\]/);
+});
+
+await test("an explicit reset separates an old pending request from later reply IDs", () => {
+	const { manager } = ask();
+	roll(manager);
+	manager.appendCompaction("Fresh", null, 50_000, posthorseDetails("explicit"));
+	reply(manager, answer);
+	assert.doesNotMatch(recover(manager), /owner answer via|Blue/);
+	roll(manager);
+	assert.doesNotMatch(recover(manager), /owner answer via|Blue/);
 });
 
 await test("owner reply links to preceding assistant context even across a tail cut, never to hidden prose", () => {

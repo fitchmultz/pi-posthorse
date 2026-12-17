@@ -2231,8 +2231,8 @@ for (const { callEdit, callNamespace } of [
 	});
 }
 
-for (const outcome of ["answer", "cancelled", "timeout", "error"]) {
-	await test(`automatic rollover preserves bare owner question provenance (${outcome})`, async (t) => {
+for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"]) {
+	await test(`automatic rollover preserves owner question provenance (${outcome})`, async (t) => {
 		const h = await fixture(t, {
 			seed(manager) {
 				manager.appendMessage({
@@ -2251,6 +2251,13 @@ for (const outcome of ["answer", "cancelled", "timeout", "error"]) {
 					async execute() {
 						if (outcome === "error") {
 							throw new Error("OWNER_QUESTION_FAILURE");
+						}
+						if (outcome === "bare") {
+							const details: Record<string, unknown> = {};
+							return {
+								content: [{ type: "text", text: "OWNER_APPROVED_INSPECTION" }],
+								details,
+							};
 						}
 						const question = { id: "inspect", question: "Inspect?" };
 						return {
@@ -2289,7 +2296,7 @@ for (const outcome of ["answer", "cancelled", "timeout", "error"]) {
 		const boundary = posthorseBoundaries(h.sessionManager);
 		assert.equal(boundary.length, 2);
 		for (const text of [requireValue(boundary[0]).summary, requireValue(nextRequest)]) {
-			if (outcome === "answer") {
+			if (outcome === "answer" || outcome === "bare") {
 				assert.match(text, /owner answer via ask_question/);
 				assert.match(text, /OWNER_APPROVED_INSPECTION/);
 			} else {
@@ -2305,7 +2312,7 @@ for (const outcome of ["answer", "cancelled", "timeout", "error"]) {
 		}
 		for (const text of [requireValue(boundary[1]).summary, requireValue(chainedRequest)]) {
 			assert.match(text, /carried from an earlier window/);
-			if (outcome === "answer") {
+			if (outcome === "answer" || outcome === "bare") {
 				assert.match(text, /owner answer via ask_question; carried from an earlier window/);
 				assert.match(text, /OWNER_APPROVED_INSPECTION/);
 			} else {

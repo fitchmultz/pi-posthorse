@@ -506,7 +506,7 @@ export function recoveryInputs(
 	const lookup: BranchLookup = {
 		...branch,
 		answers: ownerQuestionRegistered
-			? ownerAnswers(entries, projected, currentStart, branch.edits)
+			? ownerAnswers(entries, projected, { chainStart, currentStart, edits: branch.edits })
 			: new Map(),
 	};
 	const currentSlice = entries.slice(currentStart);

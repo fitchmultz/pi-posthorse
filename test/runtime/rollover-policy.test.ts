@@ -327,12 +327,6 @@ await test("automatic recovery keeps owner anchors and visible coordination with
 				toolCallId: "question",
 				isError: false,
 				content: "OWNER APPROVED SHIP",
-				details: {
-					questions: [{ id: "q", question: "Ship?" }],
-					answers: [{ id: "q", question: "Ship?", answer: "OWNER APPROVED SHIP" }],
-					cancelled: false,
-					timedOut: false,
-				},
 			},
 		},
 		{
