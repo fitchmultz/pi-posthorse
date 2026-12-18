@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.96 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep Posthorse compatible with live steering (#305) ([664be1d](https://github.com/fitchmultz/pi-posthorse/commit/664be1dfcf108b94f798c372301b24c20e55f967))
+
+### What's Changed
+
+- Keep Posthorse compatible with live steering by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/305
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.95...v0.10.96
+
 ## 0.10.95 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
