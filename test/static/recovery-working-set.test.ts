@@ -78,6 +78,37 @@ await test("working-set ranges count returned lines, not the slot after a final 
 	]);
 });
 
+await test("the working set counts file text, not attachment captions or image omission notices", () => {
+	function read(path: string, text: string, ...attachments: unknown[]): EntryLike[] {
+		const content = [{ type: "text", text }, ...attachments];
+		return operation(path, "read", { path }, { content });
+	}
+	const omitted = "[Image omitted: could not be converted to a supported inline image format.]";
+	const reads = [
+		...read("old.bmp", `Read image file [image/bmp]\n${omitted}`),
+		...read("broken image.bmp", `Read image file broken image.bmp [image/bmp]\n${omitted}`),
+		...read("help.txt", "Read image file [image/png]\nExample text."),
+	];
+	for (const attachment of [
+		{ type: "image", mimeType: "image/png", data: "YQ==" },
+		{ type: "audio", mimeType: "audio/wav", data: "YQ==" },
+		{ type: "video", mimeType: "video/mp4", data: "YQ==" },
+		{ type: "document", mimeType: "application/pdf", filename: "document", data: "YQ==" },
+	]) {
+		const { type, mimeType } = attachment;
+		reads.push(...read(type, `Read ${type} file [${mimeType}]`, attachment));
+	}
+	assert.deepEqual(indexLines(handoff([...reads, reply("answered")])), [
+		`${join(cwd, "document")} (read)`,
+		`${join(cwd, "video")} (read)`,
+		`${join(cwd, "audio")} (read)`,
+		`${join(cwd, "image")} (read)`,
+		`${join(cwd, "help.txt")} (read L1-2)`,
+		`${join(cwd, "broken image.bmp")} (read)`,
+		`${join(cwd, "old.bmp")} (read)`,
+	]);
+});
+
 await test("the working set merges actual read ranges and marks confirmed edits", () => {
 	const path = join(cwd, "src", "file.ts");
 	const entries = [

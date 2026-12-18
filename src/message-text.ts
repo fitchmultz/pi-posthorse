@@ -14,6 +14,13 @@ import type { ReplyBlock } from "./host.ts";
 
 export const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+export function isMediaPart(part: unknown): part is { readonly type: string } {
+	if (!isRecord(part) || typeof part.type !== "string") {
+		return false;
+	}
+	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
+}
+
 function isImage(part: unknown): part is ImageLike {
 	return (
 		isRecord(part) &&
