@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import type { EntryLike } from "../../src/contracts.ts";
+import { MAX_PAGE_CHARS, type EntryLike } from "../../src/contracts.ts";
 import { registerHistory } from "../../src/history.ts";
 import { PageReservations } from "../../src/paging.ts";
 import { encodedCwd } from "../../src/session-project-scope.ts";
@@ -341,11 +341,35 @@ await test("history distinguishes source and caller text across joined skill inv
 		const intro = text(await history({ op: "search", query: "Intro", all }));
 		assert.doesNotMatch(intro, /match in skill/u);
 		const full = text(await history({ op: "read", id: entry.id }));
-		assert.ok(
-			full.includes(`next skill source from char ${original.indexOf(block("second"))}`),
-		);
+		for (const [name, args] of [
+			["first", "Keep width."],
+			["second", "Use violet."],
+		] as const) {
+			assert.ok(
+				full.includes(
+					`skill source from char ${original.indexOf(block(name))}; arguments from char ${original.indexOf(args)}`,
+				),
+			);
+		}
 		assert.ok(full.endsWith(original));
 	}
+});
+
+await test("history pages keep a joined skill with its label when only its first character fits", async () => {
+	const source = '<skill name="chart" location="chart.md">\nDraw columns.\n</skill>\n\n';
+	const firstArg = "[user] ".length + source.length;
+	const label = ` [skill source; arguments from char ${firstArg}]`;
+	const next = MAX_PAGE_CHARS - label.length - 1;
+	const content = source + "x".repeat(next - firstArg - 2) + "\n\n" + source + "Use violet.";
+	const history = await historyAt(tmpdir(), [
+		{ type: "message", id: "pair", message: { role: "user", content } },
+	]);
+	const first = text(await history({ op: "read", id: "pair" }));
+	assert.ok(first.includes(label));
+	assert.ok(first.includes(`and offset ${next}.`));
+	const rest = text(await history({ op: "read", id: "pair", offset: next }));
+	assert.ok(rest.includes(`[skill source; arguments from char ${next + source.length}]`));
+	assert.ok(rest.endsWith(`${source}Use violet.`));
 });
 
 await test("history search keeps complete code points and speakers at both excerpt boundaries", async () => {

@@ -176,36 +176,19 @@ function historyExcerpt(text: string, query: string, label: string): string {
 	}
 	return `${label} ${excerptAround(text, index, 100, 400)}`;
 }
-function readSkillTag(skills: readonly SkillInvocation[], offset: number, prefix: number): string {
-	const skill = skills.find(({ end }) => offset < end);
-	if (skill === undefined) {
-		return "";
-	}
-	const { start, argsStart, end } = skill;
-	const next = skill === skills.at(-1) ? "" : `; next skill source from char ${prefix + end}`;
-	if (offset >= argsStart) {
-		return ` [skill arguments${next}]`;
-	}
-	const from = offset < start ? ` from char ${prefix + start}` : "";
-	const args = argsStart === end ? "" : `; arguments from char ${prefix + argsStart}`;
-	return ` [skill source${from}${args}${next}]`;
-}
 /** Annotate only returned matches/pages. Keep the searchable text and its offsets intact. */
-export function skillTag(item: WindowedEntry, position: number | string): string {
-	if (!item.userInput) {
-		return "";
-	}
-	const skills = skillInvocations(contentText(entryContent(item.entry)));
+export function entrySkills(item: WindowedEntry): readonly SkillInvocation[] {
+	return item.userInput ? skillInvocations(contentText(entryContent(item.entry))) : [];
+}
+function skillTag(item: WindowedEntry, query: string): string {
+	const skills = entrySkills(item);
 	if (skills.length === 0) {
 		return "";
 	}
 	const prefix = item.label.length + 1;
-	if (typeof position === "number") {
-		return readSkillTag(skills, Math.max(0, position - prefix), prefix);
-	}
 	// Search compares lowercase text, whose UTF-16 offsets can differ from read offsets.
 	const at = (offset: number) => item.text.slice(0, prefix + offset).toLowerCase().length;
-	const index = item.text.toLowerCase().indexOf(position);
+	const index = item.text.toLowerCase().indexOf(query);
 	const skill = skills.findLast(({ start }) => at(start) <= index);
 	if (skill === undefined || index >= at(skill.end)) {
 		return "";

@@ -9,7 +9,7 @@ import {
 import { textResult, type TextResult } from "./ui/display.ts";
 import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
 import { cursorFor as cursorAt } from "./history-cursor.ts";
-import { skillTag } from "./history-entries.ts";
+import { entrySkills } from "./history-entries.ts";
 import { MAX_SEARCH_LIMIT, type HistoryMatches, type HistoryParams } from "./history-search.ts";
 import type { PageAccess } from "./paging.ts";
 
@@ -163,6 +163,33 @@ function pageAttachments(
 
 	return { images, unavailable };
 }
+function readSlice(item: WindowedEntry, offset: number, limit: number) {
+	const prefix = item.label.length + 1;
+	let end = pageEnd(item.text, offset, limit);
+	let tag = "";
+	for (const skill of entrySkills(item)) {
+		const start = prefix + skill.start;
+		if (start >= end) {
+			break;
+		}
+		if (offset >= prefix + skill.end) {
+			continue;
+		}
+		const argsStart = prefix + skill.argsStart;
+		const from = Math.max(0, offset - prefix) < skill.start ? ` from char ${start}` : "";
+		const args = skill.argsStart === skill.end ? "" : `; arguments from char ${argsStart}`;
+		const label = offset >= argsStart ? " [skill arguments]" : ` [skill source${from}${args}]`;
+		// Don't split a source from its label when adding that label would push it off the page.
+		const available = limit - tag.length - label.length;
+		if (available <= start) {
+			end = start;
+			break;
+		}
+		tag += label;
+		end = pageEnd(item.text, offset, available);
+	}
+	return { end, tag };
+}
 export function historyReadPage(
 	item: WindowedEntry,
 	params: HistoryParams,
@@ -188,8 +215,8 @@ export function historyReadPage(
 		);
 		const page = item.images.slice(imageOffset, imageEnd);
 		const { images, unavailable } = pageAttachments(page, imageOffset, origin.readBlob);
-		const end = pageEnd(
-			item.text,
+		const { end, tag } = readSlice(
+			item,
 			offset,
 			offset + chars - (page.length - firstImage) * ESTIMATED_IMAGE_CHARS,
 		);
@@ -209,8 +236,7 @@ export function historyReadPage(
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
 		const speaker = offset > 0 ? `${item.label} ` : "";
-		const tag = sourceTag(origin.subagent === true) + skillTag(item, offset);
-		const header = `${item.entry.timestamp ?? ""}${tag} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
+		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)}${tag} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
 		return textResult(
 			`${header}${item.text.slice(offset, end)}${unavailable}${more}${limitHint}`,
 			images,
