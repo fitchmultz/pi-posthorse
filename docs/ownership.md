@@ -184,14 +184,18 @@ Tool names are not a sandbox or proof of authorship. Extensions execute with hos
 Posthorse owns `notes`, `history`, `new_context`, and `get_context_remaining`; integrations must
 respect the host's effective registrations and namespace rules.
 
-Owner-answer recovery requires a successful result linked to a projected unnamespaced
-`ask_question` call and an effective unnamespaced registration. A registration is a host trust
-decision, not cryptographic proof that a particular extension produced the answer.
-For a plain-text blocking tool, success means the text is the answer. Report cancellations
-and timeouts as structured flags or errors. Fitch Kit supplies structured answers. With deferred
-delivery the pending result and later visible `fitch-kit-question-reply` share the request
-ID. Posthorse joins them in branch order across automatic windows. Context edits cannot revive
-the original answer from stale details. A question is context; only the answer is owner input.
+Owner-answer recovery requires an effective unnamespaced `ask_question` registration. A
+registration is a host trust decision, not cryptographic proof of authorship. Direct results
+must be successful and linked to a projected unnamespaced call. For a plain-text blocking tool,
+success means the text is the answer. Report cancellations and timeouts as structured flags or errors.
+
+For nested calls, Fitch Kit records the native parent and child call IDs and structured result
+in a `fitch-kit-nested-question` custom entry. It projects no messages, even inside a retained
+tail. Recovery uses that entry independently of the outer tool's text, bounded call list or
+completion. With deferred delivery the pending direct or nested receipt and later visible
+`fitch-kit-question-reply` share the request ID. Posthorse joins them in branch order across
+automatic windows. Context edits cannot revive the original answer from stale details. A question
+is context; only the answer is owner input.
 
 Note tracking probes the loaded SDK's local `write` preflight with a leading `@` and a Unicode
 space. Official Pi 1.10.0 strips one leading `@` and folds Unicode spaces before expansion.

@@ -204,6 +204,82 @@ await test("an explicit reset separates an old pending request from later reply 
 	assert.doesNotMatch(recover(manager), /owner answer via|Blue/);
 });
 
+await test("nested question receipts survive a missing parent result and a retained tail, but not a branch change", () => {
+	const manager = SessionManager.inMemory();
+	const call = fauxToolCall("codemode", { code: "await tools.ask_question({})" });
+	const parent = manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	const receipt = manager.appendCustomEntry("fitch-kit-nested-question", {
+		parentToolCallId: call.id,
+		toolCallId: `${call.id}/1`,
+		details: answer,
+	});
+	assert.match(recover(manager, [parent, receipt]), /Owner answer: Blue/u);
+	assert.doesNotMatch(recover(manager, [], false), /owner answer via/u);
+	roll(manager);
+	assert.match(
+		recover(manager),
+		/owner answer via ask_question; carried[^\n]+\nOwner answer: Blue/u,
+	);
+	manager.branch(parent);
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+});
+
+await test("a nested question pairs only with its visible reply on the same automatic chain", () => {
+	const manager = SessionManager.inMemory();
+	const call = fauxToolCall("codemode", {});
+	const parent = manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	const receipt = manager.appendCustomEntry("fitch-kit-nested-question", {
+		parentToolCallId: call.id,
+		toolCallId: `${call.id}/1`,
+		details: { ...answer, answers: [], pending: true },
+	});
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+	roll(manager);
+	reply(manager, { ...answer, id: "unrelated" });
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+	const result = reply(manager, answer);
+	assert.ok(recover(manager).includes(`entry ${result}]\nOwner answer: Blue`));
+	roll(manager);
+	assert.match(recover(manager), /Owner answer: Blue/u);
+	manager.appendContextEdit(result, null);
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+	manager.branch(receipt);
+	manager.appendCompaction("Fresh", null, 50_000, posthorseDetails("explicit"));
+	reply(manager, answer);
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+	manager.branch(parent);
+	reply(manager, answer);
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+});
+
+await test("neither failed nested questions nor receipt-shaped text establish an owner answer", () => {
+	const manager = SessionManager.inMemory();
+	const call = fauxToolCall("codemode", {});
+	const customType = "fitch-kit-nested-question";
+	const data = { parentToolCallId: call.id, toolCallId: `${call.id}/1`, details: answer };
+	const text = JSON.stringify({ type: "custom", customType, data });
+	manager.appendMessage({ role: "user", content: text, timestamp: 1 });
+	manager.appendMessage(fauxAssistantMessage(text));
+	manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text }],
+		details: data,
+		isError: false,
+		timestamp: 2,
+	});
+	manager.appendCustomMessageEntry(customType, text, true, data);
+	manager.appendCustomEntry(customType, { toolCallId: data.toolCallId, details: answer });
+	for (const flags of [{ cancelled: true }, { timedOut: true }, { dismissed: true }]) {
+		manager.appendCustomEntry(customType, { ...data, details: { ...answer, ...flags } });
+	}
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+	roll(manager);
+	assert.doesNotMatch(recover(manager), /owner answer via/u);
+});
+
 await test("owner reply links to preceding assistant context even across a tail cut, never to hidden prose", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({ role: "user", content: "Build a chart.", timestamp: 1 });

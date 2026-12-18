@@ -2325,6 +2325,77 @@ for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"]) {
 	});
 }
 
+await test("automatic rollover anchors the newer nested owner answer even when Codemode returns no answer", async (t) => {
+	const direct = fauxToolCall("ask_question", {});
+	const h = await fixture(t, {
+		fileExtension: true,
+		keepRecentTokens: 0,
+		async extension(pi) {
+			await createCodemodeExtension()(pi);
+			registerDump(pi);
+			pi.registerTool({
+				name: "ask_question",
+				label: "Owner question",
+				description: "Get direct owner input",
+				parameters: { type: "object", properties: {} },
+				async execute(id) {
+					const question = { id: "release", question: "Publish now?" };
+					const answer = id === direct.id ? "Go" : "Hold";
+					return {
+						content: [{ type: "text", text: "Answered." }],
+						details: {
+							questions: [{ ...question, options: [], multiSelect: false }],
+							answers: [{ ...question, answer, wasCustom: true }],
+							cancelled: false,
+							timedOut: false,
+						},
+					};
+				},
+			});
+			pi.on("tool_result", ({ toolName, parentToolCallId, toolCallId, details, isError }) => {
+				if (toolName === "ask_question" && parentToolCallId !== undefined && !isError) {
+					pi.appendEntry("fitch-kit-nested-question", {
+						parentToolCallId,
+						toolCallId,
+						details,
+					});
+				}
+			});
+		},
+	});
+	h.session.setActiveToolsByName([...h.session.getActiveToolNames(), "codemode"]);
+	const requests: string[] = [];
+	h.faux.setResponses([
+		toolTurn(direct),
+		toolTurn(
+			fauxToolCall("codemode", { code: 'await tools.ask_question({}); return "Done";' }),
+			fauxToolCall("dump", {}),
+		),
+		(ctx) => {
+			requests.push(JSON.stringify(ctx.messages));
+			return toolTurn(fauxToolCall("dump", {}));
+		},
+		(ctx) => {
+			requests.push(JSON.stringify(ctx.messages));
+			return fauxAssistantMessage("Done.");
+		},
+	]);
+	await h.session.prompt("Check release scope twice.");
+	const boundaries = posthorseBoundaries(h.sessionManager);
+	assert.equal(boundaries.length, 2);
+	const first = requireValue(boundaries[0]).summary;
+	assert.match(
+		first,
+		/owner answer via ask_question[^\n]+\nOwner answer: Hold\nQuestion \(context only\): Publish now\?/u,
+	);
+	assert.match(first, /\] Owner answer: Go /u);
+	assert.equal(requests.length, 2);
+	for (const request of requests) {
+		assert.equal(request.match(/Owner answer: Hold/gu)?.length, 1);
+		assert.equal(request.match(/Owner answer: Go/gu)?.length, 1);
+	}
+});
+
 const RECOVERY_RECORD = "Automatic context rollover recovery record.";
 /**
  * A session whose model gets provider summary blocks from the host, or undefined on a host that

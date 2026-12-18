@@ -154,15 +154,17 @@ function projectedSlice(
 ): EntryLike[] {
 	return slice.flatMap((entry) => {
 		const id = entry.id ?? "";
-		if (retained.has(id) || lookup.omittedIds.has(id)) {
+		// Custom receipts project no messages, even inside a retained tail. The recovery
+		// record is the only place their answers can reach the model.
+		if (entry.type !== "custom" && (retained.has(id) || lookup.omittedIds.has(id))) {
 			return [];
 		}
 		const edit = lookup.edits.get(id);
-		if (edit?.replacement === null) {
-			return [];
-		}
 		if (edit?.replacement === undefined) {
 			return [entry];
+		}
+		if (edit.replacement === null) {
+			return [];
 		}
 		if (entry.type === "message") {
 			return [
@@ -506,7 +508,7 @@ export function recoveryInputs(
 	);
 	const kept = inputRecords(
 		projectedSlice(
-			currentSlice.filter((entry) => retained.has(entry.id ?? "")),
+			currentSlice.filter((entry) => entry.type !== "custom" && retained.has(entry.id ?? "")),
 			lookup,
 		),
 		lookup,
