@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.92 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep more of indexed instructions when rollover has room (PIF-400) (#301) ([600c42c](https://github.com/fitchmultz/pi-posthorse/commit/600c42c75cb330827ee1b6100f0c6bc10ceba1e9))
+
+### What's Changed
+
+- Keep later instructions visible when rollover has room (PIF-400) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/301
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.91...v0.10.92
+
 ## 0.10.91 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
