@@ -1,5 +1,6 @@
 import {
 	isRecord,
+	NESTED_QUESTION_TYPE,
 	OWNER_QUESTION_TOOL,
 	presentText,
 	unknownArray,
@@ -62,10 +63,10 @@ function blockingAnswer(message: MessageLike, call: ToolCallLike): string | unde
 }
 // Kit records the native nested result separately. The parent may never return, and
 // Pi's bounded nestedCalls list contains no answers.
-function nestedAnswer(entry: EntryLike, pending: Set<string>): string | undefined {
+export function nestedAnswer(entry: EntryLike, pending?: Set<string>): string | undefined {
 	const { data } = entry;
 	if (
-		entry.customType !== "fitch-kit-nested-question" ||
+		entry.customType !== NESTED_QUESTION_TYPE ||
 		!isRecord(data) ||
 		presentText(data.parentToolCallId) === undefined ||
 		presentText(data.toolCallId) === undefined ||

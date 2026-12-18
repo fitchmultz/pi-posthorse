@@ -5,6 +5,7 @@ import type { FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	errorCode,
 	isRecord,
+	NESTED_QUESTION_TYPE,
 	optionalString,
 	PARENT_TASK_LABEL,
 	presentText,
@@ -51,6 +52,8 @@ const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
 	["execution arguments", ['"executionArguments"']],
 	[PARENT_TASK_LABEL, ['"user"']],
+	["owner answer", [NESTED_QUESTION_TYPE]],
+	["context only", [NESTED_QUESTION_TYPE]],
 	["excluded from model context by pi", ['"excludeFromContext":true']],
 	["images", ['"type":"image"']],
 	["unknown type", ['"type":"image"']],

@@ -241,7 +241,7 @@ Keep concise current-state notes, preserving decisions and safety constraints an
 - Posthorse makes no network requests.
 - Notes are plaintext files under `.pi/notes`, the containing project's `.pi/package-notes` for project-local Git packages, or Pi's agent-directory `notes` for globally installed Git packages and their nested project packages. Relocated notes survive package removal, but not deletion of the containing project or agent directory, and may be committed unless ignored.
 - `history` with `all: true` scans project-matching JSONL files in the project's Pi session directory, cross-worktree `parentSession` ancestors and descendants in sibling Pi session directories, and their child runs under sibling `agent-runs/<session-id>/` directories (or nested subdirectories), not unrelated projects' transcripts. It runs ripgrep locally over those files when available.
-- History can return user text, assistant text and thinking, assistant failure status and error messages, tool arguments and results, handoffs, custom messages, and images. Direct shell entries Pi marked `excludeFromContext` come back as a placeholder only.
+- History can return user text, assistant text and thinking, assistant failure status and error messages, tool arguments and results, handoffs, custom messages, and images. For Fitch Kit's nested question receipts, history shows only completed answers and their questions. Search for the answer or read the entry ID from rollover to recover the full text. Direct shell entries Pi marked `excludeFromContext` come back as a placeholder only.
 - Returned history content enters the currently selected model and provider context.
 - Removing Posthorse does not remove notes or Pi session history.
 

@@ -66,7 +66,7 @@ import {
 import { createPosthorse } from "../../index.ts";
 import { ISOLATED_LOADER_FLAGS, record, requireValue, stringValue } from "../harness.ts";
 import { freshPayloadChars, policySnapshot } from "../../src/budget.ts";
-import { isRecord } from "../../src/contracts.ts";
+import { isRecord, MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
 import {
 	enableBackgroundCodemode,
 	FIXTURE_PNG,
@@ -1870,6 +1870,55 @@ await test("native loaded history extracts only early page hits and lookahead fr
 	const oldest = await h.call(manager, { op: "search", query: "old:0." });
 	assert.match(textOf(oldest), new RegExp(`\\[window initial\\] \\[${requireValue(ids[0])}\\]`));
 	assert.match(textOf(oldest), /\[user\] HIST_NEEDLE old:0\./);
+});
+
+await test("history finds a clipped nested answer before and after rollover and reads its recovery ID", async (t) => {
+	const h = await loadedHistory(t);
+	const manager = SessionManager.create(h.cwd, join(h.cwd, "sessions"));
+	const call = fauxToolCall("codemode", {});
+	manager.appendMessage(toolTurn(call));
+	const answer = `${"x".repeat(5_000)} HOLD_RELEASE ${"y".repeat(5_000)}`;
+	const question = "Publish now?";
+	const data = {
+		parentToolCallId: call.id,
+		toolCallId: `${call.id}/1`,
+		details: { answers: [{ question, answer, wasCustom: true }] },
+	};
+	const type = "fitch-kit-nested-question";
+	const receipt = manager.appendCustomEntry(type, data);
+	const hidden = { answers: [{ answer: "NOT_AN_ANSWER" }] };
+	manager.appendCustomEntry("unrelated", { ...data, details: hidden });
+	manager.appendCustomEntry(type, {
+		...data,
+		details: { ...hidden, pending: true, id: "later" },
+	});
+	manager.appendCustomEntry(type, { ...data, details: { ...hidden, cancelled: true } });
+	const { handoff } = buildAutoRecovery(
+		manager.getBranch(),
+		manager.buildSessionProjection().entries,
+		MAX_HANDOFF_CHARS,
+		{ ownerQuestionRegistered: true },
+	);
+	const id = requireValue(
+		handoff.match(/owner answer via ask_question[^\n]+entry ([^\]]+)\]/u)?.[1],
+	);
+	assert.equal(id, receipt);
+	assert.doesNotMatch(handoff, /HOLD_RELEASE/u);
+	const search = async (query: string, all = false) =>
+		textOf(await h.call(manager, { op: "search", query, all }));
+	const before = await search("HOLD_RELEASE");
+	manager.appendCompaction(handoff, null, 50_000, posthorseDetails("threshold"));
+	const full = `Owner answer: ${answer}\nQuestion (context only): ${question}`;
+	assert.ok(textOf(await h.call(manager, { op: "read", id })).endsWith(full));
+	assert.ok(before.includes(`[${id}]`));
+	assert.ok((await search("HOLD_RELEASE")).includes(`[${id}]`));
+	const archive = await search("HOLD_RELEASE", true);
+	const qualified = requireValue(archive.match(/\[([^\]]+@[^\]]+)\]/u)?.[1]);
+	assert.ok(qualified.startsWith(`${id}@`));
+	assert.ok(textOf(await h.call(manager, { op: "read", id: qualified })).endsWith(full));
+	for (const all of [false, true]) {
+		assert.match(await search("NOT_AN_ANSWER", all), /No history matches/u);
+	}
 });
 
 await test("native loaded history reads only the selected content and preserves abandoned-branch locators", async (t) => {

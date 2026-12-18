@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Rollover keeps answers to questions asked inside Codemode when Fitch Kit records them, even if the script leaves them out of its output (PIF-401).
+- Rollover keeps answers to questions asked inside Codemode when Fitch Kit records them, even if the script leaves them out of its output. Search history or read the entry ID to recover a clipped answer (PIF-401).
 
 ## 0.10.94 - 2026-12-18
 
