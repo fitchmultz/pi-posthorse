@@ -45,7 +45,7 @@ const FIRST_SEARCH_BYTES = 4 * 1024 * 1024;
 const MAX_SEARCH_BYTES = 256 * 1024 * 1024;
 /** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
 const ENTRY_HEAD =
-	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(null|"[^"\\]*")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)")?[,}]/u;
+	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(?:null|"([^"\\]*)")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)"|,"targetId":"([^"\\]*)")?[,}]/u;
 /** Label text normalization adds, and raw JSONL that every entry showing it contains. */
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
@@ -166,20 +166,26 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		return undefined;
 	} // Pi skips malformed journal lines too.
 }
-/** Only skip parsing if the prefix rules out a window boundary or a system section patch. */
+/** A usable prefix rules out window and system patches and identifies any edit target. */
 export function entryHead(prefix: string): EntryLike | undefined {
 	const head = ENTRY_HEAD.exec(prefix);
+	if (head === null) {
+		return;
+	}
+	const [, type, id, parentId = null, role, targetId] = head;
 	if (
-		head === null ||
-		head[1] === "compaction" ||
-		(head[1] === "message" && (head[4] === undefined || head[4] === "system"))
+		type === "compaction" ||
+		(type === "message" && (role === undefined || role === "system")) ||
+		(type === "context_edit" && targetId === undefined)
 	) {
 		return undefined;
 	}
 	return {
-		type: head[1],
-		id: head[2],
-		parentId: head[3] === "null" ? null : head[3]?.slice(1, -1),
+		type,
+		id,
+		parentId,
+		message: role === "user" ? { role } : undefined,
+		targetId,
 	};
 }
 /** Whether a caller may need a line; other lines only advance window ancestry. */

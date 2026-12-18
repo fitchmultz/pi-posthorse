@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rollover keeps the `/skill:name` command and its arguments instead of attributing skill instructions to the caller. History still shows the full skill text (PIF-400).
+
 ## 0.10.93 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->

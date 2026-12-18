@@ -1133,6 +1133,75 @@ await test("retained-tail order survives an earlier handler presenting a retaine
 	}
 });
 
+function chartFixture(t: TestContext) {
+	return fixture(t, {
+		fileExtension: true,
+		keepRecentTokens: 0,
+		extension(pi) {
+			pi.on("resources_discover", ({ cwd }) => {
+				const dir = join(cwd, "chart");
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(
+					join(dir, "SKILL.md"),
+					`---\nname: chart\ndescription: Draw a chart.\n---\n${"Detail. ".repeat(750)}SKILL_PALETTE`,
+				);
+				return { skillPaths: [dir] };
+			});
+		},
+	});
+}
+
+await test("rollover restores a skill invocation and history keeps the expanded source separate", async (t) => {
+	const h = await chartFixture(t);
+	h.faux.setResponses([fauxAssistantMessage("Received.")]);
+	await h.session.prompt("/skill:chart Use violet.");
+	const entry = messageEntry(
+		h.sessionManager.getBranch().find((e) => e.type === "message" && e.message.role === "user"),
+	);
+	const raw = textOf(entry.message);
+	assert.equal(codingAgent.parseSkillBlock(raw)?.userMessage, "Use violet.");
+	const offset = "[user] ".length + raw.indexOf("Use violet.");
+	const calls = [
+		fauxToolCall("history", { op: "search", query: "SKILL_PALETTE" }),
+		fauxToolCall("history", { op: "read", id: entry.id }),
+		fauxToolCall("history", { op: "search", query: "Use violet.", all: true }),
+		fauxToolCall("history", { op: "read", id: entry.id, offset }),
+	];
+	h.faux.setResponses([overflow(), toolTurn(...calls), fauxAssistantMessage("Recovered.")]);
+	await h.session.prompt("Continue.");
+	const summary = requireValue(boundaries(h)[0]).summary;
+	assert.ok(summary.includes(`entry ${entry.id}]\n/skill:chart Use violet.`));
+	assert.doesNotMatch(summary, /SKILL_PALETTE|<skill |Detail\./u);
+	const [search, read, args, continued] = calls.map(({ id }) =>
+		lastToolResult(h.sessionManager, { toolCallId: id }),
+	);
+	assert.match(textOf(search), /skill source[^\n]+SKILL_PALETTE/u);
+	assert.ok(textOf(read).includes(`[skill source; arguments from char ${offset}]`));
+	assert.ok(textOf(read).includes(raw));
+	assert.match(textOf(args), /\[match in skill arguments\]/u);
+	assert.match(textOf(continued), /\[skill arguments\].*\[user\].* Use violet\.$/u);
+});
+
+await test("rollover restores each expanded command after Pi joins queued prompts", async (t) => {
+	const h = await chartFixture(t);
+	await h.session.steer("/skill:chart");
+	await h.session.followUp("/skill:chart Use violet.");
+	const { steering, followUp } = h.session.clearQueue();
+	const joined = [...steering, ...followUp].join("\n\n");
+	assert.equal(codingAgent.parseSkillBlock(joined)?.userMessage, followUp[0]);
+	h.faux.setResponses([
+		fauxAssistantMessage("Received."),
+		overflow(),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt(joined);
+	await h.session.prompt(`Keep the title.\n\n${requireValue(followUp[0])}`);
+	const summary = requireValue(boundaries(h)[0]).summary;
+	assert.doesNotMatch(summary, /SKILL_PALETTE|<skill |Detail\./u);
+	assert.ok(summary.includes("/skill:chart\n\n/skill:chart Use violet."));
+	assert.ok(summary.includes("Keep the title.\n\n/skill:chart Use violet."));
+});
+
 await test("rollover distinguishes inherited owner requests, delegated work and direct input after delegation", async (t) => {
 	const parent = await fixture(t);
 	parent.faux.setResponses([fauxAssistantMessage("Received.")]);

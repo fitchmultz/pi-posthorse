@@ -18,6 +18,8 @@ import {
 	isRecoveryCall,
 	isRecoveryTool,
 	shortKey,
+	skillInvocations,
+	type SkillInvocation,
 	sourceTag,
 	textOf,
 	toolIdentity,
@@ -174,6 +176,27 @@ function historyExcerpt(text: string, query: string, label: string): string {
 	}
 	return `${label} ${excerptAround(text, index, 100, 400)}`;
 }
+/** Annotate only returned matches/pages. Keep the searchable text and its offsets intact. */
+export function entrySkills(item: WindowedEntry): readonly SkillInvocation[] {
+	return item.userInput ? skillInvocations(contentText(entryContent(item.entry))) : [];
+}
+function skillTag(item: WindowedEntry, query: string): string {
+	const skills = entrySkills(item);
+	if (skills.length === 0) {
+		return "";
+	}
+	const prefix = item.label.length + 1;
+	// Search compares lowercase text, whose UTF-16 offsets can differ from read offsets.
+	const at = (offset: number) => item.text.slice(0, prefix + offset).toLowerCase().length;
+	const index = item.text.toLowerCase().indexOf(query);
+	const skill = skills.findLast(({ start }) => at(start) <= index);
+	if (skill === undefined || index >= at(skill.end)) {
+		return "";
+	}
+	return index >= at(skill.argsStart)
+		? " [match in skill arguments]"
+		: " [match in skill source]";
+}
 export function historyHit(
 	item: WindowedEntry,
 	query: string,
@@ -189,7 +212,7 @@ export function historyHit(
 	const text = original.text ?? item.text;
 	const priority = hitPriority(entry, original);
 	const qualifiedId = source === "" ? id : `${id}@${shortKey(source)}`;
-	const tag = sourceTag(origin.subagent === true);
+	const tag = sourceTag(origin.subagent === true) + skillTag(item, query);
 	const header = `${entry.timestamp ?? ""}${tag} [window ${item.windowId}] [${qualifiedId}] `;
 	return {
 		id: qualifiedId,
@@ -211,7 +234,11 @@ function entryContent(entry: EntryLike): unknown {
 			return entry.content;
 	}
 }
-export type HistoryState = { readonly windowId: string; readonly delegated: boolean };
+export type HistoryState = {
+	readonly windowId: string;
+	readonly delegated: boolean;
+	readonly userInput: boolean;
+};
 export function toWindowedEntry(entry: EntryLike, state: HistoryState): WindowedEntry | undefined {
 	const id = entry.id;
 	const label = entryLabel(entry, state.delegated);
@@ -222,27 +249,36 @@ export function toWindowedEntry(entry: EntryLike, state: HistoryState): Windowed
 	return {
 		entry,
 		windowId: state.windowId,
+		userInput: state.userInput,
 		label,
 		text,
 		images: journalImages(entryContent(entry)),
 	};
+}
+function historyState(entry: EntryLike, inherited: HistoryState, userInput: boolean): HistoryState {
+	const windowId = isWindow(entry) ? (entry.id ?? inherited.windowId) : inherited.windowId;
+	const delegated = delegationPatch(entry) ?? inherited.delegated;
+	return windowId === inherited.windowId &&
+		delegated === inherited.delegated &&
+		userInput === inherited.userInput
+		? inherited
+		: { windowId, delegated, userInput };
 }
 /**
  * Feed parents before children, including entries that do not match a search. Labels follow
  * ancestry, not timestamps. A fresh projection belongs to one forward journal traversal.
  */
 export function windowProjection(): (entry: EntryLike) => HistoryState {
-	const initial = { windowId: "initial", delegated: false };
+	const initial = { windowId: "initial", delegated: false, userInput: false };
 	const windows = new Map<string, HistoryState>();
 	return (entry) => {
 		const inherited = windows.get(entry.parentId ?? "") ?? initial;
-		const patch = delegationPatch(entry);
-		let state = inherited;
-		if (isWindow(entry)) {
-			state = { ...inherited, windowId: entry.id ?? inherited.windowId };
-		} else if (patch !== undefined) {
-			state = { ...inherited, delegated: patch };
-		}
+		// Edits carry replacement content, but the role belongs to the original target.
+		const userInput =
+			entry.type === "context_edit"
+				? windows.get(entry.targetId ?? "")?.userInput === true
+				: entry.type === "message" && entry.message?.role === "user";
+		const state = historyState(entry, inherited, userInput);
 		if (entry.id !== undefined && entry.id !== "") {
 			windows.set(entry.id, state);
 		}

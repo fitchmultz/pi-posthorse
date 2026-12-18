@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import type { EntryLike } from "../../src/contracts.ts";
+import { MAX_PAGE_CHARS, type EntryLike } from "../../src/contracts.ts";
 import { registerHistory } from "../../src/history.ts";
 import { PageReservations } from "../../src/paging.ts";
 import { encodedCwd } from "../../src/session-project-scope.ts";
@@ -272,6 +272,104 @@ await test("history distinguishes parent tasks from inherited chat on each journ
 		assert.match(page, /\[parent task\]/u);
 		assert.ok(page.endsWith(`${"x".repeat(100 + "[parent task] ".length)}marker continued`));
 	}
+});
+
+await test("history labels expanded skills at a user edit ID but not edits to coordination data", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-skill-edit-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const manager = SessionManager.inMemory(dir);
+	const user = manager.appendMessage({ role: "user", content: "Original", timestamp: 0 });
+	const custom = manager.appendCustomMessageEntry("status", "Original", true);
+	const content =
+		'<skill name="chart" location="chart.md">\nDraw columns.\n</skill>\n\nUse violet.';
+	const updated = manager.appendContextEdit(user, { content });
+	const example = manager.appendContextEdit(custom, { content });
+	const lines = manager.getEntries().map((entry) => JSON.stringify(entry));
+	writeFileSync(join(dir, "synthetic.jsonl"), header(dir) + lines.join("\n"));
+	for (const all of [false, true]) {
+		const history = await historyAt(dir, all ? [] : manager.getBranch());
+		const hits = text(await history({ op: "search", query: "violet", all }));
+		const line = (id: string) =>
+			requireValue(hits.split("\n").find((row) => row.includes(`[${id}`)));
+		assert.match(line(updated), /\[match in skill arguments\]/u);
+		assert.doesNotMatch(line(example), /skill arguments/u);
+		const read = text(await history({ op: "read", id: updated }));
+		assert.ok(
+			read.includes(
+				`[skill source; arguments from char ${"[context_edit] ".length + content.indexOf("Use violet.")}]`,
+			),
+		);
+		assert.ok(read.endsWith(`[context_edit] ${content}`));
+	}
+});
+
+await test("history distinguishes source and caller text across joined skill invocations", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-joined-skills-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const block = (name: string) =>
+		`<skill name="${name}" location="${name}.md">\n${"x".repeat(200)}${name} body\n</skill>`;
+	const content = [
+		"Intro İ.",
+		block("first"),
+		"Keep width.",
+		block("second"),
+		"Use violet.",
+	].join("\n\n");
+	const entry = {
+		type: "message",
+		id: "joined",
+		parentId: null,
+		message: { role: "user", content },
+	};
+	writeFileSync(join(dir, "synthetic.jsonl"), header(dir) + JSON.stringify(entry));
+	const original = `[user] ${content}`;
+	for (const all of [false, true]) {
+		const history = await historyAt(dir, all ? [] : [entry]);
+		for (const [query, expected] of [
+			["first body", "source"],
+			["Keep width.", "arguments"],
+			["second body", "source"],
+			["Use violet.", "arguments"],
+		] as const) {
+			const hit = text(await history({ op: "search", query, all }));
+			assert.ok(hit.includes(`[match in skill ${expected}]`), hit);
+			const offset = original.indexOf(query);
+			const read = text(await history({ op: "read", id: entry.id, offset }));
+			assert.ok(read.includes(`[skill ${expected}`), read);
+			assert.ok(read.endsWith(original.slice(offset)));
+		}
+		const intro = text(await history({ op: "search", query: "Intro", all }));
+		assert.doesNotMatch(intro, /match in skill/u);
+		const full = text(await history({ op: "read", id: entry.id }));
+		for (const [name, args] of [
+			["first", "Keep width."],
+			["second", "Use violet."],
+		] as const) {
+			assert.ok(
+				full.includes(
+					`skill source from char ${original.indexOf(block(name))}; arguments from char ${original.indexOf(args)}`,
+				),
+			);
+		}
+		assert.ok(full.endsWith(original));
+	}
+});
+
+await test("history pages keep a joined skill with its label when only its first character fits", async () => {
+	const source = '<skill name="chart" location="chart.md">\nDraw columns.\n</skill>\n\n';
+	const firstArg = "[user] ".length + source.length;
+	const label = ` [skill source; arguments from char ${firstArg}]`;
+	const next = MAX_PAGE_CHARS - label.length - 1;
+	const content = source + "x".repeat(next - firstArg - 2) + "\n\n" + source + "Use violet.";
+	const history = await historyAt(tmpdir(), [
+		{ type: "message", id: "pair", message: { role: "user", content } },
+	]);
+	const first = text(await history({ op: "read", id: "pair" }));
+	assert.ok(first.includes(label));
+	assert.ok(first.includes(`and offset ${next}.`));
+	const rest = text(await history({ op: "read", id: "pair", offset: next }));
+	assert.ok(rest.includes(`[skill source; arguments from char ${next + source.length}]`));
+	assert.ok(rest.endsWith(`${source}Use violet.`));
 });
 
 await test("history search keeps complete code points and speakers at both excerpt boundaries", async () => {

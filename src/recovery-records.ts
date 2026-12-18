@@ -8,6 +8,7 @@ import {
 	imageSummary,
 	imagesOf,
 	replyContent,
+	skillInvocations,
 } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
@@ -72,11 +73,44 @@ function recordLabel(source: RecordSource, supersededBy: Supersession | undefine
 		? source.label
 		: `${source.label}${supersessionSuffix(supersededBy)}`;
 }
-function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
+function callerText(raw: string, owner: boolean): Pick<RecoveryRecord, "text" | "quote"> {
+	const skills = skillInvocations(raw);
+	const first = skills[0];
+	// Keep a leading command outside the reply parser, as for a standalone invocation.
+	const leading = first?.start === 0 && first.argsStart < first.end ? skills.shift() : undefined;
+	const intro = raw.slice(leading?.argsStart ?? 0, skills[0]?.start);
+	const request = (separator: string) => {
+		if (skills.length === 0) {
+			return intro;
+		}
+		const parts = [intro];
+		for (const { name, argsStart, end } of skills) {
+			parts.push(
+				`/skill:${name}`,
+				argsStart === end ? "\n\n" : separator,
+				raw.slice(argsStart, end),
+			);
+		}
+		return parts.join("");
+	};
+	// Preserve paragraph boundaries for selected replies. Never parse examples in the guide.
+	const parsed = owner ? parseReplyBlock(request("\n\n")) : null;
+	const block = parsed === null ? { text: request(" ") } : replyContent(parsed);
+	const text = block.text.trim();
+	return {
+		...block,
+		text: leading === undefined ? text : `/skill:${leading.name} ${text}`.trimEnd(),
+	};
+}
+function requestText(source: RecordSource): Pick<RecoveryRecord, "text" | "quote"> {
 	const raw = contentText(source.content);
-	const parsed = source.label === "owner input" ? parseReplyBlock(raw) : null;
-	const block = parsed === null ? null : replyContent(parsed);
-	const text = (block?.text ?? raw).trim();
+	if (source.label !== "owner input" && source.kind !== "delegated") {
+		return { text: raw.trim() };
+	}
+	return callerText(raw, source.label === "owner input");
+}
+function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
+	const { text, quote } = requestText(source);
 	const summary =
 		source.label === "owner answer via ask_question"
 			? ""
@@ -85,8 +119,10 @@ function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "tex
 		.filter((part) => part !== "")
 		.join("\n");
 	const empty =
-		block === null ? "(non-text content; recover the entry from history)" : "(no reply text)";
-	return { text: body === "" ? empty : body, quote: block?.quote };
+		quote === undefined
+			? "(non-text content; recover the entry from history)"
+			: "(no reply text)";
+	return { text: body === "" ? empty : body, quote };
 }
 export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
 	const source = recordSource(entry, origin);

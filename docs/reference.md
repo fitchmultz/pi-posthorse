@@ -127,6 +127,8 @@ The `new_context` tool card describes a request, not a completed reset. Pi's nat
 
 Note and history offsets count UTF-16 code units. Pages preserve whole code points, so a one-unit note read can return both units of an emoji. Use the returned offset to continue.
 
+For expanded `/skill:name` commands, rollover records each invocation and its arguments under the original caller, including when Pi restores multiple queued prompts together. History keeps the expanded text. Search identifies matches in the skill source or arguments, and read pages show where the source and arguments begin.
+
 Notes list/search and history search share the remaining context budget with read pages and returned images. Search/list headers, continuation text, no-match responses, and parallel sibling results count toward that budget; pages already counted by Pi are not counted twice. Before usage is known, pages reserve prompt/tool overhead and leave half the rest free. Near the rollover line, pages shrink to a 1,000-character minimum body instead of being refused, so reading always makes progress; Pi's rollover handles the overshoot. A large parallel batch of reads near the line can therefore pass the line, like any other large tool output.
 
 `history search` puts matching original content before recovery material: handoffs, compaction and branch summaries, checkpoint reminders, and `notes`, `new_context`, and `history` calls/results. Ordinary prose or another tool call in the same assistant entry keeps its priority when that content matches. Every entry remains searchable; `history read` returns the complete normalized entry, including any recovery content omitted from a search excerpt.
