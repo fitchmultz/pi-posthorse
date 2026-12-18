@@ -156,6 +156,7 @@ export const ESTIMATED_IMAGE_CHARS = 4_800;
 export const REMINDER_TYPE = "posthorse-reminder";
 /** The session's model may answer an owner question; only the plain tool registration is owner provenance. */
 export const OWNER_QUESTION_TOOL = "ask_question";
+export const NESTED_QUESTION_TYPE = "fitch-kit-nested-question";
 export const AUTO_HANDOFF_PREFIX = "Automatic context rollover recovery record.";
 export const EMPTY_HANDOFF = "Fresh context. Restore relevant notes and history before continuing.";
 

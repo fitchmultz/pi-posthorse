@@ -63,15 +63,36 @@ function branchEntry(source: HistorySource, id: string): WindowedEntry | undefin
 	}
 	return undefined;
 }
-async function readFileEntry(
-	{ file, source, subagent }: ScopedSessionFile,
-	id: string,
+async function* entryFiles(
+	source: HistorySource,
+	entryId: string,
+	fileKey: string | undefined,
 	signal: AbortSignal | undefined,
-): Promise<LocatedEntry | undefined> {
-	for await (const item of sessionWindowEntries(file, signal, (entry) => entry.id === id)) {
-		return { item, source, subagent, file };
+): AsyncGenerator<ScopedSessionFile> {
+	let scope: SessionScope | Error;
+	try {
+		scope = source.projectScope();
+	} catch (error) {
+		scope = error instanceof Error ? error : new Error(String(error));
 	}
-	return undefined;
+	// The open journal can have both launch-relative and detached locators. Check them
+	// before searching peers, even if change_dir selected a different or missing project.
+	if (fileKey !== undefined || scope instanceof Error) {
+		const file = await currentSessionFile(source.launchScope, fileKey, signal);
+		if (file !== undefined) {
+			yield file;
+		}
+	}
+	if (scope instanceof Error) {
+		throw scope;
+	}
+	yield* scopedSessionFiles({
+		...scope,
+		signal,
+		fileKey,
+		needles:
+			fileKey === undefined && /^[\w-]+$/.test(entryId) ? [`"id":"${entryId}"`] : undefined,
+	});
 }
 async function findEntry(
 	source: HistorySource,
@@ -83,28 +104,10 @@ async function findEntry(
 	if (current !== undefined) {
 		return { item: current, source: "", subagent: false };
 	}
-	let scope: SessionScope;
-	try {
-		scope = source.projectScope();
-	} catch (error) {
-		// A missing execution directory cannot invalidate a locator for our own journal.
-		const file = await currentSessionFile(source.launchScope, fileKey, signal);
-		const located = file === undefined ? undefined : await readFileEntry(file, entryId, signal);
-		if (located !== undefined) {
-			return located;
-		}
-		throw error;
-	}
-	for await (const file of scopedSessionFiles({
-		...scope,
-		signal,
-		fileKey,
-		needles:
-			fileKey === undefined && /^[\w-]+$/.test(entryId) ? [`"id":"${entryId}"`] : undefined,
-	})) {
-		const located = await readFileEntry(file, entryId, signal);
-		if (located !== undefined) {
-			return located;
+	for await (const journal of entryFiles(source, entryId, fileKey, signal)) {
+		const entries = sessionWindowEntries(journal.file, signal, (entry) => entry.id === entryId);
+		for await (const item of entries) {
+			return { ...journal, item };
 		}
 	}
 	throw new Error(

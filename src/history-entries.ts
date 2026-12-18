@@ -9,6 +9,7 @@ import {
 	type WindowedEntry,
 } from "./contracts.ts";
 import { isWindow } from "./boundary.ts";
+import { nestedAnswer } from "./owner-answers.ts";
 import {
 	assistantFailure,
 	contentText,
@@ -54,7 +55,7 @@ function entryLabel(entry: EntryLike, delegated: boolean): string {
 		const role = entry.message?.role ?? "message";
 		return `[${delegated && role === "user" ? PARENT_TASK_LABEL : role}]`;
 	}
-	return entry.type === "custom_message"
+	return entry.type === "custom_message" || entry.type === "custom"
 		? `[custom:${entry.customType ?? "unknown"}]`
 		: `[${entry.type ?? "unknown"}]`;
 }
@@ -89,6 +90,10 @@ export function flattenEntry(
 			return `${label} ${entry.summary ?? ""}`;
 		case "custom_message":
 			return `${label} ${entryBodyText(entry.content)}`;
+		case "custom": {
+			const answer = nestedAnswer(entry);
+			return answer === undefined ? undefined : `${label} ${answer}`;
+		}
 		case "context_edit":
 			return entry.replacement === undefined || entry.replacement === null
 				? undefined

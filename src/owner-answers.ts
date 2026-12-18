@@ -1,5 +1,6 @@
 import {
 	isRecord,
+	NESTED_QUESTION_TYPE,
 	OWNER_QUESTION_TOOL,
 	presentText,
 	unknownArray,
@@ -30,15 +31,16 @@ function answerPair(item: unknown): string | undefined {
 }
 function completedAnswer(
 	details: Details,
-	receipt?: { message: MessageLike; call: ToolCallLike; pending: Set<string> },
+	pending?: Set<string>,
+	receipt?: { message: MessageLike; call: ToolCallLike },
 ): string | undefined {
 	if (details.cancelled === true || details.timedOut === true || details.dismissed === true) {
 		return undefined;
 	}
 	if (details.pending === true) {
 		const id = presentText(details.id);
-		if (receipt !== undefined && id !== undefined) {
-			receipt.pending.add(id);
+		if (id !== undefined) {
+			pending?.add(id);
 		}
 		return undefined;
 	}
@@ -59,11 +61,30 @@ function blockingAnswer(message: MessageLike, call: ToolCallLike): string | unde
 	}
 	return presentText(contentText(message.content).trim());
 }
+// Kit records the native nested result separately. The parent may never return, and
+// Pi's bounded nestedCalls list contains no answers.
+export function nestedAnswer(entry: EntryLike, pending?: Set<string>): string | undefined {
+	const { data } = entry;
+	if (
+		entry.customType !== NESTED_QUESTION_TYPE ||
+		!isRecord(data) ||
+		presentText(data.parentToolCallId) === undefined ||
+		presentText(data.toolCallId) === undefined ||
+		!isRecord(data.details)
+	) {
+		return undefined;
+	}
+	return completedAnswer(data.details, pending);
+}
 function resultAnswer(
-	message: MessageLike | undefined,
+	entry: EntryLike,
 	calls: Map<string, ToolCallLike>,
 	pending: Set<string>,
 ): string | undefined {
+	if (entry.type === "custom") {
+		return nestedAnswer(entry, pending);
+	}
+	const { message } = entry;
 	if (
 		message?.role !== "toolResult" ||
 		message.toolName !== OWNER_QUESTION_TOOL ||
@@ -79,7 +100,7 @@ function resultAnswer(
 	}
 	calls.delete(message.toolCallId);
 	const details = isRecord(message.details) ? message.details : {};
-	return completedAnswer(details, { message, call, pending });
+	return completedAnswer(details, pending, { message, call });
 }
 function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined {
 	const { details } = entry;
@@ -148,12 +169,15 @@ export function ownerAnswers(
 		const reply = takeReply(entry, pending);
 		const { id, message } = entry;
 		const messages = visible.get(id);
-		if (edits.has(id) || (index >= currentStart && messages === undefined)) {
+		if (
+			edits.has(id) ||
+			(entry.type !== "custom" && index >= currentStart && messages === undefined)
+		) {
 			continue;
 		}
 		recordCalls(calls, message, messages);
 		const answer =
-			reply === undefined ? resultAnswer(message, calls, pending) : completedAnswer(reply);
+			reply === undefined ? resultAnswer(entry, calls, pending) : completedAnswer(reply);
 		if (answer !== undefined) {
 			answers.set(id, answer);
 		}

@@ -1498,6 +1498,16 @@ await test("archive prefilters preserve every normalized-only query", () => {
 
 		{ type: "custom_message", id: "plain", content: "hush" },
 		{
+			type: "custom",
+			id: "nested",
+			customType: "fitch-kit-nested-question",
+			data: {
+				parentToolCallId: "task",
+				toolCallId: "task/1",
+				details: { answers: [{ question: "Publish?", answer: "Hold." }] },
+			},
+		},
+		{
 			type: "context_edit",
 			id: "trim",
 			targetId: "outcome",

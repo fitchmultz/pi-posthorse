@@ -66,7 +66,7 @@ import {
 import { createPosthorse } from "../../index.ts";
 import { ISOLATED_LOADER_FLAGS, record, requireValue, stringValue } from "../harness.ts";
 import { freshPayloadChars, policySnapshot } from "../../src/budget.ts";
-import { isRecord } from "../../src/contracts.ts";
+import { isRecord, MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
 import {
 	enableBackgroundCodemode,
 	FIXTURE_PNG,
@@ -1872,6 +1872,55 @@ await test("native loaded history extracts only early page hits and lookahead fr
 	assert.match(textOf(oldest), /\[user\] HIST_NEEDLE old:0\./);
 });
 
+await test("history finds a clipped nested answer before and after rollover and reads its recovery ID", async (t) => {
+	const h = await loadedHistory(t);
+	const manager = SessionManager.create(h.cwd, join(h.cwd, "sessions"));
+	const call = fauxToolCall("codemode", {});
+	manager.appendMessage(toolTurn(call));
+	const answer = `${"x".repeat(5_000)} HOLD_RELEASE ${"y".repeat(5_000)}`;
+	const question = "Publish now?";
+	const data = {
+		parentToolCallId: call.id,
+		toolCallId: `${call.id}/1`,
+		details: { answers: [{ question, answer, wasCustom: true }] },
+	};
+	const type = "fitch-kit-nested-question";
+	const receipt = manager.appendCustomEntry(type, data);
+	const hidden = { answers: [{ answer: "NOT_AN_ANSWER" }] };
+	manager.appendCustomEntry("unrelated", { ...data, details: hidden });
+	manager.appendCustomEntry(type, {
+		...data,
+		details: { ...hidden, pending: true, id: "later" },
+	});
+	manager.appendCustomEntry(type, { ...data, details: { ...hidden, cancelled: true } });
+	const { handoff } = buildAutoRecovery(
+		manager.getBranch(),
+		manager.buildSessionProjection().entries,
+		MAX_HANDOFF_CHARS,
+		{ ownerQuestionRegistered: true },
+	);
+	const id = requireValue(
+		handoff.match(/owner answer via ask_question[^\n]+entry ([^\]]+)\]/u)?.[1],
+	);
+	assert.equal(id, receipt);
+	assert.doesNotMatch(handoff, /HOLD_RELEASE/u);
+	const search = async (query: string, all = false) =>
+		textOf(await h.call(manager, { op: "search", query, all }));
+	const before = await search("HOLD_RELEASE");
+	manager.appendCompaction(handoff, null, 50_000, posthorseDetails("threshold"));
+	const full = `Owner answer: ${answer}\nQuestion (context only): ${question}`;
+	assert.ok(textOf(await h.call(manager, { op: "read", id })).endsWith(full));
+	assert.ok(before.includes(`[${id}]`));
+	assert.ok((await search("HOLD_RELEASE")).includes(`[${id}]`));
+	const archive = await search("HOLD_RELEASE", true);
+	const qualified = requireValue(archive.match(/\[([^\]]+@[^\]]+)\]/u)?.[1]);
+	assert.ok(qualified.startsWith(`${id}@`));
+	assert.ok(textOf(await h.call(manager, { op: "read", id: qualified })).endsWith(full));
+	for (const all of [false, true]) {
+		assert.match(await search("NOT_AN_ANSWER", all), /No history matches/u);
+	}
+});
+
 await test("native loaded history reads only the selected content and preserves abandoned-branch locators", async (t) => {
 	const h = await loadedHistory(t);
 	const { manager, ids, windowId, accessed } = countedArchive(h.cwd);
@@ -2324,6 +2373,77 @@ for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"]) {
 		}
 	});
 }
+
+await test("automatic rollover anchors the newer nested owner answer even when Codemode returns no answer", async (t) => {
+	const direct = fauxToolCall("ask_question", {});
+	const h = await fixture(t, {
+		fileExtension: true,
+		keepRecentTokens: 0,
+		async extension(pi) {
+			await createCodemodeExtension()(pi);
+			registerDump(pi);
+			pi.registerTool({
+				name: "ask_question",
+				label: "Owner question",
+				description: "Get direct owner input",
+				parameters: { type: "object", properties: {} },
+				async execute(id) {
+					const question = { id: "release", question: "Publish now?" };
+					const answer = id === direct.id ? "Go" : "Hold";
+					return {
+						content: [{ type: "text", text: "Answered." }],
+						details: {
+							questions: [{ ...question, options: [], multiSelect: false }],
+							answers: [{ ...question, answer, wasCustom: true }],
+							cancelled: false,
+							timedOut: false,
+						},
+					};
+				},
+			});
+			pi.on("tool_result", ({ toolName, parentToolCallId, toolCallId, details, isError }) => {
+				if (toolName === "ask_question" && parentToolCallId !== undefined && !isError) {
+					pi.appendEntry("fitch-kit-nested-question", {
+						parentToolCallId,
+						toolCallId,
+						details,
+					});
+				}
+			});
+		},
+	});
+	h.session.setActiveToolsByName([...h.session.getActiveToolNames(), "codemode"]);
+	const requests: string[] = [];
+	h.faux.setResponses([
+		toolTurn(direct),
+		toolTurn(
+			fauxToolCall("codemode", { code: 'await tools.ask_question({}); return "Done";' }),
+			fauxToolCall("dump", {}),
+		),
+		(ctx) => {
+			requests.push(JSON.stringify(ctx.messages));
+			return toolTurn(fauxToolCall("dump", {}));
+		},
+		(ctx) => {
+			requests.push(JSON.stringify(ctx.messages));
+			return fauxAssistantMessage("Done.");
+		},
+	]);
+	await h.session.prompt("Check release scope twice.");
+	const boundaries = posthorseBoundaries(h.sessionManager);
+	assert.equal(boundaries.length, 2);
+	const first = requireValue(boundaries[0]).summary;
+	assert.match(
+		first,
+		/owner answer via ask_question[^\n]+\nOwner answer: Hold\nQuestion \(context only\): Publish now\?/u,
+	);
+	assert.match(first, /\] Owner answer: Go /u);
+	assert.equal(requests.length, 2);
+	for (const request of requests) {
+		assert.equal(request.match(/Owner answer: Hold/gu)?.length, 1);
+		assert.equal(request.match(/Owner answer: Go/gu)?.length, 1);
+	}
+});
 
 const RECOVERY_RECORD = "Automatic context rollover recovery record.";
 /**
@@ -4705,9 +4825,9 @@ for (const kind of ["fork", "agent-run"]) {
 		});
 		parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
 		await parent.session.prompt(parentOnly);
-		for (const [cwd, expected, other] of [
-			[repoA, "launch project", "destination project"],
-			[repoB, "destination project", "launch project"],
+		for (const [cwd, nextCwd, expected, other] of [
+			[repoA, repoB, "launch project", "destination project"],
+			[repoB, repoA, "destination project", "launch project"],
 		] as const) {
 			activeCwd = join(cwd, "sub");
 			const result = await nativeCall(
@@ -4722,16 +4842,28 @@ for (const kind of ["fork", "agent-run"]) {
 			assert.ok(!output.includes(inContext), output);
 			assert.ok(output.includes(archived), output);
 			assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
-		}
-		const search = await nativeCall(
-			fork,
-			fauxToolCall("history", { op: "search", query: archived, all: true }),
-		);
-		const [qualified] = requireValue(textOf(search).match(new RegExp(`${archivedId}@[\\w-]+`)));
-		for (const id of [archivedId, qualified]) {
-			const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
-			assert.equal(read.isError, false, textOf(read));
-			assert.ok(textOf(read).includes(archived), textOf(read));
+
+			const [qualified] = requireValue(output.match(new RegExp(`${archivedId}@[\\w-]+`)));
+			const peer = requireValue(
+				output.match(
+					/\[([\w-]+@[\w-]+)\] \[user\] PEER_SCOPE_NEEDLE: (?:launch|destination) project/u,
+				)?.[1],
+			);
+			activeCwd = nextCwd;
+			for (const id of [archivedId, qualified]) {
+				const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
+				assert.equal(read.isError, false, textOf(read));
+				assert.ok(textOf(read).includes(archived), textOf(read));
+				if (id === qualified) {
+					assert.ok(textOf(read).includes(`[${id}]`), textOf(read));
+				}
+			}
+			const excluded = await nativeCall(
+				fork,
+				fauxToolCall("history", { op: "read", id: peer }),
+			);
+			assert.equal(excluded.isError, true, textOf(excluded));
+			assert.match(textOf(excluded), /No history entry/u);
 		}
 	});
 }
