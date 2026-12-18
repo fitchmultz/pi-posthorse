@@ -4705,9 +4705,9 @@ for (const kind of ["fork", "agent-run"]) {
 		});
 		parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
 		await parent.session.prompt(parentOnly);
-		for (const [cwd, expected, other] of [
-			[repoA, "launch project", "destination project"],
-			[repoB, "destination project", "launch project"],
+		for (const [cwd, nextCwd, expected, other] of [
+			[repoA, repoB, "launch project", "destination project"],
+			[repoB, repoA, "destination project", "launch project"],
 		] as const) {
 			activeCwd = join(cwd, "sub");
 			const result = await nativeCall(
@@ -4722,16 +4722,28 @@ for (const kind of ["fork", "agent-run"]) {
 			assert.ok(!output.includes(inContext), output);
 			assert.ok(output.includes(archived), output);
 			assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
-		}
-		const search = await nativeCall(
-			fork,
-			fauxToolCall("history", { op: "search", query: archived, all: true }),
-		);
-		const [qualified] = requireValue(textOf(search).match(new RegExp(`${archivedId}@[\\w-]+`)));
-		for (const id of [archivedId, qualified]) {
-			const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
-			assert.equal(read.isError, false, textOf(read));
-			assert.ok(textOf(read).includes(archived), textOf(read));
+
+			const [qualified] = requireValue(output.match(new RegExp(`${archivedId}@[\\w-]+`)));
+			const peer = requireValue(
+				output.match(
+					/\[([\w-]+@[\w-]+)\] \[user\] PEER_SCOPE_NEEDLE: (?:launch|destination) project/u,
+				)?.[1],
+			);
+			activeCwd = nextCwd;
+			for (const id of [archivedId, qualified]) {
+				const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
+				assert.equal(read.isError, false, textOf(read));
+				assert.ok(textOf(read).includes(archived), textOf(read));
+				if (id === qualified) {
+					assert.ok(textOf(read).includes(`[${id}]`), textOf(read));
+				}
+			}
+			const excluded = await nativeCall(
+				fork,
+				fauxToolCall("history", { op: "read", id: peer }),
+			);
+			assert.equal(excluded.isError, true, textOf(excluded));
+			assert.match(textOf(excluded), /No history entry/u);
 		}
 	});
 }
