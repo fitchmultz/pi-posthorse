@@ -112,7 +112,10 @@ Automatic rollover and `/rollover` keep safely paired recent messages according 
 `compaction.keepRecentTokens`. The budget is approximate: Posthorse can shrink the tail past whole
 groups or retain none if no safe group fits. Setting it to zero explicitly keeps no messages.
 The recovery record is also bounded, with selected inputs, short tool-result excerpts and entry
-IDs rather than the full discarded conversation. Later rollovers can trace the original task,
+IDs rather than the full discarded conversation. When room remains after the evidence and
+pointers, the index shows more of the other owner inputs and parent assignments. If one is still
+clipped, an ellipsis marks the gap. Use its entry ID to read the original in history.
+Later rollovers can trace the original task,
 carried instructions and task notes through `/rollover`. Both `/new-context` and `new_context`
 end that chain and deliberately keep no recent tail.
 

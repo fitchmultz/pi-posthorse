@@ -159,22 +159,51 @@ export function formatQuote(record: RecoveryRecord, input: string, limit: number
 	const text = quoteText(record.quote, room, excerpt);
 	return text === "" ? "" : prefix + text;
 }
-function preview(text: string, limit: number): string {
-	const line = text.replace(/\s+/g, " ").trim();
+function oneLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+function preview(line: string, limit: number, tail = 0): string {
 	if (line.length <= limit) {
 		return line;
 	}
-	const end = graphemes.segment(line).containing(limit - 1)?.index ?? 0;
-	return `${line.slice(0, end)}…`;
+	const parts = graphemes.segment(line);
+	const end = parts.containing(limit - tail - 1)?.index ?? 0;
+	const last = tail > 0 ? parts.containing(line.length - tail - 1) : undefined;
+	const suffix = last === undefined ? "" : line.slice(last.index + last.segment.length);
+	return `${line.slice(0, end)}…${suffix}`;
 }
-export function indexLine(record: RecoveryRecord): string {
+export type IndexLine = {
+	readonly text: string;
+	readonly more?: { readonly length: number; readonly render: (extra: number) => string };
+};
+export function indexLine(record: RecoveryRecord): IndexLine {
 	const header = recordHeader(record);
 	if (record.kind === "coordination") {
-		return header;
+		return { text: header };
 	}
 	const limit = 120;
-	const input = preview(record.text, limit);
+	const line = oneLine(record.text);
+	const input = preview(line, limit);
 	const room = limit - input.length - QUOTE_LABEL.length - 2;
-	const context = quoteText(record.quote, room, preview).replaceAll("\n", " ");
-	return context === "" ? `${header} ${input}` : `${header} ${input} ${QUOTE_LABEL} ${context}`;
+	const context = quoteText(record.quote, room, (text, cap) =>
+		preview(oneLine(text), cap),
+	).replaceAll("\n", " ");
+	const quote = context === "" ? "" : ` ${QUOTE_LABEL} ${context}`;
+	const text = `${header} ${input}${quote}`;
+	const length = Math.min(line.length - input.length, MAX_RECOVERY_RECORD_CHARS - text.length);
+	if (length <= 0) {
+		return { text };
+	}
+	return {
+		text,
+		more: {
+			length,
+			render(extra) {
+				const size = input.length + Math.min(length, extra);
+				// Preserve the original prefix, then split longer excerpts evenly around the gap.
+				const tail = Math.min(size - input.length, Math.floor(size / 2));
+				return `${header} ${preview(line, size, tail)}${quote}`;
+			},
+		},
+	};
 }
