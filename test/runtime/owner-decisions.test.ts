@@ -76,6 +76,22 @@ function roll(manager: sdk.SessionManager, kept: string | null = null) {
 	);
 }
 
+await test("indexed updates keep later constraints without trading away coordination or assistant links", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "Use the original palette.", timestamp: 1 });
+	const update = `Revised brief:\n${"Detail. ".repeat(360)}Keep the new palette instead.`;
+	const id = manager.appendMessage({ role: "user", content: update, timestamp: 2 });
+	const status = manager.appendCustomMessageEntry("status", "Not a user request.", true);
+	const proposal = manager.appendMessage(fauxAssistantMessage("Ready for a preview?"));
+	const answerId = manager.appendMessage({ role: "user", content: "Yes.", timestamp: 3 });
+	const handoff = recover(manager);
+	assert.ok(handoff.includes(`entry ${id}] ${update.replace("\n", " ")}\n[visible status`));
+	assert.ok(handoff.includes("(not direct owner input) | "));
+	assert.ok(handoff.includes(`entry ${status}]`));
+	assert.ok(handoff.includes(`before ${answerId}: history read id ${proposal}`));
+	assert.ok(handoff.length <= MAX_HANDOFF_CHARS);
+});
+
 await test("a successful bare blocking answer survives rollover without interpreting the owner's words", () => {
 	const manager = SessionManager.inMemory();
 	const call = fauxToolCall("ask_question", { question: "What should stay running?" });
@@ -288,7 +304,7 @@ await test("clipped selections keep their reply numbers even when an answer is e
 	assert.ok(quote.length <= 200);
 	assert.equal(formatQuote(record, input, 0), "");
 	assert.match(
-		indexLine(record),
+		indexLine(record).text,
 		/Intro\. \[1\] Wait\. \[2\] \(no reply text\) Quoted context only: \[1\] Publish.*\[2\] Deploy/u,
 	);
 });

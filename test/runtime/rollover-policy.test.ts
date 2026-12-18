@@ -221,16 +221,64 @@ await test("a short owner follow-up keeps the earlier task in later recovery rec
 
 await test("automatic recovery keeps whole graphemes in truncated owner previews", async () => {
 	const { handlers, context } = await setup();
-	const rocket = "x".repeat(118);
-	const coder = "y".repeat(117);
-	const branch = ["start", `${rocket}🚀 tail`, `${coder}👩‍💻 tail`, "end"].map((content, id) => ({
+	const branch = ["start", "🚀".repeat(2500), "👩‍💻".repeat(1000), "end"].map((content, id) => ({
 		type: "message",
 		id: String(id),
 		message: { role: "user", content },
 	}));
 	const handoff = automaticHandoff(handlers, context, branch);
-	assert.ok(handoff.includes(`entry 1] ${rocket}…`));
-	assert.ok(handoff.includes(`entry 2] ${coder}…`));
+	assert.match(handoff, /entry 1\] 🚀+…🚀+$/mu);
+	assert.match(handoff, /entry 2\] (?:👩‍💻)+…(?:👩‍💻)+$/mu);
+});
+
+await test("long parent assignments share spare room without displacing earlier index entries", () => {
+	const request = (id: string, content: string) => ({
+		type: "message",
+		id,
+		message: { role: "user", content },
+	});
+	const prefix = "a".repeat(119);
+	const short = "b".repeat(210);
+	const render = (limit: number, expanded: boolean) =>
+		buildAutoHandoff(
+			[
+				request("task", "Start."),
+				{
+					type: "message",
+					id: "role",
+					message: {
+						role: "system",
+						sections: { delegation_role: "Assigned by parent." },
+					},
+				},
+				request("long", expanded ? `${prefix}${"x".repeat(4500)} FINAL` : `${prefix}…`),
+				request("short", expanded ? short : `${short.slice(0, 119)}…`),
+				{
+					type: "custom_message",
+					id: "report",
+					customType: "status",
+					display: true,
+					content: "Working.",
+				},
+				request("end", "Continue."),
+			],
+			[],
+			limit,
+			{ ownerQuestionRegistered: false },
+		);
+	for (const limit of [1000, 2000, 2400]) {
+		const actual = render(limit, true);
+		assert.ok(actual.length <= limit);
+		// A control with the original one-line previews must select exactly the same entries.
+		assert.equal(
+			actual.replace(/x+…x+ FINAL/u, "…").replace(short, `${short.slice(0, 119)}…`),
+			render(limit, false),
+		);
+	}
+	const shared = render(2400, true);
+	assert.match(shared, /\[parent task [^\n]+entry long\] a+x+…x+ FINAL/u);
+	assert.ok(shared.includes(`entry short] ${short}\n[visible status`));
+	assert.ok(shared.includes("entry report]"));
 });
 
 await test("automatic recovery keeps owner anchors and visible coordination without stale transcript guesses", async () => {
