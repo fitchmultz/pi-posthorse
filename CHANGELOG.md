@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.97 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+
 - After rollover, the working set lists attachments and omitted images as read without counting their captions as file lines.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep attachment captions out of file line counts after rollover (#306) ([0f29ed5](https://github.com/fitchmultz/pi-posthorse/commit/0f29ed5cfb11754f4553a333e3ced9d5ffc05974))
+
+### What's Changed
+
+- Keep attachment captions out of file line counts after rollover by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/306
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.96...v0.10.97
 
 ## 0.10.96 - 2026-12-18
 
