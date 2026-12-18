@@ -110,6 +110,7 @@ export type EntryLike = {
 export type WindowedEntry = {
 	readonly entry: EntryLike;
 	readonly windowId: string;
+	readonly userInput: boolean;
 	readonly label: string;
 	readonly text: string;
 	readonly images: readonly JournalImage[];

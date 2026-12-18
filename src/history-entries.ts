@@ -176,11 +176,10 @@ function historyExcerpt(text: string, query: string, label: string): string {
 	return `${label} ${excerptAround(text, index, 100, 400)}`;
 }
 function skillRange(item: WindowedEntry) {
-	const { entry } = item;
-	if (entry.type !== "message" || entry.message?.role !== "user") {
+	if (!item.userInput) {
 		return;
 	}
-	const raw = contentText(entry.message.content);
+	const raw = contentText(entryContent(item.entry));
 	const skill = parseSkillBlock(raw);
 	if (skill === null) {
 		return;
@@ -252,7 +251,11 @@ function entryContent(entry: EntryLike): unknown {
 			return entry.content;
 	}
 }
-export type HistoryState = { readonly windowId: string; readonly delegated: boolean };
+export type HistoryState = {
+	readonly windowId: string;
+	readonly delegated: boolean;
+	readonly userInput: boolean;
+};
 export function toWindowedEntry(entry: EntryLike, state: HistoryState): WindowedEntry | undefined {
 	const id = entry.id;
 	const label = entryLabel(entry, state.delegated);
@@ -263,27 +266,36 @@ export function toWindowedEntry(entry: EntryLike, state: HistoryState): Windowed
 	return {
 		entry,
 		windowId: state.windowId,
+		userInput: state.userInput,
 		label,
 		text,
 		images: journalImages(entryContent(entry)),
 	};
+}
+function historyState(entry: EntryLike, inherited: HistoryState, userInput: boolean): HistoryState {
+	const windowId = isWindow(entry) ? (entry.id ?? inherited.windowId) : inherited.windowId;
+	const delegated = delegationPatch(entry) ?? inherited.delegated;
+	return windowId === inherited.windowId &&
+		delegated === inherited.delegated &&
+		userInput === inherited.userInput
+		? inherited
+		: { windowId, delegated, userInput };
 }
 /**
  * Feed parents before children, including entries that do not match a search. Labels follow
  * ancestry, not timestamps. A fresh projection belongs to one forward journal traversal.
  */
 export function windowProjection(): (entry: EntryLike) => HistoryState {
-	const initial = { windowId: "initial", delegated: false };
+	const initial = { windowId: "initial", delegated: false, userInput: false };
 	const windows = new Map<string, HistoryState>();
 	return (entry) => {
 		const inherited = windows.get(entry.parentId ?? "") ?? initial;
-		const patch = delegationPatch(entry);
-		let state = inherited;
-		if (isWindow(entry)) {
-			state = { ...inherited, windowId: entry.id ?? inherited.windowId };
-		} else if (patch !== undefined) {
-			state = { ...inherited, delegated: patch };
-		}
+		// Edits carry replacement content, but the role belongs to the original target.
+		const userInput =
+			entry.type === "context_edit"
+				? windows.get(entry.targetId ?? "")?.userInput === true
+				: entry.type === "message" && entry.message?.role === "user";
+		const state = historyState(entry, inherited, userInput);
 		if (entry.id !== undefined && entry.id !== "") {
 			windows.set(entry.id, state);
 		}

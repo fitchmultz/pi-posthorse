@@ -274,6 +274,35 @@ await test("history distinguishes parent tasks from inherited chat on each journ
 	}
 });
 
+await test("history labels expanded skills at a user edit ID but not edits to coordination data", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-skill-edit-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const manager = SessionManager.inMemory(dir);
+	const user = manager.appendMessage({ role: "user", content: "Original", timestamp: 0 });
+	const custom = manager.appendCustomMessageEntry("status", "Original", true);
+	const content =
+		'<skill name="chart" location="chart.md">\nDraw columns.\n</skill>\n\nUse violet.';
+	const updated = manager.appendContextEdit(user, { content });
+	const example = manager.appendContextEdit(custom, { content });
+	const lines = manager.getEntries().map((entry) => JSON.stringify(entry));
+	writeFileSync(join(dir, "synthetic.jsonl"), header(dir) + lines.join("\n"));
+	for (const all of [false, true]) {
+		const history = await historyAt(dir, all ? [] : manager.getBranch());
+		const hits = text(await history({ op: "search", query: "violet", all }));
+		const line = (id: string) =>
+			requireValue(hits.split("\n").find((row) => row.includes(`[${id}`)));
+		assert.match(line(updated), /\[match in skill arguments\]/u);
+		assert.doesNotMatch(line(example), /skill arguments/u);
+		const read = text(await history({ op: "read", id: updated }));
+		assert.ok(
+			read.includes(
+				`[skill source; arguments from char ${"[context_edit] ".length + content.indexOf("Use violet.")}]`,
+			),
+		);
+		assert.ok(read.endsWith(`[context_edit] ${content}`));
+	}
+});
+
 await test("history search keeps complete code points and speakers at both excerpt boundaries", async () => {
 	// The 100-unit lookback starts inside the first emoji. The other hit ends inside the last.
 	const history = await historyAt(tmpdir(), [
