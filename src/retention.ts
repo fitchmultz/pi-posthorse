@@ -1,10 +1,10 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateTokens,
 	findCutPoint,
 	type ProjectedSessionEntry,
 	type SessionEntry,
-	type SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
 import { activeBoundaryIndex } from "./boundary.ts";
 import { freshPayloadChars } from "./budget.ts";
@@ -12,7 +12,6 @@ import {
 	MIN_PAGE_CHARS,
 	automaticHandoffCap,
 	type EntryLike,
-	type Immutable,
 	type MessageLike,
 	type PolicyContext,
 } from "./contracts.ts";
@@ -37,7 +36,7 @@ type RecoveryCapacity = {
 	/** The host will ask the provider for a summary block, which needs an assistant message first in the tail. */
 	readonly providerSummary?: boolean | undefined;
 };
-type ProjectionEntry = Immutable<ProjectedSessionEntry>;
+type ProjectionEntry = Readonly<ProjectedSessionEntry>;
 const CUT_ROLES = new Set([
 	"user",
 	"assistant",
@@ -68,16 +67,9 @@ function assistantStart(entry: ProjectionEntry): boolean {
 		first.stopReason !== "aborted"
 	);
 }
-type ProjectedAssistantContent = Extract<
-	ProjectionEntry["messages"][number],
-	{ readonly role: "assistant" }
->["content"][number];
-type NativeAssistantContent = Extract<
-	SessionMessageEntry["message"],
-	{ readonly role: "assistant" }
->["content"][number];
+type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
 
-function blockHasOpaqueSignature(block: ProjectedAssistantContent): boolean {
+function blockHasOpaqueSignature(block: AssistantBlock): boolean {
 	switch (block.type) {
 		case "thinking":
 			return block.thinkingSignature !== undefined && block.thinkingSignature !== "";
@@ -101,7 +93,7 @@ function hasOpaqueSignatures(entries: readonly ProjectionEntry[]): boolean {
  * Strip opaque signature bytes (base64 encrypted reasoning, thought signatures, text signatures)
  * before estimating retention size so keepRecentTokens budgets real conversation, not opaque blobs.
  */
-function sizingAssistantBlock(block: ProjectedAssistantContent): NativeAssistantContent {
+function sizingAssistantBlock(block: AssistantBlock): AssistantBlock {
 	switch (block.type) {
 		case "thinking":
 			return { type: "thinking", thinking: block.thinking };
@@ -112,49 +104,19 @@ function sizingAssistantBlock(block: ProjectedAssistantContent): NativeAssistant
 				type: "toolCall",
 				id: block.id,
 				name: block.name,
-				arguments: { ...block.arguments },
+				arguments: block.arguments,
 			};
 	}
 }
-function nativeMessage(
-	message: ProjectionEntry["messages"][number],
-): SessionMessageEntry["message"] {
-	switch (message.role) {
-		case "assistant":
-			return {
-				role: "assistant",
-				api: message.api,
-				provider: message.provider,
-				model: message.model,
-				stopReason: message.stopReason,
-				usage: message.usage,
-				timestamp: message.timestamp,
-				content: message.content.map(sizingAssistantBlock),
-			};
-		case "toolResult":
-			return {
-				role: "toolResult",
-				toolCallId: message.toolCallId,
-				toolName: message.toolName,
-				isError: message.isError,
-				timestamp: message.timestamp,
-				content: [...message.content],
-			};
-		case "user":
-		case "custom":
-			return {
-				...message,
-				content:
-					typeof message.content === "string" ? message.content : [...message.content],
-			};
-		case "system":
-			// Compaction checkpoints replace earlier system declarations.
-			return { role: "user", content: "", timestamp: message.timestamp };
-		case "bashExecution":
-		case "branchSummary":
-		case "compactionSummary":
-			return { ...message };
+function sizingMessage(message: AgentMessage): AgentMessage {
+	if (message.role === "assistant") {
+		return { ...message, content: message.content.map(sizingAssistantBlock) };
 	}
+	if (message.role === "system") {
+		// Compaction checkpoints replace earlier system declarations.
+		return { role: "user", content: "", timestamp: message.timestamp };
+	}
+	return message;
 }
 /** The exported native cut finder reads raw entries; materialize only projected contributions. */
 function projectedCut(entries: readonly ProjectionEntry[], keep: number): number {
@@ -166,7 +128,7 @@ function projectedCut(entries: readonly ProjectionEntry[], keep: number): number
 					parentId: sourceEntry.parentId,
 					timestamp: sourceEntry.timestamp,
 					type: "message",
-					message: nativeMessage(message),
+					message: sizingMessage(message),
 				})),
 	);
 	const cut = findCutPoint(materialized, 0, materialized.length, keep);
@@ -223,7 +185,7 @@ function boundedTail(
 			entry.sourceEntry.type === "compaction"
 				? 0
 				: visibleMessages(entry).reduce(
-						(sum, message) => sum + estimateTokens(nativeMessage(message)),
+						(sum, message) => sum + estimateTokens(sizingMessage(message)),
 						0,
 					),
 	}));
