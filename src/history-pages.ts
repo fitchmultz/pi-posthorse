@@ -9,6 +9,7 @@ import {
 import { textResult, type TextResult } from "./ui/display.ts";
 import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
 import { cursorFor as cursorAt } from "./history-cursor.ts";
+import { skillTag } from "./history-entries.ts";
 import { MAX_SEARCH_LIMIT, type HistoryMatches, type HistoryParams } from "./history-search.ts";
 import type { PageAccess } from "./paging.ts";
 
@@ -208,7 +209,8 @@ export function historyReadPage(
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
 		const speaker = offset > 0 ? `${item.label} ` : "";
-		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
+		const tag = sourceTag(origin.subagent === true) + skillTag(item, offset);
+		const header = `${item.entry.timestamp ?? ""}${tag} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
 		return textResult(
 			`${header}${item.text.slice(offset, end)}${unavailable}${more}${limitHint}`,
 			images,

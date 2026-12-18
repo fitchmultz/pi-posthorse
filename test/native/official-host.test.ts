@@ -1133,6 +1133,51 @@ await test("retained-tail order survives an earlier handler presenting a retaine
 	}
 });
 
+await test("rollover restores a skill invocation and history keeps the expanded source separate", async (t) => {
+	const h = await fixture(t, {
+		fileExtension: true,
+		keepRecentTokens: 0,
+		extension(pi) {
+			pi.on("resources_discover", ({ cwd }) => {
+				const dir = join(cwd, "chart");
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(
+					join(dir, "SKILL.md"),
+					`---\nname: chart\ndescription: Draw a chart.\n---\n${"Detail. ".repeat(750)}SKILL_PALETTE`,
+				);
+				return { skillPaths: [dir] };
+			});
+		},
+	});
+	h.faux.setResponses([fauxAssistantMessage("Received.")]);
+	await h.session.prompt("/skill:chart Use violet.");
+	const entry = messageEntry(
+		h.sessionManager.getBranch().find((e) => e.type === "message" && e.message.role === "user"),
+	);
+	const raw = textOf(entry.message);
+	assert.equal(codingAgent.parseSkillBlock(raw)?.userMessage, "Use violet.");
+	const offset = "[user] ".length + raw.indexOf("Use violet.");
+	const calls = [
+		fauxToolCall("history", { op: "search", query: "SKILL_PALETTE" }),
+		fauxToolCall("history", { op: "read", id: entry.id }),
+		fauxToolCall("history", { op: "search", query: "Use violet.", all: true }),
+		fauxToolCall("history", { op: "read", id: entry.id, offset }),
+	];
+	h.faux.setResponses([overflow(), toolTurn(...calls), fauxAssistantMessage("Recovered.")]);
+	await h.session.prompt("Continue.");
+	const summary = requireValue(boundaries(h)[0]).summary;
+	assert.ok(summary.includes(`entry ${entry.id}]\n/skill:chart Use violet.`));
+	assert.doesNotMatch(summary, /SKILL_PALETTE|<skill |Detail\./u);
+	const [search, read, args, continued] = calls.map(({ id }) =>
+		lastToolResult(h.sessionManager, { toolCallId: id }),
+	);
+	assert.match(textOf(search), /skill source[^\n]+SKILL_PALETTE/u);
+	assert.ok(textOf(read).includes(`[skill source; arguments from char ${offset}]`));
+	assert.ok(textOf(read).includes(raw));
+	assert.match(textOf(args), /\[match in skill arguments\]/u);
+	assert.match(textOf(continued), /\[skill arguments\].*\[user\].* Use violet\.$/u);
+});
+
 await test("rollover distinguishes inherited owner requests, delegated work and direct input after delegation", async (t) => {
 	const parent = await fixture(t);
 	parent.faux.setResponses([fauxAssistantMessage("Received.")]);

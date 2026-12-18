@@ -11,6 +11,7 @@ import {
 	type RecoveryRecord,
 } from "../../src/recovery-records.ts";
 import { buildAutoHandoff } from "../../src/recovery.ts";
+import { FIXTURE_PNG } from "../host-helpers.ts";
 
 const { buildSessionProjection, SessionManager } = sdk;
 const questions = [{ id: "color", question: "Which color?", options: [], multiSelect: false }];
@@ -220,6 +221,48 @@ await test("owner reply links to preceding assistant context even across a tail 
 	assert.match(recover(manager), new RegExp(`assistant context[^\\n]*${edit}`, "iu"));
 	manager.appendContextEdit(prompt, null);
 	assert.doesNotMatch(recover(manager), /assistant context/iu);
+});
+
+await test("only parsed skill invocations replace expanded user-role text in recovery", () => {
+	const manager = SessionManager.inMemory();
+	const skill =
+		'<skill name="chart" location="/chart/SKILL.md">\nSource.\n\nReplying to:\n> Example.\n\nExample reply.\n</skill>';
+	const original = manager.appendMessage({ role: "user", content: skill, timestamp: 1 });
+	const control = manager.appendMessage({
+		role: "user",
+		content: '<skill name="chart">\nLiteral.\n</skill>',
+		timestamp: 2,
+	});
+	manager.appendMessage({
+		role: "system",
+		content: "",
+		sections: { delegation_role: "Assigned." },
+		timestamp: 3,
+	});
+	const task = manager.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: `${skill}\n\nUse blue.` }, FIXTURE_PNG],
+		timestamp: 4,
+	});
+	const summary = recover(manager);
+	assert.ok(summary.includes(`entry ${original}]\n/skill:chart\n`));
+	assert.ok(summary.includes(`entry ${control}] <skill name="chart"> Literal. </skill>`));
+	assert.ok(summary.includes(`[1 image: image/png] — recover with history read id ${task}`));
+	assert.match(
+		summary,
+		new RegExp(`\\[parent task [^\\n]+entry ${task}\\]\\n/skill:chart Use blue\\.`, "u"),
+	);
+	manager.appendContextEdit(control, null);
+	const updated = manager.appendContextEdit(original, {
+		content: `${skill}\n\nReplying to:\n> Switch axes?\n\nKeep them.`,
+	});
+	const edited = recover(manager);
+	assert.doesNotMatch(edited, /Source\.|Example|<skill/u);
+	const expected =
+		"parseReplyBlock" in sdk
+			? "Keep them.\nQuoted context only:\nSwitch axes?"
+			: "Replying to:\n> Switch axes?\n\nKeep them.";
+	assert.ok(edited.includes(`entry ${updated}]\n/skill:chart ${expected}`));
 });
 
 await test("a selected passage stays separate from the owner's reply through edits, indexing and rollover", () => {

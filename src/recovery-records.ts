@@ -1,3 +1,4 @@
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import { isReminderType, PARENT_TASK_LABEL, type EntryLike } from "./contracts.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
@@ -72,11 +73,21 @@ function recordLabel(source: RecordSource, supersededBy: Supersession | undefine
 		? source.label
 		: `${source.label}${supersessionSuffix(supersededBy)}`;
 }
-function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
+function requestText(source: RecordSource): Pick<RecoveryRecord, "text" | "quote"> {
 	const raw = contentText(source.content);
-	const parsed = source.label === "owner input" ? parseReplyBlock(raw) : null;
-	const block = parsed === null ? null : replyContent(parsed);
-	const text = (block?.text ?? raw).trim();
+	if (source.label !== "owner input" && source.kind !== "delegated") {
+		return { text: raw.trim() };
+	}
+	// Skill files may themselves contain reply examples. Only parse the caller's arguments.
+	const skill = parseSkillBlock(raw);
+	const request = skill === null ? raw : (skill.userMessage ?? "");
+	const parsed = source.label === "owner input" ? parseReplyBlock(request) : null;
+	const block = parsed === null ? { text: request } : replyContent(parsed);
+	const text = block.text.trim();
+	return { ...block, text: skill === null ? text : `/skill:${skill.name} ${text}`.trimEnd() };
+}
+function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
+	const { text, quote } = requestText(source);
 	const summary =
 		source.label === "owner answer via ask_question"
 			? ""
@@ -85,8 +96,10 @@ function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "tex
 		.filter((part) => part !== "")
 		.join("\n");
 	const empty =
-		block === null ? "(non-text content; recover the entry from history)" : "(no reply text)";
-	return { text: body === "" ? empty : body, quote: block?.quote };
+		quote === undefined
+			? "(non-text content; recover the entry from history)"
+			: "(no reply text)";
+	return { text: body === "" ? empty : body, quote };
 }
 export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
 	const source = recordSource(entry, origin);

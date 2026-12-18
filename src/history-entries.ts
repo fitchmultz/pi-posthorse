@@ -1,3 +1,4 @@
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import {
 	isRecord,
 	isReminderType,
@@ -174,6 +175,46 @@ function historyExcerpt(text: string, query: string, label: string): string {
 	}
 	return `${label} ${excerptAround(text, index, 100, 400)}`;
 }
+function skillRange(item: WindowedEntry) {
+	const { entry } = item;
+	if (entry.type !== "message" || entry.message?.role !== "user") {
+		return;
+	}
+	const raw = contentText(entry.message.content);
+	const skill = parseSkillBlock(raw);
+	if (skill === null) {
+		return;
+	}
+	// Pi returns trimmed arguments at the end of the text, before the image summary.
+	const end = item.label.length + 1 + raw.trimEnd().length;
+	return { argsStart: end - (skill.userMessage?.length ?? 0), end };
+}
+/** Annotate only returned matches/pages. Keep the searchable text and its offsets intact. */
+export function skillTag(item: WindowedEntry, position: number | string): string {
+	const range = skillRange(item);
+	if (range === undefined) {
+		return "";
+	}
+	const { argsStart, end } = range;
+	if (typeof position === "number") {
+		if (position >= end) {
+			return "";
+		}
+		if (argsStart === end) {
+			return " [skill source]";
+		}
+		return position >= argsStart
+			? " [skill arguments]"
+			: ` [skill source; arguments from char ${argsStart}]`;
+	}
+	const index = item.text.slice(0, end).toLowerCase().indexOf(position);
+	if (index < 0) {
+		return "";
+	}
+	return index >= item.text.slice(0, argsStart).toLowerCase().length
+		? " [match in skill arguments]"
+		: " [match in skill source]";
+}
 export function historyHit(
 	item: WindowedEntry,
 	query: string,
@@ -189,7 +230,7 @@ export function historyHit(
 	const text = original.text ?? item.text;
 	const priority = hitPriority(entry, original);
 	const qualifiedId = source === "" ? id : `${id}@${shortKey(source)}`;
-	const tag = sourceTag(origin.subagent === true);
+	const tag = sourceTag(origin.subagent === true) + skillTag(item, query);
 	const header = `${entry.timestamp ?? ""}${tag} [window ${item.windowId}] [${qualifiedId}] `;
 	return {
 		id: qualifiedId,

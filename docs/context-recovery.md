@@ -119,6 +119,9 @@ Later rollovers can trace the original task,
 carried instructions and task notes through `/rollover`. Both `/new-context` and `new_context`
 end that chain and deliberately keep no recent tail.
 
+When Pi recognizes an expanded skill, the recovery record shows `/skill:name` and the caller's
+arguments. The expanded skill text remains available through `history read` using the same entry ID.
+
 When Pi provides `parseReplyBlock`, the recovery record puts your reply first and labels the
 selected passage as context only. If Pi returns separate parts for a message, matching numbers
 link each answer to its passage, even if one answer is blank. Your introduction stays first.
