@@ -1133,8 +1133,8 @@ await test("retained-tail order survives an earlier handler presenting a retaine
 	}
 });
 
-await test("rollover restores a skill invocation and history keeps the expanded source separate", async (t) => {
-	const h = await fixture(t, {
+function chartFixture(t: TestContext) {
+	return fixture(t, {
 		fileExtension: true,
 		keepRecentTokens: 0,
 		extension(pi) {
@@ -1149,6 +1149,10 @@ await test("rollover restores a skill invocation and history keeps the expanded 
 			});
 		},
 	});
+}
+
+await test("rollover restores a skill invocation and history keeps the expanded source separate", async (t) => {
+	const h = await chartFixture(t);
 	h.faux.setResponses([fauxAssistantMessage("Received.")]);
 	await h.session.prompt("/skill:chart Use violet.");
 	const entry = messageEntry(
@@ -1176,6 +1180,26 @@ await test("rollover restores a skill invocation and history keeps the expanded 
 	assert.ok(textOf(read).includes(raw));
 	assert.match(textOf(args), /\[match in skill arguments\]/u);
 	assert.match(textOf(continued), /\[skill arguments\].*\[user\].* Use violet\.$/u);
+});
+
+await test("rollover restores each expanded command after Pi joins queued prompts", async (t) => {
+	const h = await chartFixture(t);
+	await h.session.steer("/skill:chart");
+	await h.session.followUp("/skill:chart Use violet.");
+	const { steering, followUp } = h.session.clearQueue();
+	const joined = [...steering, ...followUp].join("\n\n");
+	assert.equal(codingAgent.parseSkillBlock(joined)?.userMessage, followUp[0]);
+	h.faux.setResponses([
+		fauxAssistantMessage("Received."),
+		overflow(),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt(joined);
+	await h.session.prompt(`Keep the title.\n\n${requireValue(followUp[0])}`);
+	const summary = requireValue(boundaries(h)[0]).summary;
+	assert.doesNotMatch(summary, /SKILL_PALETTE|<skill |Detail\./u);
+	assert.ok(summary.includes("/skill:chart\n\n/skill:chart Use violet."));
+	assert.ok(summary.includes("Keep the title.\n\n/skill:chart Use violet."));
 });
 
 await test("rollover distinguishes inherited owner requests, delegated work and direct input after delegation", async (t) => {

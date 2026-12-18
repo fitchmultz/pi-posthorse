@@ -1,4 +1,3 @@
-import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import { isReminderType, PARENT_TASK_LABEL, type EntryLike } from "./contracts.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
@@ -9,6 +8,7 @@ import {
 	imageSummary,
 	imagesOf,
 	replyContent,
+	skillInvocations,
 } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
@@ -73,18 +73,41 @@ function recordLabel(source: RecordSource, supersededBy: Supersession | undefine
 		? source.label
 		: `${source.label}${supersessionSuffix(supersededBy)}`;
 }
+function callerText(raw: string, owner: boolean): Pick<RecoveryRecord, "text" | "quote"> {
+	const skills = skillInvocations(raw);
+	const first = skills[0];
+	// Keep a leading command outside the reply parser, as for a standalone invocation.
+	const leading = first?.start === 0 && first.argsStart < first.end ? skills.shift() : undefined;
+	const intro = raw.slice(leading?.argsStart ?? 0, skills[0]?.start);
+	const request = (separator: string) => {
+		if (skills.length === 0) {
+			return intro;
+		}
+		const parts = [intro];
+		for (const { name, argsStart, end } of skills) {
+			parts.push(
+				`/skill:${name}`,
+				argsStart === end ? "\n\n" : separator,
+				raw.slice(argsStart, end),
+			);
+		}
+		return parts.join("");
+	};
+	// Preserve paragraph boundaries for selected replies. Never parse examples in the guide.
+	const parsed = owner ? parseReplyBlock(request("\n\n")) : null;
+	const block = parsed === null ? { text: request(" ") } : replyContent(parsed);
+	const text = block.text.trim();
+	return {
+		...block,
+		text: leading === undefined ? text : `/skill:${leading.name} ${text}`.trimEnd(),
+	};
+}
 function requestText(source: RecordSource): Pick<RecoveryRecord, "text" | "quote"> {
 	const raw = contentText(source.content);
 	if (source.label !== "owner input" && source.kind !== "delegated") {
 		return { text: raw.trim() };
 	}
-	// Skill files may themselves contain reply examples. Only parse the caller's arguments.
-	const skill = parseSkillBlock(raw);
-	const request = skill === null ? raw : (skill.userMessage ?? "");
-	const parsed = source.label === "owner input" ? parseReplyBlock(request) : null;
-	const block = parsed === null ? { text: request } : replyContent(parsed);
-	const text = block.text.trim();
-	return { ...block, text: skill === null ? text : `/skill:${skill.name} ${text}`.trimEnd() };
+	return callerText(raw, source.label === "owner input");
 }
 function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
 	const { text, quote } = requestText(source);

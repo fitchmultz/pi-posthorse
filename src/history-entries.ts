@@ -1,4 +1,3 @@
-import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import {
 	isRecord,
 	isReminderType,
@@ -19,6 +18,8 @@ import {
 	isRecoveryCall,
 	isRecoveryTool,
 	shortKey,
+	skillInvocations,
+	type SkillInvocation,
 	sourceTag,
 	textOf,
 	toolIdentity,
@@ -175,42 +176,41 @@ function historyExcerpt(text: string, query: string, label: string): string {
 	}
 	return `${label} ${excerptAround(text, index, 100, 400)}`;
 }
-function skillRange(item: WindowedEntry) {
-	if (!item.userInput) {
-		return;
+function readSkillTag(skills: readonly SkillInvocation[], offset: number, prefix: number): string {
+	const skill = skills.find(({ end }) => offset < end);
+	if (skill === undefined) {
+		return "";
 	}
-	const raw = contentText(entryContent(item.entry));
-	const skill = parseSkillBlock(raw);
-	if (skill === null) {
-		return;
+	const { start, argsStart, end } = skill;
+	const next = skill === skills.at(-1) ? "" : `; next skill source from char ${prefix + end}`;
+	if (offset >= argsStart) {
+		return ` [skill arguments${next}]`;
 	}
-	// Pi returns trimmed arguments at the end of the text, before the image summary.
-	const end = item.label.length + 1 + raw.trimEnd().length;
-	return { argsStart: end - (skill.userMessage?.length ?? 0), end };
+	const from = offset < start ? ` from char ${prefix + start}` : "";
+	const args = argsStart === end ? "" : `; arguments from char ${prefix + argsStart}`;
+	return ` [skill source${from}${args}${next}]`;
 }
 /** Annotate only returned matches/pages. Keep the searchable text and its offsets intact. */
 export function skillTag(item: WindowedEntry, position: number | string): string {
-	const range = skillRange(item);
-	if (range === undefined) {
+	if (!item.userInput) {
 		return "";
 	}
-	const { argsStart, end } = range;
+	const skills = skillInvocations(contentText(entryContent(item.entry)));
+	if (skills.length === 0) {
+		return "";
+	}
+	const prefix = item.label.length + 1;
 	if (typeof position === "number") {
-		if (position >= end) {
-			return "";
-		}
-		if (argsStart === end) {
-			return " [skill source]";
-		}
-		return position >= argsStart
-			? " [skill arguments]"
-			: ` [skill source; arguments from char ${argsStart}]`;
+		return readSkillTag(skills, Math.max(0, position - prefix), prefix);
 	}
-	const index = item.text.slice(0, end).toLowerCase().indexOf(position);
-	if (index < 0) {
+	// Search compares lowercase text, whose UTF-16 offsets can differ from read offsets.
+	const at = (offset: number) => item.text.slice(0, prefix + offset).toLowerCase().length;
+	const index = item.text.toLowerCase().indexOf(position);
+	const skill = skills.findLast(({ start }) => at(start) <= index);
+	if (skill === undefined || index >= at(skill.end)) {
 		return "";
 	}
-	return index >= item.text.slice(0, argsStart).toLowerCase().length
+	return index >= at(skill.argsStart)
 		? " [match in skill arguments]"
 		: " [match in skill source]";
 }

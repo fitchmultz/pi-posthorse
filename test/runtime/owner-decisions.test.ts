@@ -265,6 +265,45 @@ await test("only parsed skill invocations replace expanded user-role text in rec
 	assert.ok(edited.includes(`entry ${updated}]\n/skill:chart ${expected}`));
 });
 
+await test("joined skill invocations keep caller prose, code and replies outside guide examples", () => {
+	const manager = SessionManager.inMemory();
+	const example = '<skill name="example" location="example.md">\nSample only.\n</skill>';
+	const guide = `<skill name="chart" location="chart.md">\nGuide.\n\n${example}\nEnd example.\n</skill>`;
+	const code = `const literal = \`${example}\`;\n\n<skill missing-location>\nLiteral.\n</skill>`;
+	const mixed = [code, guide, "Keep widths.", guide, "Use blue."].join("\n\n");
+	const id = manager.appendMessage({ role: "user", content: mixed, timestamp: 1 });
+	const expected = `${code}\n\n/skill:chart Keep widths.\n\n/skill:chart Use blue.`;
+	assert.ok(recover(manager).includes(`entry ${id}]\n${expected}`));
+	manager.appendContextEdit(id, {
+		content: `${guide}\n\n${guide}\n\nReplying to:\n> Switch axes?\n\nKeep them.`,
+	});
+	const edited = recover(manager);
+	assert.doesNotMatch(edited, /Sample only|Guide\.|\/skill:example|<skill/u);
+	assert.equal(edited.match(/\/skill:chart/gu)?.length, 2);
+	assert.match(edited, /Keep them\./u);
+	if ("parseReplyBlock" in sdk) {
+		assert.match(edited, /Quoted context only:\n.*Switch axes\?/u);
+	}
+	manager.appendMessage({
+		role: "system",
+		content: "",
+		sections: { delegation_role: "Assigned." },
+		timestamp: 2,
+	});
+	const task = manager.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: mixed }, FIXTURE_PNG],
+		timestamp: 3,
+	});
+	const delegated = recover(manager);
+	assert.match(delegated, new RegExp(`\\[parent task [^\\n]+entry ${task}\\]`, "u"));
+	assert.ok(
+		delegated.includes(
+			`${expected}\n[1 image: image/png] — recover with history read id ${task}`,
+		),
+	);
+});
+
 await test("a selected passage stays separate from the owner's reply through edits, indexing and rollover", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({ role: "user", content: "Review the release.", timestamp: 1 });

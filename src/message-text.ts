@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import {
 	isRecord,
 	optionalString,
@@ -118,6 +119,32 @@ export function contentText(content: unknown): string {
 		.map(blockText)
 		.filter((text) => text !== "")
 		.join("\n");
+}
+export type SkillInvocation = { name: string; start: number; argsStart: number; end: number };
+/** Pi restores queued prompts joined by blank lines. Only look for another command
+ * in the caller's trailing text, never in examples inside the parsed guide. */
+export function skillInvocations(text: string): SkillInvocation[] {
+	const skills: SkillInvocation[] = [];
+	const end = text.trimEnd().length;
+	let start = 0;
+	while (start < end) {
+		const skill = text.startsWith("<skill ", start) ? parseSkillBlock(text.slice(start)) : null;
+		if (skill !== null) {
+			const previous = skills.at(-1);
+			if (previous !== undefined) {
+				previous.end = start;
+			}
+			const argsStart = end - (skill.userMessage?.length ?? 0);
+			skills.push({ name: skill.name, start, argsStart, end });
+			start = argsStart - 2;
+		}
+		const next = text.indexOf("\n\n<skill ", start);
+		if (next === -1) {
+			break;
+		}
+		start = next + 2;
+	}
+	return skills;
 }
 /** Keep owner words and quoted context separate, using matching numbers for sequential replies. */
 export function replyContent(block: ReplyBlock): {

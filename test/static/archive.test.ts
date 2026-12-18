@@ -303,6 +303,51 @@ await test("history labels expanded skills at a user edit ID but not edits to co
 	}
 });
 
+await test("history distinguishes source and caller text across joined skill invocations", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-joined-skills-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const block = (name: string) =>
+		`<skill name="${name}" location="${name}.md">\n${"x".repeat(200)}${name} body\n</skill>`;
+	const content = [
+		"Intro İ.",
+		block("first"),
+		"Keep width.",
+		block("second"),
+		"Use violet.",
+	].join("\n\n");
+	const entry = {
+		type: "message",
+		id: "joined",
+		parentId: null,
+		message: { role: "user", content },
+	};
+	writeFileSync(join(dir, "synthetic.jsonl"), header(dir) + JSON.stringify(entry));
+	const original = `[user] ${content}`;
+	for (const all of [false, true]) {
+		const history = await historyAt(dir, all ? [] : [entry]);
+		for (const [query, expected] of [
+			["first body", "source"],
+			["Keep width.", "arguments"],
+			["second body", "source"],
+			["Use violet.", "arguments"],
+		] as const) {
+			const hit = text(await history({ op: "search", query, all }));
+			assert.ok(hit.includes(`[match in skill ${expected}]`), hit);
+			const offset = original.indexOf(query);
+			const read = text(await history({ op: "read", id: entry.id, offset }));
+			assert.ok(read.includes(`[skill ${expected}`), read);
+			assert.ok(read.endsWith(original.slice(offset)));
+		}
+		const intro = text(await history({ op: "search", query: "Intro", all }));
+		assert.doesNotMatch(intro, /match in skill/u);
+		const full = text(await history({ op: "read", id: entry.id }));
+		assert.ok(
+			full.includes(`next skill source from char ${original.indexOf(block("second"))}`),
+		);
+		assert.ok(full.endsWith(original));
+	}
+});
+
 await test("history search keeps complete code points and speakers at both excerpt boundaries", async () => {
 	// The 100-unit lookback starts inside the first emoji. The other hit ends inside the last.
 	const history = await historyAt(tmpdir(), [
