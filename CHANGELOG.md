@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.93 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+
 - History distinguishes parent-agent assignments from user messages and keeps the speaker visible in excerpts and on later pages (PIF-400).
+
+<!-- npm-release:unreleased:end -->
+
+- Keep parent assignments and speakers visible in history (PIF-400) (#302) ([224fb0d](https://github.com/fitchmultz/pi-posthorse/commit/224fb0d1bdc73fde631cb1039f8398f3074e3834))
+
+### What's Changed
+
+- Keep parent assignments and speakers visible in history (PIF-400) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/302
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.92...v0.10.93
 
 ## 0.10.92 - 2026-12-18
 
