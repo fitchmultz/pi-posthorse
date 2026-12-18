@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.94 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+
 - Rollover keeps the `/skill:name` command and its arguments instead of attributing skill instructions to the caller. History still shows the full skill text (PIF-400).
+
+<!-- npm-release:unreleased:end -->
+
+- Recover skill commands without attributing skill text to the caller (PIF-400) (#303) ([90578fc](https://github.com/fitchmultz/pi-posthorse/commit/90578fca0db011428452a5ef317637f7ca4e2d00))
+
+### What's Changed
+
+- Recover skill commands without attributing skill text to the caller (PIF-400) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/303
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.93...v0.10.94
 
 ## 0.10.93 - 2026-12-18
 
