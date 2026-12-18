@@ -140,8 +140,10 @@ function activeToolTokens(pi: ExtensionAPI, prepared: Tool[] | undefined): numbe
 		: estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
 }
 /** Use Pi's live effective settings by default; SDK hosts can inject a policy reader. */
-export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) => void {
-	return (pi) => {
+export function createPosthorse(
+	getPolicy?: PolicyReader,
+): ((pi: ExtensionAPI) => void) & { readonly supportsLiveSteering: true } {
+	const posthorse = (pi: ExtensionAPI) => {
 		const readPolicy: PolicyReader = getPolicy ?? createCompactionPolicyReader(pi);
 		const guidance = createWindowGuidance(pi);
 		const projection = createProjectionCache();
@@ -193,5 +195,6 @@ export function createPosthorse(getPolicy?: PolicyReader): (pi: ExtensionAPI) =>
 		registerNotes(pi, policy, pages, notes);
 		registerHistory(pi, policy, pages);
 	};
+	return Object.assign(posthorse, { supportsLiveSteering: true as const });
 }
 export default createPosthorse();
