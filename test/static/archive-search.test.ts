@@ -180,6 +180,24 @@ await test("project pages equal an unfiltered scan through forks, compactions, r
 	}
 });
 
+await test("a cursor inside a search excerpt repeats the speaker outside the remaining text", async (t) => {
+	const { write, search } = fixture(t);
+	write([user("one", null, "beacon survives")]);
+	const first = await search("beacon");
+	const [hit] = first.hits;
+	assert.ok(hit);
+	const cursor = cursorFor(first.key, hit, hit.text.indexOf("survives"));
+	const page = searchPage(
+		await search("beacon", cursor),
+		{ op: "search", all: true, query: "beacon", cursor },
+		host,
+		new PageReservations(() => 0),
+	);
+	const [body] = page.content;
+	assert.ok(body?.type === "text");
+	assert.match(body.text, /from char \d+\] \[user\] survives$/u);
+});
+
 await test("cached offsets follow visibility changes, appended lines, and same-size replacements", async (t) => {
 	const { file, write, search } = fixture(t);
 	const visible = user("visible", null, "beacon visible");

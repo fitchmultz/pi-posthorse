@@ -39,8 +39,11 @@ function hitFragment(
 	if (!first && hit.text.length - offset > available) {
 		return undefined;
 	}
+	const label = offset > hit.headerLength ? hit.continuationLabel : "";
 	const prefix =
-		offset > 0 || hit.text.length > available ? `[entry ${hit.id}; from char ${offset}] ` : "";
+		offset > 0 || hit.text.length > available
+			? `[entry ${hit.id}; from char ${offset}]${label} `
+			: "";
 	if (prefix.length >= available) {
 		return undefined;
 	}
@@ -204,7 +207,8 @@ export function historyReadPage(
 			(params.limit ?? 0) > MAX_SEARCH_LIMIT
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
-		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${shownId}] [chars ${offset}-${end} of ${item.text.length}] `;
+		const speaker = offset > 0 ? `${item.label} ` : "";
+		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
 		return textResult(
 			`${header}${item.text.slice(offset, end)}${unavailable}${more}${limitHint}`,
 			images,

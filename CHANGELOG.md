@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- History distinguishes parent-agent assignments from user messages and keeps the speaker visible in excerpts and on later pages (PIF-400).
+
 ## 0.10.92 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->

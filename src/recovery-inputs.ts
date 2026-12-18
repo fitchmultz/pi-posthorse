@@ -6,7 +6,7 @@ import {
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { chainsAncestry, contextStartBefore } from "./boundary.ts";
-import { contextEdits } from "./history-entries.ts";
+import { contextEdits, delegationPatch } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import {
@@ -28,20 +28,6 @@ type BranchLookup = {
 	readonly omittedIds: ReadonlySet<string | undefined>;
 	readonly indexById: ReadonlyMap<string, number>;
 };
-// pi-subagents supplies this named system section before its first assignment. Pi
-// journals only changes, so a continuation inherits it and null ends delegation.
-function delegationPatch(entry: EntryLike): boolean | undefined {
-	const message = entry.message;
-	if (entry.type !== "message" || message?.role !== "system" || !isRecord(message.sections)) {
-		return undefined;
-	}
-	const role = message.sections.delegation_role;
-	if (role === null) {
-		return false;
-	}
-	return typeof role === "string" ? true : undefined;
-}
-
 function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],

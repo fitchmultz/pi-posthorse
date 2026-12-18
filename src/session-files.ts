@@ -6,6 +6,7 @@ import {
 	errorCode,
 	isRecord,
 	optionalString,
+	PARENT_TASK_LABEL,
 	presentText,
 	type EntryLike,
 	type MessageLike,
@@ -43,11 +44,13 @@ export { commandGroups } from "./archive-filter.ts";
 const FIRST_SEARCH_BYTES = 4 * 1024 * 1024;
 const MAX_SEARCH_BYTES = 256 * 1024 * 1024;
 /** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
-const ENTRY_HEAD = /^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(null|"[^"\\]*")[,}]/u;
+const ENTRY_HEAD =
+	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(null|"[^"\\]*")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)")?[,}]/u;
 /** Label text normalization adds, and raw JSONL that every entry showing it contains. */
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
 	["execution arguments", ['"executionArguments"']],
+	[PARENT_TASK_LABEL, ['"user"']],
 	["excluded from model context by pi", ['"excludeFromContext":true']],
 	["images", ['"type":"image"']],
 	["unknown type", ['"type":"image"']],
@@ -163,10 +166,14 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		return undefined;
 	} // Pi skips malformed journal lines too.
 }
-/** Window metadata of a Pi-ordered line that cannot open a window, without parsing it. */
+/** Only skip parsing if the prefix rules out a window boundary or a system section patch. */
 export function entryHead(prefix: string): EntryLike | undefined {
 	const head = ENTRY_HEAD.exec(prefix);
-	if (head === null || head[1] === "compaction") {
+	if (
+		head === null ||
+		head[1] === "compaction" ||
+		(head[1] === "message" && (head[4] === undefined || head[4] === "system"))
+	) {
 		return undefined;
 	}
 	return {
@@ -208,8 +215,8 @@ export async function* sessionWindowEntries(
 		if (candidate === undefined) {
 			continue;
 		}
-		const windowId = project(candidate.entry);
-		const item = candidate.selected ? toWindowedEntry(candidate.entry, windowId) : undefined;
+		const state = project(candidate.entry);
+		const item = candidate.selected ? toWindowedEntry(candidate.entry, state) : undefined;
 		if (item !== undefined) {
 			yield item;
 		}

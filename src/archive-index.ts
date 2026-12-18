@@ -2,7 +2,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { MAX_INDEX_ROWS, type ArchiveOffsets } from "./archive-filter.ts";
 import { matchesStat, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, WindowedEntry } from "./contracts.ts";
-import { toWindowedEntry, windowProjection } from "./history-entries.ts";
+import { toWindowedEntry, windowProjection, type HistoryState } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
 import { entryHead, parseSessionLine } from "./session-files.ts";
 import { rangeText } from "./session-lines.ts";
@@ -12,7 +12,7 @@ const HEAD = 512;
 const MAX_ID_CHARS = 1024 * 1024;
 type Range = { readonly start: number; readonly end: number };
 type Row = Range & {
-	readonly window: string;
+	readonly state: HistoryState;
 	readonly message: boolean;
 	/** Edits may target a visible entry not named in their prefix. */
 	readonly visibleId: string | undefined;
@@ -45,7 +45,7 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 		ids += entry.id?.length ?? 0;
 		rows.set(range.start, {
 			...range,
-			window: project(entry),
+			state: project(entry),
 			message: entry.type === "message",
 			visibleId: entry.type === "context_edit" ? undefined : entry.id,
 		});
@@ -77,7 +77,7 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 	return { rows, append };
 }
 
-/** One byte pass for ancestry, shared by all queries. Only unusual heads and compactions
+/** One byte pass for ancestry, shared by all queries. Only unusual heads, system patches and compactions
  * need JSON parsing. Never retain a slice of the read buffer in the index. */
 async function buildIndex(
 	handle: FileHandle,
@@ -133,7 +133,7 @@ type Visit = {
 };
 function windowedLine(line: string, row: Row) {
 	const entry = parseSessionLine(line);
-	return entry === undefined ? undefined : toWindowedEntry(entry, row.window);
+	return entry === undefined ? undefined : toWindowedEntry(entry, row.state);
 }
 async function newestMatches(
 	rows: Index,

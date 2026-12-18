@@ -1,5 +1,7 @@
 import {
+	isRecord,
 	isReminderType,
+	PARENT_TASK_LABEL,
 	unknownArray,
 	type EntryLike,
 	type HistoryHit,
@@ -21,6 +23,20 @@ import {
 	toolIdentity,
 } from "./message-text.ts";
 
+// pi-subagents sets this system section before its first assignment. Pi journals
+// only changes, so a continuation inherits it and null ends delegation.
+export function delegationPatch(entry: EntryLike): boolean | undefined {
+	const message = entry.message;
+	if (entry.type !== "message" || message?.role !== "system" || !isRecord(message.sections)) {
+		return undefined;
+	}
+	const role = message.sections.delegation_role;
+	if (role === null) {
+		return false;
+	}
+	return typeof role === "string" ? true : undefined;
+}
+
 /** Native journal order is oldest first; the last edit of a target wins, regardless of timestamp. */
 export function contextEdits(entries: readonly EntryLike[]): Map<string, EntryLike> {
 	return new Map(
@@ -31,12 +47,21 @@ export function contextEdits(entries: readonly EntryLike[]): Map<string, EntryLi
 		),
 	);
 }
+function entryLabel(entry: EntryLike, delegated: boolean): string {
+	if (entry.type === "message") {
+		const role = entry.message?.role ?? "message";
+		return `[${delegated && role === "user" ? PARENT_TASK_LABEL : role}]`;
+	}
+	return entry.type === "custom_message"
+		? `[custom:${entry.customType ?? "unknown"}]`
+		: `[${entry.type ?? "unknown"}]`;
+}
 function flattenMessage(message: MessageLike): string {
 	if (message.role === "bashExecution") {
 		if (message.excludeFromContext === true) {
-			return "[bashExecution] (excluded from model context by Pi)";
+			return "(excluded from model context by Pi)";
 		}
-		return `[bashExecution] $ ${message.command ?? ""}\n${message.output ?? ""}`;
+		return `$ ${message.command ?? ""}\n${message.output ?? ""}`;
 	}
 	const identity =
 		message.role === "toolResult"
@@ -48,21 +73,24 @@ function flattenMessage(message: MessageLike): string {
 		imageSummary(journalImages(message.content)),
 		identity,
 	];
-	return `[${message.role ?? "message"}] ${parts.filter((part) => part !== "").join("\n")}`;
+	return parts.filter((part) => part !== "").join("\n");
 }
-export function flattenEntry(entry: EntryLike): string | undefined {
+export function flattenEntry(
+	entry: EntryLike,
+	label = entryLabel(entry, false),
+): string | undefined {
 	switch (entry.type) {
 		case "message":
-			return flattenMessage(entry.message ?? {});
+			return `${label} ${flattenMessage(entry.message ?? {})}`;
 		case "compaction":
 		case "branch_summary":
-			return `[${entry.type}] ${entry.summary ?? ""}`;
+			return `${label} ${entry.summary ?? ""}`;
 		case "custom_message":
-			return `[custom:${entry.customType ?? "unknown"}] ${entryBodyText(entry.content)}`;
+			return `${label} ${entryBodyText(entry.content)}`;
 		case "context_edit":
 			return entry.replacement === undefined || entry.replacement === null
 				? undefined
-				: `[context_edit] ${entryBodyText(entry.replacement.content)}`;
+				: `${label} ${entryBodyText(entry.replacement.content)}`;
 		case undefined:
 			return undefined;
 		default:
@@ -138,6 +166,14 @@ function hitPriority(
 	}
 	return echoPriority(entry);
 }
+function historyExcerpt(text: string, query: string, label: string): string {
+	const index = text.toLowerCase().indexOf(query);
+	// Don't start midway through the label. A later match keeps its full lookback.
+	if (index <= 100 + label.length) {
+		return excerptAround(text, index, index, 400);
+	}
+	return `${label} ${excerptAround(text, index, 100, 400)}`;
+}
 export function historyHit(
 	item: WindowedEntry,
 	query: string,
@@ -153,11 +189,13 @@ export function historyHit(
 	const text = original.text ?? item.text;
 	const priority = hitPriority(entry, original);
 	const qualifiedId = source === "" ? id : `${id}@${shortKey(source)}`;
-	const header = `${entry.timestamp ?? ""}${sourceTag(origin.subagent === true)} [window ${item.windowId}] [${qualifiedId}] `;
+	const tag = sourceTag(origin.subagent === true);
+	const header = `${entry.timestamp ?? ""}${tag} [window ${item.windowId}] [${qualifiedId}] `;
 	return {
 		id: qualifiedId,
 		priority,
-		text: `${header}${excerptAround(text, text.toLowerCase().indexOf(query), 100, 400)}`,
+		text: `${header}${historyExcerpt(text, query, item.label)}`,
+		continuationLabel: `${tag} ${item.label}`,
 		headerLength: header.length,
 	};
 }
@@ -173,18 +211,18 @@ function entryContent(entry: EntryLike): unknown {
 			return entry.content;
 	}
 }
-export function toWindowedEntry(
-	entry: EntryLike,
-	inheritedWindow: string,
-): WindowedEntry | undefined {
+export type HistoryState = { readonly windowId: string; readonly delegated: boolean };
+export function toWindowedEntry(entry: EntryLike, state: HistoryState): WindowedEntry | undefined {
 	const id = entry.id;
-	const text = flattenEntry(entry);
+	const label = entryLabel(entry, state.delegated);
+	const text = flattenEntry(entry, label);
 	if (id === undefined || id === "" || text === undefined || text === "") {
 		return undefined;
 	}
 	return {
 		entry,
-		windowId: isWindow(entry) ? id : inheritedWindow,
+		windowId: state.windowId,
+		label,
 		text,
 		images: journalImages(entryContent(entry)),
 	};
@@ -193,24 +231,31 @@ export function toWindowedEntry(
  * Feed parents before children, including entries that do not match a search. Labels follow
  * ancestry, not timestamps. A fresh projection belongs to one forward journal traversal.
  */
-export function windowProjection(): (entry: EntryLike) => string {
-	const windows = new Map<string, string>();
+export function windowProjection(): (entry: EntryLike) => HistoryState {
+	const initial = { windowId: "initial", delegated: false };
+	const windows = new Map<string, HistoryState>();
 	return (entry) => {
-		const inherited = windows.get(entry.parentId ?? "") ?? "initial";
-		const windowId = isWindow(entry) ? (entry.id ?? inherited) : inherited;
-		if (entry.id !== undefined && entry.id !== "") {
-			windows.set(entry.id, windowId);
+		const inherited = windows.get(entry.parentId ?? "") ?? initial;
+		const patch = delegationPatch(entry);
+		let state = inherited;
+		if (isWindow(entry)) {
+			state = { ...inherited, windowId: entry.id ?? inherited.windowId };
+		} else if (patch !== undefined) {
+			state = { ...inherited, delegated: patch };
 		}
-		return windowId;
+		if (entry.id !== undefined && entry.id !== "") {
+			windows.set(entry.id, state);
+		}
+		return state;
 	};
 }
 export function* reverseWindowEntries(entries: readonly EntryLike[]): Generator<WindowedEntry> {
 	// Preserve parent-relative window labels without normalizing the whole branch.
 	// ponytail: ancestry still scans metadata; a native window-aware iterator could remove that cost.
 	const project = windowProjection();
-	const windows = entries.map((entry) => ({ entry, windowId: project(entry) }));
-	for (const { entry, windowId } of windows.reverse()) {
-		const item = toWindowedEntry(entry, windowId);
+	const windows = entries.map((entry) => ({ entry, state: project(entry) }));
+	for (const { entry, state } of windows.reverse()) {
+		const item = toWindowedEntry(entry, state);
 		if (item !== undefined) {
 			yield item;
 		}

@@ -214,7 +214,67 @@ await test("history searches and reads structured system messages in memory and 
 	await assertHistory(await historyAt(dir), true);
 });
 
-await test("history search keeps complete code points at both excerpt boundaries", async () => {
+await test("history distinguishes parent tasks from inherited chat on each journal branch", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-task-history-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const manager = SessionManager.inMemory(dir);
+	const input = (content: string) =>
+		manager.appendMessage({ role: "user", content, timestamp: 0 });
+	const patch = (sections: Record<string, string | null>) =>
+		manager.appendMessage({ role: "system", content: "", sections, timestamp: 0 });
+	const owner = input("marker inherited");
+	patch({ delegation_role: "Parent assignment" });
+	const task = input("marker initial");
+	patch({ cwd: "changed" });
+	const continued = input(`${"x".repeat(40_100)}marker continued`);
+	const edit = manager.appendContextEdit(task, { content: "marker edited" });
+	patch({ delegation_role: null });
+	const resumed = input("marker resumed");
+	const projected = await historyAt(dir, manager);
+	const invisible = text(await projected({ op: "search", query: "marker" }));
+	assert.match(invisible, /\[parent task\] marker initial/u);
+	assert.doesNotMatch(invisible, /marker (?:edited|continued|resumed|inherited)/u);
+	const live = await historyAt(dir, manager.getBranch());
+	manager.branch(task);
+	const sibling = input("marker sibling");
+	const file = join(dir, "synthetic.jsonl");
+	writeFileSync(
+		file,
+		header(dir) +
+			manager
+				.getEntries()
+				.map((entry) => JSON.stringify(entry))
+				.join("\n"),
+	);
+	const archive = await historyAt(dir);
+	for (const [history, all] of [
+		[live, false],
+		[archive, true],
+	] as const) {
+		const search = async (query: string) => text(await history({ op: "search", query, all }));
+		const hits = await search("marker");
+		const byLabel = await search("[parent task]");
+		const unfiltered = await search("]");
+		const id = (entry: string) =>
+			requireValue(hits.match(new RegExp(`\\[(${entry}(?:@[^\\]]+)?)\\]`, "u"))?.[1]);
+		for (const entry of [task, continued, ...(all ? [sibling] : [])]) {
+			const ref = id(entry);
+			assert.ok(hits.includes(`[${ref}] [parent task]`), hits);
+			assert.ok(byLabel.includes(`[${ref}]`));
+			assert.ok(unfiltered.includes(`[${ref}] [parent task]`));
+			assert.match(text(await history({ op: "read", id: ref })), /\] \[parent task\] /u);
+		}
+		for (const entry of [owner, resumed]) {
+			assert.ok(hits.includes(`[${id(entry)}] [user] marker`), hits);
+		}
+		assert.ok(hits.includes(`[${id(edit)}] [context_edit] marker edited`), hits);
+		const page = text(await history({ op: "read", id: id(continued), offset: 40_000 }));
+		assert.match(page, /\[parent task\]/u);
+		assert.ok(page.endsWith(`${"x".repeat(100 + "[parent task] ".length)}marker continued`));
+	}
+});
+
+await test("history search keeps complete code points and speakers at both excerpt boundaries", async () => {
 	// The 100-unit lookback starts inside the first emoji. The other hit ends inside the last.
 	const history = await historyAt(tmpdir(), [
 		{
@@ -226,13 +286,14 @@ await test("history search keeps complete code points at both excerpt boundaries
 			type: "message",
 			id: "right",
 			parentId: "left",
-			message: { role: "user", content: `${"x".repeat(100)}needle${"y".repeat(293)}📨` },
+			message: { role: "assistant", content: `${"x".repeat(100)}needle${"y".repeat(293)}📨` },
 		},
 	]);
 	const result = text(await history({ op: "search", query: "needle" }));
 	assert.ok(result.isWellFormed());
-	assert.ok(result.includes(`[left] …📨${"x".repeat(99)}needle`));
-	assert.ok(result.includes(`[right] …${"x".repeat(100)}needle${"y".repeat(293)}…`));
+	assert.ok(result.includes(`[left] [user] …📨${"x".repeat(99)}needle`));
+	assert.ok(result.includes(`[right] [assistant] …${"x".repeat(100)}needle${"y".repeat(293)}…`));
+	assert.match(text(await history({ op: "read", id: "right", offset: 100 })), /\[assistant\]/u);
 });
 
 await test("archive search and later reads pass a nonmatching image beyond V8's string limit", async (t) => {

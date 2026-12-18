@@ -54,9 +54,9 @@ function entryReference(id: string): {
 function branchEntry(source: HistorySource, id: string): WindowedEntry | undefined {
 	const project = windowProjection();
 	for (const entry of source.branch()) {
-		const windowId = project(entry);
+		const state = project(entry);
 		const item =
-			entry.id === id ? toWindowedEntry(source.entry(id) ?? entry, windowId) : undefined;
+			entry.id === id ? toWindowedEntry(source.entry(id) ?? entry, state) : undefined;
 		if (item !== undefined) {
 			return item;
 		}
