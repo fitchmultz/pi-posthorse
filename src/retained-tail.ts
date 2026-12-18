@@ -6,6 +6,7 @@ import {
 	sessionProjection,
 	type SessionHost,
 } from "./host.ts";
+import { isMediaPart } from "./message-text.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
@@ -501,13 +502,6 @@ function envelopeIdentity(message: MessageLike): string {
 		message.nestedCalls,
 		message.excludeFromContext,
 	]);
-}
-
-function isMediaPart(part: unknown): part is { readonly type: string } {
-	if (!isRecord(part) || typeof part.type !== "string") {
-		return false;
-	}
-	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
 }
 
 // Pi's image processing and request budget, and pi-fitch-kit's Anthropic image guard.

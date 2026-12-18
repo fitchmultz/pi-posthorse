@@ -1,8 +1,8 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import { truncateHead } from "@earendil-works/pi-coding-agent";
-import { isRecord, presentText, type MessageLike } from "./contracts.ts";
-import { imagesOf, nestedToolCalls, textOf } from "./message-text.ts";
+import { isRecord, presentText, unknownArray, type MessageLike } from "./contracts.ts";
+import { isMediaPart, nestedToolCalls, textOf } from "./message-text.ts";
 import {
 	isCoreFileTool,
 	legacyCorePath,
@@ -88,8 +88,9 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	if (
 		(args.json !== undefined && args.json !== null) ||
 		text === "" ||
-		text.startsWith("Read image file [") ||
-		imagesOf(receipt.content).length > 0
+		unknownArray(receipt.content)?.some(isMediaPart) === true ||
+		// When conversion or resizing fails, Pi returns just the caption (with or without a path) and notice.
+		/^Read image file (?:.* )?\[image\/[^\]\n]+\]\n\[Image omitted: [^\n]+\]$/su.test(text)
 	) {
 		return undefined;
 	}

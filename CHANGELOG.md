@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After rollover, the working set lists attachments and omitted images as read without counting their captions as file lines.
+
 ## 0.10.96 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
