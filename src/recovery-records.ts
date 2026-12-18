@@ -1,4 +1,4 @@
-import { isReminderType, type EntryLike } from "./contracts.ts";
+import { isReminderType, PARENT_TASK_LABEL, type EntryLike } from "./contracts.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
 	boundedBlock,
@@ -43,7 +43,7 @@ function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | und
 	if (entry.type === "message" && entry.message?.role === "user") {
 		// Carry selection counts header characters. Equal-length labels keep the cutoff unchanged.
 		return origin.delegated
-			? { kind: "delegated", label: "parent task", content: entry.message.content }
+			? { kind: "delegated", label: PARENT_TASK_LABEL, content: entry.message.content }
 			: { kind: "owner", label: "owner input", content: entry.message.content };
 	}
 	if (origin.answer !== undefined) {

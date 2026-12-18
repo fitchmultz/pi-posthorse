@@ -110,6 +110,7 @@ export type EntryLike = {
 export type WindowedEntry = {
 	readonly entry: EntryLike;
 	readonly windowId: string;
+	readonly label: string;
 	readonly text: string;
 	readonly images: readonly JournalImage[];
 };
@@ -120,6 +121,7 @@ export type ProjectedEntry = {
 export type HistoryHit = {
 	readonly id: string;
 	readonly text: string;
+	readonly continuationLabel: string;
 	readonly headerLength: number;
 	readonly priority: 0 | 1;
 };
@@ -129,6 +131,7 @@ export type ReminderFingerprint = {
 	readonly reserveTokens?: number | undefined;
 };
 
+export const PARENT_TASK_LABEL = "parent task";
 export const MAX_HANDOFF_CHARS = 20_000;
 export const MAX_AUTOMATIC_HANDOFF_CHARS = 40_000;
 export const MAX_PAGE_CHARS = 40_000;
