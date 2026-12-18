@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.95 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+
 - Rollover keeps answers to questions asked inside Codemode when Fitch Kit records them, even if the script leaves them out of its output. Search history or read the entry ID to recover a clipped answer (PIF-401).
+
+<!-- npm-release:unreleased:end -->
+
+- Recover answers from nested questions and keep history links usable across directories (#304) ([87fc41f](https://github.com/fitchmultz/pi-posthorse/commit/87fc41faaa0323554e11e067f27131b340a5793a))
+
+### What's Changed
+
+- Recover answers from nested questions and keep history links usable across directories by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/304
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.94...v0.10.95
 
 ## 0.10.94 - 2026-12-18
 
