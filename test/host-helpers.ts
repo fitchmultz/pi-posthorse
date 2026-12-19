@@ -161,6 +161,7 @@ export interface HostFixtureOptions {
 }
 
 export interface HostFixture {
+	readonly cleanup: AsyncDisposableStack;
 	readonly cwd: string;
 	readonly agentDir: string;
 	readonly session: AgentSession;
@@ -250,13 +251,17 @@ async function createHostResourceLoader(
 	return resourceLoader;
 }
 
+function hasRuntimeDisposal(runtime: object): runtime is { readonly dispose: () => Promise<void> } {
+	return typeof Reflect.get(runtime, "dispose") === "function";
+}
+
 export async function hostFixture(
 	t: TestContext,
 	options: HostFixtureOptions = {},
 ): Promise<HostFixture> {
 	const temp = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-host-")));
-	const cleanup = new DisposableStack();
-	t.after(() => cleanup.dispose());
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
 	cleanup.defer(() => rmSync(temp, { recursive: true, force: true }));
 	t.diagnostic(`isolated fixture: ${temp}`);
 	const cwd = options.cwd ?? join(temp, "project");
@@ -271,6 +276,10 @@ export async function hostFixture(
 		credentials: new InMemoryCredentialStore(),
 		modelsPath: null,
 	});
+	// Pi only disposes runtimes it creates. This fixture supplies its own.
+	if (hasRuntimeDisposal(modelRuntime)) {
+		cleanup.defer(() => modelRuntime.dispose());
+	}
 	const settingsManager = SettingsManager.inMemory({
 		compaction: {
 			enabled: options.enabled ?? true,
@@ -311,6 +320,7 @@ export async function hostFixture(
 		},
 	});
 	return {
+		cleanup,
 		cwd,
 		agentDir,
 		session,

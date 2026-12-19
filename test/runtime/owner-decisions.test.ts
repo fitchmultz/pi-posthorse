@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
+import { isReplyParser } from "../../src/host.ts";
 import { replyContent } from "../../src/message-text.ts";
 import {
 	formatQuote,
@@ -420,8 +421,8 @@ await test("a reply with an introduction keeps each decision paired with its sel
 	const indexed = recover(manager);
 	roll(manager);
 	const carried = recover(manager);
-	const host: typeof sdk & { parseReplyBlock?: (input: string) => unknown } = sdk;
-	if (host.parseReplyBlock === undefined || host.parseReplyBlock(text) === null) {
+	const parseReplyBlock: unknown = Reflect.get(sdk, "parseReplyBlock");
+	if (!isReplyParser(parseReplyBlock) || parseReplyBlock(text) === null) {
 		assert.ok(first.includes(`entry ${id}]\n${text}`));
 		assert.ok(carried.includes(`entry ${id}]\n${text}`));
 		return;

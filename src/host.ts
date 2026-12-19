@@ -22,7 +22,7 @@ export type ReplyBlock = {
 	readonly reply: string;
 	readonly parts?: readonly { readonly quote: string | null; readonly reply: string }[];
 };
-function isReplyParser(value: unknown): value is (text: string) => ReplyBlock | null {
+export function isReplyParser(value: unknown): value is (text: string) => ReplyBlock | null {
 	return typeof value === "function";
 }
 // Only the host that defines the reply format can distinguish a selection from ordinary text.
