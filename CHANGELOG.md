@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.98 - 2026-12-19
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep Posthorse compatible with async session cleanup on Fitch Pi (#307) ([11b3be2](https://github.com/fitchmultz/pi-posthorse/commit/11b3be2e619bc2e9a5a10241c480460e959f4cfb))
+
+### What's Changed
+
+- Keep Posthorse compatible with async session cleanup on Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/307
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.97...v0.10.98
+
 ## 0.10.97 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
