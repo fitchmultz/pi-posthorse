@@ -34,7 +34,7 @@ function localExpansion(
 export function registerPosthorseMessages(pi: ExtensionAPI): void {
 	const states = new WeakMap<object, ExpansionState>();
 	const renderer: MessageRenderer = (message, options, theme) => {
-		const nativeToggle = "compactView" in options && options.compactView !== undefined;
+		const nativeToggle = typeof Reflect.get(options, "compactView") === "boolean";
 		const view = nativeToggle ? undefined : localExpansion(states, message, options.expanded);
 		const raw = textOf(message.content);
 		const previewRows = 3;

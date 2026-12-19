@@ -203,11 +203,7 @@ await test("fork notes start without a missing source note and reference it once
 	assert.equal(readFileSync(temporary, "utf8"), "unpublished checkpoint");
 });
 
-async function interactiveFork(
-	t: TestContext,
-	h: Awaited<ReturnType<typeof fixture>>,
-	entryId: string,
-) {
+async function interactiveFork(h: HostFixture, entryId: string) {
 	const services: AgentSessionServices = {
 		cwd: h.cwd,
 		agentDir: h.agentDir,
@@ -247,7 +243,7 @@ async function interactiveFork(
 			},
 		});
 	});
-	t.after(async () => {
+	h.cleanup.defer(async () => {
 		retainSession(
 			dirname(h.sessionManager.getSessionDir()),
 			runtime.session.sessionManager,
@@ -297,11 +293,7 @@ await test("fork notes retain deleted-worktree source roots across projects and 
 	assert.equal(existsSync(worktree), false, "source lookup must not recreate the deleted cwd");
 	await notesCall(child, { op: "write", path: "task.md", content: "private checkpoint" });
 	const childId = child.sessionManager.getSessionId();
-	const grandchild = await interactiveFork(
-		t,
-		child,
-		requireValue(child.sessionManager.getLeafId()),
-	);
+	const grandchild = await interactiveFork(child, requireValue(child.sessionManager.getLeafId()));
 	writeFileSync(childPath, "parent advanced after the fork");
 	const privateRead = await notesCall(grandchild, { op: "read", path: "task.md" });
 	assert.ok(privateRead.endsWith("private checkpoint"));
