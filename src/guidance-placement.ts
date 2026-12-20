@@ -1,8 +1,6 @@
-import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
-import type { SystemMessage } from "@earendil-works/pi-ai";
 import type { MessageLike, ProjectedEntry } from "./contracts.ts";
 import type { ProjectionCache, SessionContext } from "./epoch-cache.ts";
-import { sessionProjection } from "./host.ts";
+import { sessionProjection, type BorrowedMessage } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
 import { projectedMessageMatcher, type ProjectedMessageMatcher } from "./retained-tail.ts";
 
@@ -26,6 +24,7 @@ export type GuidancePlacement = {
 	readonly insertions: readonly GuidanceInsertion[];
 };
 
+type SystemMessage = Extract<BorrowedMessage, { role: "system" }>;
 type ContextMessage = MessageLike & { readonly role: string };
 
 const GUIDANCE_PREFIX = "<posthorse>\n";
@@ -76,11 +75,11 @@ function replaysGuidance(posthorse: string | null | undefined, plan: GuidancePla
 
 /** Keep Pi's saved section seed in the journal, but replay it at Posthorse's window anchors. */
 export function pruneReplayedGuidancePatches(
-	messages: ContextWithSystemEvent["messages"],
+	messages: readonly BorrowedMessage[],
 	leading: SystemMessage,
 	plan: GuidancePlan,
-): ContextWithSystemEvent["messages"] | undefined {
-	let edited: ContextWithSystemEvent["messages"] | undefined;
+): BorrowedMessage[] | undefined {
+	let edited: BorrowedMessage[] | undefined;
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message?.role !== "system" || message === leading) {
@@ -249,7 +248,7 @@ function collectUpdateInsertions(
  * an assistant reply locks the prefix.
  */
 export function resolveGuidancePlacement(
-	messages: ContextWithSystemEvent["messages"],
+	messages: readonly BorrowedMessage[],
 	ctx: SessionContext,
 	plan: GuidancePlan,
 	projectionCache?: ProjectionCache,

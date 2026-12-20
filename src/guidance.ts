@@ -1,8 +1,4 @@
-import type {
-	ContextWithSystemEvent,
-	ExtensionAPI,
-	ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
@@ -32,6 +28,7 @@ import {
 	type GuidanceUpdate,
 } from "./guidance-placement.ts";
 import {
+	type BorrowedMessage,
 	onReadOnlyContext,
 	sessionEntry,
 	sessionBranchMetadata,
@@ -533,9 +530,9 @@ function syncLeadingSection(options: SystemPromptOptionsLike | undefined, leadin
 	}
 }
 function applyGuidancePlacement(
-	input: ContextWithSystemEvent["messages"],
+	input: readonly BorrowedMessage[],
 	head: number,
-	pruned: ContextWithSystemEvent["messages"] | undefined,
+	pruned: BorrowedMessage[] | undefined,
 	placement: GuidancePlacement,
 ) {
 	const system = input[head];

@@ -1,4 +1,3 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
 	BoundaryResult,
 	ExtensionAPI,
@@ -25,6 +24,7 @@ import { registerContextTools } from "./context-tools.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import {
+	type BorrowedMessage,
 	onReadOnlyContext,
 	ownerQuestionRegistered as ownerQuestionTool,
 	sessionBranchMetadata,
@@ -96,12 +96,12 @@ const OPENAI_RESPONSES_APIS = new Set([
 	"azure-openai-responses",
 ]);
 function stripResponsesThinkingSignatures(
-	message: Extract<AgentMessage, { role: "assistant" }>,
-): Extract<AgentMessage, { role: "assistant" }> {
+	message: Extract<BorrowedMessage, { role: "assistant" }>,
+): Extract<BorrowedMessage, { role: "assistant" }> {
 	if (!OPENAI_RESPONSES_APIS.has(message.api)) {
 		return message;
 	}
-	type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
+	type AssistantBlock = Extract<BorrowedMessage, { role: "assistant" }>["content"][number];
 	let changed = false;
 	const content: AssistantBlock[] = [];
 	for (const block of message.content) {
@@ -121,7 +121,7 @@ function stripResponsesThinkingSignatures(
  * (`rs_...`) are bound to a discarded prefix and rejected on every subsequent turn. Strip only
  * those Responses signatures on replay, leaving Anthropic and other providers' thinking intact.
  */
-function stripRetainedThinkingSignatures(messages: readonly AgentMessage[]): AgentMessage[] {
+function stripRetainedThinkingSignatures(messages: readonly BorrowedMessage[]): BorrowedMessage[] {
 	return messages.map((message) =>
 		message.role === "assistant" ? stripResponsesThinkingSignatures(message) : message,
 	);
@@ -177,11 +177,11 @@ function preparationFileOps(preparation: {
 	return preparation.fileOps;
 }
 function reorderRetainedTail(
-	filtered: readonly AgentMessage[],
+	filtered: readonly BorrowedMessage[],
 	summaryIndex: number,
 	end: number,
-	summary: Extract<AgentMessage, { role: "compactionSummary" }>,
-): AgentMessage[] {
+	summary: Extract<BorrowedMessage, { role: "compactionSummary" }>,
+): BorrowedMessage[] {
 	const prefix = filtered.slice(0, summaryIndex);
 	const rawRetained = filtered.slice(summaryIndex + 1, end);
 	const retained =
