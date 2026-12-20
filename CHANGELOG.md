@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.99 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+
 - Posthorse starts from prebuilt JavaScript, loads history search on demand and avoids copying unchanged transcripts on hosts that support read-only hooks.
+
+<!-- npm-release:unreleased:end -->
+
+- Speed up Posthorse startup and avoid copying unchanged transcripts (#308) ([cd24ff7](https://github.com/fitchmultz/pi-posthorse/commit/cd24ff7ee6d515867437dded3daaca9ee5b8a804))
+
+### What's Changed
+
+- Speed up Posthorse startup and avoid copying unchanged transcripts by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/308
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.98...v0.10.99
 
 ## 0.10.98 - 2026-12-19
 
