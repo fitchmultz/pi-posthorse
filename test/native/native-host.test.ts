@@ -89,7 +89,7 @@ import {
 	type TranscriptMessages,
 } from "../host-helpers.ts";
 import { fixtureDisplay, fixtureResult } from "../results.ts";
-import type { HistoryParams } from "../../src/history-search.ts";
+import type { HistoryParams } from "../../src/history.ts";
 import type { NotesParams } from "../../src/notes.ts";
 import { createNotesStore } from "../../src/note-store.ts";
 import { fileTargets, HOST_PATH_MODE } from "../../src/core-tool-paths.ts";

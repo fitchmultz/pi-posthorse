@@ -1,6 +1,12 @@
 import { isAbsolute } from "node:path";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+	ContextEventResult,
+	ContextWithSystemEvent,
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionHandler,
+} from "@earendil-works/pi-coding-agent";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import {
 	OWNER_QUESTION_TOOL,
@@ -16,6 +22,20 @@ const INVALID_EXECUTION_CWD =
 
 // Fitch Pi leaves journal images on disk. Official Pi ignores the extra argument.
 const DEFER_IMAGES: { readonly images: "defer" } = { images: "defer" };
+
+type ContextHandler = ExtensionHandler<ContextWithSystemEvent, ContextEventResult>;
+
+/** Official Pi ignores the extra option; on supporting hosts the input is borrowed. */
+export function onReadOnlyContext(pi: Pick<ExtensionAPI, "on">, handler: ContextHandler): void {
+	const host: {
+		readonly on: (
+			event: "context_with_system",
+			callback: ContextHandler,
+			options: { readOnly: true },
+		) => void;
+	} = pi;
+	host.on("context_with_system", handler, { readOnly: true });
+}
 
 export type ReplyBlock = {
 	readonly quote: string;

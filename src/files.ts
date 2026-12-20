@@ -227,9 +227,9 @@ function gitRoot(dir: string, marker: string): string {
 	}
 	target = realpathSync(target);
 	const commonFile = join(target, "commondir");
-	const common = realpathSync(
-		existsSync(commonFile) ? resolve(target, readFileSync(commonFile, "utf8").trim()) : target,
-	);
+	const common = existsSync(commonFile)
+		? realpathSync(resolve(target, readFileSync(commonFile, "utf8").trim()))
+		: target;
 	return basename(common) === ".git" ? dirname(common) : common;
 }
 export function gitWorktreeRoot(cwd: string): string | undefined {
@@ -243,11 +243,7 @@ export function gitWorktreeRoot(cwd: string): string | undefined {
 	}
 }
 /** Conventional repos share the primary checkout; separate Git directories own their shared root. */
-function notesRoot(cwd: string): string {
-	const root = gitWorktreeRoot(cwd);
-	if (root === undefined) {
-		return cwd;
-	}
+function notesRoot(root: string): string {
 	try {
 		return gitRoot(root, join(root, ".git"));
 	} catch {
@@ -261,6 +257,10 @@ function packageRelativePath(installs: string, root: string): string | undefined
 		: undefined;
 }
 function projectPackageNotes(root: string, cwd: string): string | undefined {
+	// Ordinary projects cannot be package installs. Avoid probing every ancestor again.
+	if (!cwd.includes(CONFIG_DIR_NAME)) {
+		return undefined;
+	}
 	let moved: string | undefined;
 	let checkout = root;
 	for (let dir = cwd; dirname(dir) !== dir; dir = dirname(dir)) {
@@ -285,9 +285,9 @@ function projectPackageNotes(root: string, cwd: string): string | undefined {
  * Pi's package manager installs Git sources in <agent>/git or <project>/.pi/git and runs
  * `git clean -fdx` inside their checkouts on update. Keep notes alongside, not inside, that tree.
  */
-function packageNotes(root: string, cwd: string): string | undefined {
+function packageNotes(root: string, cwd: string, checkout: string): string | undefined {
 	// Pi cleans only the checkouts; folders that hold several of them keep their own notes.
-	if (!existsSync(join(root, ".git"))) {
+	if (root !== checkout && !existsSync(join(root, ".git"))) {
 		return;
 	}
 	const agentDir = getAgentDir();
@@ -297,7 +297,8 @@ function packageNotes(root: string, cwd: string): string | undefined {
 		root,
 	);
 	return path === undefined
-		? (projectPackageNotes(root, cwd) ?? projectPackageNotes(root, root))
+		? (projectPackageNotes(root, cwd) ??
+				(root === cwd ? undefined : projectPackageNotes(root, root)))
 		: join(agentDir, "notes", path);
 }
 /** A hard link publishes a complete note without replacing a concurrent writer's file. */
@@ -395,9 +396,13 @@ function mergeCheckoutNotes(local: string, moved: string): void {
 }
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
-	const root = notesRoot(cwd);
+	const checkout = gitWorktreeRoot(cwd);
+	if (checkout === undefined) {
+		return join(cwd, CONFIG_DIR_NAME, "notes");
+	}
+	const root = notesRoot(checkout);
 	const local = join(root, CONFIG_DIR_NAME, "notes");
-	const moved = packageNotes(root, cwd);
+	const moved = packageNotes(root, cwd, checkout);
 	if (
 		moved !== undefined &&
 		lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true

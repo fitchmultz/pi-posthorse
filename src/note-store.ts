@@ -13,6 +13,7 @@ import {
 	sessionBranchMetadata,
 	sessionEntriesMetadata,
 	type EventHost,
+	type ExecutionCwdQuery,
 } from "./host.ts";
 import { NoteInventory } from "./note-inventory.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
@@ -191,7 +192,7 @@ export class SessionNotes {
 			existsSync(notePath(this.binding, path))
 		);
 	}
-	record(files: NoteTouchRecord["files"], call: NoteCall): void {
+	record(files: NoteTouchRecord["files"], call: NoteCall, paths?: Map<string, string>): void {
 		if (files.length === 0) {
 			return;
 		}
@@ -201,8 +202,9 @@ export class SessionNotes {
 				// Includes append (no directory change) and verified edits through other tools.
 				this.inventory.invalidate(this.binding, file.path);
 				this.#owned.add(noteLookupKey(file.path));
-				const path = canonicalPath(notePath(file, file.path));
-				this.#revisions.set(path, this.revision(path) + 1);
+				const resolved = paths ?? new Map<string, string>();
+				const path = canonicalPath(notePath(file, file.path, resolved), resolved);
+				this.#revisions.set(path, (this.#revisions.get(path) ?? 0) + 1);
 			}
 		}
 		this.#pi.appendEntry(NOTES_TOUCH, {
@@ -410,7 +412,7 @@ function sessionKey(ctx: ExtensionContext): string {
 	return `${header.id}\0${header.timestamp}`;
 }
 export type NotesStore = {
-	readonly get: (ctx: ExtensionContext, purpose?: "tracking") => Promise<SessionNotes>;
+	readonly get: (ctx: ExtensionContext, tracking?: ExecutionCwdQuery) => Promise<SessionNotes>;
 	readonly recovery: (ctx: ExtensionContext) => NotesRecovery;
 	readonly startCall: (id: string, parent: string | undefined) => NoteCall;
 	readonly finishCall: (id: string) => void;
@@ -496,10 +498,13 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 			owner = key;
 		}
 	};
-	const targetNotesRoot = (ctx: ExtensionContext, purpose?: "tracking"): string => {
+	const targetNotesRoot = (ctx: ExtensionContext, tracking?: ExecutionCwdQuery): string => {
 		selectOwner(ctx);
-		const queried = queryExecutionCwd(pi.events, ctx);
-		const root = resolveRoot(queried.resolve(), purpose);
+		const queried = tracking ?? queryExecutionCwd(pi.events, ctx);
+		const root = resolveRoot(
+			queried.resolve(),
+			tracking === undefined ? undefined : "tracking",
+		);
 		if (queried.active) {
 			return root;
 		}
@@ -507,10 +512,10 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		return launch.pinned ?? root;
 	};
 
-	const get = (ctx: ExtensionContext, purpose?: "tracking"): Promise<SessionNotes> => {
+	const get = (ctx: ExtensionContext, tracking?: ExecutionCwdQuery): Promise<SessionNotes> => {
 		let key: string;
 		try {
-			key = targetNotesRoot(ctx, purpose);
+			key = targetNotesRoot(ctx, tracking);
 		} catch (error) {
 			return Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}

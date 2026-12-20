@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Posthorse starts from prebuilt JavaScript, loads history search on demand and avoids copying unchanged transcripts on hosts that support read-only hooks.
+
 ## 0.10.98 - 2026-12-19
 
 <!-- npm-release:unreleased:start -->

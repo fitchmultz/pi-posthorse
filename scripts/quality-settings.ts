@@ -20,7 +20,8 @@ const requiredScripts = {
 	"lint:fix:oxlint": "oxlint --fix .",
 	format: "oxfmt --write .",
 	"format:check": "oxfmt --check .",
-	build: "npm pack --dry-run",
+	build: "node scripts/build.mjs && npm pack --dry-run --ignore-scripts",
+	prepare: "node scripts/prepare.mjs",
 	verify: "node scripts/toolchain-policy.ts && node scripts/verify.ts quality:policy quality:config lint:oxlint format:check check test build",
 	"check:compat": "node scripts/verify.ts check test",
 	"check:static":
@@ -145,7 +146,7 @@ export function settingsProblems(
 	}
 	if (
 		readFileSync(resolve(root, ".gitignore"), "utf8").replaceAll("\r\n", "\n") !==
-		"node_modules/\n"
+		"node_modules/\n/dist/\n"
 	) {
 		problems.push(".gitignore: qualify changed formatter/linter ignore coverage");
 	}

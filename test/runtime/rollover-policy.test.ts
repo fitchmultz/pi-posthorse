@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue, record, stringValue } from "../harness.ts";
+import { buildGuidance } from "../../src/budget.ts";
+import { wrapGuidanceSection } from "../../src/guidance-placement.ts";
 import { buildAutoHandoff } from "../../src/recovery.ts";
 import {
 	type TestContext,
@@ -13,6 +15,7 @@ import {
 	setup,
 	toolText,
 	guidanceFor,
+	projectContext,
 	run,
 	turnEnd,
 	usageContext,
@@ -701,7 +704,11 @@ await test("each safety evaluation reads native usage and policy once, including
 			customType: "posthorse-reminder",
 			details: { windowId: "initial", contextWindow: 100_000, reserveTokens: 16_384 },
 		};
-		const head = { role: "system", content: "" };
+		const head = {
+			role: "system",
+			content: "",
+			sections: { posthorse: guidanceFor(handlers, context) },
+		};
 		assert.deepEqual(
 			await once(
 				() =>
@@ -883,11 +890,11 @@ await test("guidance uses request-local sections and preserves custom or forced 
 	const event = {
 		messages: [{ role: "system", content: "Forced instructions", timestamp: 0 }],
 	};
-	requireValue(handlers.get("context_with_system"))(event, context);
+	const forced = projectContext(handlers, context, event.messages);
 	assert.equal(forcedOptions.forceSystemPrompt, "Forced instructions");
-	assert.equal(requireValue(event.messages[0]).content, "Forced instructions");
+	assert.equal(requireValue(forced[0]).content, "Forced instructions");
 	assert.match(
-		requireValue(event.messages[1]).content,
+		stringValue(requireValue(forced[1]).content),
 		/Configured context capacity: 100,000 tokens/,
 	);
 
@@ -898,9 +905,8 @@ await test("guidance uses request-local sections and preserves custom or forced 
 			{ role: "compactionSummary", summary: "Earlier work", tokensBefore: 0, timestamp: 0 },
 		],
 	};
-	requireValue(handlers.get("context_with_system"))(compacted, context);
 	assert.deepEqual(
-		compacted.messages.map((message) => message.role),
+		projectContext(handlers, context, compacted.messages).map((message) => message.role),
 		["system", "system", "custom", "compactionSummary"],
 		"the hidden guidance follows every leading system message",
 	);
@@ -910,17 +916,20 @@ await test("guidance uses request-local sections and preserves custom or forced 
 	const continuing = {
 		messages: [{ role: "system", content: "Forced instructions", timestamp: 0 }],
 	};
-	requireValue(handlers.get("context_with_system"))(continuing, context);
-	assert.equal(continuing.messages.length, 2, "a continuing turn keeps forced guidance");
+	assert.equal(
+		projectContext(handlers, context, continuing.messages).length,
+		2,
+		"a continuing turn keeps forced guidance",
+	);
 
 	requireValue(handlers.get("agent_settled"))({}, context);
 	const settled = [
 		{ role: "system", content: "Forced instructions", sections: record({}), timestamp: 0 },
 	];
-	requireValue(handlers.get("context_with_system"))({ messages: settled }, context);
-	assert.equal(settled.length, 1, "a settled run clears the forced-prompt options");
+	const projected = projectContext(handlers, context, settled);
+	assert.equal(projected.length, 1, "a settled run clears the forced-prompt options");
 	assert.match(
-		stringValue(requireValue(settled[0]).sections.posthorse),
+		stringValue(record(requireValue(projected[0]).sections).posthorse),
 		/Configured context capacity: 100,000 tokens/,
 	);
 });
@@ -967,7 +976,11 @@ await test("disabling compaction filters persisted reminders without changing hi
 		},
 	};
 	const owner = { role: "user", content: "continue" };
-	const head = { role: "system", content: "" };
+	const head = {
+		role: "system",
+		content: "",
+		sections: { posthorse: guidanceFor(handlers, context) },
+	};
 	assert.equal(
 		requireValue(handlers.get("context_with_system"))(
 			{ messages: [head, owner, reminder] },
@@ -976,13 +989,18 @@ await test("disabling compaction filters persisted reminders without changing hi
 		undefined,
 	);
 	enabled = false;
+	const disabled = {
+		...head,
+		sections: { posthorse: wrapGuidanceSection(buildGuidance(context)) },
+	};
+	assert.match(disabled.sections.posthorse, /Pi compaction is disabled/);
 	assert.deepEqual(
 		requireValue(handlers.get("context_with_system"))(
 			{ messages: [head, owner, reminder] },
 			context,
 		),
 		{
-			messages: [head, owner],
+			messages: [disabled, owner],
 		},
 	);
 	assert.equal(requireValue(branch[0]).content, "Checkpoint now", "raw history stays intact");
@@ -1019,7 +1037,11 @@ await test("reminder-free context never reads history", async () => {
 
 await test("context filtering removes reminders from an older window or a different budget", async () => {
 	const { handlers, context } = await setup();
-	const head = { role: "system", content: "" };
+	const head = {
+		role: "system",
+		content: "",
+		sections: { posthorse: guidanceFor(handlers, context) },
+	};
 
 	const current = {
 		role: "custom",

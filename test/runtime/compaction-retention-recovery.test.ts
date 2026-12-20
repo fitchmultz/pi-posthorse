@@ -30,7 +30,14 @@ import {
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { renderSessionNotes } from "../../src/recovery-notes.ts";
 import { automaticRecovery } from "../../src/retention.ts";
-import { fixturePolicy, loadFixture, record, requireValue } from "../harness.ts";
+import {
+	deepFreeze,
+	fixturePolicy,
+	loadFixture,
+	record,
+	requireValue,
+	stringValue,
+} from "../harness.ts";
 
 async function loadPosthorseFixture() {
 	const loaded = await loadFixture(createPosthorse(fixturePolicy));
@@ -340,7 +347,7 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 		let changed: unknown;
 		for (const handler of contextHandlers) {
 			const out: unknown = await handler(
-				{ type: "context_with_system", messages: current },
+				{ type: "context_with_system", messages: deepFreeze(current) },
 				ctx,
 			);
 			if (out !== undefined) {
@@ -489,7 +496,12 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 
 	// When a valid providerSummary.block holds the retained tail, signatures must stay untouched.
 	const blockSystem = Object.assign(
-		{ role: "system" as const, content: "System.", timestamp: 1 },
+		{
+			role: "system" as const,
+			content: "System.",
+			timestamp: 1,
+			sections: { posthorse: stringValue(record(record(outMessages[0]).sections).posthorse) },
+		},
 		{
 			providerSummary: {
 				provider: "openai-codex",

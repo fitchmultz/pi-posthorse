@@ -42,7 +42,7 @@ export function fixture(options: FixtureOptions): {
 			);
 		}
 		writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));
-		writeFileSync(join(root, ".gitignore"), "node_modules/\n");
+		writeFileSync(join(root, ".gitignore"), "node_modules/\n/dist/\n");
 		const compiler = readObject(join(repository, "tsconfig.json"));
 		assert.ok(objectValue(compiler.compilerOptions));
 		writeFileSync(

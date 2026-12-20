@@ -24,7 +24,11 @@ import {
 import { registerContextTools } from "./context-tools.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
-import { ownerQuestionRegistered as ownerQuestionTool, sessionBranchMetadata } from "./host.ts";
+import {
+	onReadOnlyContext,
+	ownerQuestionRegistered as ownerQuestionTool,
+	sessionBranchMetadata,
+} from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
 import {
 	capacityError,
@@ -49,6 +53,7 @@ type RolloverResources = {
 	readonly projection?: ProjectionCache | undefined;
 };
 import {
+	NO_REMINDERS,
 	createReminderLookup,
 	persistSuppressedReminders,
 	reminderDecision,
@@ -203,16 +208,13 @@ function registerReminderFilter(
 	reminders: ReminderLookup,
 	retainedTail: RetainedTailLookup,
 ): void {
-	pi.on("context_with_system", (event, ctx) => {
-		const { stale, staleKey, removable, newlySuppressedIds } = reminderFilter(
-			event.messages,
-			ctx,
-			policy(ctx),
-			reminders,
-		);
-		const filtered = event.messages.some(removable)
-			? event.messages.filter((message, index) => !removable(message, index))
-			: event.messages;
+	onReadOnlyContext(pi, (event, ctx) => {
+		const filter = reminderFilter(event.messages, ctx, policy(ctx), reminders);
+		const { stale, staleKey, removable, newlySuppressedIds } = filter;
+		const filtered =
+			filter !== NO_REMINDERS && event.messages.some(removable)
+				? event.messages.filter((message, index) => !removable(message, index))
+				: event.messages;
 		if (newlySuppressedIds.length > 0) {
 			persistSuppressedReminders(pi, newlySuppressedIds);
 		}
