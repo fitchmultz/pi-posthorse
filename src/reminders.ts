@@ -190,15 +190,21 @@ function staleKeyOf(compactionDisabled: boolean, fingerprint: ReminderFingerprin
 		? "disabled"
 		: `${fingerprint.windowId}\0${fingerprint.contextWindow ?? ""}\0${fingerprint.reserveTokens ?? ""}`;
 }
+const neverRemovable = (): boolean => false;
+export const NO_REMINDERS: ReminderFilterResult = {
+	stale: neverRemovable,
+	staleKey: "none",
+	removable: neverRemovable,
+	newlySuppressedIds: [],
+};
 export function reminderFilter(
 	messages: readonly ContextMessage[],
 	ctx: SessionContext,
 	host: PolicyContext,
 	reminders: ReminderLookup,
 ): ReminderFilterResult {
-	const never = () => false;
 	if (!messages.some(isReminderMessage)) {
-		return { stale: never, staleKey: "none", removable: never, newlySuppressedIds: [] };
+		return NO_REMINDERS;
 	}
 	const budget = budgetFor(host);
 	const compactionDisabled =

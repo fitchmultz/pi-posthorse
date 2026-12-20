@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import {
@@ -23,10 +23,13 @@ import {
 	resolveGuidancePlacement,
 	unwrapGuidanceSection,
 	wrapGuidanceSection,
+	type GuidancePlacement,
 	type GuidancePlan,
 	type GuidanceUpdate,
 } from "./guidance-placement.ts";
 import {
+	type BorrowedMessage,
+	onReadOnlyContext,
 	sessionEntry,
 	sessionBranchMetadata,
 	sessionIdentity,
@@ -460,6 +463,23 @@ function projectedSessionMessages(ctx: ExtensionContext, projection: ProjectionC
 		? sessionMessages(ctx.sessionManager)
 		: projection.read(ctx).messages;
 }
+/** Undefined means no structured system message; null means one exists without a live seed. */
+function latestPosthorseSection(messages: TranscriptMessages): string | null | undefined {
+	let fallback: null | undefined;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message?.role !== "system" || !("sections" in message) || !isRecord(message.sections)) {
+			continue;
+		}
+		fallback = null;
+		if (Object.hasOwn(message.sections, "posthorse")) {
+			// A null patch deletes the section. Never fall back to an older seed.
+			const value = message.sections.posthorse;
+			return typeof value === "string" ? value : null;
+		}
+	}
+	return fallback;
+}
 function runStartGuidanceBody(
 	ctx: ExtensionContext,
 	policy: SnapshotReader,
@@ -473,19 +493,18 @@ function runStartGuidanceBody(
 	} = {},
 ): string | undefined {
 	const messages = projectedSessionMessages(ctx, projection);
-	const existing = getCurrentSystemMessage(messages)?.sections?.posthorse;
+	const existing = latestPosthorseSection(messages);
 	if (typeof existing === "string") {
 		return unwrapGuidanceSection(existing);
 	}
 	if (replayOnly) {
 		return undefined;
 	}
-	const hasSystem = messages.some(
-		(message) =>
-			message.role === "system" && "sections" in message && isRecord(message.sections),
-	);
-	const hasAssistant = messages.some((message) => message.role === "assistant");
-	if (hasSystem && hasAssistant && !awaitsFirstUnforcedPrompt(ctx)) {
+	if (
+		existing === null &&
+		messages.some((message) => message.role === "assistant") &&
+		!awaitsFirstUnforcedPrompt(ctx)
+	) {
 		return undefined;
 	}
 	return windowGuidance.preview(ctx, policy(ctx));
@@ -504,6 +523,37 @@ function unsetPreviewSections(value: unknown): Readonly<Record<string, unknown>>
 	}
 	const prototype: unknown = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null ? value : undefined;
+}
+function syncLeadingSection(options: SystemPromptOptionsLike | undefined, leading: string): void {
+	if (options !== undefined && options.sections?.posthorse !== leading) {
+		Reflect.set(options, "sections", { ...options.sections, posthorse: leading });
+	}
+}
+function applyGuidancePlacement(
+	input: readonly BorrowedMessage[],
+	head: number,
+	pruned: BorrowedMessage[] | undefined,
+	placement: GuidancePlacement,
+) {
+	const system = input[head];
+	if (system?.role !== "system") {
+		return;
+	}
+	const wrapped = wrapGuidanceSection(placement.leading);
+	const replaceHead = system.sections?.posthorse !== wrapped;
+	if (!replaceHead && pruned === undefined && placement.insertions.length === 0) {
+		return;
+	}
+	const messages = pruned ?? input.slice();
+	if (replaceHead) {
+		messages[head] = { ...system, sections: { ...system.sections, posthorse: wrapped } };
+	}
+	let offset = 0;
+	for (const item of placement.insertions) {
+		messages.splice(item.at + offset, 0, guidanceUpdateMessage(item.text));
+		offset += 1;
+	}
+	return { messages };
 }
 export function registerGuidance(
 	pi: Pick<ExtensionAPI, "on" | "events" | "appendEntry">,
@@ -554,10 +604,11 @@ export function registerGuidance(
 		promptOptions = undefined;
 		seededWrapped = undefined;
 	});
-	pi.on("context_with_system", (event, ctx) => {
+	onReadOnlyContext(pi, (event, ctx) => {
 		const plan = windowGuidance.plan(ctx, policy(ctx));
-		const system = event.messages.find((message) => message.role === "system");
-		if (system === undefined) {
+		const head = event.messages.findIndex((message) => message.role === "system");
+		const system = event.messages[head];
+		if (system?.role !== "system") {
 			return;
 		}
 		if (promptOptions?.forceSystemPrompt !== undefined) {
@@ -575,28 +626,22 @@ export function registerGuidance(
 			// until the host projects forced text before context_with_system.
 			// After a compaction a second system message (the tool update) can follow the first.
 			const conversation = event.messages.findIndex((message) => message.role !== "system");
-			event.messages.splice(conversation === -1 ? event.messages.length : conversation, 0, {
-				role: "custom",
-				customType: "posthorse-guidance",
-				content: plan.current,
-				display: false,
-				timestamp: 0,
-			});
-			return;
+			const messages = event.messages.toSpliced(
+				conversation === -1 ? event.messages.length : conversation,
+				0,
+				{
+					role: "custom",
+					customType: "posthorse-guidance",
+					content: plan.current,
+					display: false,
+					timestamp: 0,
+				},
+			);
+			return { messages };
 		}
-		pruneReplayedGuidancePatches(event.messages, plan);
-		const placement = resolveGuidancePlacement(event.messages, ctx, plan, projection);
-		if (promptOptions !== undefined) {
-			writePosthorseSection(promptOptions, placement.leading);
-		}
-		system.sections = {
-			...system.sections,
-			posthorse: wrapGuidanceSection(placement.leading),
-		};
-		let offset = 0;
-		for (const item of placement.insertions) {
-			event.messages.splice(item.at + offset, 0, guidanceUpdateMessage(item.text));
-			offset += 1;
-		}
+		const pruned = pruneReplayedGuidancePatches(event.messages, system, plan);
+		const placement = resolveGuidancePlacement(pruned ?? event.messages, ctx, plan, projection);
+		syncLeadingSection(promptOptions, placement.leading);
+		return applyGuidancePlacement(event.messages, head, pruned, placement);
 	});
 }

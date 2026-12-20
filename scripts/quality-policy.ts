@@ -5,10 +5,14 @@ import { sourcePolicies } from "./quality-source.ts";
 import { inspectSuppressions } from "./quality-directives.ts";
 import { resolvedLint, settingsProblems, testProfileFiles } from "./quality-settings.ts";
 
-/** Only Git internals and npm dependencies are outside this handwritten repository inventory. */
+/** Exclude Git internals, dependencies and the generated root bundle. */
 function inventory(root: string, dir = ""): string[] {
 	return readdirSync(resolve(root, dir), { withFileTypes: true }).flatMap((entry) => {
-		if (entry.name === ".git" || entry.name === "node_modules") {
+		if (
+			entry.name === ".git" ||
+			entry.name === "node_modules" ||
+			(dir === "" && entry.name === "dist")
+		) {
 			return [];
 		}
 		const file = dir === "" ? entry.name : `${dir}/${entry.name}`;

@@ -15,6 +15,7 @@
 		"url": "git+https://github.com/fitchmultz/pi-posthorse.git"
 	},
 	"files": [
+		"dist",
 		"index.ts",
 		"ui.ts",
 		"src"
@@ -29,7 +30,8 @@
 		"lint:fix": "node scripts/verify.ts quality:policy quality:config lint:fix:oxlint",
 		"format": "oxfmt --write .",
 		"format:check": "oxfmt --check .",
-		"build": "npm pack --dry-run",
+		"build": "node scripts/build.mjs && npm pack --dry-run --ignore-scripts",
+		"prepare": "node scripts/prepare.mjs",
 		"verify": "node scripts/toolchain-policy.ts && node scripts/verify.ts quality:policy quality:config lint:oxlint format:check check test build",
 		"check:compat": "node scripts/verify.ts check test",
 		"check:static": "node scripts/toolchain-policy.ts && node scripts/verify.ts quality:policy quality:config lint:oxlint format:check test:static",
@@ -49,6 +51,7 @@
 		"@earendil-works/pi-coding-agent": "1.10.0",
 		"@earendil-works/pi-tui": "1.10.0",
 		"@types/node": "24.19.5",
+		"esbuild": "0.28.2",
 		"oxc-parser": "0.163.0",
 		"oxfmt": "0.83.0",
 		"oxlint": "1.98.0",
@@ -86,7 +89,7 @@
 	"packageManager": "npm@12.2.3",
 	"pi": {
 		"extensions": [
-			"./index.ts"
+			"./dist/index.js"
 		],
 		"image": "https://raw.githubusercontent.com/fitchmultz/pi-posthorse/main/diagram.png"
 	}

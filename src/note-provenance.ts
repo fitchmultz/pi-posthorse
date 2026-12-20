@@ -6,8 +6,7 @@ import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
 import { noteLookupKey, pathComparisonKey } from "./paths.ts";
-import { sessionLines } from "./session-lines.ts";
-import { parseSessionLine } from "./session-files.ts";
+import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
 import {

@@ -10,7 +10,8 @@ import { textResult, type TextResult } from "./ui/display.ts";
 import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
 import { cursorFor as cursorAt } from "./history-cursor.ts";
 import { entrySkills } from "./history-entries.ts";
-import { MAX_SEARCH_LIMIT, type HistoryMatches, type HistoryParams } from "./history-search.ts";
+import { MAX_SEARCH_LIMIT, type HistoryParams } from "./history.ts";
+import type { HistoryMatches } from "./history-search.ts";
 import type { PageAccess } from "./paging.ts";
 
 type Continuation<Position> =

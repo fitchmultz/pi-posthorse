@@ -118,6 +118,17 @@ export function requireValue<T>(value: T | null | undefined, label = "fixture va
 	return value;
 }
 
+export function deepFreeze<T>(value: T): T {
+	if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+		Object.freeze(value);
+		const children: unknown[] = Object.values(value);
+		for (const child of children) {
+			deepFreeze(child);
+		}
+	}
+	return value;
+}
+
 export function record(value: unknown): Record<string, unknown> {
 	assert.ok(isRecord(value));
 	return value;

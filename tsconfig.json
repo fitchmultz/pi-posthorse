@@ -29,6 +29,7 @@
 		"src/**/*.ts",
 		"test/**/*.ts",
 		"test/**/*.mjs",
+		"scripts/**/*.mjs",
 		"scripts/**/*.ts"
 	]
 }

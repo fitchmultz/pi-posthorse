@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
+	deepFreeze,
 	executeFixtureTool,
 	fixturePolicy,
 	loadFixture,
@@ -249,15 +250,31 @@ export function toolText(result: {
 	return result.content.map((part) => part.text ?? "").join("\n");
 }
 
+export function projectContext(
+	handlers: { readonly get: (name: string) => Handler | undefined },
+	context: ContextInput,
+	messages: readonly Record<string, unknown>[],
+): readonly Record<string, unknown>[] {
+	const result = requireValue(handlers.get("context_with_system"))(
+		{ messages: deepFreeze(messages) },
+		context,
+	);
+	if (result === undefined) {
+		return messages;
+	}
+	const projected = record(result).messages;
+	assert.ok(Array.isArray(projected));
+	return projected.map(record);
+}
+
 export function guidanceFor(
 	handlers: { readonly get: (name: string) => Handler | undefined },
 	context: ContextInput,
 ): string {
-	const event = {
-		messages: [{ role: "system", content: "", sections: record({}), timestamp: 0 }],
-	};
-	requireValue(handlers.get("context_with_system"))(event, context);
-	return stringValue(requireValue(event.messages[0]).sections.posthorse);
+	const projected = projectContext(handlers, context, [
+		{ role: "system", content: "", sections: {}, timestamp: 0 },
+	]);
+	return stringValue(record(requireValue(projected[0]).sections).posthorse);
 }
 
 /** Calibrate fake native usage so an exact page boundary includes the delivered guidance. */

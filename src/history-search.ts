@@ -1,4 +1,4 @@
-import { Type, type Static } from "typebox";
+import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, type HistoryParams } from "./history.ts";
 import { dirname } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { destinationHistoryDir } from "./session-project-scope.ts";
@@ -7,13 +7,11 @@ import type { ArchiveOffsets } from "./archive-filter.ts";
 import { searchIndexed } from "./archive-index.ts";
 import type { LineMatcher } from "./session-lines.ts";
 import {
-	isRecord,
 	isReminderType,
 	presentText,
 	requireValue,
 	type EntryLike,
 	type HistoryHit,
-	type Immutable,
 	type ProjectedEntry,
 	type WindowedEntry,
 } from "./contracts.ts";
@@ -30,65 +28,6 @@ import {
 	type SessionScope,
 } from "./session-files.ts";
 
-const DEFAULT_SEARCH_LIMIT = 10;
-export const MAX_SEARCH_LIMIT = 50;
-
-export const historyParameters = Type.Object(
-	{
-		op: Type.Enum(["search", "read"], {
-			type: "string",
-			description: "Operation to perform",
-		}),
-		query: Type.Optional(
-			Type.String({ description: "Case-insensitive text to find (search)" }),
-		),
-		id: Type.Optional(
-			Type.String({ description: "Entry id exactly as search printed it (read)" }),
-		),
-		all: Type.Optional(
-			Type.Boolean({
-				description: "Also search this project's other sessions and child runs",
-			}),
-		),
-		limit: Type.Optional(
-			Type.Integer({
-				description: `Search only: maximum results per page (1–${MAX_SEARCH_LIMIT}, default ${DEFAULT_SEARCH_LIMIT}). Omit for read; use its returned offset and imageOffset, if shown.`,
-				minimum: 1,
-			}),
-		),
-		cursor: Type.Optional(
-			Type.String({
-				description:
-					"Continuation from the previous search page; keep query and all unchanged",
-				maxLength: 512,
-			}),
-		),
-		offset: Type.Optional(
-			Type.Integer({
-				description: "Read only: character offset from the previous page (default 0)",
-				minimum: 0,
-			}),
-		),
-		imageOffset: Type.Optional(
-			Type.Integer({
-				description: "First image to return (read); use the value from the continuation",
-				minimum: 0,
-			}),
-		),
-	},
-	{ additionalProperties: false },
-);
-export type HistoryParams = Immutable<Static<typeof historyParameters>>;
-export function prepareHistoryArguments(args: unknown): unknown {
-	if (!isRecord(args) || !Object.hasOwn(args, "operation") || args.operation === undefined) {
-		return args;
-	}
-	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== args.operation) {
-		return args;
-	}
-	const { operation, ...rest } = args;
-	return { ...rest, op: operation };
-}
 export type HistorySource = {
 	readonly launchScope: SessionScope;
 	readonly agentDir?: () => string;

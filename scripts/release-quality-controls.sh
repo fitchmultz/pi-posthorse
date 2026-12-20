@@ -17,12 +17,13 @@ cp .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json "$worktree
 cp -R scripts "$worktree/"
 cp -R .github/workflows "$worktree/.github/"
 cp src/contracts.ts src/boundary.ts "$worktree/src/"
+printf '%s\n' 'export * from "./src/boundary.ts";' > "$worktree/index.ts"
 cp test/pi-loader.ts "$worktree/test/"
 cp test/static/boundary.test.ts "$worktree/test/static/"
 source_tree="$(git rev-parse 'HEAD^{tree}')"
 cd "$worktree"
 git init --quiet
-git add .
+git add -- .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json index.ts scripts .github/workflows src test
 ln -s "$source_root/node_modules" node_modules
 {
   printf 'source=%s\ntree=%s\n' "$source_sha" "$source_tree"

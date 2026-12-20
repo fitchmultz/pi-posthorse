@@ -140,10 +140,11 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 		!path.includes("\0") &&
 		!path.split(/[/\\]/u).includes("..")
 	) {
-		const targetDirectory = canonicalPath(scopeDirectory(scope));
+		const paths = new Map<string, string>();
+		const targetDirectory = canonicalPath(scopeDirectory(scope), paths);
 		const resolved = resolve(path);
 		const matched = ancestorsOf(resolved).find((ancestor) =>
-			samePath(canonicalPath(ancestor), targetDirectory),
+			samePath(canonicalPath(ancestor, paths), targetDirectory),
 		);
 		if (matched !== undefined) {
 			return noteRelative(relative(matched, resolved));
@@ -151,36 +152,53 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 	}
 	return noteRelative(path);
 }
-/** Use on-disk spelling for existing ancestors, leaving missing segments unchanged. */
-export function canonicalPath(path: string): string {
-	let absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+function absoluteSpelling(path: string): string {
 	if (
 		process.platform === "win32" &&
 		(hasWindowsDrivePrefix(path) || isAbsolute(path)) &&
 		!isFullyQualifiedWindowsPath(path)
 	) {
-		absolute = resolve(path);
+		return resolve(path);
 	}
+	// Do not collapse ".." before the OS traverses symlinks.
+	return isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+}
+/** Use on-disk spelling for existing ancestors, leaving missing segments unchanged. */
+export function canonicalPath(path: string, paths?: Map<string, string>): string {
+	const absolute = absoluteSpelling(path);
+	const cached = paths?.get(absolute);
+	if (cached !== undefined) {
+		return cached;
+	}
+	let canonical: string;
 	try {
-		return realpathSync.native(absolute);
+		canonical = realpathSync.native(absolute);
 	} catch (error) {
 		const code = errorCode(error);
 		if (code !== "ENOENT" && code !== "ENOTDIR") {
 			throw error;
 		}
 		const parent = dirname(absolute);
-		return parent === absolute
-			? absolute
-			: join(canonicalPath(parent), relative(parent, absolute));
+		canonical =
+			parent === absolute
+				? absolute
+				: join(canonicalPath(parent, paths), relative(parent, absolute));
 	}
+	paths?.set(absolute, canonical);
+	return canonical;
 }
-export function notePath(scope: NoteScope, path: string): string {
+export function notePath(
+	scope: NoteScope,
+	path: string,
+	paths = new Map<string, string>(),
+): string {
 	const directory = scopeDirectory(scope);
 	const target = join(directory, noteRelative(path));
-	const canonical = canonicalPath(target);
-	const escapesPrivate = scope.scope !== "" && !inside(canonicalPath(directory), canonical);
+	const canonical = canonicalPath(target, paths);
+	const escapesPrivate =
+		scope.scope !== "" && !inside(canonicalPath(directory, paths), canonical);
 	const entersManaged =
-		scope.scope === "" && inside(canonicalPath(join(scope.root, ".forks")), canonical);
+		scope.scope === "" && inside(canonicalPath(join(scope.root, ".forks"), paths), canonical);
 	if (escapesPrivate || entersManaged) {
 		throw new Error(`Note path leaves its scope through a filesystem alias: ${target}`);
 	}
@@ -349,16 +367,18 @@ export type ResolvedNoteScope = {
 	readonly canonicalForksDir: string | undefined;
 };
 export function resolveNoteScopes(scopes: readonly NoteScope[]): readonly ResolvedNoteScope[] {
+	const paths = new Map<string, string>();
 	return scopes.map((scope) => {
 		const directory = scopeDirectory(scope);
-		const canonicalRoot = canonicalPath(scope.root);
+		const canonicalRoot = canonicalPath(scope.root, paths);
 		return {
 			scope,
 			directory,
-			canonicalDirectory: scope.scope === "" ? canonicalRoot : canonicalPath(directory),
+			canonicalDirectory:
+				scope.scope === "" ? canonicalRoot : canonicalPath(directory, paths),
 			canonicalRoot,
 			canonicalForksDir:
-				scope.scope === "" ? canonicalPath(join(scope.root, ".forks")) : undefined,
+				scope.scope === "" ? canonicalPath(join(scope.root, ".forks"), paths) : undefined,
 		};
 	});
 }

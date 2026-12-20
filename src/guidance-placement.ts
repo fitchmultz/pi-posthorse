@@ -1,8 +1,6 @@
-import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
-import type { SystemMessage } from "@earendil-works/pi-ai";
 import type { MessageLike, ProjectedEntry } from "./contracts.ts";
 import type { ProjectionCache, SessionContext } from "./epoch-cache.ts";
-import { sessionProjection } from "./host.ts";
+import { sessionProjection, type BorrowedMessage } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
 import { projectedMessageMatcher, type ProjectedMessageMatcher } from "./retained-tail.ts";
 
@@ -26,6 +24,7 @@ export type GuidancePlacement = {
 	readonly insertions: readonly GuidanceInsertion[];
 };
 
+type SystemMessage = Extract<BorrowedMessage, { role: "system" }>;
 type ContextMessage = MessageLike & { readonly role: string };
 
 const GUIDANCE_PREFIX = "<posthorse>\n";
@@ -62,31 +61,44 @@ function hasSystemPatch(message: SystemMessage): boolean {
 	);
 }
 
+function replaysGuidance(posthorse: string | null | undefined, plan: GuidancePlan): boolean {
+	if (typeof posthorse !== "string") {
+		return false;
+	}
+	const text = unwrapGuidanceSection(posthorse);
+	return (
+		text === plan.leading ||
+		text === plan.current ||
+		plan.updates.some((update) => update.text === text)
+	);
+}
+
 /** Keep Pi's saved section seed in the journal, but replay it at Posthorse's window anchors. */
 export function pruneReplayedGuidancePatches(
-	messages: ContextWithSystemEvent["messages"],
+	messages: readonly BorrowedMessage[],
+	leading: SystemMessage,
 	plan: GuidancePlan,
-): void {
-	const leading = messages.find((message) => message.role === "system");
-	const replayed = new Set([
-		plan.leading,
-		plan.current,
-		...plan.updates.map((update) => update.text),
-	]);
+): BorrowedMessage[] | undefined {
+	let edited: BorrowedMessage[] | undefined;
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message?.role !== "system" || message === leading) {
 			continue;
 		}
-		const { posthorse, ...sections } = message.sections ?? {};
-		if (typeof posthorse !== "string" || !replayed.has(unwrapGuidanceSection(posthorse))) {
+		if (!replaysGuidance(message.sections?.posthorse, plan)) {
 			continue;
 		}
-		message.sections = sections;
-		if (!hasSystemPatch(message)) {
-			messages.splice(index, 1);
+		edited ??= messages.slice();
+		const sections = { ...message.sections };
+		delete sections.posthorse;
+		const patch = { ...message, sections };
+		if (hasSystemPatch(patch)) {
+			edited[index] = patch;
+		} else {
+			edited.splice(index, 1);
 		}
 	}
+	return edited;
 }
 
 function findProjectedMessage(
@@ -236,7 +248,7 @@ function collectUpdateInsertions(
  * an assistant reply locks the prefix.
  */
 export function resolveGuidancePlacement(
-	messages: ContextWithSystemEvent["messages"],
+	messages: readonly BorrowedMessage[],
 	ctx: SessionContext,
 	plan: GuidancePlan,
 	projectionCache?: ProjectionCache,

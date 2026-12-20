@@ -1,4 +1,3 @@
-import { join, resolve } from "node:path";
 import {
 	buildSessionProjection,
 	SessionManager,
@@ -6,162 +5,102 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { TSchema } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import { toolCards } from "../ui.ts";
-import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
-import { toWindowedEntry, windowProjection } from "./history-entries.ts";
-import { historyReadPage, searchPage } from "./history-pages.ts";
-import {
-	historyMatches,
-	historyParameters,
-	prepareHistoryArguments,
-	type HistorySource,
-} from "./history-search.ts";
-import {
-	journalImageReader,
-	queryExecutionCwd,
-	sessionAgentDir,
-	sessionBranchMetadata,
-	type EventHost,
-} from "./host.ts";
+import { isRecord, type Immutable, type PolicyContext, type ProjectedEntry } from "./contracts.ts";
+import { sessionBranchMetadata } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
-import {
-	currentSessionFile,
-	scopedSessionFiles,
-	sessionWindowEntries,
-	type ScopedSessionFile,
-	type SessionScope,
-} from "./session-files.ts";
-import { destinationHistoryDir, encodedCwd, historyProjectCwd } from "./session-project-scope.ts";
 
-type LocatedEntry = {
-	readonly file?: string;
-	readonly item: WindowedEntry;
-	readonly source: string;
-	readonly subagent: boolean;
-};
-function entryReference(id: string): {
-	readonly entryId: string;
-	readonly fileKey?: string | undefined;
-} {
-	const separator = id.indexOf("@");
-	return {
-		entryId: separator < 0 ? id : id.slice(0, separator),
-		fileKey: separator < 0 ? undefined : id.slice(separator + 1),
-	};
-}
-function branchEntry(source: HistorySource, id: string): WindowedEntry | undefined {
-	const project = windowProjection();
-	for (const entry of source.branch()) {
-		const state = project(entry);
-		const item =
-			entry.id === id ? toWindowedEntry(source.entry(id) ?? entry, state) : undefined;
-		if (item !== undefined) {
-			return item;
-		}
+export const DEFAULT_SEARCH_LIMIT = 10;
+export const MAX_SEARCH_LIMIT = 50;
+
+const historyParameters = Type.Object(
+	{
+		op: Type.Enum(["search", "read"], {
+			type: "string",
+			description: "Operation to perform",
+		}),
+		query: Type.Optional(
+			Type.String({ description: "Case-insensitive text to find (search)" }),
+		),
+		id: Type.Optional(
+			Type.String({ description: "Entry id exactly as search printed it (read)" }),
+		),
+		all: Type.Optional(
+			Type.Boolean({
+				description: "Also search this project's other sessions and child runs",
+			}),
+		),
+		limit: Type.Optional(
+			Type.Integer({
+				description: `Search only: maximum results per page (1–${MAX_SEARCH_LIMIT}, default ${DEFAULT_SEARCH_LIMIT}). Omit for read; use its returned offset and imageOffset, if shown.`,
+				minimum: 1,
+			}),
+		),
+		cursor: Type.Optional(
+			Type.String({
+				description:
+					"Continuation from the previous search page; keep query and all unchanged",
+				maxLength: 512,
+			}),
+		),
+		offset: Type.Optional(
+			Type.Integer({
+				description: "Read only: character offset from the previous page (default 0)",
+				minimum: 0,
+			}),
+		),
+		imageOffset: Type.Optional(
+			Type.Integer({
+				description: "First image to return (read); use the value from the continuation",
+				minimum: 0,
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+export type HistoryParams = Immutable<Static<typeof historyParameters>>;
+function prepareHistoryArguments(args: unknown): unknown {
+	if (!isRecord(args) || !Object.hasOwn(args, "operation") || args.operation === undefined) {
+		return args;
 	}
-	return undefined;
-}
-async function* entryFiles(
-	source: HistorySource,
-	entryId: string,
-	fileKey: string | undefined,
-	signal: AbortSignal | undefined,
-): AsyncGenerator<ScopedSessionFile> {
-	let scope: SessionScope | Error;
-	try {
-		scope = source.projectScope();
-	} catch (error) {
-		scope = error instanceof Error ? error : new Error(String(error));
+	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== args.operation) {
+		return args;
 	}
-	// The open journal can have both launch-relative and detached locators. Check them
-	// before searching peers, even if change_dir selected a different or missing project.
-	if (fileKey !== undefined || scope instanceof Error) {
-		const file = await currentSessionFile(source.launchScope, fileKey, signal);
-		if (file !== undefined) {
-			yield file;
-		}
-	}
-	if (scope instanceof Error) {
-		throw scope;
-	}
-	yield* scopedSessionFiles({
-		...scope,
-		signal,
-		fileKey,
-		needles:
-			fileKey === undefined && /^[\w-]+$/.test(entryId) ? [`"id":"${entryId}"`] : undefined,
-	});
-}
-async function findEntry(
-	source: HistorySource,
-	id: string,
-	signal?: AbortSignal,
-): Promise<LocatedEntry> {
-	const { entryId, fileKey } = entryReference(id);
-	const current = fileKey === undefined ? branchEntry(source, entryId) : undefined;
-	if (current !== undefined) {
-		return { item: current, source: "", subagent: false };
-	}
-	for await (const journal of entryFiles(source, entryId, fileKey, signal)) {
-		const entries = sessionWindowEntries(journal.file, signal, (entry) => entry.id === entryId);
-		for await (const item of entries) {
-			return { ...journal, item };
-		}
-	}
-	throw new Error(
-		`No history entry "${id}" in this session or this project's other sessions. Pass an id exactly as history search prints it, such as 1a2f07de, or 1a2f07de@Ab3dE5fG7h from another session; search first when you only have text or a timestamp.`,
-	);
-}
-function fallbackHistoryCwd(headerCwd: string | undefined, contextCwd: string): string {
-	return headerCwd !== undefined && headerCwd !== "" ? headerCwd : contextCwd;
-}
-function historySource(events: EventHost | undefined, ctx: ExtensionContext): HistorySource {
-	const manager = ctx.sessionManager;
-	const header = manager.getHeader();
-	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
-	const dir = manager.getSessionDir();
-	let snapshot: readonly SessionEntry[] | undefined;
-	const branch = () => {
-		snapshot ??=
-			manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
-		return snapshot;
-	};
-	const launchScope: SessionScope = {
-		dir: dir === "" ? join(sessionAgentDir(manager), "sessions", encodedCwd(launchCwd)) : dir,
-		cwd: launchCwd,
-		currentFile: manager.getSessionFile(),
-		currentSessionId: header?.id,
-		parentSession: header?.parentSession,
-	};
-	return {
-		launchScope,
-		agentDir: () => sessionAgentDir(manager),
-		projectScope: () => {
-			const queried = queryExecutionCwd(events, ctx);
-			const cwd = queried.active
-				? historyProjectCwd(launchScope.cwd, queried.resolve())
-				: launchScope.cwd;
-			return cwd === launchScope.cwd
-				? launchScope
-				: {
-						dir: destinationHistoryDir(launchScope, cwd),
-						cwd,
-						detachedCurrentFile: launchScope.currentFile,
-					};
-		},
-		branch,
-		entry: (id) => manager.getEntry(id),
-		// The native manager materializes the active images before projecting (even edited-away
-		// ones). Run Pi's same projector on deferred metadata. Respect custom host projections.
-		projection: () =>
-			manager instanceof SessionManager
-				? buildSessionProjection([...branch()]).entries
-				: manager.buildSessionProjection().entries,
-	};
+	const { operation, ...rest } = args;
+	return { ...rest, op: operation };
 }
 const historyToolParameters: TSchema = historyParameters;
+
+export type HistorySnapshot = {
+	readonly branch: readonly SessionEntry[];
+	readonly projection: () => readonly ProjectedEntry[];
+};
+
+function captureHistory(
+	params: HistoryParams,
+	manager: ExtensionContext["sessionManager"],
+): HistorySnapshot {
+	if (params.op === "read" && params.id?.includes("@") === true) {
+		return { branch: [], projection: () => [] };
+	}
+	const branch = manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
+	if (params.op === "read") {
+		return { branch, projection: () => [] };
+	}
+	// Only native sessions can project the captured metadata lazily. Custom hosts read live state.
+	if (manager instanceof SessionManager) {
+		return { branch, projection: () => buildSessionProjection([...branch]).entries };
+	}
+	const projected = manager.buildSessionProjection().entries;
+	return { branch, projection: () => projected };
+}
+
+// Pi's TypeScript loader can expose partially initialized exports to a second
+// concurrent import. Parallel first-use tool calls must await the same evaluation.
+const loadHistory = () => import("./history-execution.ts");
+let execution: ReturnType<typeof loadHistory> | undefined;
 
 export function registerHistory(
 	pi: ExtensionAPI,
@@ -185,28 +124,20 @@ export function registerHistory(
 			if (!Check(historyParameters, rawParams)) {
 				throw new Error("Invalid history arguments.");
 			}
-			const params = rawParams;
-			const source = historySource(pi.events, ctx);
-			if (params.op === "search") {
-				const fail = (message: string): never => pages.error(policy(ctx), message);
-				const matches = await historyMatches(source, params, signal, fail);
-				return searchPage(matches, params, policy(ctx), pages);
-			}
-			const id = requireValue(params.id, "id", params.op);
-			const located = await findEntry(source, id, signal);
-			return historyReadPage(
-				located.item,
-				params,
-				{ host: policy(ctx), pages },
-				{
-					source: located.source,
-					subagent: located.subagent,
-					readBlob:
-						located.file === undefined
-							? undefined
-							: journalImageReader(ctx.sessionManager, located.file, sdk),
-				},
-			);
+			// An edit can change the visible context even while a cached import yields.
+			const snapshot = captureHistory(rawParams, ctx.sessionManager);
+			execution ??= loadHistory().catch((error: unknown) => {
+				execution = undefined;
+				throw error;
+			});
+			const { executeHistory } = await execution;
+			return executeHistory(rawParams, signal, ctx, {
+				events: pi.events,
+				snapshot,
+				policy,
+				pages,
+				sdk,
+			});
 		},
 	});
 }

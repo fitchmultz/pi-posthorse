@@ -13,14 +13,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
+import { unknownArray } from "../../src/contracts.ts";
 import { createNotesRootResolver } from "../../src/note-store.ts";
 import { scanSourceEntries } from "../../src/note-provenance.ts";
-import { NOTES_BINDING, forkScope } from "../../src/note-scopes.ts";
+import { NOTES_BINDING, forkScope, resolveNoteScopes } from "../../src/note-scopes.ts";
 import { createRetainedTailLookup, sameRetainedMessage } from "../../src/retained-tail.ts";
 import { shortKey } from "../../src/message-text.ts";
 import { scopedSessionFiles } from "../../src/session-files.ts";
 import { headerReader, resolveProjectLayout } from "../../src/session-project-scope.ts";
-import { loadFixture, requireValue } from "../harness.ts";
+import { deepFreeze, loadFixture, record, requireValue } from "../harness.ts";
 
 await test("only tracking reuses a resolved notes root for repeated calls on the same cwd", (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-notesdir-cache-")));
@@ -39,6 +40,14 @@ await test("only tracking reuses a resolved notes root for repeated calls on the
 	const realpathSpy = t.mock.method(fs, "realpathSync");
 	syncBuiltinESMExports();
 	try {
+		assert.equal(notesDir(nested), expected);
+		const markers = existsSpy.mock.calls
+			.map(({ arguments: [path] }) => String(path))
+			.filter((path) => path.endsWith(".git"));
+		assert.ok(markers.includes(join(root, ".git")));
+		assert.equal(new Set(markers).size, markers.length, "probe each Git ancestor once");
+		existsSpy.mock.resetCalls();
+		realpathSpy.mock.resetCalls();
 		for (let i = 0; i < 20; i++) {
 			assert.equal(notesDir(nested, "tracking"), expected);
 		}
@@ -49,6 +58,28 @@ await test("only tracking reuses a resolved notes root for repeated calls on the
 		realpathSpy.mock.restore();
 		syncBuiltinESMExports();
 	}
+});
+
+await test("scope resolution shares missing ancestors but follows a new link on the next lookup", (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-scope-resolution-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, "notes");
+	const scopes = [
+		{ root, scope: "" },
+		{ root, scope: ".forks/a/notes" },
+	];
+	const native = t.mock.method(fs.realpathSync, "native");
+	const first = resolveNoteScopes(scopes);
+	const paths = native.mock.calls.map(({ arguments: [path] }) => String(path));
+	native.mock.restore();
+	assert.equal(requireValue(first[1]).canonicalDirectory, join(root, ".forks/a/notes"));
+	assert.ok(paths.includes(root));
+	assert.equal(new Set(paths).size, paths.length);
+	symlinkSync(cwd, root, "dir");
+	assert.equal(
+		requireValue(resolveNoteScopes(scopes)[1]).canonicalDirectory,
+		join(cwd, ".forks/a/notes"),
+	);
 });
 
 await test("ordinary file tool calls skip ancestor scans and git walks while still tracking notes and directory aliases", async (t) => {
@@ -169,7 +200,7 @@ await test("ordinary file tool calls skip ancestor scans and git walks while sti
 	);
 });
 
-await test("LLM turn hooks reuse buildSessionProjection, SettingsManager, and skip getAllTools when codemode section exists", async (t) => {
+await test("all three context hooks accept deep-frozen input, copy only edits and reuse unchanged settings and projections", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-turn-cache-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const manager = SessionManager.inMemory(cwd);
@@ -245,20 +276,63 @@ await test("LLM turn hooks reuse buildSessionProjection, SettingsManager, and sk
 	for (const handler of beforeHandlers) {
 		await handler({ systemPromptOptions }, ctx);
 	}
-	const messages = [
+	const messages = deepFreeze([
 		{
 			role: "system",
 			content: "System prompt",
 			sections: { codemode: "<codemode>listed</codemode>" },
-			toolsAdded: [{ name: "codemode", description: "codemode", parameters: {} }],
+			toolsAdded: [
+				{
+					name: "codemode",
+					description: "codemode",
+					parameters: { properties: { code: { type: "string" } } },
+				},
+			],
 			timestamp: 0,
 		},
-		{ role: "user", content: "start", timestamp: 1 },
-	];
+		{ role: "user", content: [{ type: "text", text: "start" }], timestamp: 1 },
+	]);
 	allToolsSpy.mock.resetCalls();
-	for (const handler of contextHandlers) {
-		await handler({ messages }, ctx);
-	}
+	assert.equal(contextHandlers.length, 3);
+	const observe = requireValue(contextHandlers[0]);
+	const filter = requireValue(contextHandlers[1]);
+	const guide = requireValue(contextHandlers[2]);
+	assert.equal(await observe({ messages }, ctx), undefined);
+	assert.equal(await filter({ messages }, ctx), undefined);
+	const updated = requireValue(unknownArray(record(await guide({ messages }, ctx)).messages));
+	assert.notEqual(updated, messages);
+	assert.notEqual(updated[0], messages[0]);
+	assert.equal(record(updated[0]).toolsAdded, messages[0]?.toolsAdded);
+	assert.equal(updated[1], messages[1]);
+	const sections = record(record(updated[0]).sections);
+	const stale = {
+		role: "custom",
+		customType: "posthorse-reminder",
+		details: { windowId: "old" },
+	};
+	const withReminder = deepFreeze([...updated, stale]);
+	assert.deepEqual(record(await filter({ messages: withReminder }, ctx)).messages, updated);
+	const mixed = {
+		role: "system",
+		content: "",
+		sections: { ...sections, extra: "keep" },
+		timestamp: 2,
+	};
+	const replay = {
+		role: "system",
+		content: "",
+		sections: { posthorse: sections.posthorse },
+		timestamp: 3,
+	};
+	const patches = deepFreeze([...updated, mixed, replay]);
+	const pruned = record(await guide({ messages: patches }, ctx)).messages;
+	assert.deepEqual(pruned, [
+		...updated,
+		{ ...mixed, sections: { codemode: sections.codemode, extra: "keep" } },
+	]);
+	assert.ok(Array.isArray(pruned));
+	assert.equal(pruned[0], updated[0]);
+	assert.notEqual(pruned[2], mixed);
 	// First turn may read tools once for initial guidance epoch creation, never in codemodeModelTools.
 	assert.equal(
 		inMemorySpy.mock.callCount(),
@@ -270,7 +344,7 @@ await test("LLM turn hooks reuse buildSessionProjection, SettingsManager, and sk
 	const projectionsAfterFirst = projectionSpy.mock.callCount();
 	allToolsSpy.mock.resetCalls();
 	for (const handler of contextHandlers) {
-		await handler({ messages }, ctx);
+		assert.equal(await handler({ messages: deepFreeze(updated) }, ctx), undefined);
 	}
 	assert.equal(
 		allToolsSpy.mock.callCount(),

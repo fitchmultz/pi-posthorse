@@ -1,10 +1,6 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import {
-	withFileMutationQueue,
-	type ExtensionAPI,
-	type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import { withFileMutationQueue, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BoundedCache } from "./bounded-cache.ts";
 import { queryExecutionCwd } from "./host.ts";
 import { isRecord } from "./contracts.ts";
@@ -26,9 +22,9 @@ import {
 	samePlatformText,
 } from "./paths.ts";
 import {
-	addressOf,
 	addressOfResolved,
 	canonicalPath,
+	resolveNoteScopes,
 	sameScope,
 	type NoteAddress,
 	type NoteTouchRecord,
@@ -37,9 +33,6 @@ import { mapBatch } from "./note-snapshots.ts";
 import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 
-function captureExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): () => string {
-	return queryExecutionCwd(pi.events, ctx).resolve;
-}
 function normalizeGuardedToolPath(
 	tool: string,
 	path: string,
@@ -133,8 +126,12 @@ function forkScopeDirectory(root: string, canonicalTarget: string): string | und
 		? join(root, ".forks", forkName, "notes")
 		: undefined;
 }
-async function noteAddress(path: string, session: SessionNotes): Promise<NoteAddress | undefined> {
-	const canonicalTarget = canonicalPath(path);
+async function noteAddress(
+	path: string,
+	session: SessionNotes,
+	paths?: Map<string, string>,
+): Promise<NoteAddress | undefined> {
+	const canonicalTarget = canonicalPath(path, paths);
 	const known = addressOfResolved(path, session.resolvedScopes, canonicalTarget);
 	if (known !== undefined) {
 		return known;
@@ -155,7 +152,7 @@ async function noteAddress(path: string, session: SessionNotes): Promise<NoteAdd
 		const selector = forkScopeDirectory(scope.root, canonicalTarget);
 		if (selector !== undefined) {
 			const selected = await session.selectScope(selector);
-			return addressOf(path, [selected]);
+			return addressOfResolved(path, resolveNoteScopes([selected]), canonicalTarget);
 		}
 	}
 	return;
@@ -206,18 +203,25 @@ async function prepareTarget(operation: NoteOperation, captured: CapturedCall): 
 	}
 	return existing ?? candidates[0];
 }
-async function recordedFiles(
+async function recordFiles(
 	operations: readonly NoteOperation[],
 	captured: CapturedCall,
 	coreTarget: string | undefined,
-): Promise<NoteTouchRecord["files"]> {
+): Promise<void> {
 	const files: NoteTouchRecord["files"][number][] = [];
+	// A tool can create or retarget a symlink. Share lookups only within its result,
+	// never with the pre-execution check or another call.
+	const paths =
+		operations.length > 1 || operations[0]?.action !== "read"
+			? new Map<string, string>()
+			: undefined;
 	const addressed = await mapBatch(operations, async (operation) => ({
 		operation,
 		address: await noteAddress(
 			coreTarget ??
 				resolveGuardedToolPath(captured.tool, operation.path, captured.resolveCwd),
 			captured.session,
+			paths,
 		),
 	}));
 	for (const { operation, address } of addressed) {
@@ -243,7 +247,7 @@ async function recordedFiles(
 		}
 		files.push({ ...address, kind });
 	}
-	return files;
+	captured.session.record(files, captured.call, paths);
 }
 function legacyTarget(raw: string, captured: CapturedCall): string | undefined {
 	const path = legacyCorePath(raw);
@@ -268,7 +272,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		if (event.toolName === "notes" || operations.length === 0) {
 			return;
 		}
-		const executionCwd = captureExecutionCwd(pi, ctx);
+		const executionCwd = queryExecutionCwd(pi.events, ctx);
 		const cwd = operations.some(
 			(operation) =>
 				!isAbsoluteToolPath(
@@ -278,16 +282,16 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 						: operation.path,
 				),
 		)
-			? executionCwd()
+			? executionCwd.resolve()
 			: undefined;
 		let session: SessionNotes;
 		try {
-			session = await store.get(ctx, "tracking");
+			session = await store.get(ctx, executionCwd);
 		} catch {
 			// Failed notes initialization skips bookkeeping; the notes tool reports the error itself.
 			return;
 		}
-		const resolveCwd = cwd === undefined ? executionCwd : () => cwd;
+		const resolveCwd = cwd === undefined ? executionCwd.resolve : () => cwd;
 		const captured: CapturedCall = { session, call, resolveCwd, tool: event.toolName };
 		let coreTarget: string | undefined;
 		for (const operation of operations) {
@@ -310,7 +314,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		});
 		const hostTarget = isCoreFileTool(event.toolName) ? recordedTarget(details) : undefined;
 		const target = hostTarget ?? captured.coreTarget;
-		captured.session.record(await recordedFiles(operations, captured, target), captured.call);
+		await recordFiles(operations, captured, target);
 		// Nested calls keep only arguments and status; bare native tools omit the target too.
 		const operation = operations[0];
 		if (
