@@ -66,6 +66,11 @@ function prepareHistoryArguments(args: unknown): unknown {
 }
 const historyToolParameters: TSchema = historyParameters;
 
+// Pi's TypeScript loader can expose partially initialized exports to a second
+// concurrent import. Parallel first-use tool calls must await the same evaluation.
+const loadHistory = () => import("./history-execution.ts");
+let execution: ReturnType<typeof loadHistory> | undefined;
+
 export function registerHistory(
 	pi: ExtensionAPI,
 	policy: (ctx: ExtensionContext) => PolicyContext,
@@ -88,7 +93,8 @@ export function registerHistory(
 			if (!Check(historyParameters, rawParams)) {
 				throw new Error("Invalid history arguments.");
 			}
-			const { executeHistory } = await import("./history-execution.ts");
+			execution ??= loadHistory();
+			const { executeHistory } = await execution;
 			return executeHistory(rawParams, signal, ctx, {
 				events: pi.events,
 				policy,

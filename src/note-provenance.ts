@@ -6,7 +6,7 @@ import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
 import { noteLookupKey, pathComparisonKey } from "./paths.ts";
-import { sessionLines } from "./session-lines.ts";
+import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
 import {
@@ -65,7 +65,6 @@ async function readJournalMetadataEntries(
 	file: string,
 	signal?: AbortSignal,
 ): Promise<readonly EntryLike[]> {
-	const { parseSessionLine } = await import("./session-files.ts");
 	const entries: EntryLike[] = [];
 	for await (const line of sessionLines(file, signal)) {
 		if (!includedJournalHead(line.head)) {

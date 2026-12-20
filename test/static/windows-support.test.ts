@@ -374,7 +374,7 @@ await test("quality settings accept CRLF .gitignore line endings from Windows ch
 			JSON.stringify(readObject(join(repository, "package.json"))),
 		);
 		writeFileSync(join(project.root, ".oxfmtrc.json"), "{}\n");
-		writeFileSync(join(project.root, ".gitignore"), "node_modules/\r\n");
+		writeFileSync(join(project.root, ".gitignore"), "node_modules/\r\n/dist/\r\n");
 		const problems = settingsProblems(
 			project.root,
 			[".gitignore", ".oxfmtrc.json", ".oxlintrc.json", "index.ts", "package.json"],

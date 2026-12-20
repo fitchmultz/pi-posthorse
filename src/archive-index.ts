@@ -4,8 +4,8 @@ import { matchesStat, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection, type HistoryState } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
-import { entryHead, parseSessionLine } from "./session-files.ts";
-import { rangeText } from "./session-lines.ts";
+import { entryHead } from "./session-files.ts";
+import { parseSessionLine, rangeText } from "./session-lines.ts";
 
 const BLOCK = 1024 * 1024;
 const HEAD = 512;

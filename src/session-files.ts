@@ -4,20 +4,22 @@ import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	errorCode,
-	isRecord,
 	NESTED_QUESTION_TYPE,
-	optionalString,
 	PARENT_TASK_LABEL,
 	presentText,
 	type EntryLike,
-	type MessageLike,
 	type WindowedEntry,
 } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, uniquePaths } from "./paths.ts";
-import { sessionLines, type LineMatcher, type SessionLine } from "./session-lines.ts";
+import {
+	parseSessionLine,
+	sessionLines,
+	type LineMatcher,
+	type SessionLine,
+} from "./session-lines.ts";
 import { membership } from "./session-membership.ts";
 import type { ArchiveCache } from "./sqlite-archive.ts";
 import {
@@ -115,59 +117,6 @@ export function needleLines(needles: readonly string[]): LineMatcher {
 	}
 	const pattern = new RegExp(needles.map((needle) => RegExp.escape(needle)).join("|"), "iu");
 	return { test: (text) => pattern.test(text), encoding: "utf8", overlap };
-}
-function messageFrom(value: unknown): MessageLike | undefined {
-	if (!isRecord(value)) {
-		return undefined;
-	}
-	return {
-		role: optionalString(value.role),
-		stopReason: optionalString(value.stopReason),
-		errorMessage: optionalString(value.errorMessage),
-		content: value.content,
-		sections: value.sections,
-		summary: optionalString(value.summary),
-		toolName: optionalString(value.toolName),
-		namespace: optionalString(value.namespace),
-		toolCallId: optionalString(value.toolCallId),
-		details: value.details,
-		nestedCalls: value.nestedCalls,
-		isError: value.isError === true,
-		command: optionalString(value.command),
-		output: optionalString(value.output),
-		excludeFromContext: value.excludeFromContext === true,
-	};
-}
-export function parseSessionLine(line: string): EntryLike | undefined {
-	try {
-		const value: unknown = JSON.parse(line);
-		if (!isRecord(value)) {
-			return undefined;
-		}
-		const replacement = isRecord(value.replacement)
-			? { content: value.replacement.content }
-			: undefined;
-		return {
-			type: optionalString(value.type),
-			id: optionalString(value.id),
-			parentId: value.parentId === null ? null : optionalString(value.parentId),
-			timestamp: optionalString(value.timestamp),
-			message: messageFrom(value.message),
-			summary: optionalString(value.summary),
-			customType: optionalString(value.customType),
-			content: value.content,
-			details: value.details,
-			data: value.data,
-			cwd: optionalString(value.cwd),
-			parentSession: optionalString(value.parentSession),
-			display: value.display === true,
-			firstKeptEntryId: optionalString(value.firstKeptEntryId),
-			targetId: optionalString(value.targetId),
-			replacement: value.replacement === null ? null : replacement,
-		};
-	} catch {
-		return undefined;
-	} // Pi skips malformed journal lines too.
 }
 /** A usable prefix rules out window and system patches and identifies any edit target. */
 export function entryHead(prefix: string): EntryLike | undefined {

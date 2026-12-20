@@ -1175,6 +1175,9 @@ await test("rollover restores a skill invocation and history keeps the expanded 
 	const [search, read, args, continued] = calls.map(({ id }) =>
 		lastToolResult(h.sessionManager, { toolCallId: id }),
 	);
+	for (const result of [search, read, args, continued]) {
+		assert.equal(result?.isError, false, textOf(result));
+	}
 	assert.match(textOf(search), /skill source[^\n]+SKILL_PALETTE/u);
 	assert.ok(textOf(read).includes(`[skill source; arguments from char ${offset}]`));
 	assert.ok(textOf(read).includes(raw));
