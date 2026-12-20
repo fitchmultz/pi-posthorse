@@ -1,8 +1,15 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	buildSessionProjection,
+	SessionManager,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import { toolCards } from "../ui.ts";
-import { isRecord, type Immutable, type PolicyContext } from "./contracts.ts";
+import { isRecord, type Immutable, type PolicyContext, type ProjectedEntry } from "./contracts.ts";
+import { sessionBranchMetadata } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
 
 export const DEFAULT_SEARCH_LIMIT = 10;
@@ -66,6 +73,30 @@ function prepareHistoryArguments(args: unknown): unknown {
 }
 const historyToolParameters: TSchema = historyParameters;
 
+export type HistorySnapshot = {
+	readonly branch: readonly SessionEntry[];
+	readonly projection: readonly ProjectedEntry[];
+};
+
+function captureHistory(
+	params: HistoryParams,
+	manager: ExtensionContext["sessionManager"],
+): HistorySnapshot {
+	if (params.op === "read" && params.id?.includes("@") === true) {
+		return { branch: [], projection: [] };
+	}
+	const branch = manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
+	if (params.op === "read") {
+		return { branch, projection: [] };
+	}
+	// Avoid materializing edited-away images in native sessions. Custom hosts own their projection.
+	const projection =
+		manager instanceof SessionManager
+			? buildSessionProjection([...branch]).entries
+			: manager.buildSessionProjection().entries;
+	return { branch, projection };
+}
+
 // Pi's TypeScript loader can expose partially initialized exports to a second
 // concurrent import. Parallel first-use tool calls must await the same evaluation.
 const loadHistory = () => import("./history-execution.ts");
@@ -93,6 +124,8 @@ export function registerHistory(
 			if (!Check(historyParameters, rawParams)) {
 				throw new Error("Invalid history arguments.");
 			}
+			// An edit can change the visible context even while a cached import yields.
+			const snapshot = captureHistory(rawParams, ctx.sessionManager);
 			execution ??= loadHistory().catch((error: unknown) => {
 				execution = undefined;
 				throw error;
@@ -100,6 +133,7 @@ export function registerHistory(
 			const { executeHistory } = await execution;
 			return executeHistory(rawParams, signal, ctx, {
 				events: pi.events,
+				snapshot,
 				policy,
 				pages,
 				sdk,

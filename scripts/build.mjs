@@ -8,7 +8,7 @@ export async function build(esbuild) {
 	await rm(outdir, { recursive: true, force: true });
 	await esbuild.build({
 		absWorkingDir: root,
-		entryPoints: ["index.ts"],
+		entryPoints: ["./index.ts"],
 		outdir,
 		bundle: true,
 		format: "esm",

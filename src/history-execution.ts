@@ -1,22 +1,11 @@
 import { join, resolve } from "node:path";
-import {
-	buildSessionProjection,
-	SessionManager,
-	type ExtensionContext,
-	type SessionEntry,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
 import { historyMatches, type HistorySource } from "./history-search.ts";
-import {
-	journalImageReader,
-	queryExecutionCwd,
-	sessionAgentDir,
-	sessionBranchMetadata,
-	type EventHost,
-} from "./host.ts";
-import type { HistoryParams } from "./history.ts";
+import { journalImageReader, queryExecutionCwd, sessionAgentDir, type EventHost } from "./host.ts";
+import type { HistoryParams, HistorySnapshot } from "./history.ts";
 import type { TextResult } from "./ui/display.ts";
 import type { PageAccess } from "./paging.ts";
 import {
@@ -110,17 +99,15 @@ async function findEntry(
 function fallbackHistoryCwd(headerCwd: string | undefined, contextCwd: string): string {
 	return headerCwd !== undefined && headerCwd !== "" ? headerCwd : contextCwd;
 }
-function historySource(events: EventHost | undefined, ctx: ExtensionContext): HistorySource {
+function historySource(
+	events: EventHost | undefined,
+	ctx: ExtensionContext,
+	snapshot: HistorySnapshot,
+): HistorySource {
 	const manager = ctx.sessionManager;
 	const header = manager.getHeader();
 	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
 	const dir = manager.getSessionDir();
-	let snapshot: readonly SessionEntry[] | undefined;
-	const branch = () => {
-		snapshot ??=
-			manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
-		return snapshot;
-	};
 	const launchScope: SessionScope = {
 		dir: dir === "" ? join(sessionAgentDir(manager), "sessions", encodedCwd(launchCwd)) : dir,
 		cwd: launchCwd,
@@ -144,14 +131,9 @@ function historySource(events: EventHost | undefined, ctx: ExtensionContext): Hi
 						detachedCurrentFile: launchScope.currentFile,
 					};
 		},
-		branch,
+		branch: () => snapshot.branch,
 		entry: (id) => manager.getEntry(id),
-		// The native manager materializes the active images before projecting (even edited-away
-		// ones). Run Pi's same projector on deferred metadata. Respect custom host projections.
-		projection: () =>
-			manager instanceof SessionManager
-				? buildSessionProjection([...branch()]).entries
-				: manager.buildSessionProjection().entries,
+		projection: () => snapshot.projection,
 	};
 }
 
@@ -161,17 +143,19 @@ export async function executeHistory(
 	ctx: ExtensionContext,
 	{
 		events,
+		snapshot,
 		policy,
 		pages,
 		sdk,
 	}: {
 		readonly events: EventHost;
+		readonly snapshot: HistorySnapshot;
 		readonly policy: (ctx: ExtensionContext) => PolicyContext;
 		readonly pages: PageAccess;
 		readonly sdk: unknown;
 	},
 ): Promise<TextResult> {
-	const source = historySource(events, ctx);
+	const source = historySource(events, ctx, snapshot);
 	if (params.op === "search") {
 		const fail = (message: string): never => pages.error(policy(ctx), message);
 		const matches = await historyMatches(source, params, signal, fail);
