@@ -93,7 +93,10 @@ export function registerHistory(
 			if (!Check(historyParameters, rawParams)) {
 				throw new Error("Invalid history arguments.");
 			}
-			execution ??= loadHistory();
+			execution ??= loadHistory().catch((error: unknown) => {
+				execution = undefined;
+				throw error;
+			});
 			const { executeHistory } = await execution;
 			return executeHistory(rawParams, signal, ctx, {
 				events: pi.events,
