@@ -133,7 +133,7 @@ function historySource(
 		},
 		branch: () => snapshot.branch,
 		entry: (id) => manager.getEntry(id),
-		projection: () => snapshot.projection,
+		projection: snapshot.projection,
 	};
 }
 

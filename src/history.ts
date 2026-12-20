@@ -75,7 +75,7 @@ const historyToolParameters: TSchema = historyParameters;
 
 export type HistorySnapshot = {
 	readonly branch: readonly SessionEntry[];
-	readonly projection: readonly ProjectedEntry[];
+	readonly projection: () => readonly ProjectedEntry[];
 };
 
 function captureHistory(
@@ -83,18 +83,18 @@ function captureHistory(
 	manager: ExtensionContext["sessionManager"],
 ): HistorySnapshot {
 	if (params.op === "read" && params.id?.includes("@") === true) {
-		return { branch: [], projection: [] };
+		return { branch: [], projection: () => [] };
 	}
 	const branch = manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
 	if (params.op === "read") {
-		return { branch, projection: [] };
+		return { branch, projection: () => [] };
 	}
-	// Avoid materializing edited-away images in native sessions. Custom hosts own their projection.
-	const projection =
-		manager instanceof SessionManager
-			? buildSessionProjection([...branch]).entries
-			: manager.buildSessionProjection().entries;
-	return { branch, projection };
+	// Only native sessions can project the captured metadata lazily. Custom hosts read live state.
+	if (manager instanceof SessionManager) {
+		return { branch, projection: () => buildSessionProjection([...branch]).entries };
+	}
+	const projected = manager.buildSessionProjection().entries;
+	return { branch, projection: () => projected };
 }
 
 // Pi's TypeScript loader can expose partially initialized exports to a second
