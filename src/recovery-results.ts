@@ -1,8 +1,8 @@
 import type { EntryLike, ToolCallLike } from "./contracts.ts";
 import {
 	executionArgumentsText,
-	imageSummary,
-	imagesOf,
+	journalMedia,
+	mediaRecoveryLine,
 	safeJsonStringify,
 	textOf,
 	toolCalls,
@@ -61,10 +61,9 @@ function trailingStart(entries: readonly EntryLike[]): number {
 function resultOutput(result: EntryLike): string {
 	const message = result.message ?? {};
 	const resultId = (result.id ?? "unknown").slice(0, 120);
-	const images = imageSummary(imagesOf(message.content));
 	const output = [
 		textOf(message).trim(),
-		images === "" ? "" : `${images} — recover with history read id ${resultId}`,
+		mediaRecoveryLine(journalMedia(message.content), resultId),
 	]
 		.filter((part) => part !== "")
 		.join("\n");

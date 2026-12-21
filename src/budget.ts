@@ -12,7 +12,7 @@ import {
 	type PolicyContext,
 	type PolicyReader,
 } from "./contracts.ts";
-import { imagesOf, textOf } from "./message-text.ts";
+import { journalMedia, textOf } from "./message-text.ts";
 
 export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
 
@@ -257,16 +257,21 @@ export function freshPayloadChars(
 	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
 	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
 	const promptTokens = systemTokens(ctx) + reservedGuidance;
-	const pendingTokens = pendingMessages.reduce(
-		(total, message) =>
+	const pendingTokens = pendingMessages.reduce((total, message) => {
+		const media = journalMedia(message.content).map((part) =>
+			part.type === "image" && "data" in part
+				? part
+				: { type: "image" as const, data: "", mimeType: part.mimeType },
+		);
+		return (
 			total +
 			estimateTokens({
 				role: "user",
-				content: [{ type: "text", text: textOf(message) }, ...imagesOf(message.content)],
+				content: [{ type: "text", text: textOf(message) }, ...media],
 				timestamp: 0,
-			}),
-		0,
-	);
+			})
+		);
+	}, 0);
 	return Math.min(
 		cap,
 		Math.max(

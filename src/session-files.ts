@@ -49,6 +49,13 @@ const MAX_SEARCH_BYTES = 256 * 1024 * 1024;
 /** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
 const ENTRY_HEAD =
 	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(?:null|"([^"\\]*)")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)"|,"targetId":"([^"\\]*)")?[,}]/u;
+const MEDIA_TYPES = [
+	["images", '"type":"image"'],
+	["audio", '"type":"audio"'],
+	["videos", '"type":"video"'],
+	["documents", '"type":"document"'],
+] as const;
+const MEDIA_NEEDLES: readonly string[] = MEDIA_TYPES.map(([, needle]) => needle);
 /** Label text normalization adds, and raw JSONL that every entry showing it contains. */
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
@@ -58,9 +65,23 @@ const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string
 	["context only", [NESTED_QUESTION_TYPE]],
 	["excluded from model context by pi", ['"excludeFromContext":true']],
 	["images", ['"type":"image"']],
-	["unknown type", ['"type":"image"']],
+	["audio", ['"type":"audio"']],
+	["videos", ['"type":"video"']],
+	["documents", ['"type":"document"']],
+	["unknown type", MEDIA_NEEDLES],
 	["unknown", ['"type":"custom_message"']],
 ];
+function mediaLabelNeedles(fragment: string): readonly string[] {
+	if (fragment.includes(",")) {
+		return MEDIA_NEEDLES;
+	}
+	const match = /^\d+ ?([a-z]+)$/u.exec(fragment);
+	if (match !== null) {
+		const [, word = ""] = match;
+		return MEDIA_TYPES.flatMap(([label, needle]) => (label.startsWith(word) ? [needle] : []));
+	}
+	return /^\d+$/u.test(fragment) ? MEDIA_NEEDLES : [];
+}
 /**
  * Raw JSONL needles, one of which every line rendering the lowercase query contains; undefined
  * means every line must be scanned.
@@ -74,13 +95,12 @@ export function prefilterNeedles(query: string): string[] | undefined {
 	if (fragment === "") {
 		return undefined;
 	}
-	const image = fragment.includes(",") || /^\d+ ?i?m?a?g?e?s?$/.test(fragment);
 	return [
 		fragment,
 		...LABEL_SOURCES.filter(([label]) => label.includes(fragment)).flatMap(
 			([, needles]) => needles,
 		),
-		...(image ? ['"type":"image"'] : []),
+		...mediaLabelNeedles(fragment),
 		// İ lowercases to i + U+0307, which case-insensitive raw matching cannot see.
 		...(/i|\u0307/u.test(fragment) ? ["\u0130"] : []),
 	];

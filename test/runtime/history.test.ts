@@ -800,6 +800,187 @@ await test("same-MIME context edits expose the original image without re-listing
 	]);
 });
 
+await test("same-MIME edits and summaries preserve audio, video, and document attachments without returning raw non-image blocks", async () => {
+	const { handlers, tools, context } = await setup();
+	const caption = { type: "text", text: "same caption" } as const;
+	const audio = { type: "audio", data: "QVVESU8=", mimeType: "audio/wav" } as const;
+	const video = {
+		type: "video",
+		mimeType: "video/mp4",
+		source: { kind: "file", path: "/tmp/demo.mp4", size: 128, mtimeMs: 1 },
+	} as const;
+	const document = {
+		type: "document",
+		filename: "brief.pdf",
+		mimeType: "application/pdf",
+		data: "UERGRkFLRQ==",
+	} as const;
+	const docNoName = {
+		type: "document",
+		mimeType: "application/pdf",
+		blobRef: `${"a".repeat(64)}.pdf`,
+	} as const;
+	const audioEntry = {
+		type: "message",
+		id: "audio-1",
+		parentId: null,
+		timestamp: "1",
+		message: { role: "user", content: [caption, audio], timestamp: 1 },
+	};
+	const audioEdit = {
+		type: "context_edit",
+		id: "audio-edit",
+		parentId: "audio-1",
+		timestamp: "2",
+		targetId: "audio-1",
+		replacement: { content: [caption, { ...audio, data: "TkVXQVVESU8=" }] },
+	};
+	const videoEntry = {
+		type: "message",
+		id: "video-1",
+		parentId: "audio-edit",
+		timestamp: "3",
+		message: { role: "user", content: [caption, video], timestamp: 2 },
+	};
+	const videoEdit = {
+		type: "context_edit",
+		id: "video-edit",
+		parentId: "video-1",
+		timestamp: "4",
+		targetId: "video-1",
+		replacement: { content: [caption] },
+	};
+	const docEntry = {
+		type: "message",
+		id: "doc-1",
+		parentId: "video-edit",
+		timestamp: "5",
+		message: { role: "user", content: [document], timestamp: 3 },
+	};
+	const docEdit = {
+		type: "context_edit",
+		id: "doc-edit",
+		parentId: "doc-1",
+		timestamp: "6",
+		targetId: "doc-1",
+		replacement: { content: [{ ...document, data: "TkVXUERG" }] },
+	};
+	const activeDocEntry = {
+		type: "message",
+		id: "doc-2",
+		parentId: "doc-edit",
+		timestamp: "7",
+		message: { role: "user", content: [docNoName], timestamp: 4 },
+	};
+	const branch = [
+		audioEntry,
+		audioEdit,
+		videoEntry,
+		videoEdit,
+		docEntry,
+		docEdit,
+		activeDocEntry,
+	];
+	const ctx = {
+		...context,
+		sessionManager: {
+			...context.sessionManager,
+			...indexedBranch(branch),
+			buildSessionProjection: () => ({
+				entries: [
+					{
+						sourceEntry: audioEntry,
+						messages: [{ role: "user", content: audioEdit.replacement.content }],
+					},
+					{ sourceEntry: audioEdit, messages: [] },
+					{
+						sourceEntry: videoEntry,
+						messages: [{ role: "user", content: videoEdit.replacement.content }],
+					},
+					{ sourceEntry: videoEdit, messages: [] },
+					{
+						sourceEntry: docEntry,
+						messages: [{ role: "user", content: docEdit.replacement.content }],
+					},
+					{ sourceEntry: docEdit, messages: [] },
+					{
+						sourceEntry: activeDocEntry,
+						messages: [activeDocEntry.message],
+					},
+				],
+			}),
+		},
+	};
+	const audioId = audioEntry.id;
+	const videoId = videoEntry.id;
+	const docId = docEntry.id;
+	const activeDocId = activeDocEntry.id;
+
+	const audioFound = toolText(
+		await run(tools, "history", { op: "search", query: "audio/wav" }, ctx),
+	);
+	assert.ok(audioFound.includes(`[${audioId}]`), audioFound);
+	assert.ok(!audioFound.includes(`[${audioEdit.id}]`), audioFound);
+	assert.match(audioFound, /\[1 audio: audio\/wav\]/u);
+	assert.doesNotMatch(audioFound, /QVVESU8|TkVXQVVESU8/u);
+
+	const videoFound = toolText(
+		await run(tools, "history", { op: "search", query: "video/mp4" }, ctx),
+	);
+	assert.ok(videoFound.includes(`[${videoId}]`), videoFound);
+	assert.ok(!videoFound.includes(`[${videoEdit.id}]`), videoFound);
+	assert.match(videoFound, /\[1 video: video\/mp4\]/u);
+
+	const docFound = toolText(
+		await run(tools, "history", { op: "search", query: "application/pdf" }, ctx),
+	);
+	assert.ok(docFound.includes(`[${docId}]`), docFound);
+	assert.ok(!docFound.includes(`[${docEdit.id}]`), docFound);
+	assert.ok(!docFound.includes(`[${activeDocId}]`), docFound);
+	assert.match(docFound, /\[1 document: brief\.pdf \(application\/pdf\)\]/u);
+	assert.match(docFound, /Skipped 2 matches already in your active context/u);
+
+	for (const [id, expected] of [
+		[audioId, /\[1 audio: audio\/wav\]/u],
+		[videoId, /\[1 video: video\/mp4\]/u],
+		[docId, /\[1 document: brief\.pdf \(application\/pdf\)\]/u],
+		[activeDocId, /\[1 document: application\/pdf\]/u],
+	] as const) {
+		const read = await run(tools, "history", { op: "read", id }, ctx);
+		assert.match(toolText(read), expected);
+		assert.equal(read.content.length, 1, "history read never leaks non-image media blocks");
+		assert.doesNotMatch(toolText(read), /QVVESU8|UERGRkFLRQ/u);
+	}
+
+	const handoff = automaticHandoff(handlers, context, [
+		{
+			type: "message",
+			id: audioId,
+			timestamp: "1",
+			message: { role: "user", content: [audio] },
+		},
+		{
+			type: "message",
+			id: videoId,
+			timestamp: "2",
+			message: { role: "user", content: [video] },
+		},
+		{
+			type: "message",
+			id: docId,
+			timestamp: "3",
+			message: { role: "user", content: [document] },
+		},
+	]);
+	assert.match(handoff, /\[1 audio: audio\/wav\] \(summary only\)/u);
+	assert.match(handoff, /\[1 video: video\/mp4\] \(summary only\)/u);
+	assert.match(handoff, /\[1 document: brief\.pdf \(application\/pdf\)\] \(summary only\)/u);
+	assert.doesNotMatch(
+		handoff,
+		/recover with history read id|non-text content|QVVESU8|UERGRkFLRQ/u,
+	);
+});
+
 await test("non-persisting history pages across active and archived entries, original before echo", async (t) => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "history-memory-")));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1439,6 +1620,35 @@ await test("archive prefilters preserve every normalized-only query", () => {
 					image("image/jpeg"),
 					image(""),
 					image(),
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "media",
+			message: {
+				role: "user",
+				content: [
+					{ type: "audio", data: "AA==", mimeType: "audio/wav" },
+					{ type: "audio", data: "AA==", mimeType: "audio/mpeg" },
+					{
+						type: "video",
+						mimeType: "video/mp4",
+						source: { kind: "file", path: "/tmp/clip.mp4", size: 1, mtimeMs: 1 },
+					},
+					{ type: "video", data: "AA==", mimeType: "" },
+					{
+						type: "document",
+						filename: "a.pdf",
+						mimeType: "application/pdf",
+						data: "AA==",
+					},
+					{
+						type: "document",
+						filename: "b.pdf",
+						mimeType: "application/pdf",
+						source: { kind: "uri", uri: "https://example.org/b.pdf" },
+					},
 				],
 			},
 		},

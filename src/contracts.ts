@@ -55,6 +55,23 @@ export type ImageLike = {
 export type JournalImage =
 	| ImageLike
 	| { readonly type: "image"; readonly mimeType: string; readonly blobRef: string };
+export type MediaKind = "image" | "audio" | "video" | "document";
+type MediaPayload =
+	| { readonly data: string }
+	| { readonly blobRef: string }
+	| { readonly source: { readonly kind: string } };
+export type JournalMedia =
+	| JournalImage
+	| ({ readonly type: "audio"; readonly mimeType: string } & (
+			| { readonly data: string }
+			| { readonly blobRef: string }
+	  ))
+	| ({ readonly type: "video"; readonly mimeType: string } & MediaPayload)
+	| ({
+			readonly type: "document";
+			readonly mimeType: string;
+			readonly filename?: string | undefined;
+	  } & MediaPayload);
 export type ToolCallLike = {
 	readonly type?: string | undefined;
 	readonly id?: string | undefined;
