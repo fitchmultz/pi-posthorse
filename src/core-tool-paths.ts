@@ -2,7 +2,7 @@ import { access, lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createWriteToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createLsTool } from "@earendil-works/pi-coding-agent";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { normalizeWindowsShellPath, platformPath } from "./paths.ts";
 
@@ -12,29 +12,23 @@ export function isCoreFileTool(tool: string | undefined): tool is CoreFileTool {
 }
 
 export type CorePathMode = "legacy" | "literal";
-function hasPreflight(value: unknown): value is {
-	readonly getLocalEditTargets: (args: { path: string; content: string }) => unknown;
-} {
-	return isRecord(value) && typeof value.getLocalEditTargets === "function";
-}
-/** Probe the loaded SDK's write preflight, which resolves without touching the filesystem. */
-function hostPathMode(): CorePathMode {
-	const cwd = process.cwd();
-	const write = createWriteToolDefinition(cwd);
+/** Accept the first spelling Pi tries, without accessing the filesystem or a mutation queue. */
+export async function hostPathMode(cwd: string): Promise<CorePathMode> {
 	const path = "@a\u00a0b";
-	if (hasPreflight(write)) {
-		const result = write.getLocalEditTargets({ path, content: "" });
-		if (
-			isRecord(result) &&
-			Array.isArray(result.paths) &&
-			result.paths[0] === resolve(cwd, path)
-		) {
-			return "literal";
-		}
-	}
-	return "legacy";
+	let target: string | undefined;
+	const ls = createLsTool(cwd, {
+		operations: {
+			exists: () => true,
+			stat: () => ({ isDirectory: () => true }),
+			readdir: (directory) => {
+				target = directory;
+				return [];
+			},
+		},
+	});
+	await ls.execute("posthorse-path-probe", { path });
+	return target === resolve(cwd, path) ? "literal" : "legacy";
 }
-export const HOST_PATH_MODE = hostPathMode();
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu;
 
 /** Official 1.10.0 applied these substitutions before expanding URLs, shell drives or ~. */

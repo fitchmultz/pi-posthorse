@@ -6,9 +6,10 @@ import { queryExecutionCwd } from "./host.ts";
 import { isRecord } from "./contracts.ts";
 import {
 	FILE_TARGET,
-	HOST_PATH_MODE,
+	type CorePathMode,
 	corePathCandidates,
 	firstExisting,
+	hostPathMode,
 	isCoreFileTool,
 	legacyCorePath,
 	legacySpelling,
@@ -186,13 +187,17 @@ async function prepareOperation(
 	await session.prepareWrite();
 	return false;
 }
-async function prepareTarget(operation: NoteOperation, captured: CapturedCall): Promise<string> {
+async function prepareTarget(
+	operation: NoteOperation,
+	captured: CapturedCall,
+	mode: CorePathMode,
+): Promise<string> {
 	const { tool, resolveCwd } = captured;
 	const place = (path: string): string => resolveGuardedToolPath(tool, path, resolveCwd);
 	const candidates: readonly [string, ...string[]] = isCoreFileTool(tool)
-		? corePathCandidates(tool, operation.path, place, HOST_PATH_MODE)
+		? corePathCandidates(tool, operation.path, place, mode)
 		: [place(operation.path)];
-	const existing = await firstExisting(candidates, HOST_PATH_MODE);
+	const existing = await firstExisting(candidates, mode);
 	if (operation.action !== "read") {
 		// When no private spelling exists, try the same order against live inherited notes.
 		for (const candidate of existing === undefined ? candidates : [existing]) {
@@ -258,6 +263,7 @@ function legacyTarget(raw: string, captured: CapturedCall): string | undefined {
 }
 const MAX_TRACKED_CALLS = 1_024;
 export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
+	let pathMode: Promise<CorePathMode> | undefined;
 	const calls = new BoundedCache<string, CapturedCall>({ maxEntries: MAX_TRACKED_CALLS });
 	const originalPaths = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
 	pi.on("tool_execution_start", (event) => {
@@ -273,13 +279,14 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 			return;
 		}
 		const executionCwd = queryExecutionCwd(pi.events, ctx);
+		const mode = isCoreFileTool(event.toolName)
+			? await (pathMode ??= hostPathMode(ctx.cwd))
+			: "literal";
 		const cwd = operations.some(
 			(operation) =>
 				!isAbsoluteToolPath(
 					event.toolName,
-					isCoreFileTool(event.toolName) && HOST_PATH_MODE === "legacy"
-						? legacySpelling(operation.path)
-						: operation.path,
+					mode === "legacy" ? legacySpelling(operation.path) : operation.path,
 				),
 		)
 			? executionCwd.resolve()
@@ -295,7 +302,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		const captured: CapturedCall = { session, call, resolveCwd, tool: event.toolName };
 		let coreTarget: string | undefined;
 		for (const operation of operations) {
-			const target = await prepareTarget(operation, captured);
+			const target = await prepareTarget(operation, captured, mode);
 			if (isCoreFileTool(event.toolName)) {
 				coreTarget = target;
 			}
