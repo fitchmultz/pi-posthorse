@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.101 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: track literal note paths on official Pi 1.11 and Fitch Pi (#311) ([1b75fef](https://github.com/fitchmultz/pi-posthorse/commit/1b75fef895c8ea4aecae0c4cc9701178979afe3c))
+
+### What's Changed
+
+- Track literal note paths on official Pi 1.11 and Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/311
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.100...v0.10.101
+
 ## 0.10.100 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->
