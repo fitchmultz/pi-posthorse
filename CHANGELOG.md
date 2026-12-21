@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.100 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- ci: parallelize official/floor checks, enable npm caches, and forward automation-ref (#309) ([8ba938a](https://github.com/fitchmultz/pi-posthorse/commit/8ba938a7195e609c1ce5d13457b7446bb75c4015))
+
+### What's Changed
+
+- ci: parallelize official/floor checks, enable npm caches, and forward automation-ref by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/309
+- fix: handle audio, video, and document media blocks across budget, visibility, and recovery by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/310
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.99...v0.10.100
+
 ## 0.10.99 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
