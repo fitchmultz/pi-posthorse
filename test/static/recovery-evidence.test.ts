@@ -1269,6 +1269,12 @@ await test("automatic recovery summarizes non-image media in owner inputs and to
 						name: "read",
 						arguments: { path: "spec.pdf" },
 					},
+					{
+						type: "toolCall",
+						id: "c-mixed",
+						name: "read",
+						arguments: { path: "bundle" },
+					},
 				],
 			},
 		},
@@ -1301,18 +1307,34 @@ await test("automatic recovery summarizes non-image media in owner inputs and to
 				],
 			},
 		},
+		{
+			type: "message",
+			id: "res-mixed",
+			timestamp: "5",
+			message: {
+				role: "toolResult",
+				toolCallId: "c-mixed",
+				toolName: "read",
+				content: [
+					{ type: "image", mimeType: "image/png", data: "SU1BR0U=" },
+					{ type: "audio", mimeType: "audio/wav", data: "QVVESU8=" },
+				],
+			},
+		},
 	]);
 	assert.match(
 		handoff,
-		/\[owner input \| 1 \| entry owner-audio\]\n\[1 audio: audio\/wav\] — recover with history read id owner-audio/u,
+		/\[owner input \| 1 \| entry owner-audio\]\n\[1 audio: audio\/wav\] \(summary only\)/u,
+	);
+	assert.match(handoff, /\[result entry res-video\]\n\[1 video: video\/mp4\] \(summary only\)/u);
+	assert.match(
+		handoff,
+		/\[result entry res-doc\]\n\[1 document: spec\.pdf \(application\/pdf\)\] \(summary only\)/u,
 	);
 	assert.match(
 		handoff,
-		/\[result entry res-video\]\n\[1 video: video\/mp4\] — recover with history read id res-video/u,
+		/\[result entry res-mixed\]\n\[1 image: image\/png\] \[1 audio: audio\/wav\] — recover with history read id res-mixed/u,
 	);
-	assert.match(
-		handoff,
-		/\[result entry res-doc\]\n\[1 document: spec\.pdf \(application\/pdf\)\] — recover with history read id res-doc/u,
-	);
-	assert.doesNotMatch(handoff, /non-text content|empty result|VklERU9CQVNFNjQ/u);
+	assert.doesNotMatch(handoff, /recover with history read id (?:owner-audio|res-video|res-doc)/u);
+	assert.doesNotMatch(handoff, /non-text content|empty result|VklERU9CQVNFNjQ|SU1BR0U|QVVESU8/u);
 });

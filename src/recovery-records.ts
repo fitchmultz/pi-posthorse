@@ -6,7 +6,7 @@ import {
 	excerpt,
 	graphemes,
 	journalMedia,
-	mediaSummary,
+	mediaRecoveryLine,
 	replyContent,
 	skillInvocations,
 } from "./message-text.ts";
@@ -114,10 +114,8 @@ function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "tex
 	const summary =
 		source.label === "owner answer via ask_question"
 			? ""
-			: mediaSummary(journalMedia(source.content));
-	const body = [text, summary === "" ? "" : `${summary} — recover with history read id ${id}`]
-		.filter((part) => part !== "")
-		.join("\n");
+			: mediaRecoveryLine(journalMedia(source.content), id);
+	const body = [text, summary].filter((part) => part !== "").join("\n");
 	const empty =
 		quote === undefined
 			? "(non-text content; recover the entry from history)"

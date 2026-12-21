@@ -972,21 +972,13 @@ await test("same-MIME edits and summaries preserve audio, video, and document at
 			message: { role: "user", content: [document] },
 		},
 	]);
-	assert.match(
+	assert.match(handoff, /\[1 audio: audio\/wav\] \(summary only\)/u);
+	assert.match(handoff, /\[1 video: video\/mp4\] \(summary only\)/u);
+	assert.match(handoff, /\[1 document: brief\.pdf \(application\/pdf\)\] \(summary only\)/u);
+	assert.doesNotMatch(
 		handoff,
-		new RegExp(`\\[1 audio: audio/wav\\] — recover with history read id ${audioId}`),
+		/recover with history read id|non-text content|QVVESU8|UERGRkFLRQ/u,
 	);
-	assert.match(
-		handoff,
-		new RegExp(`\\[1 video: video/mp4\\] — recover with history read id ${videoId}`),
-	);
-	assert.match(
-		handoff,
-		new RegExp(
-			`\\[1 document: brief\\.pdf \\(application/pdf\\)\\] — recover with history read id ${docId}`,
-		),
-	);
-	assert.doesNotMatch(handoff, /non-text content|QVVESU8|UERGRkFLRQ/u);
 });
 
 await test("non-persisting history pages across active and archived entries, original before echo", async (t) => {

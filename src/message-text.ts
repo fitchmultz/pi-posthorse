@@ -97,6 +97,15 @@ export function mediaSummary(media: readonly JournalMedia[]): string {
 		return [`[${mediaCountLabel(kind, items.length)}: ${labels}]`];
 	}).join(" ");
 }
+export function mediaRecoveryLine(media: readonly JournalMedia[], id: string): string {
+	const summary = mediaSummary(media);
+	if (summary === "") {
+		return "";
+	}
+	return media.some((part) => part.type === "image")
+		? `${summary} — recover with history read id ${id}`
+		: `${summary} (summary only)`;
+}
 export function safeJsonStringify(value: unknown): string {
 	try {
 		const encoded: unknown = JSON.stringify(value);

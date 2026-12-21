@@ -2,7 +2,7 @@ import type { EntryLike, ToolCallLike } from "./contracts.ts";
 import {
 	executionArgumentsText,
 	journalMedia,
-	mediaSummary,
+	mediaRecoveryLine,
 	safeJsonStringify,
 	textOf,
 	toolCalls,
@@ -61,10 +61,9 @@ function trailingStart(entries: readonly EntryLike[]): number {
 function resultOutput(result: EntryLike): string {
 	const message = result.message ?? {};
 	const resultId = (result.id ?? "unknown").slice(0, 120);
-	const media = mediaSummary(journalMedia(message.content));
 	const output = [
 		textOf(message).trim(),
-		media === "" ? "" : `${media} — recover with history read id ${resultId}`,
+		mediaRecoveryLine(journalMedia(message.content), resultId),
 	]
 		.filter((part) => part !== "")
 		.join("\n");
