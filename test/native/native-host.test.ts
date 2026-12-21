@@ -92,7 +92,7 @@ import { fixtureDisplay, fixtureResult } from "../results.ts";
 import type { HistoryParams } from "../../src/history.ts";
 import type { NotesParams } from "../../src/notes.ts";
 import { createNotesStore } from "../../src/note-store.ts";
-import { fileTargets, HOST_PATH_MODE } from "../../src/core-tool-paths.ts";
+import { fileTargets, hostPathMode } from "../../src/core-tool-paths.ts";
 import { bindingsOf, scopeDirectory, touchRecords } from "../../src/note-scopes.ts";
 import { renderSessionNotes } from "../../src/recovery-notes.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
@@ -4094,12 +4094,14 @@ function noteTouchEntries(manager: SessionManager): Array<Record<string, unknown
 await test("native file paths, journal targets and private adoptions agree with the loaded Pi", async (t) => {
 	const parent = await fixture(t, { fileTools: true });
 	const raw = "@.pi/notes/new\u00a0file.md";
-	const literal = HOST_PATH_MODE === "literal";
-	const target = join(parent.cwd, literal ? raw : ".pi/notes/new file.md");
 	const write = fauxToolCall("write", { path: raw, content: "written" });
 	const written = await nativeCall(parent, write);
 	assert.equal(written.isError, false, textOf(written));
+	// Let Pi's actual write decide which spelling the journal and private copies must follow.
+	const literal = existsSync(join(parent.cwd, raw));
+	const target = join(parent.cwd, literal ? raw : ".pi/notes/new file.md");
 	assert.equal(readFileSync(target, "utf8"), "written");
+	assert.equal(await hostPathMode(parent.cwd), literal ? "literal" : "legacy");
 	unlinkSync(target);
 	assert.deepEqual(
 		noteTouchEntries(parent.sessionManager).map((file) => file.path),

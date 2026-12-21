@@ -197,13 +197,15 @@ completion. With deferred delivery the pending direct or nested receipt and late
 automatic windows. Context edits cannot revive the original answer from stale details. A question
 is context; only the answer is owner input.
 
-Note tracking probes the loaded SDK's local `write` preflight with a leading `@` and a Unicode
-space. Official Pi 1.10.0 strips one leading `@` and folds Unicode spaces before expansion.
-Literal-path hosts keep both on writes. Reads and edits there try the exact name and its macOS
-variants before trying ordinary spaces. Only the argument varies, never the working directory
-or expanded home. If no private spelling exists, an edit tries inherited notes in the same
-order before copying one into the private scope. Batch editing tools keep their own literal
-path and committed-file receipt contracts.
+On the first core file call, note tracking asks the loaded SDK's `ls` tool to list an in-memory
+directory. Its first lookup reveals how Pi resolves a leading `@` and a Unicode space without
+touching the filesystem. Official Pi 1.9 and 1.10 strip one leading `@` and fold Unicode spaces
+before expansion. Official Pi 1.11 and current Fitch Pi keep both on writes. On those hosts,
+reads and edits try the exact name and its macOS variants before trying ordinary spaces.
+Only the argument varies, never the working directory or expanded home. If no private
+spelling exists, an edit tries inherited notes in the same order before copying one into
+the private scope. Batch editing tools keep their own literal path and committed-file
+receipt contracts.
 
 An absolute `workingTarget` on the receipt wins over `workingPath` and the preflight spelling.
 Bare native tools do not report their target; nested calls retain arguments and status but no
