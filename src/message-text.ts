@@ -5,8 +5,9 @@ import {
 	optionalString,
 	unknownArray,
 	type EntryLike,
-	type ImageLike,
 	type JournalImage,
+	type JournalMedia,
+	type MediaKind,
 	type MessageLike,
 	type ToolCallLike,
 } from "./contracts.ts";
@@ -21,40 +22,80 @@ export function isMediaPart(part: unknown): part is { readonly type: string } {
 	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
 }
 
-function isImage(part: unknown): part is ImageLike {
+const BLOB_REF = /^[a-f0-9]{64}\.[a-z0-9]{1,8}$/u;
+const MEDIA_ORDER: readonly MediaKind[] = ["image", "audio", "video", "document"];
+
+function hasBlobRef(part: Readonly<Record<string, unknown>>): part is { readonly blobRef: string } {
+	return (
+		part.data === undefined && typeof part.blobRef === "string" && BLOB_REF.test(part.blobRef)
+	);
+}
+function hasMediaSource(
+	part: Readonly<Record<string, unknown>>,
+): part is { readonly source: { readonly kind: string } } {
+	return part.data === undefined && isRecord(part.source) && typeof part.source.kind === "string";
+}
+function hasInlineOrBlob(part: Readonly<Record<string, unknown>>): boolean {
+	return typeof part.data === "string" || hasBlobRef(part);
+}
+function hasMediaPayload(part: Readonly<Record<string, unknown>>): boolean {
+	return hasInlineOrBlob(part) || hasMediaSource(part);
+}
+function isJournalImage(part: unknown): part is JournalImage {
 	return (
 		isRecord(part) &&
 		part.type === "image" &&
-		typeof part.data === "string" &&
-		typeof part.mimeType === "string"
+		typeof part.mimeType === "string" &&
+		hasInlineOrBlob(part)
 	);
 }
-export function imagesOf(content: unknown): ImageLike[] {
-	return unknownArray(content)?.filter(isImage) ?? [];
+function isJournalMedia(part: unknown): part is JournalMedia {
+	if (!isRecord(part) || typeof part.mimeType !== "string") {
+		return false;
+	}
+	if (part.type === "image" || part.type === "audio") {
+		return hasInlineOrBlob(part);
+	}
+	if (part.type === "video") {
+		return hasMediaPayload(part);
+	}
+	return (
+		part.type === "document" &&
+		(part.filename === undefined || typeof part.filename === "string") &&
+		hasMediaPayload(part)
+	);
 }
 /** Archive JSONL can carry a content-addressed reference instead of the inline bytes. */
 export function journalImages(content: unknown): JournalImage[] {
-	return (unknownArray(content) ?? []).filter(
-		(part): part is JournalImage =>
-			isImage(part) ||
-			(isRecord(part) &&
-				part.type === "image" &&
-				typeof part.mimeType === "string" &&
-				part.data === undefined &&
-				typeof part.blobRef === "string" &&
-				/^[a-f0-9]{64}\.[a-z0-9]{1,8}$/u.test(part.blobRef)),
-	);
+	return (unknownArray(content) ?? []).filter(isJournalImage);
 }
-export function imageSummary(images: readonly JournalImage[]): string {
-	if (images.length === 0) {
+/** Collect inline, blob-referenced, and source-backed media blocks for budgeting, search, and recovery. */
+export function journalMedia(content: unknown): JournalMedia[] {
+	return (unknownArray(content) ?? []).filter(isJournalMedia);
+}
+function mediaLabel(part: JournalMedia): string {
+	const mime = part.mimeType === "" ? "unknown type" : part.mimeType;
+	if (part.type === "document" && part.filename !== undefined && part.filename !== "") {
+		return `${part.filename} (${mime})`;
+	}
+	return mime;
+}
+function mediaCountLabel(kind: MediaKind, count: number): string {
+	return kind === "audio" || count === 1 ? `${count} ${kind}` : `${count} ${kind}s`;
+}
+export function mediaSummary(media: readonly JournalMedia[]): string {
+	if (media.length === 0) {
 		return "";
 	}
-	const types = [
-		...new Set(
-			images.map((image) => (image.mimeType === "" ? "unknown type" : image.mimeType)),
-		),
-	].join(", ");
-	return `[${images.length} image${images.length === 1 ? "" : "s"}: ${types}]`;
+	const grouped = Map.groupBy(media, (part) => part.type);
+	return MEDIA_ORDER.flatMap((kind) => {
+		const items = grouped.get(kind);
+		if (items === undefined || items.length === 0) {
+			return [];
+		}
+		const labels = [...new Set(items.map(mediaLabel))].join(", ");
+		return [`[${mediaCountLabel(kind, items.length)}: ${labels}]`];
+	}).join(" ");
 }
 export function safeJsonStringify(value: unknown): string {
 	try {

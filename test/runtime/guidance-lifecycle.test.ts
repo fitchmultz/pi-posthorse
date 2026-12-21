@@ -341,3 +341,59 @@ await test("deferred rollover tools remain visible in guidance and match freshPa
 		);
 	}
 });
+
+await test("freshPayloadChars counts audio, video, and document pending attachments like images", () => {
+	// Keep capacity uncapped by MAX_HANDOFF_CHARS so every attachment shifts the payload budget.
+	const contextWindow = 16_384 + 20_000;
+	const policy = host(contextWindow);
+	const cap = 100_000;
+	const base = freshPayloadChars(policy, 0, { cap });
+	const imageRef = freshPayloadChars(policy, 0, {
+		cap,
+		pendingMessages: [
+			{ role: "user", content: [{ type: "image", data: "", mimeType: "image/png" }] },
+		],
+	});
+	assert.ok(imageRef < base, "an image attachment reduces freshPayloadChars");
+	const delta = base - imageRef;
+	const attachments = [
+		{ type: "audio", data: "QUJD", mimeType: "audio/wav" },
+		{
+			type: "video",
+			mimeType: "video/mp4",
+			source: { kind: "file", path: "/tmp/clip.mp4", size: 1024, mtimeMs: 1 },
+		},
+		{
+			type: "document",
+			filename: "brief.pdf",
+			mimeType: "application/pdf",
+			data: "JVBERi0=",
+		},
+	];
+	for (const attachment of attachments) {
+		assert.equal(
+			freshPayloadChars(policy, 0, {
+				cap,
+				pendingMessages: [{ role: "user", content: [attachment] }],
+			}),
+			imageRef,
+			`${attachment.type} reserves the same pending budget as an image`,
+		);
+	}
+	assert.equal(
+		freshPayloadChars(policy, 0, {
+			cap,
+			pendingMessages: [{ role: "user", content: attachments }],
+		}),
+		freshPayloadChars(policy, 0, {
+			cap,
+			pendingMessages: [
+				{
+					role: "user",
+					content: attachments.map(() => ({ type: "image", data: "", mimeType: "" })),
+				},
+			],
+		}),
+	);
+	assert.ok(delta > 0);
+});

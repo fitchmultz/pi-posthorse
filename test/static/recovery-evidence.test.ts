@@ -1235,3 +1235,84 @@ await test("automatic recovery ignores relative file-tool note paths whose worki
 	);
 	assert.doesNotMatch(handoff, /relative\.md/u);
 });
+
+await test("automatic recovery summarizes non-image media in owner inputs and tool results without base64", async () => {
+	const { handlers, context } = await setup();
+	const blobRef = `${"b".repeat(64)}.wav`;
+	const handoff = automaticHandoff(handlers, context, [
+		{
+			type: "message",
+			id: "owner-audio",
+			timestamp: "1",
+			message: {
+				role: "user",
+				content: [{ type: "audio", mimeType: "audio/wav", blobRef }],
+			},
+		},
+		{
+			type: "message",
+			id: "call-entry",
+			timestamp: "2",
+			message: {
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "toolCall",
+						id: "c-video",
+						name: "read",
+						arguments: { path: "demo.mp4" },
+					},
+					{
+						type: "toolCall",
+						id: "c-doc",
+						name: "read",
+						arguments: { path: "spec.pdf" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "res-video",
+			timestamp: "3",
+			message: {
+				role: "toolResult",
+				toolCallId: "c-video",
+				toolName: "read",
+				content: [{ type: "video", mimeType: "video/mp4", data: "VklERU9CQVNFNjQ=" }],
+			},
+		},
+		{
+			type: "message",
+			id: "res-doc",
+			timestamp: "4",
+			message: {
+				role: "toolResult",
+				toolCallId: "c-doc",
+				toolName: "read",
+				content: [
+					{
+						type: "document",
+						filename: "spec.pdf",
+						mimeType: "application/pdf",
+						source: { kind: "file", path: "/tmp/spec.pdf", size: 42, mtimeMs: 1 },
+					},
+				],
+			},
+		},
+	]);
+	assert.match(
+		handoff,
+		/\[owner input \| 1 \| entry owner-audio\]\n\[1 audio: audio\/wav\] — recover with history read id owner-audio/u,
+	);
+	assert.match(
+		handoff,
+		/\[result entry res-video\]\n\[1 video: video\/mp4\] — recover with history read id res-video/u,
+	);
+	assert.match(
+		handoff,
+		/\[result entry res-doc\]\n\[1 document: spec\.pdf \(application\/pdf\)\] — recover with history read id res-doc/u,
+	);
+	assert.doesNotMatch(handoff, /non-text content|empty result|VklERU9CQVNFNjQ/u);
+});

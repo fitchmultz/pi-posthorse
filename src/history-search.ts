@@ -17,7 +17,7 @@ import {
 } from "./contracts.ts";
 import { decodeCursor, type HistoryCursor } from "./history-cursor.ts";
 import { contextEdits, historyHit, seenText, reverseWindowEntries } from "./history-entries.ts";
-import { journalImages, shortKey } from "./message-text.ts";
+import { journalMedia, shortKey } from "./message-text.ts";
 import { samePath } from "./paths.ts";
 import {
 	sessionScan,
@@ -87,7 +87,7 @@ function contextVisibility(project: HistorySource["projection"]) {
 		}
 		const candidate = entryMessage(entry);
 		// Equal MIME summaries are not proof of equal bytes. Pi's last edit owns the visible media.
-		if (entry.id !== target.mediaId && journalImages(candidate.content).length > 0) {
+		if (entry.id !== target.mediaId && journalMedia(candidate.content).length > 0) {
 			return false;
 		}
 		if (typeof target.text !== "string") {

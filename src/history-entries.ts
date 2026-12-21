@@ -14,8 +14,9 @@ import {
 	assistantFailure,
 	contentText,
 	excerptAround,
-	imageSummary,
 	journalImages,
+	journalMedia,
+	mediaSummary,
 	isRecoveryCall,
 	isRecoveryTool,
 	shortKey,
@@ -73,7 +74,7 @@ function flattenMessage(message: MessageLike): string {
 	const parts = [
 		textOf(message),
 		assistantFailure(message),
-		imageSummary(journalImages(message.content)),
+		mediaSummary(journalMedia(message.content)),
 		identity,
 	];
 	return parts.filter((part) => part !== "").join("\n");
@@ -105,11 +106,11 @@ export function flattenEntry(
 	}
 }
 function entryBodyText(content: unknown): string {
-	return [contentText(content), imageSummary(journalImages(content))]
+	return [contentText(content), mediaSummary(journalMedia(content))]
 		.filter((part) => part !== "")
 		.join("\n");
 }
-function ownAssistantText(message: MessageLike, images: WindowedEntry["images"]): string[] {
+function ownAssistantText(message: MessageLike): string[] {
 	const originals: string[] = [];
 	let current = "";
 	for (const part of unknownArray(message.content) ?? []) {
@@ -123,7 +124,7 @@ function ownAssistantText(message: MessageLike, images: WindowedEntry["images"])
 			}
 		}
 	}
-	const last = [current, assistantFailure(message), imageSummary(images)]
+	const last = [current, assistantFailure(message), mediaSummary(journalMedia(message.content))]
 		.filter((part) => part !== "")
 		.join("\n");
 	originals.push(last);
@@ -157,7 +158,7 @@ function originalMatch(
 	if (!(unknownArray(message.content) ?? []).some(isRecoveryCall)) {
 		return { mixed: false };
 	}
-	const originals = ownAssistantText(message, item.images);
+	const originals = ownAssistantText(message);
 	const original = originals.find((part) => part.toLowerCase().includes(query));
 	if (original === undefined || original === "") {
 		return { mixed: true };
@@ -306,7 +307,7 @@ export function seenText(message: MessageLike): string {
 	return [
 		textOf(message),
 		assistantFailure(message),
-		imageSummary(journalImages(message.content)),
+		mediaSummary(journalMedia(message.content)),
 		message.summary,
 		message.command,
 		message.output,
