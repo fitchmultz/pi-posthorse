@@ -60,9 +60,15 @@ jobs:
         with:
           node-version: "24"
           check-latest: true
-          package-manager-cache: false
-      - run: brew install fd ripgrep
-      - run: npm ci --ignore-scripts --no-audit
+          cache: npm
+      - name: Install native and npm dependencies
+        run: |
+          brew install fd ripgrep &
+          brew_pid=$!
+          status=0
+          npm ci --ignore-scripts --no-audit || status=$?
+          wait "$brew_pid" || status=$?
+          exit "$status"
       - run: npm run check:runtime
 
   resolve:
@@ -121,7 +127,10 @@ jobs:
         with:
           node-version: "24"
           check-latest: true
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            fork/package-lock.json
       - if: matrix.host == 'fork' && inputs.fork-artifact == ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: fork-cache
@@ -135,7 +144,9 @@ jobs:
           bash automation/scripts/apt-install.sh fd-find ripgrep attr
       - if: matrix.host == 'fork' && inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         name: Use the reviewed npm version
-        run: npm install --global "$(node -p 'require("./automation/package.json").packageManager')"
+        run: |
+          pm="$(node -p 'require("./automation/package.json").packageManager')"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
       - if: matrix.host == 'fork' && inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         name: Build the current fork
         working-directory: fork
@@ -156,7 +167,9 @@ jobs:
           name: ${{ inputs.fork-artifact }}
           path: ${{ runner.temp }}/fork-package
       - name: Use the extension npm version
-        run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
+        run: |
+          pm="$(node -p 'require("./extension/package.json").packageManager')"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
       - if: inputs.candidate-artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -174,25 +187,24 @@ jobs:
             --artifact "$RUNNER_TEMP/npm-candidate" --source-ref "$SOURCE_REF" \
             --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
       - if: matrix.host == 'official'
-        name: Qualify official Pi
+        name: Qualify official Pi and the supported floor
+        id: official
         env:
           GH_TOKEN: ${{ github.token }}
           version: ${{ needs.resolve.outputs.official-version }}
         run: |
-          node automation/scripts/qualify.mjs --runtime-only \
-            --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
-            --host official --target "$version" --output "$RUNNER_TEMP/posthorse-official"
-      - if: matrix.host == 'official'
-        name: Qualify the supported Pi floor
-        id: floor
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PI_COMPAT_LANE_LABEL: floor
-        run: |
+          qualify() {
+            PI_COMPAT_LANE_LABEL="$1" node automation/scripts/qualify.mjs --runtime-only \
+              --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
+              --host official --target "$2" --output "$RUNNER_TEMP/posthorse-$1"
+          }
           # Preserve the minimum in docs/reference.md independently of the moving dev pin.
-          node automation/scripts/qualify.mjs --runtime-only \
-            --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
-            --host official --target 1.9.0 --output "$RUNNER_TEMP/posthorse-floor"
+          qualify floor 1.9.0 &
+          floor_pid=$!
+          status=0
+          qualify official "$version" || status=$?
+          wait "$floor_pid" || status=$?
+          exit "$status"
       - if: matrix.host == 'fork'
         name: Qualify fork Pi
         env:
@@ -228,7 +240,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Retain Pi floor qualification evidence
-        if: always() && (steps.floor.outcome == 'success' || steps.floor.outcome == 'failure')
+        if: always() && (steps.official.outcome == 'success' || steps.official.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: host-qualification-floor

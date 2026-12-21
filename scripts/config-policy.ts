@@ -56,7 +56,11 @@ function sharedJobs(config: Configuration, file: string): string[] {
 		const path = `${file}:jobs.${name}`;
 		const workflowName = uses.slice(0, uses.indexOf("@"));
 		problems.push(...mismatch(`${path}.uses (track @main)`, uses, `${workflowName}@main`));
-		if (uses === `${SHARED_WORKFLOWS}npm-release-coverage.yml@main`) {
+		if (
+			workflowName === `${SHARED_WORKFLOWS}npm-release-coverage.yml` ||
+			workflowName === `${SHARED_WORKFLOWS}npm-release-prepare.yml` ||
+			workflowName === `${SHARED_WORKFLOWS}npm-release-qualified.yml`
+		) {
 			problems.push(
 				...mismatch(
 					`${path}.with.automation-ref`,
