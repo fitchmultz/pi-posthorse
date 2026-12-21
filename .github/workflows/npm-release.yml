@@ -28,6 +28,7 @@ jobs:
       contents: write
     uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@main
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}
@@ -132,6 +133,7 @@ jobs:
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}

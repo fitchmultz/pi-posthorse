@@ -43,9 +43,11 @@ jobs:
         with:
           node-version: "24"
           check-latest: true
-          package-manager-cache: false
+          cache: npm
       - name: Use the repository npm version
-        run: npm install --global "$(node -p 'require("./package.json").packageManager')"
+        run: |
+          pm="$(node -p 'require("./package.json").packageManager')"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
       - name: Scope release quality controls
         id: controls-scope
         env:

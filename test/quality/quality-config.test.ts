@@ -18,6 +18,10 @@ function configurationFixture() {
 	const shared = (name: string) => ({
 		uses: `fitchmultz/.github/.github/workflows/${name}@main`,
 	});
+	const planned = (name: string) => ({
+		...shared(name),
+		with: { "automation-ref": "${{ needs.plan.outputs.automation-ref }}" },
+	});
 	const files = {
 		[CI]: {
 			jobs: {
@@ -38,11 +42,9 @@ function configurationFixture() {
 		[RELEASE]: {
 			jobs: {
 				plan: shared("npm-release-plan.yml"),
-				coverage: {
-					...shared("npm-release-coverage.yml"),
-					with: { "automation-ref": "${{ needs.plan.outputs.automation-ref }}" },
-				},
-				publish: shared("npm-release-qualified.yml"),
+				prepare: planned("npm-release-prepare.yml"),
+				coverage: planned("npm-release-coverage.yml"),
+				publish: planned("npm-release-qualified.yml"),
 				qualification: {
 					steps: [
 						{
@@ -132,6 +134,7 @@ await test("configuration policy rejects each independently drifted workflow ref
 			`fitchmultz/.github/.github/workflows/npm-release-plan.yml@${NEXT_REF}`,
 		],
 		[RELEASE, ["jobs", "plan", "with", "automation-ref"], NEXT_REF],
+		[RELEASE, ["jobs", "prepare", "with", "automation-ref"], NEXT_REF],
 		[RELEASE, ["jobs", "coverage", "with", "automation-ref"], NEXT_REF],
 		[
 			RELEASE,
