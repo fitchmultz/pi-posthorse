@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.103 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Active handoffs now warn when the default writer cannot generate a digest. Short requests count as instructions, and handoffs track edits across directory changes and background runs.
+
+<!-- npm-release:unreleased:end -->
+
+- Warn on deterministic active handoffs, classify short prompts as instructions, and reuse recovery helpers (#313) ([0c0e07f](https://github.com/fitchmultz/pi-posthorse/commit/0c0e07f59e6ff38abf7beaa6280ba212ea6d1114))
+
+### What's Changed
+
+- Warn on deterministic active handoffs, classify short prompts as instructions, and reuse recovery helpers by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/313
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.102...v0.10.103
 
 ## 0.10.102 - 2026-12-24
 
