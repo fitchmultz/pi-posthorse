@@ -169,8 +169,8 @@ export function buildGuidance(
 	return `## Automatic context management (Posthorse)
 ${automaticGuidance(budget, enabled, tools)}
 ${capacity} Do not guess capacity or remaining space from response-token or reasoning limits.${checkRemaining} If usage is unknown, report it as unknown. No routine budget checks are needed.
-After a rollover, earlier conversation stays in history. Restore notes and todos, then verify live state before stateful or external work; automatic handoffs record inputs, not progress.
-Keep one concise current-state note per task: goal, progress, decisions, and next steps. Preserve decisions and safety constraints, link fuller evidence instead of copying it, and edit only changed sections.`;
+After rollover, restore relevant notes and todos, then verify live state before stateful or external work. History keeps prior turns; automatic handoffs record inputs, not progress.
+Keep one concise note per task: goal, progress, decisions, and next steps. Preserve decisions and safety constraints, link evidence, and edit only changed sections. In that note or a linked tracker, distinguish what you assessed from what you delivered for each requested outcome, with proof or next steps. Honor corrections and holds without losing other items. Check delivery against the active scope before calling it done.`;
 }
 export function guidanceFor(ctx: PolicyContext): string {
 	return ctx.getGuidance !== undefined

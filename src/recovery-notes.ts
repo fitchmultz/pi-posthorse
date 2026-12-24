@@ -354,13 +354,13 @@ function formatNotesAction(
 	const elsewhere = pathElsewhere(primaryWritten, notesDirectory);
 	const target = elsewhere ?? primaryWritten.notePath;
 	if (span !== undefined && primaryWritten.proof.kind === "full-read") {
-		return `Use the retained text of ${target} and keep that note current as work progresses.`;
+		return `Use the retained text of ${target} and keep it current if it matches the active request.`;
 	}
 	if (span !== undefined && primaryWritten.proof.kind === "full") {
 		return `Your latest full write to ${target} is already visible above at entry ${primaryWritten.proof.entryId}; do not rewrite it unless new findings after entry ${span.lastId} require it.`;
 	}
 	const how = elsewhere === undefined ? "notes read or read on its path" : "read on its path";
-	return `Read ${target} (${how}) before continuing to restore the saved goal, progress, decisions, and next steps, then keep that note current as work progresses.`;
+	return `Read ${target} (${how}) before continuing that task. Keep it current if it matches the active request.`;
 }
 function notePathIdentity(notePath: string): string {
 	const normalized = posix.normalize(toPosixSlashes(notePath));

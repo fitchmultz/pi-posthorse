@@ -2572,7 +2572,7 @@ await test("automatic rollover gets a provider summary block and leaves the mess
 	assert.equal(stored.reason, undefined);
 	assert.equal(h.instructions.length, 1);
 	const [, named] = requireValue(
-		/point to the task note `([^`]*)`/.exec(requireValue(h.instructions[0])),
+		/point to the latest note `([^`]*)`/.exec(requireValue(h.instructions[0])),
 	);
 	assert.equal(
 		readFileSync(requireValue(named), "utf8"),
