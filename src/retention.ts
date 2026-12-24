@@ -27,6 +27,7 @@ import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working
 import type { RetainedTail } from "./retained-tail.ts";
 
 type RecoveryCapacity = {
+	readonly sessionId?: string | undefined;
 	readonly host: PolicyContext;
 	readonly toolTokens: number;
 	readonly pendingMessages?: readonly MessageLike[];
@@ -280,6 +281,7 @@ export function automaticRecovery(
 		Math.floor((payload - limit) / 4) - (asksProvider ? PROVIDER_SUMMARY_TOKENS : 0),
 	);
 	const { handoff, primaryNotePath, fileLists } = buildAutoRecovery(entries, projected, limit, {
+		sessionId: capacity.sessionId,
 		ownerQuestionRegistered,
 		retainedEntryIds: retained.ids,
 		preparedFirstKeptEntryId: capacity.firstKeptEntryId,

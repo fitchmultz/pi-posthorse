@@ -10,6 +10,7 @@ import { contextEdits } from "./history-entries.ts";
 import type { RecoveryEvidenceCollector } from "./host.ts";
 import { boundedBlock, excerpt } from "./message-text.ts";
 import { recoveryInputs } from "./recovery-inputs.ts";
+import { withChildReports } from "./recovery-reports.ts";
 import {
 	formatQuote,
 	formatRecord,
@@ -327,6 +328,7 @@ function rolloverPreamble(
 		: { preamble: joined([base, superseding]), checkpoint: undefined };
 }
 type RecoveryOptions = {
+	readonly sessionId?: string | undefined;
 	readonly ownerQuestionRegistered: boolean;
 	readonly retainedEntryIds?: ReadonlySet<string>;
 	readonly preparedFirstKeptEntryId?: string | undefined;
@@ -365,6 +367,7 @@ export function buildAutoRecovery(
 } {
 	const { ownerQuestionRegistered, retainedEntryIds: retained = new Set<string>() } = options;
 	const history = recoveryInputs(entries, projected, {
+		sessionId: options.sessionId,
 		ownerQuestionRegistered,
 		retained,
 		maxChars,
@@ -469,8 +472,13 @@ export function buildAutoRecovery(
 			HANDOFF_OVERHEAD_RESERVE,
 	);
 	const lines = planIndex(others, available);
+	// Use the protected reserve before optional previews, file links or extension evidence.
+	const reportedInputs = withChildReports(fixedInputs, history.reports, () => {
+		const required = joined([...fixedParts, renderIndex(lines, 0), renderedBatch.text, prior]);
+		return Math.min(HANDOFF_OVERHEAD_RESERVE, maxChars - required.length);
+	});
 	const body = (spare: number) =>
-		joined([...fixedInputs, renderIndex(lines, spare), renderedBatch.text, prior]);
+		joined([...reportedInputs, renderIndex(lines, spare), renderedBatch.text, prior]);
 	// Reserve every original index line, file and reply pointer before growing any preview.
 	const base = body(0);
 	let room = Math.min(maxChars - joined([preamble, base]).length, HANDOFF_OVERHEAD_RESERVE);
