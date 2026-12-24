@@ -333,7 +333,6 @@ await test("assistant credentials spanning the omitted middle are redacted befor
 			ownerQuestionRegistered: false,
 			runsSinceDigest: 0,
 			minIntervalRuns: 1,
-			minOwnerChars: 0,
 			updateOnFileChanges: true,
 			aborted: false,
 		},

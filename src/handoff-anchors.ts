@@ -1,13 +1,5 @@
 import { normalize, relative, resolve } from "node:path";
-import {
-	isRecord,
-	presentText,
-	type EntryLike,
-	type MessageLike,
-	type ProjectedEntry,
-	type ToolCallLike,
-} from "./contracts.ts";
-import { fileTargets, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
+import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import type {
 	AnchorTag,
 	HandoffAnchorSelection,
@@ -16,19 +8,13 @@ import type {
 	RunTriggerDecision,
 	SelectedAnchorRecord,
 } from "./handoff-types.ts";
-import { contextEdits, delegationPatch } from "./history-entries.ts";
-import {
-	backgroundCodemodeCalls,
-	boundedBlock,
-	excerpt,
-	nestedToolCalls,
-	toolCalls,
-} from "./message-text.ts";
+import { boundedBlock, excerpt } from "./message-text.ts";
 import { scopeRecoveryTouches, sessionNoteTouches, type NotesRecovery } from "./note-evidence.ts";
 import { inside, scopeDirectory } from "./note-scopes.ts";
-import { verifiedNoteOperations } from "./note-tool-effects.ts";
 import { ownerAnswers } from "./owner-answers.ts";
+import { createBranchLookup, projectedSlice, type BranchLookup } from "./recovery-inputs.ts";
 import { recoveryRecord, type RecoveryRecord } from "./recovery-records.ts";
+import { collectModifiedFiles } from "./recovery-working-set.ts";
 import { textOf } from "./ui/text.ts";
 
 const REVISION =
@@ -43,9 +29,8 @@ export function isCorrectionText(text: string): boolean {
 	return REVISION.test(text) || CONSTRAINT.test(text) || PRESERVE.test(text);
 }
 
-export function isShortAckText(text: string, minOwnerChars: number): boolean {
-	const trimmed = text.trim();
-	return ACK.test(trimmed) || (trimmed.length < minOwnerChars && !isCorrectionText(trimmed));
+export function isShortAckText(text: string): boolean {
+	return ACK.test(text.trim());
 }
 
 type SelectionOptions = {
@@ -55,6 +40,7 @@ type SelectionOptions = {
 };
 type ArtifactOptions = {
 	readonly cwd?: string | undefined;
+	readonly replayCwd?: string | undefined;
 	readonly notes?: NotesRecovery | undefined;
 };
 type TriggerOptions = ArtifactOptions & {
@@ -62,7 +48,6 @@ type TriggerOptions = ArtifactOptions & {
 	readonly previousLeafId?: string | undefined;
 	readonly runsSinceDigest: number;
 	readonly minIntervalRuns: number;
-	readonly minOwnerChars: number;
 	readonly updateOnFileChanges: boolean;
 	readonly aborted: boolean;
 	readonly force?: boolean | undefined;
@@ -73,66 +58,29 @@ type OwnerTurn = RecoveryRecord & {
 	readonly isCorrection: boolean;
 };
 
-function branchView(
+function handoffLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	registered: boolean,
-) {
-	const edits = contextEdits(entries);
-	const omitted = new Set(
-		projected
-			.filter(({ messages }) => messages.length === 0)
-			.map(({ sourceEntry }) => sourceEntry.id),
-	);
+): BranchLookup {
+	const branch = createBranchLookup(entries, projected);
 	// A compacted call can precede its answer by an entire projection window.
-	const first = projected[0]?.sourceEntry.id;
-	const start = first === undefined ? -1 : entries.findIndex(({ id }) => id === first);
+	const currentStart = branch.indexById.get(projected[0]?.sourceEntry.id ?? "") ?? entries.length;
 	const answers = registered
-		? ownerAnswers(entries, projected, {
-				chainStart: 0,
-				currentStart: start === -1 ? entries.length : start,
-				edits,
-			})
+		? ownerAnswers(entries, projected, { chainStart: 0, currentStart, edits: branch.edits })
 		: new Map<string, string>();
-	return { edits, omitted, answers };
+	return { ...branch, answers };
 }
 
-type BranchView = ReturnType<typeof branchView>;
-
-function visibleEntry(entry: EntryLike, view: BranchView): EntryLike | undefined {
-	const edit = view.edits.get(entry.id ?? "");
-	// State-only custom receipts (including nested questions) never project messages.
-	if ((entry.type !== "custom" && view.omitted.has(entry.id)) || edit?.replacement === null) {
-		return;
-	}
-	if (edit?.replacement === undefined) {
-		return entry;
-	}
-	return {
-		...entry,
-		id: edit.id,
-		message: { ...entry.message, content: edit.replacement.content },
-	};
-}
-
-function ownerTurns(entries: readonly EntryLike[], view: BranchView, start: number): OwnerTurn[] {
+function ownerTurns(entries: readonly EntryLike[], lookup: BranchLookup): OwnerTurn[] {
 	const turns: OwnerTurn[] = [];
-	let delegated = false;
-	// Authorship and pending questions span run boundaries. Only emit this run's inputs.
-	for (const [index, source] of entries.entries()) {
-		delegated = delegationPatch(source) ?? delegated;
-		if (index < start) {
+	for (const entry of entries) {
+		const id = entry.id ?? "";
+		const answer = lookup.answers.get(id);
+		if (answer === undefined && entry.message?.role !== "user") {
 			continue;
 		}
-		const answer = view.answers.get(source.id ?? "");
-		if (answer === undefined && source.type !== "message") {
-			continue;
-		}
-		const entry = visibleEntry(source, view);
-		if (entry === undefined) {
-			continue;
-		}
-		const record = recoveryRecord(entry, { delegated, answer });
+		const record = recoveryRecord(entry, { delegated: lookup.delegated.has(id), answer });
 		if (record?.kind === "owner") {
 			turns.push({
 				...record,
@@ -178,8 +126,8 @@ function middleTurns(turns: readonly OwnerTurn[]): OwnerTurn[] {
 	const routine = newest.filter((turn) => !priority(turn));
 	return [
 		...newest.filter(priority),
-		...routine.filter((turn) => !isShortAckText(turn.text, 0)),
-		...routine.filter((turn) => isShortAckText(turn.text, 0)),
+		...routine.filter((turn) => !isShortAckText(turn.text)),
+		...routine.filter((turn) => isShortAckText(turn.text)),
 	];
 }
 
@@ -227,11 +175,8 @@ export function selectVerbatimAnchors(
 	projected: readonly ProjectedEntry[],
 	options: SelectionOptions,
 ): HandoffAnchorSelection {
-	const turns = ownerTurns(
-		entries,
-		branchView(entries, projected, options.ownerQuestionRegistered),
-		0,
-	);
+	const lookup = handoffLookup(entries, projected, options.ownerQuestionRegistered);
+	const turns = ownerTurns(projectedSlice(entries, lookup), lookup);
 	const chosen = chooseAnchors(turns, options);
 	const anchors: SelectedAnchorRecord[] = [];
 	const pruned: PrunedAnchorRecord[] = [];
@@ -274,88 +219,17 @@ function workspacePath(path: string, cwd: string | undefined): string {
 	return inside(cwd, full) ? relative(cwd, full) : full;
 }
 
-function mutations(
-	tool: string,
-	input: unknown,
-	receipt: MessageLike,
-	targets: ReadonlyMap<string, string>,
-): string[] {
-	if (tool === "write" || tool === "edit") {
-		const target = replayTarget(targets, receipt.toolCallId, receipt.details);
-		if (target !== undefined && receipt.isError !== true) {
-			return [target];
-		}
-	} else if (!["apply_patch", "replace_text", "write_files"].includes(tool)) {
-		return [];
-	}
-	const operations = verifiedNoteOperations(tool, input, {
-		isError: receipt.isError === true,
-		details: receipt.details,
-	});
-	return operations.flatMap(({ path }) => {
-		const resolved = tool === "write" || tool === "edit" ? legacyCorePath(path) : path;
-		return resolved === undefined || resolved === "" ? [] : [resolved];
-	});
-}
-
-function nestedMutations(entry: EntryLike, targets: ReadonlyMap<string, string>): string[] {
-	const calls =
-		backgroundCodemodeCalls(entry) ?? nestedToolCalls(entry.message?.nestedCalls) ?? [];
-	return calls.flatMap((call) => {
-		if (!isRecord(call) || call.status !== "ok" || typeof call.name !== "string") {
-			return [];
-		}
-		return mutations(
-			call.name,
-			call.arguments,
-			{ toolCallId: presentText(call.id), details: call.details ?? call.result },
-			targets,
-		);
-	});
-}
-
-function directMutations(
-	call: ToolCallLike | undefined,
-	receipt: MessageLike,
-	targets: ReadonlyMap<string, string>,
-): string[] {
-	if (call?.namespace !== undefined || receipt.namespace !== undefined) {
-		return [];
-	}
-	return mutations(
-		call?.name ?? receipt.toolName ?? "",
-		call?.executionArguments ?? call?.arguments,
-		receipt,
-		targets,
-	);
-}
-
-function changedPaths(entries: readonly EntryLike[]): string[] {
-	const targets = fileTargets(entries);
-	const pending = new Map<string | ToolCallLike, ToolCallLike>();
-	const paths: string[] = [];
-	for (const entry of entries) {
-		const message = entry.message;
-		if (message?.role === "assistant") {
-			for (const call of toolCalls(message.content)) {
-				pending.set(call.id ?? call, call);
-			}
-		} else if (message?.role === "toolResult") {
-			const id = message.toolCallId ?? "";
-			paths.push(...directMutations(pending.get(id), message, targets));
-			pending.delete(id);
-		}
-		paths.push(...nestedMutations(entry, targets));
-	}
-	return paths;
-}
-
 export function collectObservedArtifacts(
 	entries: readonly EntryLike[],
-	{ cwd, notes }: ArtifactOptions,
+	{
+		cwd,
+		replayCwd,
+		notes,
+		sinceIndex = 0,
+	}: ArtifactOptions & { readonly sinceIndex?: number | undefined },
 ): ObservedArtifacts {
 	const { touches } = sessionNoteTouches({
-		branch: entries,
+		branch: sinceIndex === 0 ? entries : entries.slice(sinceIndex),
 		allEntries: notes?.entries ?? entries,
 		projected: [],
 		retained: new Set(),
@@ -367,13 +241,15 @@ export function collectObservedArtifacts(
 			12,
 		),
 		changedFiles: recent(
-			changedPaths(entries).map((path) => workspacePath(path, cwd)),
+			collectModifiedFiles(entries, { cwd: replayCwd ?? cwd, sinceIndex }).map((path) =>
+				workspacePath(path, cwd),
+			),
 			20,
 		),
 	};
 }
 
-function latestAssistantText(entries: readonly EntryLike[], view: BranchView): string | undefined {
+function latestAssistantText(entries: readonly EntryLike[]): string | undefined {
 	for (const entry of entries.toReversed()) {
 		const message = entry.message;
 		if (
@@ -384,7 +260,7 @@ function latestAssistantText(entries: readonly EntryLike[], view: BranchView): s
 		) {
 			continue;
 		}
-		const text = textOf(visibleEntry(entry, view)?.message?.content).trim();
+		const text = textOf(message.content).trim();
 		if (text !== "") {
 			return text;
 		}
@@ -409,8 +285,8 @@ function runOutcome(
 		return { decision: "trigger", reason: "owner-correction" };
 	}
 	const latest = turns.at(-1);
-	const interval = options.runsSinceDigest >= options.minIntervalRuns;
-	const due = interval || options.previousLeafId === undefined;
+	const due =
+		options.previousLeafId === undefined || options.runsSinceDigest >= options.minIntervalRuns;
 	const progressed = workProgressed(artifacts, options);
 	const throttled: Outcome = { decision: "skip", reason: "interval-throttled" };
 	const progress: Outcome = { decision: "trigger", reason: "work-progressed" };
@@ -420,8 +296,8 @@ function runOutcome(
 		}
 		return due ? progress : throttled;
 	}
-	if (isShortAckText(latest.text, options.minOwnerChars)) {
-		return progressed && interval ? progress : { decision: "skip", reason: "owner-ack" };
+	if (isShortAckText(latest.text)) {
+		return progressed && due ? progress : { decision: "skip", reason: "owner-ack" };
 	}
 	return due ? { decision: "trigger", reason: "owner-request" } : throttled;
 }
@@ -446,9 +322,10 @@ export function evaluateRunTrigger(
 	if (!force && abortedRun(added, options)) {
 		return { decision: "skip", reason: "aborted-run", changedFiles: [], touchedNotes: [] };
 	}
-	const view = branchView(entries, projected, options.ownerQuestionRegistered);
-	const turns = ownerTurns(entries, view, start);
-	const artifacts = collectObservedArtifacts(added, options);
+	const lookup = handoffLookup(entries, projected, options.ownerQuestionRegistered);
+	const visible = projectedSlice(added, lookup);
+	const turns = ownerTurns(visible, lookup);
+	const artifacts = collectObservedArtifacts(entries, { ...options, sinceIndex: start });
 	const outcome: Outcome = force
 		? { decision: "trigger", reason: "owner-request" }
 		: runOutcome(turns, artifacts, options);
@@ -456,6 +333,6 @@ export function evaluateRunTrigger(
 		...outcome,
 		...artifacts,
 		latestOwnerText: turns.at(-1)?.text,
-		latestAssistantText: latestAssistantText(added, view),
+		latestAssistantText: latestAssistantText(visible),
 	};
 }

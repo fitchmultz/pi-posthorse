@@ -1,9 +1,17 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import { truncateHead } from "@earendil-works/pi-coding-agent";
-import { isRecord, presentText, unknownArray, type MessageLike } from "./contracts.ts";
-import { isMediaPart, nestedToolCalls, textOf } from "./message-text.ts";
 import {
+	isRecord,
+	optionalString,
+	presentText,
+	unknownArray,
+	type EntryLike,
+	type MessageLike,
+} from "./contracts.ts";
+import { backgroundCodemodeCalls, isMediaPart, nestedToolCalls, textOf } from "./message-text.ts";
+import {
+	fileTargets,
 	isCoreFileTool,
 	legacyCorePath,
 	replayTarget,
@@ -15,6 +23,38 @@ import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-resul
 
 const HEADER = "Working set (compacted window; verify live state if modified):";
 const FILE_TOOLS = new Set(["read", "apply_patch", "replace_text", "write_files", "edit", "write"]);
+
+/** Use the saved execution directory, not today's directory, for historical relative paths. */
+export function entryDirectories(
+	entries: readonly EntryLike[],
+	base: string | undefined,
+): ReadonlyMap<string, string> {
+	let cwd = base;
+	const directories = new Map<string, string>();
+	for (const entry of entries) {
+		if (
+			entry.customType === "change-working-dir:context" &&
+			isRecord(entry.details) &&
+			typeof entry.details.cwd === "string" &&
+			isAbsolute(entry.details.cwd)
+		) {
+			cwd = entry.details.cwd;
+		}
+		if (entry.id !== undefined && cwd !== undefined && cwd !== base) {
+			directories.set(entry.id, cwd);
+		}
+	}
+	return directories;
+}
+
+export function backgroundReceipt(entry: EntryLike): RecoveryEntry["background"] {
+	const calls = backgroundCodemodeCalls(entry);
+	if (calls === undefined) {
+		return;
+	}
+	const runId = isRecord(entry.details) ? optionalString(entry.details.runId) : undefined;
+	return { runId, calls };
+}
 
 export type PreparationFileOps = {
 	readonly read?: ReadonlySet<string> | readonly string[] | undefined;
@@ -34,22 +74,27 @@ type FileCoverage = {
 	ranges: LineRange[];
 };
 
-function pathKey(path: string, cwd: string | undefined): string | undefined {
+function pathKey(path: string, cwd: string | undefined, allowRelative = false): string | undefined {
 	if (path === "") {
 		return undefined;
 	}
 	if (isAbsolute(path)) {
 		return normalize(path);
 	}
+	if (allowRelative && (cwd === undefined || !isAbsolute(cwd))) {
+		return join(cwd ?? "", path);
+	}
 	return cwd === undefined ? undefined : resolve(cwd, path);
 }
 
-function activityPath(tool: string, path: string, cwd: string | undefined): string | undefined {
-	if (!isCoreFileTool(tool)) {
-		return pathKey(path, cwd);
-	}
-	const legacy = legacyCorePath(path);
-	return legacy === undefined ? undefined : pathKey(legacy, cwd);
+function activityPath(
+	tool: string,
+	path: string,
+	cwd: string | undefined,
+	allowRelative = false,
+): string | undefined {
+	const resolved = isCoreFileTool(tool) ? legacyCorePath(path) : path;
+	return resolved === undefined ? undefined : pathKey(resolved, cwd, allowRelative);
 }
 
 function lineNumber(value: unknown): number | undefined {
@@ -102,13 +147,24 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	);
 }
 
+type MutationWindow = { readonly sinceIndex: number; readonly allowRelative: boolean };
+type FileLocation = {
+	readonly cwd: string | undefined;
+	readonly target: string | undefined;
+	readonly mutations?: MutationWindow | undefined;
+};
+
 function activities(
 	name: string | undefined,
 	input: unknown,
 	receipt: MessageLike,
-	{ cwd, target }: { readonly cwd: string | undefined; readonly target: string | undefined },
+	{ cwd, target, mutations }: FileLocation,
 ): FileActivity[] {
-	if (name === undefined || !FILE_TOOLS.has(name)) {
+	if (
+		name === undefined ||
+		!FILE_TOOLS.has(name) ||
+		(mutations !== undefined && name === "read")
+	) {
 		return [];
 	}
 	return verifiedNoteOperations(name, input, {
@@ -118,7 +174,7 @@ function activities(
 		const path =
 			isCoreFileTool(name) && target !== undefined
 				? target
-				: activityPath(name, op.path, cwd);
+				: activityPath(name, op.path, cwd, mutations?.allowRelative);
 		if (path === undefined) {
 			return [];
 		}
@@ -127,7 +183,11 @@ function activities(
 	});
 }
 
-function changedDirectory(args: unknown, cwd: string | undefined): string | undefined {
+function changedDirectory(
+	args: unknown,
+	cwd: string | undefined,
+	allowRelative = false,
+): string | undefined {
 	const path = isRecord(args) ? presentText(args.path) : undefined;
 	if (path === undefined) {
 		return undefined;
@@ -138,7 +198,7 @@ function changedDirectory(args: unknown, cwd: string | undefined): string | unde
 		(process.platform === "win32" && path.startsWith("~\\"))
 			? join(homedir(), path.slice(1))
 			: path;
-	return pathKey(expanded, cwd);
+	return pathKey(expanded, cwd, allowRelative);
 }
 
 function addActivities(target: Map<string, FileCoverage>, list: readonly FileActivity[]): void {
@@ -147,12 +207,10 @@ function addActivities(target: Map<string, FileCoverage>, list: readonly FileAct
 	}
 }
 
-type NestedCall = {
+type NestedCall = FileLocation & {
 	readonly name: string | undefined;
 	readonly args: unknown;
 	readonly ok: boolean;
-	readonly cwd: string | undefined;
-	readonly target: string | undefined;
 };
 
 function recordNestedCall(
@@ -181,15 +239,19 @@ function recordNestedCall(
 function collectNestedCalls(
 	receipt: RecoveryEntry,
 	outerCall: LinkedCall | undefined,
-	calls: readonly unknown[],
+	calls: readonly unknown[] | undefined,
 	targets: {
 		readonly hidden: Map<string, FileCoverage>;
 		readonly visible: Map<string, FileCoverage>;
 		readonly prepared: Map<string, FileCoverage>;
 		readonly fileTargets: ReadonlyMap<string, string>;
+		readonly mutations: MutationWindow | undefined;
 		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
 	},
 ): void {
+	if (calls === undefined) {
+		return;
+	}
 	const nestedTargets = {
 		activity: receipt.retained ? targets.visible : targets.hidden,
 		prepared: receipt.prepared === false ? undefined : targets.prepared,
@@ -200,11 +262,23 @@ function collectNestedCalls(
 		const name = presentText(call.name);
 		const ok = call.status === "ok";
 		if (name === "change_dir") {
-			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
+			nestedCwd = ok
+				? changedDirectory(call.arguments, nestedCwd, targets.mutations?.allowRelative)
+				: nestedCwd;
 			continue;
 		}
 		const target = replayTarget(targets.fileTargets, call.id, call.details ?? call.result);
-		recordNestedCall({ name, args: call.arguments, ok, cwd: nestedCwd, target }, nestedTargets);
+		recordNestedCall(
+			{
+				name,
+				args: call.arguments,
+				ok,
+				cwd: nestedCwd,
+				target,
+				mutations: targets.mutations,
+			},
+			nestedTargets,
+		);
 	}
 }
 
@@ -293,6 +367,7 @@ function directActivities(
 	call: LinkedCall | undefined,
 	message: MessageLike,
 	target: string | undefined,
+	mutations: MutationWindow | undefined,
 ): FileActivity[] {
 	if (
 		call === undefined ||
@@ -305,7 +380,7 @@ function directActivities(
 		call.block.name,
 		call.block.executionArguments ?? call.block.arguments,
 		message,
-		{ cwd: call.entry.cwd, target },
+		{ cwd: call.entry.cwd, target, mutations },
 	);
 }
 
@@ -406,7 +481,8 @@ function backgroundCaller(
 function collectFiles(
 	entries: readonly RecoveryEntry[],
 	covered: ReadonlySet<RecoveryEntry>,
-	fileTargets: ReadonlyMap<string, string>,
+	targetPaths: ReadonlyMap<string, string>,
+	mutations?: MutationWindow,
 ) {
 	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
@@ -417,8 +493,16 @@ function collectFiles(
 		write: new Map<string, CoreReceipt[]>(),
 		edit: new Map<string, CoreReceipt[]>(),
 	};
-	const targets = { hidden, visible, prepared, coreReceipts, fileTargets };
-	for (const entry of entries) {
+	const targets = {
+		hidden,
+		visible,
+		prepared,
+		coreReceipts,
+		fileTargets: targetPaths,
+		mutations,
+	};
+	// Link calls across the full branch, but count work when the receipt arrives.
+	for (const entry of mutations === undefined ? entries : entries.slice(mutations.sinceIndex)) {
 		if (entry.background !== undefined) {
 			collectNestedCalls(
 				entry,
@@ -435,16 +519,40 @@ function collectFiles(
 		const call = calls.get(message.toolCallId ?? "");
 		const direct = entry.retained || covered.has(entry) ? visible : hidden;
 		const inPrepared = preparedReceipt(entry, call);
-		const target = replayTarget(fileTargets, message.toolCallId, message.details);
-		const directList = directActivities(call, message, target);
+		const target = replayTarget(targetPaths, message.toolCallId, message.details);
+		const directList = directActivities(call, message, target, mutations);
 		addActivities(direct, directList);
 		if (inPrepared) {
 			addActivities(prepared, directList);
 			recordCoreReceipt(coreReceipts, call, message, target);
 		}
-		collectNestedCalls(entry, call, nestedToolCalls(message.nestedCalls) ?? [], targets);
+		collectNestedCalls(entry, call, nestedToolCalls(message.nestedCalls), targets);
 	}
 	return { hidden, visible, prepared, coreReceipts: coreReceipts satisfies CoreReceipts };
+}
+
+export function collectModifiedFiles(
+	entries: readonly EntryLike[],
+	{
+		cwd,
+		sinceIndex = 0,
+	}: { readonly cwd?: string | undefined; readonly sinceIndex?: number | undefined } = {},
+): string[] {
+	const directories = entryDirectories(entries, cwd);
+	const branch = entries.map((entry): RecoveryEntry => {
+		const background = backgroundReceipt(entry);
+		return {
+			retained: false,
+			prepared: false,
+			cwd: directories.get(entry.id ?? "") ?? cwd,
+			...(background === undefined ? { message: entry.message } : { background }),
+		};
+	});
+	const { hidden } = collectFiles(branch, new Set(), fileTargets(entries), {
+		sinceIndex,
+		allowRelative: cwd === undefined,
+	});
+	return [...hidden.values()].filter((file) => file.edited).map((file) => file.displayPath);
 }
 
 function confirmedAt(

@@ -109,7 +109,7 @@ Use `/posthorse-handoff shadow` to try the prototype locally. It saves selected 
 
 - **`off` (default):** The prototype writes nothing to disk, makes no extra model calls and changes neither prompts nor rollovers.
 - **`shadow`:** Posthorse maintains a local snapshot and records metadata about updates. Prompts and rollovers stay unchanged.
-- **`active`:** Posthorse also appends a digest, if available, using only space left in the rollover record. It shortens or omits the digest rather than displacing verbatim instructions or task notes. The digest is advisory. Follow the original instructions and check live files if they disagree.
+- **`active`:** Posthorse also appends a saved digest, if available, using only space left in the rollover record. You need a model writer to generate a new digest. With the default `deterministic` writer, `active` and `status` warn you, but a digest already saved on this branch can still appear. Posthorse shortens or omits the digest rather than displacing verbatim instructions or task notes. The digest is advisory. Follow the original instructions and check live files if they disagree.
 
 ### `/posthorse-handoff`
 
@@ -138,7 +138,6 @@ Set these keys in the `handoff` object in `<agentDir>/posthorse.json` or the tru
 | `maxAnchorChars`      | integer, 1000–24000 | `6000`            | Limit total anchor characters, giving your latest message priority.                                          |
 | `maxDigestChars`      | integer, 400–8000   | `2400`            | Cap the generated digest in characters.                                                                      |
 | `minIntervalRuns`     | integer, 0–50       | `1`               | Set the minimum number of runs between routine digest updates. Corrections bypass this interval.             |
-| `minOwnerChars`       | integer, 0–500      | `24`              | Treat shorter messages as acknowledgments unless they contain a correction.                                  |
 | `updateOnFileChanges` | boolean             | `true`            | Let observed file or task-note changes trigger an update even without a new request.                         |
 
 Precedence per key, lowest to highest: `default < global < project < env < session`. The environment variables `PI_POSTHORSE_HANDOFF`, `PI_POSTHORSE_HANDOFF_WRITER` and `PI_POSTHORSE_HANDOFF_THINKING` override `mode`, `writer` and `thinking`, respectively.

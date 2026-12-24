@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Active handoffs now warn when the default writer cannot generate a digest. Short requests count as instructions, and handoffs track edits across directory changes and background runs.
+
 ## 0.10.102 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->

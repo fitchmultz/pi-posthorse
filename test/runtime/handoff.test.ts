@@ -259,7 +259,8 @@ await test("command completion, usage, toggles and mode overrides follow the ses
 		["shadow", "shadow"],
 	] as const) {
 		await f.run(args);
-		assert.equal(f.latest().message, `Posthorse handoff: ${expected}`);
+		assert.equal(f.latest().message.split("\n")[0], `Posthorse handoff: ${expected}`);
+		assert.equal(f.latest().level, expected === "active" ? "warning" : "info");
 	}
 	await f.emit("session_tree");
 	await f.run("status");
@@ -273,6 +274,28 @@ await test("command completion, usage, toggles and mode overrides follow the ses
 	await f.emit("session_start");
 	await f.run("status");
 	assert.match(f.latest().message, /off \(default\)/);
+});
+
+await test("active mode and status warn only when the writer cannot generate a digest", async (t) => {
+	for (const writer of ["deterministic", "active-model", "provider/model-id"]) {
+		const f = await fixture(t, { writer });
+		await f.run("active");
+		await f.run("status");
+		assert.equal(f.notices.length, 2);
+		assert.match(f.latest().message, /active \(session\)/);
+		for (const { message: notice, level } of f.notices) {
+			if (writer === "deterministic") {
+				assert.equal(level, "warning");
+				assert.match(
+					notice,
+					/deterministic.*automatic rollovers.*working digest.*active-model.*provider\/model-id/i,
+				);
+			} else {
+				assert.equal(level, "info");
+				assert.doesNotMatch(notice, /deterministic|automatic rollovers/i);
+			}
+		}
+	}
 });
 
 await test("show previews without writes, sends RPC a hint, and prints full Markdown without a UI", async (t) => {
@@ -705,7 +728,7 @@ await test("only active mode injects a bounded digest from this branch, never a 
 	assert.equal(f.active(), undefined);
 	await f.run("active");
 	f.manager.branch(root);
-	f.owner("Use the new branch.");
+	f.owner("continue");
 	await f.emit("session_tree");
 	assert.equal(f.active(), undefined);
 	await f.settle();
