@@ -17,6 +17,7 @@ import { policySnapshot } from "./src/budget.ts";
 import type { CompactionPolicy, PolicyReader } from "./src/contracts.ts";
 import { createProjectionCache } from "./src/epoch-cache.ts";
 import { activeGuidanceTools, createWindowGuidance } from "./src/guidance.ts";
+import { registerHandoff } from "./src/handoff.ts";
 import { registerHistory } from "./src/history.ts";
 import { allowsCaller, onReadOnlyContext, type ToolInfo } from "./src/host.ts";
 import { registerNotes } from "./src/notes.ts";
@@ -175,11 +176,14 @@ export function createPosthorse(
 		const pages = new PageReservations(toolTokens);
 		registerPosthorseMessages(pi);
 		const notes = createNotesStore(pi);
+		const handoff = registerHandoff(pi, notes, { projection });
 		registerRollover(pi, policy, toolTokens, {
 			resetPages: () => {
 				pages.reset();
 			},
 			notes: (ctx) => notes.recovery(ctx),
+			workingDigest: (ctx, entries, maxChars) =>
+				handoff.activeDigestForRollover(ctx, entries, maxChars),
 			guidance,
 			projection,
 		});

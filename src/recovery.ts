@@ -338,19 +338,33 @@ function rolloverPreamble(
 		? { preamble: joined([base, section(checkpoint)]), checkpoint }
 		: { preamble: joined([base, superseding]), checkpoint: undefined };
 }
+type RecoveryOptions = {
+	readonly ownerQuestionRegistered: boolean;
+	readonly retainedEntryIds?: ReadonlySet<string>;
+	readonly preparedFirstKeptEntryId?: string | undefined;
+	readonly notes?: NotesRecovery | undefined;
+	readonly cwd?: string | undefined;
+	readonly fileOps?: PreparationFileOps | undefined;
+	readonly workingDigest?: ((maxChars: number) => string | undefined) | undefined;
+};
+function renderWorkingDigest(
+	format: RecoveryOptions["workingDigest"],
+	leftover: number,
+): string | undefined {
+	if (format === undefined || leftover <= 2) {
+		return undefined;
+	}
+	const digest = format(leftover - 2)?.trim();
+	return digest !== undefined && digest !== "" && digest.length + 2 <= leftover
+		? digest
+		: undefined;
+}
 /** Raw owner anchors and projected tool evidence have distinct provenance and share one bounded payload. */
 export function buildAutoRecovery(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	maxChars: number,
-	options: {
-		readonly ownerQuestionRegistered: boolean;
-		readonly retainedEntryIds?: ReadonlySet<string>;
-		readonly preparedFirstKeptEntryId?: string | undefined;
-		readonly notes?: NotesRecovery | undefined;
-		readonly cwd?: string | undefined;
-		readonly fileOps?: PreparationFileOps | undefined;
-	},
+	options: RecoveryOptions,
 ): {
 	readonly handoff: string;
 	readonly primaryNotePath: string | undefined;
@@ -462,8 +476,12 @@ export function buildAutoRecovery(
 		links.push(link);
 		spare -= link.length + 2;
 	}
+	const rendered = body(spare);
+	const handoff = joined([preamble, advisory, rendered, index, ...links]);
+	const leftover = maxChars - handoff.length;
+	const digest = renderWorkingDigest(options.workingDigest, leftover);
 	return {
-		handoff: joined([preamble, advisory, body(spare), index, ...links]),
+		handoff: digest === undefined ? handoff : joined([handoff, digest]),
 		primaryNotePath: notes.primaryNotePath,
 		fileLists,
 	};
@@ -472,14 +490,7 @@ export function buildAutoHandoff(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	maxChars: number,
-	options: {
-		readonly ownerQuestionRegistered: boolean;
-		readonly retainedEntryIds?: ReadonlySet<string>;
-		readonly preparedFirstKeptEntryId?: string | undefined;
-		readonly notes?: NotesRecovery | undefined;
-		readonly cwd?: string | undefined;
-		readonly fileOps?: PreparationFileOps | undefined;
-	},
+	options: RecoveryOptions,
 ): string {
 	return buildAutoRecovery(entries, projected, maxChars, options).handoff;
 }

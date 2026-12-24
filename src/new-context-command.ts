@@ -14,6 +14,7 @@ import {
 	EMPTY_HANDOFF,
 	POSTHORSE_COMPACTION,
 	isRecord,
+	type EntryLike,
 	type MessageLike,
 	type PolicyContext,
 	type SnapshotReader,
@@ -35,6 +36,13 @@ export type CommandResources = {
 	readonly policy: SnapshotReader;
 	readonly toolTokens: () => number;
 	readonly notes: (ctx: ExtensionContext) => NotesRecovery | undefined;
+	readonly workingDigest?:
+		| ((
+				ctx: ExtensionContext,
+				entries: readonly EntryLike[],
+				maxChars: number,
+		  ) => string | undefined)
+		| undefined;
 };
 type WindowSnapshot = {
 	readonly branch: readonly SessionEntry[];

@@ -15,6 +15,7 @@ import {
 	isRecord,
 	posthorseDetails,
 	presentText,
+	type EntryLike,
 	type MessageLike,
 	type PolicyContext,
 	type ProjectedEntry,
@@ -49,6 +50,7 @@ import type { NotesRecovery } from "./note-evidence.ts";
 type RolloverResources = {
 	readonly resetPages: () => void;
 	readonly notes: (ctx: ExtensionContext) => NotesRecovery | undefined;
+	readonly workingDigest?: CommandResources["workingDigest"];
 	readonly guidance: WindowGuidance;
 	readonly projection?: ProjectionCache | undefined;
 };
@@ -329,14 +331,19 @@ function fallbackTurnEligible(event: TurnEndEvent, ctx: ExtensionContext): boole
 type Preparation<Draft> =
 	| { readonly kind: "delegate" }
 	| { readonly kind: "draft"; readonly value: Draft };
+function workingDigestFor(
+	format: CommandResources["workingDigest"],
+	ctx: ExtensionContext,
+	entries: readonly EntryLike[],
+) {
+	return format === undefined ? undefined : (maxChars: number) => format(ctx, entries, maxChars);
+}
 function thresholdFallback(
 	pi: ExtensionAPI,
 	event: TurnEndEvent,
 	ctx: ExtensionContext,
-	capacity: {
+	capacity: Pick<CommandResources, "toolTokens" | "notes" | "workingDigest"> & {
 		readonly host: PolicyContext;
-		readonly toolTokens: () => number;
-		readonly notes: RolloverResources["notes"];
 	},
 ): Preparation<BoundaryResult> {
 	if (!fallbackTurnEligible(event, ctx)) {
@@ -351,14 +358,16 @@ function thresholdFallback(
 	}
 	const projected = event.context.contextEntries;
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
+	const entries = sessionBranchMetadata(ctx.sessionManager);
 	const recovery = automaticRecovery(
-		sessionBranchMetadata(ctx.sessionManager),
+		entries,
 		projected,
 		{
 			host,
 			toolTokens: toolTokens(),
 			pendingMessages: event.context.pendingMessages,
 			notes: capacity.notes(ctx),
+			workingDigest: workingDigestFor(capacity.workingDigest, ctx, entries),
 			cwd: ctx.cwd,
 			providerSummary: hostMakesProviderSummary(ctx.model, {
 				isUsingOAuth: isOAuthModel(ctx),
@@ -421,6 +430,7 @@ function prepareRollover(
 			pendingMessages: capacity.pendingMessages,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			notes: capacity.notes(ctx),
+			workingDigest: workingDigestFor(capacity.workingDigest, ctx, event.branchEntries),
 			cwd: ctx.cwd,
 			fileOps,
 			// Only automatic threshold rollover may ask the provider for a block.
@@ -544,6 +554,7 @@ export function registerRollover(
 		policy,
 		toolTokens: activeToolTokens,
 		notes: resources.notes,
+		workingDigest: resources.workingDigest,
 	};
 	registerCompaction(pi, capacity);
 	pi.on("turn_end", (event, ctx) => {
@@ -561,11 +572,7 @@ export function registerRollover(
 				}),
 			);
 		}
-		const fallback = thresholdFallback(pi, event, ctx, {
-			host,
-			toolTokens: activeToolTokens,
-			notes: resources.notes,
-		});
+		const fallback = thresholdFallback(pi, event, ctx, { ...capacity, host });
 		if (fallback.kind === "draft") {
 			return fallback.value;
 		}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- You can opt in with `/posthorse-handoff` to keep a local copy of your exact instructions and optionally add a short progress digest at rollover.
+
 ## 0.10.101 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->

@@ -157,6 +157,29 @@ type Fixture = {
 	}>;
 	readonly context: TestContext;
 };
+function combineHandlers(callbacks: readonly Handler[]): Handler {
+	return (event, context) => {
+		let index = 0;
+		function dispatch(previous?: unknown): unknown {
+			let last = previous;
+			while (index < callbacks.length) {
+				const handler = requireValue(callbacks[index++]);
+				const result = handler(event, context);
+				if (result instanceof Promise) {
+					return result.then((value: unknown) =>
+						dispatch(value === undefined ? last : value),
+					);
+				}
+				if (result !== undefined) {
+					last = result;
+				}
+			}
+			return last;
+		}
+		return dispatch();
+	};
+}
+
 export async function setup(): Promise<Fixture> {
 	const loaded = await loadFixture(createPosthorse(fixturePolicy));
 	const handlers = new Map<string, Handler>();
@@ -181,16 +204,7 @@ export async function setup(): Promise<Fixture> {
 		} else if (callbacks.length === 1) {
 			handlers.set(name, requireValue(callbacks[0], name));
 		} else {
-			handlers.set(name, async (event, context) => {
-				let last: unknown;
-				for (const handler of callbacks) {
-					const result: unknown = await handler(event, context);
-					if (result !== undefined) {
-						last = result;
-					}
-				}
-				return last;
-			});
+			handlers.set(name, combineHandlers(callbacks));
 		}
 	}
 	const tools = new Map<string, Tool>();

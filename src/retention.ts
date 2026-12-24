@@ -33,6 +33,7 @@ type RecoveryCapacity = {
 	readonly notes?: NotesRecovery | undefined;
 	readonly cwd?: string | undefined;
 	readonly fileOps?: PreparationFileOps | undefined;
+	readonly workingDigest?: ((maxChars: number) => string | undefined) | undefined;
 	/** The host will ask the provider for a summary block, which needs an assistant message first in the tail. */
 	readonly providerSummary?: boolean | undefined;
 };
@@ -284,6 +285,7 @@ export function automaticRecovery(
 		notes: capacity.notes,
 		cwd: capacity.cwd,
 		fileOps: capacity.fileOps,
+		workingDigest: capacity.workingDigest,
 	});
 	if (handoff.length > limit) {
 		return undefined;
