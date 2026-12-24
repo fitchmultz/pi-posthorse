@@ -66,9 +66,10 @@ describes.
 A rollover with a block differs in these ways:
 
 1. Pi sends one more request to the session's model, with the session's login. Posthorse asks for
-   one line of at most 20 words that names the task and points to the task note. When the session
-   wrote no note, the line points to the recovery record. The line states no progress and no next
-   step: the note, the record and the retained messages hold the task state.
+   one line of at most 20 words that names the task, points to the latest note and says to continue the
+   active request. When the session wrote no note, the line points to the recovery record. The line
+   states no progress and no next step: the note, the record and the retained messages hold the
+   task state.
 2. The next request starts with the block. The retained messages follow as the model last saw them,
    and the recovery record follows the retained messages.
 3. Posthorse changes no message before the record. The retained messages start at a completed
@@ -278,8 +279,11 @@ sessions without comparing total spend against stock compaction.
 For everyday work:
 
 1. Record important state while it is current, including what is uncertain or still running.
-2. After rollover, read the task note and inspect the retained evidence; search for missing details
-   with exact terms and follow pagination as needed.
+   For multi-part work, keep each requested outcome, its status and evidence in the task note or
+   link to the tracker that already holds them.
+2. After rollover, match the notes and retained evidence to the current request. The most recent
+   note may belong to a different task. Search for missing details with exact terms and follow
+   pagination as needed.
 3. Check the live files, job status or external receipts before repeating consequential work.
 4. Keep the note concise and current. Use an explicit reset when a clean context is useful, not as
    a substitute for verifying that the handoff and state changes succeeded.

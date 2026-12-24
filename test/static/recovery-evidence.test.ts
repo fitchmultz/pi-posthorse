@@ -813,7 +813,7 @@ await test("a task note written in the automatic chain supersedes the older chec
 	assert.doesNotMatch(named, /older checkpoint|SUPERSEDED_HANDOFF|Active note/u);
 	assert.ok(
 		named.includes(
-			`\n\nTask notes in this session:\n${readNote}\nRead ${longNote} (notes read or read on its path) before continuing to restore the saved goal, progress, decisions, and next steps, then keep that note current as work progresses.\n\n`,
+			`\n\nTask notes in this session:\n${readNote}\nRead ${longNote} (notes read or read on its path) before continuing that task.`,
 		),
 	);
 

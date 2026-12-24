@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Posthorse asks the model to check each requested outcome before reporting completion and to follow the current request when the latest note belongs to another task.
+
 ## 0.10.105 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->

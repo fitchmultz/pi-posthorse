@@ -833,7 +833,7 @@ await test("3D: root mission stays pinned past C05 in a ~1,000-char slot and car
 	);
 });
 
-await test("manual rollover strips stale Responses signatures and chains mission, directives and note evidence into the next automatic recovery", async () => {
+await test("manual rollover strips stale Responses signatures and carries task switches and notes through automatic recovery", async () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage(userMessage("ORIGINAL_MISSION"));
 	const call = PiAi.fauxToolCall("notes", {
@@ -893,15 +893,35 @@ await test("manual rollover strips stale Responses signatures and chains mission
 			{ type: "text", text: "Latest answer." },
 		],
 	);
-	manager.appendMessage(userMessage("Next step", 5));
+	const taskSwitch = manager.appendMessage(
+		userMessage("Hold the migration. Review the export and its tests.", 5),
+	);
 	const automatic = recover();
+	assert.equal(automatic.firstKeptEntryId, taskSwitch);
 	assert.match(automatic.handoff, /session root mission[^\n]*\nORIGINAL_MISSION/);
 	assert.match(automatic.handoff, /carried from an earlier window[^\n]*\nCARRIED_DIRECTIVE/);
 	assert.match(automatic.handoff, /mission\.md/);
 	assert.doesNotMatch(automatic.handoff, /Rapid rollovers|NOTE_BODY/);
+
+	// The switch leaves the tail, the correction stays in it, and no new note replaces the old one.
+	manager.appendCompaction(automatic.handoff, taskSwitch, 50_000, posthorseDetails("threshold"));
+	const correction = manager.appendMessage(
+		userMessage("Actually, skip the tests. Do not edit the export.", 6),
+	);
+	const switched = recover();
+	assert.match(switched.handoff, /Hold the migration\. Review the export and its tests\./);
+	assert.equal(switched.firstKeptEntryId, correction);
+	assert.doesNotMatch(switched.handoff, /Actually, skip the tests|NOTE_BODY/);
+	assert.match(
+		switched.handoff,
+		/Read mission\.md .*keep it current if it matches the active request/i,
+	);
 	manager.appendCompaction("Fresh context.", null, 100, posthorseDetails("explicit"));
-	manager.appendMessage(userMessage("Different mission", 6));
-	assert.doesNotMatch(recover().handoff, /ORIGINAL_MISSION|CARRIED_DIRECTIVE|mission\.md/);
+	manager.appendMessage(userMessage("Different mission", 7));
+	assert.doesNotMatch(
+		recover().handoff,
+		/ORIGINAL_MISSION|CARRIED_DIRECTIVE|mission\.md|Hold the migration|skip the tests/,
+	);
 });
 
 await test("3D: explicit /new-context resets the root mission slot and retained-only window keeps empty-input header", () => {
