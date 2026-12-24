@@ -408,6 +408,26 @@ await test("nested codemode changes directory relative to its earlier caller, no
 		assert.deepEqual(progress.changedFiles, [join("sub", "new.ts"), join("sub", "code.ts")]);
 		expectOutcome(progress, "trigger", "work-progressed");
 	}
+	const moved = resolve(cwd, "sub");
+	const live = run(entries, { cwd: moved, replayCwd: cwd, previousLeafId: "result-job" });
+	assert.deepEqual(live.changedFiles, ["new.ts", "code.ts"]);
+	expectOutcome(live, "trigger", "work-progressed");
+	const distinct = collectObservedArtifacts(
+		[
+			call("before", "write", { path: "same.ts" }),
+			result("before", "write"),
+			{
+				type: "custom_message",
+				id: "moved-after",
+				customType: "change-working-dir:context",
+				details: { cwd: moved },
+			},
+			call("after", "write", { path: "same.ts" }),
+			result("after", "write"),
+		],
+		{ cwd: moved, replayCwd: cwd },
+	);
+	assert.deepEqual(distinct.changedFiles, ["same.ts", resolve(cwd, "same.ts")]);
 });
 
 await test("later edits use the previous directory and count only newly delivered receipts", () => {

@@ -144,7 +144,7 @@ function capture(branch: Branch, pi: ExtensionAPI, projection: ProjectionCache |
 		writer: config.writer,
 		thinking: config.thinking,
 		selection,
-		observed: collectObservedArtifacts(entries, { cwd, notes }),
+		observed: collectObservedArtifacts(entries, { cwd, replayCwd: ctx.cwd, notes }),
 	};
 	return { snapshot, projected, ownerQuestionRegistered };
 }
@@ -480,7 +480,7 @@ export function registerHandoff(
 	}
 
 	function refresh(branch: Branch, aborted: boolean, force: boolean) {
-		const { entries, notes: recovery, config, cwd } = branch;
+		const { entries, notes: recovery, config, cwd, ctx } = branch;
 		const { snapshot, projected, ownerQuestionRegistered } = capture(
 			branch,
 			pi,
@@ -489,6 +489,7 @@ export function registerHandoff(
 		const trigger = evaluateRunTrigger(entries, projected, {
 			ownerQuestionRegistered,
 			cwd,
+			replayCwd: ctx.cwd,
 			notes: recovery,
 			aborted,
 			force,

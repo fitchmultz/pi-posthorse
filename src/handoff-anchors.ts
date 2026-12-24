@@ -40,6 +40,7 @@ type SelectionOptions = {
 };
 type ArtifactOptions = {
 	readonly cwd?: string | undefined;
+	readonly replayCwd?: string | undefined;
 	readonly notes?: NotesRecovery | undefined;
 };
 type TriggerOptions = ArtifactOptions & {
@@ -220,7 +221,12 @@ function workspacePath(path: string, cwd: string | undefined): string {
 
 export function collectObservedArtifacts(
 	entries: readonly EntryLike[],
-	{ cwd, notes, sinceIndex = 0 }: ArtifactOptions & { readonly sinceIndex?: number | undefined },
+	{
+		cwd,
+		replayCwd,
+		notes,
+		sinceIndex = 0,
+	}: ArtifactOptions & { readonly sinceIndex?: number | undefined },
 ): ObservedArtifacts {
 	const { touches } = sessionNoteTouches({
 		branch: sinceIndex === 0 ? entries : entries.slice(sinceIndex),
@@ -235,7 +241,7 @@ export function collectObservedArtifacts(
 			12,
 		),
 		changedFiles: recent(
-			collectModifiedFiles(entries, { cwd, sinceIndex }).map((path) =>
+			collectModifiedFiles(entries, { cwd: replayCwd ?? cwd, sinceIndex }).map((path) =>
 				workspacePath(path, cwd),
 			),
 			20,
