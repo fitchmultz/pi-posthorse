@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.102 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - You can opt in with `/posthorse-handoff` to keep a local copy of your exact instructions and optionally add a short progress digest at rollover.
+
+<!-- npm-release:unreleased:end -->
+
+- Add opt-in local-first verbatim-anchored handoff prototype (#312) ([e64a130](https://github.com/fitchmultz/pi-posthorse/commit/e64a130dcd1d67f1590769af7988400fb8963a26))
+
+### What's Changed
+
+- Add opt-in local-first verbatim-anchored handoff prototype by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/312
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.101...v0.10.102
 
 ## 0.10.101 - 2026-12-21
 
