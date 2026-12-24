@@ -78,7 +78,7 @@ function roll(manager: sdk.SessionManager, kept: string | null = null) {
 	);
 }
 
-await test("indexed updates keep later constraints without trading away coordination or assistant links", () => {
+await test("promoted updates keep later constraints without trading away coordination or assistant links", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({ role: "user", content: "Use the original palette.", timestamp: 1 });
 	const update = `Revised brief:\n${"Detail. ".repeat(360)}Keep the new palette instead.`;
@@ -87,7 +87,7 @@ await test("indexed updates keep later constraints without trading away coordina
 	const proposal = manager.appendMessage(fauxAssistantMessage("Ready for a preview?"));
 	const answerId = manager.appendMessage({ role: "user", content: "Yes.", timestamp: 3 });
 	const handoff = recover(manager);
-	assert.ok(handoff.includes(`entry ${id}] ${update.replace("\n", " ")}\n[visible status`));
+	assert.ok(handoff.includes(`entry ${id}]\n${update}\n\n[owner input`));
 	assert.ok(handoff.includes("(not direct owner input) | "));
 	assert.ok(handoff.includes(`entry ${status}]`));
 	assert.ok(handoff.includes(`before ${answerId}: history read id ${proposal}`));
@@ -381,7 +381,7 @@ await test("joined skill invocations keep caller prose, code and replies outside
 	);
 });
 
-await test("a selected passage stays separate from the owner's reply through edits, indexing and rollover", () => {
+await test("a selected passage stays separate from the owner's reply through edits, promotion and rollover", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({ role: "user", content: "Review the release.", timestamp: 1 });
 	const adjacent = manager.appendMessage(fauxAssistantMessage("Switch to a log axis?"));
@@ -392,17 +392,17 @@ await test("a selected passage stays separate from the owner's reply through edi
 	const fixed = recover(manager);
 	const retained = recover(manager, [id]);
 	manager.appendMessage({ role: "user", content: "What changed?", timestamp: 3 });
-	const indexed = recover(manager);
+	const promoted = recover(manager);
 	if (!("parseReplyBlock" in sdk)) {
 		assert.ok(fixed.includes(`entry ${edit}]\n${text}`));
 		assert.ok(retained.includes(`history read id ${adjacent}`));
-		assert.ok(indexed.includes(`entry ${edit}] Replying to: > Publish`));
+		assert.ok(promoted.includes(`entry ${edit}]\n${text}`));
 		return;
 	}
 	assert.ok(fixed.includes(`entry ${edit}]\nDo not publish.\nQuoted context only:\nPublish`));
 	assert.ok(!fixed.includes(adjacent));
 	assert.doesNotMatch(retained, /Publish|Do not publish|Assistant context only/u);
-	assert.ok(indexed.includes(`entry ${edit}] Do not publish. Quoted context only: Publish`));
+	assert.ok(promoted.includes(`entry ${edit}]\nDo not publish.\nQuoted context only:\nPublish`));
 	roll(manager);
 	assert.ok(recover(manager).includes(`entry ${edit}]\nDo not publish.\nQuoted context only:`));
 	manager.appendContextEdit(id, { content: "Wait for me." });
@@ -418,7 +418,7 @@ await test("a reply with an introduction keeps each decision paired with its sel
 	const id = manager.appendMessage({ role: "user", content: text, timestamp: 2 });
 	const first = recover(manager);
 	manager.appendMessage({ role: "user", content: "What changed?", timestamp: 3 });
-	const indexed = recover(manager);
+	const promoted = recover(manager);
 	roll(manager);
 	const carried = recover(manager);
 	const parseReplyBlock: unknown = Reflect.get(sdk, "parseReplyBlock");
@@ -431,7 +431,7 @@ await test("a reply with an introduction keeps each decision paired with its sel
 		"Intro.\n[1] Wait.\n[2] Keep testing.\nQuoted context only:\n[1] Publish now.\n[2] Cancel tests.";
 	assert.ok(first.includes(`entry ${id}]\n${paired}`));
 	assert.ok(carried.includes(`entry ${id}]\n${paired}`));
-	assert.ok(indexed.includes(`entry ${id}] ${paired.replaceAll("\n", " ")}`));
+	assert.ok(promoted.includes(`entry ${id}]\n${paired}`));
 });
 
 await test("clipped selections keep their reply numbers even when an answer is empty", () => {

@@ -13,6 +13,7 @@ import {
 import type { Supersession } from "./recovery-coordination.ts";
 
 export const MAX_RECOVERY_RECORD_CHARS = 4_000;
+export const INPUT_PREVIEW_CHARS = 120;
 export type RecoveryRecord = {
 	readonly id: string;
 	readonly timestamp: string;
@@ -215,10 +216,9 @@ export function indexLine(record: RecoveryRecord): IndexLine {
 	if (record.kind === "coordination") {
 		return { text: header };
 	}
-	const limit = 120;
 	const line = oneLine(record.text);
-	const input = preview(line, limit);
-	const room = limit - input.length - QUOTE_LABEL.length - 2;
+	const input = preview(line, INPUT_PREVIEW_CHARS);
+	const room = INPUT_PREVIEW_CHARS - input.length - QUOTE_LABEL.length - 2;
 	const context = quoteText(record.quote, room, (text, cap) =>
 		preview(oneLine(text), cap),
 	).replaceAll("\n", " ");

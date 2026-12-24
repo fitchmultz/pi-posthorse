@@ -131,6 +131,19 @@ export type ToolRegistry = {
 export type EventHost = {
 	readonly emit: (event: string, data: unknown) => void;
 };
+export const RECOVERY_EVIDENCE_EVENT = "pi-posthorse:recovery-evidence";
+export type RecoveryEvidenceRequest = Readonly<{
+	version: 1;
+	sessionId: string;
+	branchLeafId: string | null;
+	chainStartId: string | null;
+	cwd: string;
+	maxChars: number;
+	addSection: (section: string) => void;
+}>;
+export type RecoveryEvidenceCollector = (
+	window: Pick<RecoveryEvidenceRequest, "branchLeafId" | "chainStartId" | "maxChars">,
+) => string | undefined;
 export type ExecutionCwdQuery = {
 	readonly active: boolean;
 	readonly resolve: () => string;
@@ -212,6 +225,55 @@ export function queryExecutionCwd(
 	return result === undefined
 		? { active: false, resolve: () => ctx.cwd }
 		: { active: true, resolve: () => parseExecutionCwdReply(result) };
+}
+
+type EvidenceContext = {
+	readonly cwd: string;
+	readonly sessionManager: Pick<SessionHost, "getSessionId">;
+};
+function evidenceCwd(events: EventHost, ctx: EvidenceContext): string {
+	try {
+		return queryExecutionCwd(events, ctx).resolve();
+	} catch {
+		return ctx.cwd;
+	}
+}
+/** The event borrows a synchronous collector, never the journal or mutable recovery state. */
+export function recoveryEvidenceCollector(
+	events: EventHost,
+	ctx: EvidenceContext,
+): RecoveryEvidenceCollector {
+	return (window) => {
+		const sections = new Set<string>();
+		let room = window.maxChars;
+		let open = true;
+		function addSection(section: string): void {
+			if (!open || typeof section !== "string") {
+				return;
+			}
+			const text = section.trim();
+			const cost = text.length + (sections.size === 0 ? 0 : 2);
+			if (text !== "" && cost <= room && !sections.has(text)) {
+				sections.add(text);
+				room -= cost;
+			}
+		}
+		try {
+			const request: RecoveryEvidenceRequest = Object.freeze({
+				version: 1,
+				...window,
+				sessionId: ctx.sessionManager.getSessionId(),
+				cwd: evidenceCwd(events, ctx),
+				addSection,
+			});
+			events.emit(RECOVERY_EVIDENCE_EVENT, request);
+		} catch {
+			return;
+		} finally {
+			open = false;
+		}
+		return sections.size === 0 ? undefined : [...sections].join("\n\n");
+	};
 }
 
 export type ToolFacts = {

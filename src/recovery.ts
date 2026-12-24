@@ -7,12 +7,14 @@ import {
 import { contextStart, rapidAutomaticRollover } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
+import type { RecoveryEvidenceCollector } from "./host.ts";
 import { boundedBlock, excerpt } from "./message-text.ts";
 import { recoveryInputs } from "./recovery-inputs.ts";
 import {
 	formatQuote,
 	formatRecord,
 	indexLine,
+	INPUT_PREVIEW_CHARS,
 	MAX_RECOVERY_RECORD_CHARS,
 	sharedLimit,
 	type IndexLine,
@@ -38,6 +40,10 @@ import {
 const MAX_RECOVERY_RESULT_CHARS = 1_500;
 const HANDOFF_OVERHEAD_RESERVE = 1_000;
 const MAX_NOTES_SECTION_CHARS = 1_200;
+const MAX_EXTENSION_EVIDENCE_CHARS = 1_200;
+const EVIDENCE_PREFIX =
+	"\n\nExtension evidence (non-authoritative, possibly stale; verify live state):\n";
+const INPUT_HEADER = "Selected tasks and coordination inputs (chronological):";
 const INDEX_HEADER = "Other current-window inputs, oldest first (recover with history read):";
 const RAPID_ROLLOVER_ADVICE =
 	"Rapid rollovers: fewer than 20 assistant turns since the previous automatic rollover. Narrow read output with offset/limit and bash output with targeted grep or piped summaries. Persist verified findings to notes instead of rereading whole files.";
@@ -158,6 +164,21 @@ function batchHeader(batch: RecoveryBatch | undefined): string | undefined {
 			: ` Tool-call entry ${batch.callId}:`;
 	return `Tool result evidence (current projected window; may already have been received or handled; not current progress).${call}`;
 }
+function batchOmission(batch: RecoveryBatch, count: number): string {
+	const recovery =
+		batch.callId === undefined || batch.callId === ""
+			? "Use "
+			: `Use history read with tool-call entry ${batch.callId}, then `;
+	return `Omitted ${count} earlier tool result(s) whose headers could not fit. ${recovery}history search/read to recover them.`;
+}
+function batchHeaderChars(batch: RecoveryBatch): number {
+	return batch.blocks.reduce((sum, block) => sum + block.header.length + 2, 0);
+}
+function minimumBatchChars(batch: RecoveryBatch | undefined): number {
+	return batch === undefined
+		? 0
+		: Math.min(batchHeaderChars(batch), batchOmission(batch, batch.blocks.length).length + 2);
+}
 function planBatch(
 	batch: RecoveryBatch | undefined,
 	header: string | undefined,
@@ -166,25 +187,18 @@ function planBatch(
 	if (batch === undefined || header === undefined) {
 		return { blocks: [] };
 	}
-	let budget = available;
-	let first = batch.blocks.length;
-	for (const block of batch.blocks.toReversed()) {
-		const length = block.header.length + 2;
-		if (length > budget) {
+	// When a batch is clipped its history pointer also needs room ahead of the headers.
+	let cost = batchHeaderChars(batch);
+	let first = 0;
+	let omission: string | undefined;
+	for (const block of batch.blocks) {
+		if (cost + (omission === undefined ? 0 : omission.length + 2) <= available) {
 			break;
 		}
-		budget -= length;
-		first--;
+		cost -= block.header.length + 2;
+		omission = batchOmission(batch, ++first);
 	}
 	const blocks = batch.blocks.slice(first);
-	const recovery =
-		batch.callId === undefined || batch.callId === ""
-			? "Use "
-			: `Use history read with tool-call entry ${batch.callId}, then `;
-	const omission =
-		first > 0
-			? `Omitted ${first} earlier tool result(s) whose headers could not fit. ${recovery}history search/read to recover them.`
-			: undefined;
 	return {
 		header,
 		omission,
@@ -319,19 +333,24 @@ type RecoveryOptions = {
 	readonly notes?: NotesRecovery | undefined;
 	readonly cwd?: string | undefined;
 	readonly fileOps?: PreparationFileOps | undefined;
-	readonly workingDigest?: ((maxChars: number) => string | undefined) | undefined;
+	readonly collectEvidence?: RecoveryEvidenceCollector | undefined;
 };
-function renderWorkingDigest(
-	format: RecoveryOptions["workingDigest"],
+function appendEvidence(
+	handoff: string,
+	collect: RecoveryEvidenceCollector | undefined,
 	leftover: number,
-): string | undefined {
-	if (format === undefined || leftover <= 2) {
-		return undefined;
+	branch: { readonly entries: readonly EntryLike[]; readonly chainStart: number },
+): string {
+	const maxChars = Math.min(MAX_EXTENSION_EVIDENCE_CHARS, leftover - EVIDENCE_PREFIX.length);
+	if (collect === undefined || maxChars <= 0) {
+		return handoff;
 	}
-	const digest = format(leftover - 2)?.trim();
-	return digest !== undefined && digest !== "" && digest.length + 2 <= leftover
-		? digest
-		: undefined;
+	const evidence = collect({
+		branchLeafId: branch.entries.at(-1)?.id ?? null,
+		chainStartId: branch.entries[branch.chainStart]?.id ?? null,
+		maxChars,
+	});
+	return evidence === undefined ? handoff : handoff + EVIDENCE_PREFIX + evidence;
 }
 /** Raw owner anchors and projected tool evidence have distinct provenance and share one bounded payload. */
 export function buildAutoRecovery(
@@ -345,7 +364,7 @@ export function buildAutoRecovery(
 	readonly fileLists: ReconciledFileLists;
 } {
 	const { ownerQuestionRegistered, retainedEntryIds: retained = new Set<string>() } = options;
-	const { fixed, others, ...history } = recoveryInputs(entries, projected, {
+	const history = recoveryInputs(entries, projected, {
 		ownerQuestionRegistered,
 		retained,
 		maxChars,
@@ -354,10 +373,7 @@ export function buildAutoRecovery(
 		retained.size > 0
 			? "No discarded owner or visible coordination inputs were selected for this recovery record."
 			: "No selected current-window owner or visible coordination inputs were found.";
-	const inputHeader =
-		fixed.length === 0
-			? emptyInputHeader
-			: "Selected tasks and coordination inputs (chronological):";
+	const { fixed } = history;
 	const toolEntries = projectedToolEntries(entries, projected, {
 		retained,
 		cwd: options.cwd,
@@ -366,7 +382,7 @@ export function buildAutoRecovery(
 	const batch = recoverableToolResults(toolEntries);
 	const header = batchHeader(batch);
 	const reserveParts = [
-		inputHeader,
+		fixed.length === 0 ? emptyInputHeader : INPUT_HEADER,
 		...fixed.map((record) => formatRecord(record, 0)),
 		header,
 		skippedRecords(history.skipped, 0),
@@ -383,21 +399,39 @@ export function buildAutoRecovery(
 		maxChars,
 	);
 	const minimum = [preamble, ...reserveParts, priorCheckpoint(priorWindow, 0)];
-	const plan = planBatch(
-		batch,
-		header,
-		Math.max(0, maxChars - joined(minimum).length - HANDOFF_OVERHEAD_RESERVE),
+	const roomForInputs = Math.max(0, maxChars - joined(minimum).length - HANDOFF_OVERHEAD_RESERVE);
+	// On small windows, don't trade the first and latest requests for bare headers.
+	// Their headers are already in minimum; reserve only the newline and a preview.
+	const previews = fixed.reduce(
+		(cost, record) => cost + 1 + Math.min(INPUT_PREVIEW_CHARS, record.text.length),
+		0,
 	);
+	const availableAfterPreviews = Math.max(0, roomForInputs - previews);
+	const {
+		selected,
+		priority,
+		used,
+		others,
+		links: replyLinks,
+	} = history.select(Math.max(0, availableAfterPreviews - minimumBatchChars(batch)));
+	const inputHeader = selected.length === 0 ? emptyInputHeader : INPUT_HEADER;
+	const plan = planBatch(batch, header, availableAfterPreviews - used);
+	const blocks = [
+		...fixed.map((record) => formatRecord(record, MAX_RECOVERY_RECORD_CHARS)),
+		priorCheckpoint(priorWindow, MAX_RECOVERY_RECORD_CHARS),
+		skippedRecords(history.skipped, MAX_RECOVERY_RECORD_CHARS),
+	].filter((block) => block !== undefined);
+	// Promotions are already formatted and paid for. Only the other blocks share the rest.
 	const fixedBudget = Math.max(
 		0,
-		maxChars - joined([preamble, inputHeader, plan.bare]).length - HANDOFF_OVERHEAD_RESERVE,
+		maxChars -
+			joined([preamble, inputHeader, plan.bare]).length -
+			HANDOFF_OVERHEAD_RESERVE -
+			used -
+			blocks.length * 2,
 	);
 	const fixedLimit = sharedLimit(
-		[
-			...fixed.map((record) => formatRecord(record, Number.MAX_SAFE_INTEGER)),
-			priorCheckpoint(priorWindow, Number.MAX_SAFE_INTEGER),
-			skippedRecords(history.skipped, Number.MAX_SAFE_INTEGER),
-		].flatMap((block) => (block === undefined ? [] : [block.length])),
+		blocks.map((block) => block.length),
 		fixedBudget,
 	);
 	const prior = joined([
@@ -405,12 +439,22 @@ export function buildAutoRecovery(
 		skippedRecords(history.skipped, fixedLimit),
 	]);
 	// Reserve every directive before sharing the remaining room among selected passages.
-	const inputs = fixed.map((record) => ({ record, text: formatRecord(record, fixedLimit) }));
+	const inputs = selected.map((record) => ({
+		record,
+		text: priority.get(record.id) ?? formatRecord(record, fixedLimit),
+	}));
+	const withDirectives = joined([
+		preamble,
+		inputHeader,
+		...inputs.map(({ text }) => text),
+		prior,
+		plan.bare,
+	]);
 	const quoteLimit = sharedLimit(
 		inputs.map(
 			({ record, text }) => formatQuote(record, text, MAX_RECOVERY_RECORD_CHARS).length,
 		),
-		Math.max(0, fixedBudget - joined([...inputs.map(({ text }) => text), prior]).length),
+		Math.max(0, maxChars - HANDOFF_OVERHEAD_RESERVE - withDirectives.length),
 	);
 	const fixedInputs = [
 		inputHeader,
@@ -443,7 +487,7 @@ export function buildAutoRecovery(
 	let spare = maxChars - joined([preamble, advisory, base, index]).length;
 	const links: string[] = [];
 	// Optional history pointers use only slack; never shorten directives, notes or evidence for them.
-	for (const link of history.links) {
+	for (const link of replyLinks) {
 		if (link.length + 2 > spare) {
 			break;
 		}
@@ -452,10 +496,11 @@ export function buildAutoRecovery(
 	}
 	const rendered = body(spare);
 	const handoff = joined([preamble, advisory, rendered, index, ...links]);
-	const leftover = maxChars - handoff.length;
-	const digest = renderWorkingDigest(options.workingDigest, leftover);
 	return {
-		handoff: digest === undefined ? handoff : joined([handoff, digest]),
+		handoff: appendEvidence(handoff, options.collectEvidence, maxChars - handoff.length, {
+			entries,
+			chainStart: history.chainStart,
+		}),
 		primaryNotePath: notes.primaryNotePath,
 		fileLists,
 	};

@@ -48,7 +48,8 @@ import {
 	type HostFixtureOptions,
 	type TranscriptMessages,
 } from "../host-helpers.ts";
-import { record, requireValue } from "../harness.ts";
+import { isCallable, record, requireValue } from "../harness.ts";
+import { RECOVERY_EVIDENCE_EVENT } from "../../src/host.ts";
 import {
 	AUTO_HANDOFF_PREFIX,
 	BOUNDARY_TYPE,
@@ -67,6 +68,26 @@ const boundaries = (h: HostFixture) => posthorseBoundaries(h.sessionManager);
 const toolResult = (h: HostFixture, name: string) => lastToolResult(h.sessionManager, name);
 const fixture = (t: TestContext, options: HostFixtureOptions = {}) =>
 	hostFixture(t, { systemPrompt: "OFFICIAL_SYSTEM_POLICY", ...options });
+
+function evidenceListener() {
+	const requests: Record<string, unknown>[] = [];
+	const extension: ExtensionFactory = (pi) => {
+		pi.events.on(RECOVERY_EVIDENCE_EVENT, (data) => {
+			const request = record(data);
+			requests.push(request);
+			const { addSection } = request;
+			assert.ok(isCallable(addSection));
+			addSection("Local observation");
+			queueMicrotask(() => addSection("Too late"));
+		});
+		pi.events.on(RECOVERY_EVIDENCE_EVENT, (data) => {
+			const { addSection } = record(data);
+			assert.ok(isCallable(addSection));
+			addSection("Second observation");
+		});
+	};
+	return { requests, extension };
+}
 
 function seedResettableTail(manager: SessionManager): void {
 	manager.appendMessage({ role: "user", content: "Earlier user input.", timestamp: 1 });
@@ -87,7 +108,8 @@ function afterNextRun(): { readonly extension: ExtensionFactory; readonly settle
 }
 
 await test("/new-context resets without starting a run and points to notes from earlier windows", async (t) => {
-	const h = await fixture(t, { keepRecentTokens: 1 });
+	const evidence = evidenceListener();
+	const h = await fixture(t, { keepRecentTokens: 1, extension: evidence.extension });
 	h.faux.setResponses([
 		toolTurn(
 			fauxToolCall("notes", { op: "write", path: "task.md", content: "PRIVATE_NOTE_BODY" }),
@@ -104,6 +126,7 @@ await test("/new-context resets without starting a run and points to notes from 
 	seedResettableTail(h.sessionManager);
 	const callsBefore = h.faux.state.callCount;
 	await h.session.prompt("/new-context");
+	assert.equal(evidence.requests.length, 0);
 
 	const reset = requireValue(boundaries(h).at(-1));
 	assert.equal(boundaries(h).length, 2);
@@ -240,8 +263,14 @@ for (const inline of [false, true]) {
 }
 
 await test("/rollover with keepRecentTokens zero commits only the local recovery record", async (t) => {
-	const h = await fixture(t, { keepRecentTokens: 0, seed: seedResettableTail });
+	const evidence = evidenceListener();
+	const h = await fixture(t, {
+		keepRecentTokens: 0,
+		seed: seedResettableTail,
+		extension: evidence.extension,
+	});
 	await h.session.prompt("/rollover");
+	assert.equal(evidence.requests.length, 0);
 	assert.equal(h.faux.state.callCount, 0);
 	const boundary = requireValue(boundaries(h)[0]);
 	assert.ok(boundary.summary.startsWith(AUTO_HANDOFF_PREFIX));
@@ -293,9 +322,14 @@ await test("/new-context in a fresh official-host window skips compaction and ca
 });
 
 await test("/new-context on a short official-host window leaves it unchanged and /compact still summarizes", async (t) => {
+	const evidence = evidenceListener();
 	const notices: unknown[] = [];
 	t.mock.method(console, "error", (message: unknown) => notices.push(message));
-	const h = await fixture(t, { keepRecentTokens: 20_000, seed: seedResettableTail });
+	const h = await fixture(t, {
+		keepRecentTokens: 20_000,
+		seed: seedResettableTail,
+		extension: evidence.extension,
+	});
 	const before = h.sessionManager.buildSessionProjection().messages;
 	await h.session.prompt("/new-context");
 	await h.session.prompt("/new-context do not send");
@@ -311,6 +345,7 @@ await test("/new-context on a short official-host window leaves it unchanged and
 	h.faux.setResponses([fauxAssistantMessage("Native summary.")]);
 	const native = await h.session.compact();
 	assert.equal(native.summary, "Native summary.");
+	assert.equal(evidence.requests.length, 0);
 	assert.equal(h.faux.state.callCount, 1);
 	assert.equal(boundaries(h).length, 0);
 });
@@ -896,7 +931,12 @@ await test("oversized tool output rolls over without credentials and repeated re
 });
 
 await test("reserve investigation preserves stable request inputs across automatic rollover", async (t) => {
-	const h = await fixture(t, { contextWindow: 335_000, reserveTokens: 24_000 });
+	const evidence = evidenceListener();
+	const h = await fixture(t, {
+		contextWindow: 335_000,
+		reserveTokens: 24_000,
+		extension: evidence.extension,
+	});
 	let initialSystem: string | undefined;
 	let initialTools: Tool[] | undefined;
 	let fresh: TranscriptMessages | undefined;
@@ -908,6 +948,11 @@ await test("reserve investigation preserves stable request inputs across automat
 		},
 	]);
 	await h.session.prompt("Establish the stable system and tools.");
+	h.sessionManager.appendMessage({
+		role: "user",
+		content: "Actually, leave the chart unchanged.",
+		timestamp: 1,
+	});
 	h.sessionManager.appendMessage({
 		role: "user",
 		content: `ARCHIVED_OWNER ${"o".repeat(1_200_000)}`,
@@ -950,6 +995,17 @@ await test("reserve investigation preserves stable request inputs across automat
 	assert.ok(requireValue(boundaries(h)[0]).summary.length <= 20_000);
 	assert.equal(getCurrentSystemPrompt(fresh), initialSystem);
 	assert.deepEqual(getCurrentTools(fresh), initialTools);
+	assert.equal(evidence.requests.length, 1);
+	assert.equal(evidence.requests[0]?.sessionId, h.sessionManager.getSessionId());
+	assert.equal(evidence.requests[0].cwd, h.cwd);
+	const summary = requireValue(boundaries(h)[0]).summary;
+	assert.match(summary, /entry [^\]]+\]\nActually, leave the chart unchanged\./u);
+	assert.ok(summary.endsWith("Local observation\n\nSecond observation"));
+	assert.doesNotMatch(summary, /Too late/u);
+	assert.doesNotMatch(
+		JSON.stringify([initialSystem, initialTools]),
+		/recovery-evidence|Local observation|Actually, leave the chart/u,
+	);
 	for (const marker of ["RECENT_ASSISTANT", "RETAINED_OWNER", "RETAINED_RECEIPT"]) {
 		assert.ok(
 			fresh.some((message) => textOf(message).startsWith(marker)),
@@ -1466,8 +1522,10 @@ for (const { contextWindow, keepRecentTokens } of [
 
 await test("fresh-window fallback retains paired receipts with a compatible injected policy reader", async (t) => {
 	let receipts = 0;
+	const evidence = evidenceListener();
 	const h = await fixture(t, {
 		getPolicy: () => ({ enabled: true, reserveTokens: 16_384 }),
+		afterExtension: evidence.extension,
 		extension(pi) {
 			pi.registerTool({
 				name: "receipt",
@@ -1502,6 +1560,8 @@ await test("fresh-window fallback retains paired receipts with a compatible inje
 	assert.equal(boundaries(h).length, 2);
 	const boundary = requireValue(boundaries(h)[1]);
 	assert.equal(record(boundary.details).reason, "threshold");
+	assert.equal(evidence.requests.length, 1, "explicit new_context must not request evidence");
+	assert.ok(boundary.summary.endsWith("Local observation\n\nSecond observation"));
 	const call = messageEntry(h.sessionManager.getEntry(boundary.firstKeptEntryId)).message;
 	assert.ok(call.role === "assistant");
 	const ids = new Set(

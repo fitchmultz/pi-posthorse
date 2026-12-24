@@ -15,6 +15,7 @@ import {
 	type MessageLike,
 	type PolicyContext,
 } from "./contracts.ts";
+import type { RecoveryEvidenceCollector } from "./host.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 import {
 	PROVIDER_SUMMARY_TOKENS,
@@ -33,7 +34,7 @@ type RecoveryCapacity = {
 	readonly notes?: NotesRecovery | undefined;
 	readonly cwd?: string | undefined;
 	readonly fileOps?: PreparationFileOps | undefined;
-	readonly workingDigest?: ((maxChars: number) => string | undefined) | undefined;
+	readonly collectEvidence?: RecoveryEvidenceCollector | undefined;
 	/** The host will ask the provider for a summary block, which needs an assistant message first in the tail. */
 	readonly providerSummary?: boolean | undefined;
 };
@@ -285,7 +286,7 @@ export function automaticRecovery(
 		notes: capacity.notes,
 		cwd: capacity.cwd,
 		fileOps: capacity.fileOps,
-		workingDigest: capacity.workingDigest,
+		collectEvidence: capacity.collectEvidence,
 	});
 	if (handoff.length > limit) {
 		return undefined;

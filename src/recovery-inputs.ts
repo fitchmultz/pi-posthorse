@@ -21,14 +21,32 @@ const RECORD_SHARE = 5;
 /** Dedicated budget for pinning the chain's initial user mission once it rolls out of the 4 KB buffer. */
 const MAX_ROOT_MISSION_CHARS = 1_000;
 
-export type BranchLookup = {
+const REVISION =
+	/\b(?:correction|actually|instead|scratch\s+that|never\s*mind|cancel|drop|stop|override|change|switch|re-?read)\b/iu;
+const CONSTRAINT =
+	/\b(?:don['’]t|do\s+not|must\s+not|never|only|keep|wait|hold|constraints?|policy|exceptions?)\b/iu;
+const PRESERVE = /\bleave\b[^.!?\n]*\b(?:alone|unchanged)\b/iu;
+
+function isCorrectionText(text: string): boolean {
+	return REVISION.test(text) || CONSTRAINT.test(text) || PRESERVE.test(text);
+}
+function isPriority(record: RecoveryRecord, lookup: BranchLookup): boolean {
+	return (
+		record.kind === "owner" && (lookup.answers.has(record.id) || isCorrectionText(record.text))
+	);
+}
+function recordAllowance(maxChars: number): number {
+	return Math.min(MAX_RECOVERY_RECORD_CHARS, Math.floor(maxChars / RECORD_SHARE));
+}
+
+type BranchLookup = {
 	readonly edits: ReturnType<typeof contextEdits>;
 	readonly answers: ReadonlyMap<string, string>;
 	readonly delegated: ReadonlySet<string>;
 	readonly omittedIds: ReadonlySet<string | undefined>;
 	readonly indexById: ReadonlyMap<string, number>;
 };
-export function createBranchLookup(
+function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 ): Omit<BranchLookup, "answers"> {
@@ -147,7 +165,7 @@ function rootMissionLabel(
 	return `session root mission (${label}; ${carriedAgeTag(compactionsAgo, model)})`;
 }
 
-export function projectedSlice(
+function projectedSlice(
 	slice: readonly EntryLike[],
 	lookup: BranchLookup,
 	retained: ReadonlySet<string> = new Set(),
@@ -341,6 +359,16 @@ type CarryContext = {
 	readonly models: ReadonlyMap<string, string>;
 	readonly seen: Set<string>;
 };
+function carriedRecord(directive: RecoveryRecord, context: CarryContext): RecoveryRecord {
+	return {
+		...directive,
+		label: carriedLabel(
+			directive.label,
+			context.compactionsAgo,
+			context.models.get(directive.id),
+		),
+	};
+}
 /** A window's owner and delegated inputs that still fit the room, taken newest first and returned oldest first. */
 function newestThatFit(
 	directives: readonly RecoveryRecord[],
@@ -356,14 +384,7 @@ function newestThatFit(
 		if (context.seen.has(directive.id)) {
 			continue;
 		}
-		const record: RecoveryRecord = {
-			...directive,
-			label: carriedLabel(
-				directive.label,
-				context.compactionsAgo,
-				context.models.get(directive.id),
-			),
-		};
+		const record = carriedRecord(directive, context);
 		context.seen.add(directive.id);
 		records.unshift(record);
 		used += formatRecord(record, Number.MAX_SAFE_INTEGER).length;
@@ -414,13 +435,13 @@ function recoveryAncestry(
 ): {
 	readonly checkpoint?: EntryLike | undefined;
 	readonly carried: readonly RecoveryRecord[];
+	readonly earlierPriority: () => Iterable<RecoveryRecord>;
 	readonly skipped: readonly string[];
 } {
 	const held = options.current
 		.filter((record) => record.kind !== "coordination")
 		.reduce((chars, record) => chars + record.text.length, 0);
-	let room =
-		Math.min(MAX_RECOVERY_RECORD_CHARS, Math.floor(options.maxChars / RECORD_SHARE)) - held;
+	let room = recordAllowance(options.maxChars) - held;
 	const seen = new Set([...options.current.map((record) => record.id), ...options.retained]);
 	const models = entryModels(entries);
 	const { windows } = options;
@@ -460,12 +481,65 @@ function recoveryAncestry(
 	const rootMission = findRootMission(windows, directivesAt, models, seen);
 	if (rootMission !== undefined) {
 		carried.unshift(rootMission);
+		seen.add(rootMission.id);
+	}
+	// The ordinary carry allowance can run out before the first window. Keep walking
+	// for decisions, reusing the projections already consulted for carry and the root.
+	function* earlierPriority(): Generator<RecoveryRecord> {
+		for (const [index, window] of windows.entries()) {
+			for (const directive of directivesAt(index).toReversed()) {
+				if (!seen.has(directive.id) && isPriority(directive, lookup)) {
+					yield carriedRecord(directive, {
+						compactionsAgo: window.compactionsAgo,
+						models,
+						seen,
+					});
+				}
+			}
+		}
 	}
 	return {
 		checkpoint: chainsAncestry(reached) ? undefined : reached,
 		carried,
+		earlierPriority,
 		skipped: skipped.map((boundary) => boundary.id?.slice(0, 120) ?? "unknown"),
 	};
+}
+/** Each promoted block pays for its own separator. Never promote a header without text. */
+function promote(candidates: Iterable<RecoveryRecord>, room: number) {
+	const priority = new Map<string, string>();
+	const records: RecoveryRecord[] = [];
+	let used = 0;
+	if (room <= 0) {
+		return { priority, records, used };
+	}
+	for (const record of candidates) {
+		if (priority.has(record.id)) {
+			continue;
+		}
+		const text = formatRecord(record, room - used - 2);
+		if (text.length <= formatRecord(record, 0).length + 1) {
+			break;
+		}
+		priority.set(record.id, text);
+		records.push(record);
+		used += text.length + 2;
+		if (used >= room) {
+			break;
+		}
+	}
+	return { priority, records, used };
+}
+/** An edit replaces the original input in place, even when journaled much later. */
+function branchOrder(entries: readonly EntryLike[], lookup: BranchLookup) {
+	const position = (record: RecoveryRecord) => {
+		const index = lookup.indexById.get(record.id) ?? entries.length;
+		const entry = entries[index];
+		return entry?.type === "context_edit"
+			? (lookup.indexById.get(entry.targetId ?? "") ?? index)
+			: index;
+	};
+	return (a: RecoveryRecord, b: RecoveryRecord) => position(a) - position(b);
 }
 /**
  * Entries use native branch order. First/latest task anchors depend on that order, not timestamps.
@@ -481,11 +555,16 @@ export function recoveryInputs(
 	},
 ): {
 	readonly fixed: readonly RecoveryRecord[];
-	readonly others: readonly RecoveryRecord[];
-	readonly checkpoint?: EntryLike | undefined;
+	readonly checkpoint: EntryLike | undefined;
 	readonly skipped: readonly string[];
 	readonly chainStart: number;
-	readonly links: readonly string[];
+	readonly select: (available: number) => {
+		readonly selected: readonly RecoveryRecord[];
+		readonly priority: ReadonlyMap<string, string>;
+		readonly used: number;
+		readonly others: readonly RecoveryRecord[];
+		readonly links: readonly string[];
+	};
 } {
 	const { ownerQuestionRegistered, retained, maxChars } = options;
 	const branch = createBranchLookup(entries, projected);
@@ -513,15 +592,38 @@ export function recoveryInputs(
 		),
 		lookup,
 	);
-	const { carried, checkpoint, skipped } = recoveryAncestry(entries, lookup, {
+	const { carried, checkpoint, skipped, earlierPriority } = recoveryAncestry(entries, lookup, {
 		current: [...discarded, ...kept],
 		currentBoundary,
 		windows,
 		retained,
 		maxChars,
 	});
-	const { fixed, others } = anchors(discarded);
-	const selected = [...carried, ...fixed];
-	const links = replyLinks(entries, lookup, [...selected, ...kept], { retained, chainStart });
-	return { fixed: selected, others, checkpoint, skipped, chainStart, links };
+	const { fixed: anchorsOnly, others } = anchors(discarded);
+	const fixed = [...carried, ...anchorsOnly];
+	function* candidates(): Generator<RecoveryRecord> {
+		for (const record of others.toReversed()) {
+			if (isPriority(record, lookup)) {
+				yield record;
+			}
+		}
+		yield* earlierPriority();
+	}
+	// The renderer knows how much room remains after mandatory headers and notes.
+	function select(available: number) {
+		const { priority, records, used } = promote(
+			candidates(),
+			Math.min(recordAllowance(maxChars), available),
+		);
+		const selected = [...fixed, ...records].sort(branchOrder(entries, lookup));
+		const links = replyLinks(entries, lookup, [...selected, ...kept], { retained, chainStart });
+		return {
+			selected,
+			priority,
+			used,
+			links,
+			others: others.filter((record) => !priority.has(record.id)),
+		};
+	}
+	return { fixed, checkpoint, skipped, chainStart, select };
 }

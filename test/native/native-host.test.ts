@@ -2429,7 +2429,10 @@ await test("automatic rollover anchors the newer nested owner answer even when C
 		first,
 		/owner answer via ask_question[^\n]+\nOwner answer: Hold\nQuestion \(context only\): Publish now\?/u,
 	);
-	assert.match(first, /\] Owner answer: Go /u);
+	assert.match(
+		first,
+		/owner answer via ask_question[^\n]+\nOwner answer: Go\nQuestion \(context only\): Publish now\?/u,
+	);
 	assert.equal(requests.length, 2);
 	for (const request of requests) {
 		assert.equal(request.match(/Owner answer: Hold/gu)?.length, 1);

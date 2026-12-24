@@ -37,8 +37,6 @@ On Fitch Pi, an automatic rollover that keeps recent messages can trigger an ext
 
 Notes are plaintext, usually in `.pi/notes/`. Linked worktrees share notes; forks get private copies. Retrieved content goes to your model provider. See [storage and privacy](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#data-and-privacy) before committing notes or updating a Git-installed package.
 
-The opt-in [verbatim-anchored handoff prototype](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#opt-in-verbatim-anchored-handoff) is off by default and makes no network calls unless you configure a model writer.
-
 macOS and Linux are tested. Android/Termux and Windows support is best-effort; please file an issue or PR for bugs.
 
 ## More docs

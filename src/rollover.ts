@@ -15,7 +15,6 @@ import {
 	isRecord,
 	posthorseDetails,
 	presentText,
-	type EntryLike,
 	type MessageLike,
 	type PolicyContext,
 	type ProjectedEntry,
@@ -28,6 +27,7 @@ import {
 	type BorrowedMessage,
 	onReadOnlyContext,
 	ownerQuestionRegistered as ownerQuestionTool,
+	recoveryEvidenceCollector,
 	sessionBranchMetadata,
 } from "./host.ts";
 import { safeJsonStringify } from "./message-text.ts";
@@ -50,7 +50,6 @@ import type { NotesRecovery } from "./note-evidence.ts";
 type RolloverResources = {
 	readonly resetPages: () => void;
 	readonly notes: (ctx: ExtensionContext) => NotesRecovery | undefined;
-	readonly workingDigest?: CommandResources["workingDigest"];
 	readonly guidance: WindowGuidance;
 	readonly projection?: ProjectionCache | undefined;
 };
@@ -331,18 +330,20 @@ function fallbackTurnEligible(event: TurnEndEvent, ctx: ExtensionContext): boole
 type Preparation<Draft> =
 	| { readonly kind: "delegate" }
 	| { readonly kind: "draft"; readonly value: Draft };
-function workingDigestFor(
-	format: CommandResources["workingDigest"],
+function automaticProviderSummary(
 	ctx: ExtensionContext,
-	entries: readonly EntryLike[],
-) {
-	return format === undefined ? undefined : (maxChars: number) => format(ctx, entries, maxChars);
+	projected: readonly ProjectedEntry[],
+): boolean {
+	return hostMakesProviderSummary(ctx.model, {
+		isUsingOAuth: isOAuthModel(ctx),
+		lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
+	});
 }
 function thresholdFallback(
 	pi: ExtensionAPI,
 	event: TurnEndEvent,
 	ctx: ExtensionContext,
-	capacity: Pick<CommandResources, "toolTokens" | "notes" | "workingDigest"> & {
+	capacity: Pick<CommandResources, "toolTokens" | "notes"> & {
 		readonly host: PolicyContext;
 	},
 ): Preparation<BoundaryResult> {
@@ -367,12 +368,9 @@ function thresholdFallback(
 			toolTokens: toolTokens(),
 			pendingMessages: event.context.pendingMessages,
 			notes: capacity.notes(ctx),
-			workingDigest: workingDigestFor(capacity.workingDigest, ctx, entries),
+			collectEvidence: recoveryEvidenceCollector(pi.events, ctx),
 			cwd: ctx.cwd,
-			providerSummary: hostMakesProviderSummary(ctx.model, {
-				isUsingOAuth: isOAuthModel(ctx),
-				lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
-			}),
+			providerSummary: automaticProviderSummary(ctx, projected),
 		},
 		ownerQuestionRegistered,
 	);
@@ -430,16 +428,13 @@ function prepareRollover(
 			pendingMessages: capacity.pendingMessages,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			notes: capacity.notes(ctx),
-			workingDigest: workingDigestFor(capacity.workingDigest, ctx, event.branchEntries),
+			collectEvidence:
+				event.reason === "manual" ? undefined : recoveryEvidenceCollector(pi.events, ctx),
 			cwd: ctx.cwd,
 			fileOps,
 			// Only automatic threshold rollover may ask the provider for a block.
 			providerSummary:
-				event.reason === "threshold" &&
-				hostMakesProviderSummary(ctx.model, {
-					isUsingOAuth: isOAuthModel(ctx),
-					lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
-				}),
+				event.reason === "threshold" && automaticProviderSummary(ctx, projected),
 		},
 		ownerQuestionRegistered,
 	);
@@ -554,7 +549,6 @@ export function registerRollover(
 		policy,
 		toolTokens: activeToolTokens,
 		notes: resources.notes,
-		workingDigest: resources.workingDigest,
 	};
 	registerCompaction(pi, capacity);
 	pi.on("turn_end", (event, ctx) => {
