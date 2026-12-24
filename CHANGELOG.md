@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.105 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Automatic rollover and `/rollover` keep a compact pointer to outstanding child reports from `pi-subagents`, without replaying their contents.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep outstanding child report references across automatic rollovers (#315) ([a1603b6](https://github.com/fitchmultz/pi-posthorse/commit/a1603b65b8212af8ae719282dfcd53236db6cc5f))
+
+### What's Changed
+
+- Preserve outstanding child reports through rollovers by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/315
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.104...v0.10.105
 
 ## 0.10.104 - 2026-12-24
 
