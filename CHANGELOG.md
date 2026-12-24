@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rollovers now keep earlier corrections and confirmed answers by default. Extensions can add brief evidence to automatic rollovers. The experimental `/posthorse-handoff` command has been removed.
+
 ## 0.10.103 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->

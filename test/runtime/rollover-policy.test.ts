@@ -410,7 +410,7 @@ await test("automatic recovery keeps owner anchors and visible coordination with
 	assert.doesNotMatch(handoff, /coordination \d x/);
 	assert.match(
 		handoff,
-		/\[owner input \| 2026-09-02T10:13:30Z \| entry owner-middle\] Do not touch the billing tables until I confirm/,
+		/\[owner input \| 2026-09-02T10:13:30Z \| entry owner-middle\]\nDo not touch the billing tables\n\nuntil I confirm/,
 	);
 	assert.ok(handoff.indexOf("entry owner-start") < handoff.indexOf("entry owner-answer"));
 	assert.ok(handoff.indexOf("entry owner-answer") < handoff.indexOf("entry latest-correction"));

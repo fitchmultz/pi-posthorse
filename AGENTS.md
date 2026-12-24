@@ -10,7 +10,6 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 
 - `index.ts#createPosthorse` registers hooks, guidance, notes, and history. `src/rollover.ts#registerRollover` manages automatic boundaries and reset requests.
 - Follow `src/budget.ts` and `src/reminders.ts` for timing, `src/retained-tail.ts` and `src/recovery.ts` for the next window, and `src/provider-summary.ts` for optional host requests.
-- `src/handoff.ts` coordinates the opt-in verbatim-anchored handoff prototype (`src/handoff-config.ts`, `src/handoff-anchors.ts`, `src/handoff-store.ts`, `src/handoff-writer.ts`, `src/handoff-ui.ts`).
 - `src/notes.ts` → `src/note-store.ts` for durable files; `src/history.ts` → `src/history-search.ts` and `src/history-pages.ts` for journal retrieval. `src/new-context-command.ts` owns the shared idle `/new-context` and `/rollover` commands.
 
 ## Documentation map
