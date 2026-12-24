@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { noteWriteReceipt, type EntryLike, type ProjectedEntry } from "../../src/contracts.ts";
 import { FILE_TARGET } from "../../src/core-tool-paths.ts";
@@ -17,7 +17,6 @@ const trigger = {
 	ownerQuestionRegistered: true,
 	runsSinceDigest: 2,
 	minIntervalRuns: 2,
-	minOwnerChars: 24,
 	updateOnFileChanges: true,
 	aborted: false,
 };
@@ -83,7 +82,46 @@ const answer = result("q", "ask_question", {
 });
 const wakeup = coordination("background-command-complete");
 
-await test("corrections take precedence over length; pure acknowledgements ignore the threshold", () => {
+await test("short requests are not acknowledgments", () => {
+	for (const text of ["Fix the login bug.", "Run the test suite.", "Rebase on main"]) {
+		assert.equal(isShortAckText(text), false, text);
+		expectOutcome(run([owner("request", text)]), "trigger", "owner-request");
+	}
+});
+
+await test("only explicit acknowledgments skip a run without progress", () => {
+	for (const text of [
+		"ok",
+		"thanks!",
+		"LGTM",
+		"continue",
+		"ship it",
+		"Okay!",
+		"  Thank you. ",
+		"Sounds good!",
+		"Go ahead",
+		"ship it...",
+	]) {
+		assert.equal(isShortAckText(text), true, text);
+		expectOutcome(run([owner("ack", text)]), "skip", "owner-ack");
+	}
+	assert.equal(isShortAckText("Thanks, please investigate the chart."), false);
+});
+
+await test("a first-run acknowledgment with a committed edit triggers progress", () => {
+	const entries = [
+		owner("ack", "continue"),
+		call("edit", "edit", { path: "code.ts" }),
+		result("edit", "edit"),
+	];
+	expectOutcome(
+		run(entries, { runsSinceDigest: 0, minIntervalRuns: 1 }),
+		"trigger",
+		"work-progressed",
+	);
+});
+
+await test("corrections are not acknowledgments", () => {
 	for (const text of [
 		"Stop!",
 		"Don’t publish.",
@@ -97,22 +135,9 @@ await test("corrections take precedence over length; pure acknowledgements ignor
 		"Policy exception",
 	]) {
 		assert.equal(isCorrectionText(text), true, text);
-		assert.equal(isShortAckText(text, 100), false, text);
+		assert.equal(isShortAckText(text), false, text);
 	}
-	for (const text of [
-		"Okay!",
-		"  Thank you. ",
-		"LGTM",
-		"Sounds good!",
-		"Go ahead",
-		"ship it...",
-	]) {
-		assert.equal(isShortAckText(text, 0), true, text);
-	}
-	assert.equal(isShortAckText("  Count  ", 6), true);
-	assert.equal(isShortAckText("Count", 5), false);
 	assert.equal(isCorrectionText("Inspect the stopwatch and changelog."), false);
-	assert.equal(isShortAckText("Thanks, please investigate the chart.", 10), false);
 });
 
 await test("branch authority survives delegation patches; only verified questions supply answers", () => {
@@ -347,6 +372,66 @@ await test("file observations use committed targets, ignore previews, reads and 
 	]);
 });
 
+await test("nested codemode changes directory relative to its earlier caller, not the receipt", () => {
+	const cwd = resolve("workspace");
+	const entries = [
+		call("job", "codemode", {}),
+		result("job", "codemode"),
+		{
+			type: "custom_message",
+			id: "moved",
+			customType: "change-working-dir:context",
+			details: { cwd: resolve(cwd, "sub") },
+		},
+		{
+			type: "custom_message",
+			id: "done",
+			customType: "codemode-background",
+			details: {
+				runId: "job",
+				nestedCalls: {
+					calls: [
+						{ name: "change_dir", status: "ok", arguments: { path: "sub" } },
+						{
+							name: "replace_text",
+							status: "ok",
+							arguments: { files: [{ path: "code.ts" }] },
+						},
+						{ name: "write", status: "ok", arguments: { path: "new.ts" } },
+					],
+				},
+			},
+		},
+	];
+	for (const base of [cwd, undefined]) {
+		const progress = run(entries, { cwd: base, previousLeafId: "result-job" });
+		assert.deepEqual(progress.changedFiles, [join("sub", "new.ts"), join("sub", "code.ts")]);
+		expectOutcome(progress, "trigger", "work-progressed");
+	}
+});
+
+await test("later edits use the previous directory and count only newly delivered receipts", () => {
+	const cwd = resolve("workspace");
+	const entries = [
+		call("old", "write", { path: "old.ts" }),
+		result("old", "write"),
+		{
+			type: "custom_message",
+			id: "moved",
+			customType: "change-working-dir:context",
+			details: { cwd: resolve(cwd, "sub") },
+		},
+		assistant("leaf", "Ready."),
+		call("edit", "edit", { path: "code.ts" }),
+		result("edit", "edit"),
+	];
+	for (const previousLeafId of ["leaf", "call-edit"]) {
+		const progress = run(entries, { cwd, previousLeafId });
+		assert.deepEqual(progress.changedFiles, [join("sub", "code.ts")]);
+		expectOutcome(progress, "trigger", "work-progressed");
+	}
+});
+
 await test("artifacts retain the latest twelve notes and twenty changed files", () => {
 	const entries = Array.from({ length: 25 }, (_, index) => [
 		call(`n${index}`, "notes", { op: "write", path: `task-${index}.md`, content: "Updated" }),
@@ -365,8 +450,8 @@ await test("artifacts retain the latest twelve notes and twenty changed files", 
 	);
 });
 
-await test("a correction anywhere in a run or a verified reply bypasses both thresholds", () => {
-	const options = { previousLeafId: "leaf", runsSinceDigest: 0, minOwnerChars: 500 };
+await test("a correction anywhere in a run or a verified reply bypasses the interval", () => {
+	const options = { previousLeafId: "leaf", runsSinceDigest: 0 };
 	const leaf = assistant("leaf", "Earlier reply");
 	const corrected = run([leaf, owner("stop", "Stop!"), owner("ack", "yes")], options);
 	expectOutcome(corrected, "trigger", "owner-correction");
@@ -440,7 +525,12 @@ await test("background edits and note receipts advance work only when enabled an
 	const ack = [owner("ack", "OK"), note];
 	expectOutcome(run(ack), "trigger", "work-progressed");
 	assert.deepEqual(run(ack).touchedNotes, ["progress.md"]);
-	expectOutcome(run(ack, { runsSinceDigest: 0 }), "skip", "owner-ack");
+	expectOutcome(run(ack, { previousLeafId: "note" }), "skip", "no-material-change");
+	expectOutcome(
+		run([assistant("leaf", "Ready."), ...ack], { previousLeafId: "leaf", runsSinceDigest: 0 }),
+		"skip",
+		"owner-ack",
+	);
 });
 
 await test("forced refresh uses the whole branch despite an aborted or errored follow-up", () => {

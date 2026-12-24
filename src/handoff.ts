@@ -166,12 +166,25 @@ function snapshotSummary(snapshot: HandoffSnapshot): string {
 	return `${keptOwnerTurns} kept, ${prunedOwnerTurns} pruned · anchors ${bytes} bytes · digest ${Buffer.byteLength(snapshot.digest ?? "")} bytes`;
 }
 
+function notifyMode(session: Session, mode: HandoffMode, message: string): void {
+	if (mode === "active" && isDeterministicWriter(session.config.writer)) {
+		notify(
+			session.ctx,
+			`${message}\nThe writer is still "deterministic". Automatic rollovers won't include a new working digest until you set "writer" to "active-model" or "provider/model-id".`,
+			"warning",
+		);
+		return;
+	}
+	notify(session.ctx, message);
+}
+
 function reportStatus(branch: Branch): void {
-	const { agentDir, sessionId, ctx, config, source } = branch;
+	const { agentDir, sessionId, config, source } = branch;
 	const previous = readBranchSnapshot(branch);
 	const stats = readSessionTelemetrySummary(agentDir, sessionId);
-	notify(
-		ctx,
+	notifyMode(
+		branch,
+		config.mode,
 		[
 			`Posthorse handoff: ${config.mode} (${source})`,
 			`Writer: ${config.writer} · thinking: ${config.thinking}`,
@@ -482,7 +495,6 @@ export function registerHandoff(
 			runsSinceDigest,
 			previousLeafId: lastSettledLeafId,
 			minIntervalRuns: config.minIntervalRuns,
-			minOwnerChars: config.minOwnerChars,
 			updateOnFileChanges: config.updateOnFileChanges,
 		});
 		if (trigger.reason !== "aborted-run") {
@@ -505,12 +517,12 @@ export function registerHandoff(
 		return renderHandoffMarkdown(snapshot);
 	}
 
-	function setMode(ctx: ExtensionContext, mode: HandoffMode): void {
+	function setMode(session: Session, mode: HandoffMode): void {
 		if (mode === "off") {
 			reset(currentId);
 		}
 		sessionOverride = { mode };
-		notify(ctx, `Posthorse handoff: ${mode}`);
+		notifyMode(session, mode, `Posthorse handoff: ${mode}`);
 	}
 
 	async function update(session: Session): Promise<void> {
@@ -529,12 +541,12 @@ export function registerHandoff(
 		const input = args.trim();
 		const mode = parseHandoffMode(input);
 		if (mode !== undefined) {
-			setMode(ctx, mode);
+			setMode(session, mode);
 			return;
 		}
 		switch (input) {
 			case "":
-				setMode(ctx, session.config.mode === "off" ? "shadow" : "off");
+				setMode(session, session.config.mode === "off" ? "shadow" : "off");
 				return;
 			case "status":
 				reportStatus(currentBranch(session));

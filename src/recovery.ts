@@ -1,16 +1,13 @@
-import { isAbsolute } from "node:path";
 import {
 	AUTO_HANDOFF_PREFIX,
 	RETAINED_MARKER_PREFIX,
-	isRecord,
-	optionalString,
 	type EntryLike,
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { contextStart, rapidAutomaticRollover } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
-import { backgroundCodemodeCalls, boundedBlock, excerpt } from "./message-text.ts";
+import { boundedBlock, excerpt } from "./message-text.ts";
 import { recoveryInputs } from "./recovery-inputs.ts";
 import {
 	formatQuote,
@@ -25,6 +22,8 @@ import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { retainedSpan, type RetainedSpan } from "./retained-tail.ts";
 import {
+	backgroundReceipt,
+	entryDirectories,
 	workingSet,
 	type PreparationFileOps,
 	type ReconciledFileLists,
@@ -86,28 +85,6 @@ function skippedRecords(ids: readonly string[], limit: number): string | undefin
 	const omitted = ids.length - count;
 	return `Earlier automatic records skipped (not nested; use history read): ${names}${omitted > 0 ? `; ${omitted} earlier record(s) not listed.` : ""}`;
 }
-/** Use the saved execution directory, not today's directory, for historical relative paths. */
-function entryDirectories(
-	entries: readonly EntryLike[],
-	base: string | undefined,
-): ReadonlyMap<string, string> {
-	let cwd = base;
-	const directories = new Map<string, string>();
-	for (const entry of entries) {
-		if (
-			entry.customType === "change-working-dir:context" &&
-			isRecord(entry.details) &&
-			typeof entry.details.cwd === "string" &&
-			isAbsolute(entry.details.cwd)
-		) {
-			cwd = entry.details.cwd;
-		}
-		if (entry.id !== undefined && cwd !== undefined && cwd !== base) {
-			directories.set(entry.id, cwd);
-		}
-	}
-	return directories;
-}
 function preparedPrefixIds(
 	entries: readonly EntryLike[],
 	firstKeptEntryId: string | undefined,
@@ -145,12 +122,9 @@ function projectedToolEntries(
 			prepared: options.prepared === undefined || options.prepared.has(id),
 			cwd: directories.get(id) ?? options.cwd,
 		};
-		const calls = backgroundCodemodeCalls(sourceEntry);
-		if (messages.length > 0 && calls !== undefined) {
-			const runId = isRecord(sourceEntry.details)
-				? optionalString(sourceEntry.details.runId)
-				: undefined;
-			return [{ id: sourceEntry.id, ...membership, background: { runId, calls } }];
+		const background = backgroundReceipt(sourceEntry);
+		if (messages.length > 0 && background !== undefined) {
+			return [{ id: sourceEntry.id, ...membership, background }];
 		}
 		return messages
 			.filter((message) => message.role === "assistant" || message.role === "toolResult")

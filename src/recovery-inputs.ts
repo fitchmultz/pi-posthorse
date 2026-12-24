@@ -21,14 +21,14 @@ const RECORD_SHARE = 5;
 /** Dedicated budget for pinning the chain's initial user mission once it rolls out of the 4 KB buffer. */
 const MAX_ROOT_MISSION_CHARS = 1_000;
 
-type BranchLookup = {
+export type BranchLookup = {
 	readonly edits: ReturnType<typeof contextEdits>;
 	readonly answers: ReadonlyMap<string, string>;
 	readonly delegated: ReadonlySet<string>;
 	readonly omittedIds: ReadonlySet<string | undefined>;
 	readonly indexById: ReadonlyMap<string, number>;
 };
-function createBranchLookup(
+export function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 ): Omit<BranchLookup, "answers"> {
@@ -147,7 +147,7 @@ function rootMissionLabel(
 	return `session root mission (${label}; ${carriedAgeTag(compactionsAgo, model)})`;
 }
 
-function projectedSlice(
+export function projectedSlice(
 	slice: readonly EntryLike[],
 	lookup: BranchLookup,
 	retained: ReadonlySet<string> = new Set(),

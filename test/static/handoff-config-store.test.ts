@@ -109,7 +109,6 @@ await test("global, project, environment, and session override only their own ha
 			mode: "active",
 			writer: "active-model",
 			maxAnchorChars: 1000,
-			minOwnerChars: 0,
 		});
 		const project = resolveHandoffConfig(options);
 		assert.equal(project.source, "project");
@@ -137,7 +136,6 @@ await test("global, project, environment, and session override only their own ha
 				maxAnchorChars: 1000,
 				maxDigestChars: 8000,
 				minIntervalRuns: 0,
-				minOwnerChars: 0,
 				updateOnFileChanges: false,
 			},
 			source: "session",
@@ -179,7 +177,6 @@ await test("invalid keys warn independently and do not claim a higher source", a
 			maxAnchorChars: 999,
 			maxDigestChars: 8001,
 			minIntervalRuns: -1,
-			minOwnerChars: 501,
 			updateOnFileChanges: "true",
 		};
 		const path = writeSettings(join(cwd, CONFIG_DIR_NAME), bad);

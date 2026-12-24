@@ -12,7 +12,6 @@ export type HandoffConfig = {
 	readonly maxAnchorChars: number;
 	readonly maxDigestChars: number;
 	readonly minIntervalRuns: number;
-	readonly minOwnerChars: number;
 	readonly updateOnFileChanges: boolean;
 };
 

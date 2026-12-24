@@ -21,7 +21,6 @@ export const DEFAULT_HANDOFF_CONFIG: HandoffConfig = {
 	maxAnchorChars: 6000,
 	maxDigestChars: 2400,
 	minIntervalRuns: 1,
-	minOwnerChars: 24,
 	updateOnFileChanges: true,
 };
 
@@ -83,7 +82,6 @@ const settings = {
 	maxAnchorChars: integerRange(1000, 24000),
 	maxDigestChars: integerRange(400, 8000),
 	minIntervalRuns: integerRange(0, 50),
-	minOwnerChars: integerRange(0, 500),
 	updateOnFileChanges: {
 		expected: "a boolean",
 		parse: (value: unknown) => (typeof value === "boolean" ? value : undefined),
