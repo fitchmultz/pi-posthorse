@@ -76,8 +76,9 @@ type Branch = Session & {
 	readonly projectRoot: string;
 	readonly notes: ReturnType<NotesStore["recovery"]>;
 	readonly entries: readonly EntryLike[];
-	readonly previous: HandoffSnapshot | undefined;
 };
+
+type CompletedDigest = Extract<DigestWriterResult, { kind: "ok" }>;
 
 type RefreshAction =
 	| { readonly action: "generate"; readonly signal: AbortSignal }
@@ -114,12 +115,15 @@ function loadBranch(session: Session, notes: NotesStore, entries: readonly Entry
 	const recovery = notes.recovery(session.ctx);
 	const projectRoot =
 		recovery.binding?.root ?? recovery.destination ?? canonicalPath(session.cwd);
-	const saved = readHandoffSnapshot(session.agentDir, projectRoot, session.sessionId);
-	const previous =
-		saved !== undefined && entries.some(({ id }) => id === saved.branchLeafId)
-			? saved
-			: undefined;
-	return { ...session, projectRoot, entries, notes: recovery, previous };
+	return { ...session, projectRoot, entries, notes: recovery };
+}
+
+function readBranchSnapshot(branch: Branch): HandoffSnapshot | undefined {
+	const { agentDir, projectRoot, sessionId, entries } = branch;
+	const saved = readHandoffSnapshot(agentDir, projectRoot, sessionId);
+	return saved !== undefined && entries.some(({ id }) => id === saved.branchLeafId)
+		? saved
+		: undefined;
 }
 
 function capture(branch: Branch, pi: ExtensionAPI, projection: ProjectionCache | undefined) {
@@ -135,7 +139,6 @@ function capture(branch: Branch, pi: ExtensionAPI, projection: ProjectionCache |
 		version: 1,
 		sessionId,
 		branchLeafId: ctx.sessionManager.getLeafId() ?? "",
-		ancestryIds: entries.flatMap(({ id }) => (id === undefined ? [] : [id])),
 		updatedAt: new Date().toISOString(),
 		mode: config.mode,
 		writer: config.writer,
@@ -164,7 +167,8 @@ function snapshotSummary(snapshot: HandoffSnapshot): string {
 }
 
 function reportStatus(branch: Branch): void {
-	const { agentDir, sessionId, ctx, config, source, previous } = branch;
+	const { agentDir, sessionId, ctx, config, source } = branch;
+	const previous = readBranchSnapshot(branch);
 	const stats = readSessionTelemetrySummary(agentDir, sessionId);
 	notify(
 		ctx,
@@ -251,14 +255,52 @@ function telemetry(run: Refresh, result: DigestWriterResult): HandoffTelemetryRe
 	}
 }
 
-async function save(run: Refresh): Promise<void> {
-	const { agentDir, projectRoot, sessionId } = run.branch;
+function isSameOrNewerLeaf(
+	live: readonly { readonly id?: string | undefined }[],
+	runLeafId: string,
+	diskLeafId: string | undefined,
+): boolean {
+	if (diskLeafId === undefined) {
+		return false;
+	}
+	if (runLeafId === "") {
+		return diskLeafId === "" || live.some(({ id }) => id === diskLeafId);
+	}
+	const runIdx = live.findIndex(({ id }) => id === runLeafId);
+	return runIdx !== -1 && live.findIndex(({ id }) => id === diskLeafId) >= runIdx;
+}
+
+function mergeDigest(run: Refresh, result: CompletedDigest): HandoffSnapshot | undefined {
+	if (run.signal?.aborted !== false) {
+		return;
+	}
+	const { agentDir, projectRoot, sessionId, ctx } = run.branch;
+	const onDisk = readHandoffSnapshot(agentDir, projectRoot, sessionId);
+	const live = sessionBranchMetadata(ctx.sessionManager);
+	const runLeafId = run.snapshot.branchLeafId;
+	if (runLeafId !== "" && !live.some(({ id }) => id === runLeafId)) {
+		return;
+	}
+	const base =
+		onDisk !== undefined && isSameOrNewerLeaf(live, runLeafId, onDisk.branchLeafId)
+			? onDisk
+			: run.snapshot;
+	return withDigest(base, result);
+}
+
+async function save<Snapshot extends HandoffSnapshot | undefined>(
+	branch: Branch,
+	prepare: () => Snapshot,
+): Promise<Snapshot> {
+	const { agentDir, projectRoot, sessionId } = branch;
 	const { jsonPath } = handoffPaths(agentDir, projectRoot, sessionId);
-	// Keep the JSON and Markdown pair ordered even when an earlier model returns late.
-	await withFileMutationQueue(jsonPath, async () => {
-		if (run.signal?.aborted !== true) {
-			await writeHandoffSnapshot(agentDir, projectRoot, run.snapshot);
+	// Each side keeps the other's latest contribution, regardless of which write runs first.
+	return withFileMutationQueue(jsonPath, async () => {
+		const snapshot = prepare();
+		if (snapshot !== undefined) {
+			await writeHandoffSnapshot(agentDir, projectRoot, snapshot);
 		}
+		return snapshot;
 	});
 }
 
@@ -268,9 +310,6 @@ async function refreshDigest(
 ): Promise<DigestWriterResult> {
 	const { branch, trigger, snapshot } = run;
 	const { config, ctx } = branch;
-	if (run.action !== "record") {
-		await save(run);
-	}
 	if (run.action !== "generate") {
 		return { kind: "skipped", reason: trigger.reason };
 	}
@@ -280,7 +319,7 @@ async function refreshDigest(
 		signal: run.signal,
 		callModel,
 		input: {
-			previousDigest: branch.previous?.digest,
+			previousDigest: snapshot.digest,
 			latestOwnerTurn: trigger.latestOwnerText,
 			latestAssistantText: trigger.latestAssistantText,
 			changedFiles: snapshot.observed.changedFiles,
@@ -290,10 +329,7 @@ async function refreshDigest(
 	});
 }
 
-function withDigest(
-	snapshot: HandoffSnapshot,
-	result: Extract<DigestWriterResult, { kind: "ok" }>,
-): HandoffSnapshot {
+function withDigest(snapshot: HandoffSnapshot, result: CompletedDigest): HandoffSnapshot {
 	return {
 		...snapshot,
 		digest: result.digest,
@@ -369,13 +405,19 @@ export function registerHandoff(
 
 	async function persist(run: Refresh): Promise<HandoffSnapshot> {
 		const { branch, signal } = run;
-		const result = await refreshDigest(run, options.callModel);
-		let snapshot = run.snapshot;
-		if (result.kind === "ok" && activeWriter?.signal === signal) {
-			snapshot = withDigest(snapshot, result);
-			await save({ ...run, snapshot });
-			if (activeWriter?.signal === signal) {
-				runsSinceDigest = 0;
+		const prepare = () => carryDigest(run.snapshot, readBranchSnapshot(branch));
+		let snapshot = run.action === "record" ? prepare() : await save(branch, prepare);
+		const result = await refreshDigest({ ...run, snapshot }, options.callModel);
+		let outcome = result;
+		if (result.kind === "ok") {
+			const merged = await save(branch, () => mergeDigest(run, result));
+			if (merged === undefined) {
+				outcome = { kind: "aborted" };
+			} else {
+				snapshot = merged;
+				if (activeWriter?.signal === signal) {
+					runsSinceDigest = 0;
+				}
 			}
 		} else if (result.kind === "error" && activeWriter?.signal === signal) {
 			warnOnce(
@@ -383,7 +425,7 @@ export function registerHandoff(
 				`Posthorse handoff: digest unavailable (${result.errorKind}). Verbatim instructions saved.`,
 			);
 		}
-		await appendHandoffTelemetry(branch.agentDir, telemetry({ ...run, snapshot }, result));
+		await appendHandoffTelemetry(branch.agentDir, telemetry({ ...run, snapshot }, outcome));
 		return snapshot;
 	}
 
@@ -407,13 +449,7 @@ export function registerHandoff(
 	function planRefresh(trigger: RunTriggerDecision, writer: string): RefreshAction {
 		if (trigger.decision === "skip") {
 			runsSinceDigest++;
-			// A skipped turn must not race a pending writer for the same snapshot.
-			return {
-				action:
-					trigger.reason === "aborted-run" || activeWriter !== undefined
-						? "record"
-						: "save",
-			};
+			return { action: trigger.reason === "aborted-run" ? "record" : "save" };
 		}
 		activeWriter?.abort();
 		if (isDeterministicWriter(writer)) {
@@ -427,11 +463,11 @@ export function registerHandoff(
 
 	function refresh(branch: Branch, aborted: boolean, force: boolean) {
 		const { entries, notes: recovery, config, cwd } = branch;
-		const {
-			snapshot: anchors,
-			projected,
-			ownerQuestionRegistered,
-		} = capture(branch, pi, options.projection);
+		const { snapshot, projected, ownerQuestionRegistered } = capture(
+			branch,
+			pi,
+			options.projection,
+		);
 		const trigger = evaluateRunTrigger(entries, projected, {
 			ownerQuestionRegistered,
 			cwd,
@@ -445,9 +481,8 @@ export function registerHandoff(
 			updateOnFileChanges: config.updateOnFileChanges,
 		});
 		if (trigger.reason !== "aborted-run") {
-			lastSettledLeafId = anchors.branchLeafId;
+			lastSettledLeafId = snapshot.branchLeafId;
 		}
-		const snapshot = carryDigest(anchors, branch.previous);
 		return launch({ branch, snapshot, trigger, ...planRefresh(trigger, config.writer) });
 	}
 
@@ -457,10 +492,11 @@ export function registerHandoff(
 
 	function markdown(session: Session): string {
 		const branch = currentBranch(session);
+		const previous = readBranchSnapshot(branch);
 		const snapshot =
-			branch.previous?.branchLeafId === session.ctx.sessionManager.getLeafId()
-				? branch.previous
-				: carryDigest(capture(branch, pi, options.projection).snapshot, branch.previous);
+			previous?.branchLeafId === session.ctx.sessionManager.getLeafId()
+				? previous
+				: carryDigest(capture(branch, pi, options.projection).snapshot, previous);
 		return renderHandoffMarkdown(snapshot);
 	}
 
@@ -567,7 +603,7 @@ export function registerHandoff(
 				if (session.config.mode !== "active") {
 					return;
 				}
-				const { previous } = loadBranch(session, notes, entries);
+				const previous = readBranchSnapshot(loadBranch(session, notes, entries));
 				return previous === undefined
 					? undefined
 					: formatActiveRolloverDigest(previous, maxChars);

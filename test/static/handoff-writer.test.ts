@@ -9,6 +9,7 @@ import {
 	InMemoryCredentialStore,
 } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { evaluateRunTrigger } from "../../src/handoff-anchors.ts";
 import type { SelectedAnchorRecord } from "../../src/handoff-types.ts";
 import {
 	detectDigestConstraintDrift,
@@ -310,6 +311,48 @@ await test("explicit model receives one inert tool-free JSON message and returns
 		totalTokens: 108,
 		costUsd: 0.002,
 	});
+});
+
+await test("assistant credentials spanning the omitted middle are redacted before excerpting", async () => {
+	const reply = `Report ${"a".repeat(2_000)} password=${"PRIVATE_BYTES".repeat(200)} Done.`;
+	const trigger = evaluateRunTrigger(
+		[
+			{
+				id: "ask",
+				type: "message",
+				message: { role: "user", content: "Prepare the report." },
+			},
+			{
+				id: "reply",
+				type: "message",
+				message: { role: "assistant", content: reply, stopReason: "stop" },
+			},
+		],
+		[],
+		{
+			ownerQuestionRegistered: false,
+			runsSinceDigest: 0,
+			minIntervalRuns: 1,
+			minOwnerChars: 0,
+			updateOnFileChanges: true,
+			aborted: false,
+		},
+	);
+	assert.equal(trigger.decision, "trigger");
+	const base = options();
+	let payload = "";
+	const result = await generateWorkingDigest({
+		...base,
+		input: { ...base.input, latestAssistantText: trigger.latestAssistantText },
+		callModel: async ({ context }) => {
+			payload = JSON.stringify(context);
+			return fauxAssistantMessage("Done.");
+		},
+	});
+	assert.equal(result.kind, "ok");
+	assert.doesNotMatch(payload, /PRIVATE_BYTES/u);
+	assert.match(payload, /\[redacted\] Done\./u);
+	assert.match(payload, /middle omitted/u);
 });
 
 await test("bounded input is sanitized before clipping and non-finite usage fields are omitted", async () => {

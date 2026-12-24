@@ -81,7 +81,6 @@ export type HandoffSnapshot = {
 	readonly version: 1;
 	readonly sessionId: string;
 	readonly branchLeafId: string;
-	readonly ancestryIds: readonly string[];
 	readonly updatedAt: string;
 	readonly mode: HandoffMode;
 	readonly writer: string;

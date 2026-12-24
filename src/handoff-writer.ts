@@ -111,7 +111,7 @@ function writerContext(input: DigestWriterInput, maxDigestChars: number): Contex
 	const content = JSON.stringify({
 		previousDigest: excerpt(redactSensitiveText(input.previousDigest ?? ""), 4000),
 		latestOwnerTurn: excerpt(redactSensitiveText(input.latestOwnerTurn ?? ""), 4000),
-		latestAssistantText: excerpt(redactSensitiveText(input.latestAssistantText ?? ""), 4000),
+		latestAssistantText: excerpt(redactSensitiveText(input.latestAssistantText ?? ""), 1500),
 		changedFiles: boundedPaths(input.changedFiles),
 		touchedNotes: boundedPaths(input.touchedNotes),
 		maxDigestChars,

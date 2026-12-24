@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { createProjectionCache } from "../../src/epoch-cache.ts";
 import { registerHandoff, type HandoffRuntime } from "../../src/handoff.ts";
@@ -399,6 +399,7 @@ await test("manual update writes deterministic anchors once without enabling aut
 	assert.match(f.latest().message, /1 kept, 0 pruned.*digest 0 bytes/);
 	assert.equal(f.snapshot().mode, "shadow");
 	assert.equal(f.snapshot().selection.latestOwnerTurn?.text, request);
+	assert.equal("ancestryIds" in f.snapshot(), false);
 	assert.equal(f.summary().triggered, 1);
 	assert.equal(f.calls.length, 0);
 	f.owner("Actually, use a table.");
@@ -533,7 +534,7 @@ await test("failed and aborted replacements keep the last successful digest alon
 	}
 });
 
-await test("a short acknowledgment leaves a pending writer and its saved anchors alone", async (t) => {
+await test("a short acknowledgment saves its anchor without cancelling a pending writer", async (t) => {
 	const started = Promise.withResolvers<AbortSignal>();
 	const next = Promise.withResolvers<ReturnType<typeof message>>();
 	let first = true;
@@ -551,22 +552,59 @@ await test("a short acknowledgment leaves a pending writer and its saved anchors
 	});
 	f.owner();
 	await f.settle();
-	const correction = f.owner("Actually, use sales data.");
+	f.owner("Actually, use sales data.");
 	await f.emit("agent_settled");
 	const signal = await started.promise;
 	const pending = f.snapshot();
-	f.owner("ok");
+	const ack = f.owner("ok");
 	await f.emit("agent_settled");
 	next.resolve(message("Updated digest"));
 	await f.handoff.flush();
 	assert.equal(signal.aborted, false);
 	assert.equal(pending.digest, "Initial digest");
-	assert.equal(f.snapshot().branchLeafId, correction);
+	assert.equal(f.snapshot().branchLeafId, ack);
 	assert.equal(f.snapshot().digest, "Updated digest");
 	assert.equal(f.calls.length, 2);
 	assert.equal(f.summary().skipped, 1);
 	assert.equal(f.summary().triggered, 2);
 	assert.equal(f.telemetry().filter((row) => row.reason === "owner-ack").length, 1);
+});
+
+await test("a throttled request is durable before a pending writer merges its digest with the newest anchors", async (t) => {
+	const started = Promise.withResolvers<AbortSignal>();
+	const response = Promise.withResolvers<ReturnType<typeof message>>();
+	const f = await fixture(t, {
+		mode: "active",
+		writer: "active-model",
+		async callModel({ signal }) {
+			started.resolve(signal);
+			return response.promise;
+		},
+	});
+	f.owner();
+	await f.emit("agent_settled");
+	const signal = await started.promise;
+	const followUp = "Add the approval date to the warehouse report.";
+	const leaf = f.owner(followUp);
+	await f.emit("agent_settled");
+	// A read behind the anchor write must not wait for the pending model request.
+	const pending = await withFileMutationQueue(f.paths.jsonPath, async () => f.snapshot());
+	response.resolve(message("Report requires approval."));
+	await f.handoff.flush();
+	assert.equal(signal.aborted, false);
+	assert.equal(f.calls.length, 1);
+	assert.equal(
+		f.telemetry().some((row) => row.reason === "interval-throttled"),
+		true,
+	);
+	assert.equal(pending.branchLeafId, leaf);
+	assert.equal(pending.selection.latestOwnerTurn?.text, followUp);
+	assert.equal(pending.digest, undefined);
+	const merged = f.snapshot();
+	assert.equal(merged.branchLeafId, leaf);
+	assert.deepEqual(merged.selection, pending.selection);
+	assert.equal(merged.digest, "Report requires approval.");
+	assert.equal(merged.digestAddsRestrictionTerms, false);
 });
 
 await test("shutdown aborts a pending writer after anchors are durable", async (t) => {

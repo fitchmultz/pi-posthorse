@@ -152,7 +152,6 @@ const recordFields = {
 };
 const snapshotSchema = Type.Object({
 	...recordFields,
-	ancestryIds: Type.Array(Type.String()),
 	updatedAt: Type.String(),
 	writer: Type.String(),
 	thinking: handoffThinkingSchema,

@@ -472,6 +472,5 @@ await test("assistant failures beat owner corrections; only completed visible pr
 	]);
 	const actual = run([correction, failed, success]);
 	expectOutcome(actual, "trigger", "owner-correction");
-	assert.equal(actual.latestAssistantText?.length, 1_500);
-	assert.match(actual.latestAssistantText ?? "", /^Startx+\n… middle omitted …\nx+end$/u);
+	assert.equal(actual.latestAssistantText, `Start${"x".repeat(2_000)}end`);
 });

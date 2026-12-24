@@ -386,7 +386,7 @@ function latestAssistantText(entries: readonly EntryLike[], view: BranchView): s
 		}
 		const text = textOf(visibleEntry(entry, view)?.message?.content).trim();
 		if (text !== "") {
-			return clip(text, 1_500);
+			return text;
 		}
 	}
 	return undefined;

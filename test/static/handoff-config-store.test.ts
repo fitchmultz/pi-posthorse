@@ -249,7 +249,6 @@ const snapshot: HandoffSnapshot = {
 	version: 1,
 	sessionId: "../session\\one",
 	branchLeafId: "c",
-	ancestryIds: ["a", "b", "c"],
 	updatedAt: latest.timestamp,
 	mode: "shadow",
 	writer: "active-model",
