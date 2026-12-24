@@ -581,7 +581,7 @@ await test("a throttled request is durable before a pending writer merges its di
 			return response.promise;
 		},
 	});
-	f.owner();
+	const firstLeaf = f.owner();
 	await f.emit("agent_settled");
 	const signal = await started.promise;
 	const followUp = "Add the approval date to the warehouse report.";
@@ -593,10 +593,12 @@ await test("a throttled request is durable before a pending writer merges its di
 	await f.handoff.flush();
 	assert.equal(signal.aborted, false);
 	assert.equal(f.calls.length, 1);
-	assert.equal(
-		f.telemetry().some((row) => row.reason === "interval-throttled"),
-		true,
-	);
+	const rows = f.telemetry();
+	const throttled = requireValue(rows.find((row) => row.reason === "interval-throttled"));
+	const triggered = requireValue(rows.find((row) => row.decision === "triggered"));
+	assert.equal(throttled.branchLeafId, leaf);
+	assert.equal(triggered.branchLeafId, firstLeaf);
+	assert.notEqual(triggered.branchLeafId, throttled.branchLeafId);
 	assert.equal(pending.branchLeafId, leaf);
 	assert.equal(pending.selection.latestOwnerTurn?.text, followUp);
 	assert.equal(pending.digest, undefined);

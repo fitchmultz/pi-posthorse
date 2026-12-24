@@ -407,6 +407,7 @@ export function registerHandoff(
 		const { branch, signal } = run;
 		const prepare = () => carryDigest(run.snapshot, readBranchSnapshot(branch));
 		let snapshot = run.action === "record" ? prepare() : await save(branch, prepare);
+		let reported = snapshot;
 		const result = await refreshDigest({ ...run, snapshot }, options.callModel);
 		let outcome = result;
 		if (result.kind === "ok") {
@@ -415,6 +416,7 @@ export function registerHandoff(
 				outcome = { kind: "aborted" };
 			} else {
 				snapshot = merged;
+				reported = withDigest(run.snapshot, result);
 				if (activeWriter?.signal === signal) {
 					runsSinceDigest = 0;
 				}
@@ -425,7 +427,10 @@ export function registerHandoff(
 				`Posthorse handoff: digest unavailable (${result.errorKind}). Verbatim instructions saved.`,
 			);
 		}
-		await appendHandoffTelemetry(branch.agentDir, telemetry({ ...run, snapshot }, outcome));
+		await appendHandoffTelemetry(
+			branch.agentDir,
+			telemetry({ ...run, snapshot: reported }, outcome),
+		);
 		return snapshot;
 	}
 
