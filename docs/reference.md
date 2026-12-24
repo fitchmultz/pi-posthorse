@@ -109,6 +109,12 @@ Posthorse sets aside a fifth of the recovery record, up to 4,000 characters, for
 
 Correction matching uses the owner's own wording, such as “actually”, “do not” or “leave it unchanged”. It excludes selected quotations, delegated tasks, coordination messages and ordinary tool output. This is a wording heuristic, not a complete list of decisions.
 
+## Outstanding child reports
+
+With a compatible `pi-subagents`, automatic rollover and `/rollover` keep a compact list of outstanding child reports after the main's instructions. The record carries run IDs, statuses and names, not report bodies. It reserves space before optional previews and extension evidence. For a long list or a tight budget, `agent_runs({action:"unhandled"})` retrieves the full list in pages. Inspect a report with `agent_runs({action:"inspect",id})` and record reviewed IDs with `agent_runs({action:"handled",ids})`.
+
+Posthorse reads only visible `agent-completion` notices with `details.reportVersion: 1` belonging to this main on the active branch. Reports in the retained tail need no extra pointer until they leave it. A later `agent-results-handled` entry from the same main clears only the named reports. Publication, inspection and assistant replies don't clear them. The list is rebuilt from the journal, including after restart, and stops at `new_context`, `/new-context` or native compaction. Older notices keep their ordinary coordination behavior.
+
 ## Optional extension evidence
 
 On automatic rollover only, Posthorse emits `pi-posthorse:recovery-evidence` on Pi's event bus if space remains after inputs, notes, tool evidence, the working set, previews and history links. There is no request on manual commands or explicit resets. The read-only request contains `version: 1`, `sessionId`, `branchLeafId`, `chainStartId`, the execution directory `cwd`, `maxChars` and `addSection(text)`. The two entry IDs are nullable.

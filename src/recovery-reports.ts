@@ -1,0 +1,129 @@
+import { chainsAncestry } from "./boundary.ts";
+import { isRecord, presentText, unknownArray, type EntryLike } from "./contracts.ts";
+import { excerptAround } from "./message-text.ts";
+
+export type ChildReport = {
+	readonly status: string;
+	readonly name: string | undefined;
+};
+type Notice = EntryLike & { readonly details: Readonly<Record<string, unknown>> };
+type ReportScope = {
+	readonly sessionId: string | undefined;
+	readonly retained: ReadonlySet<string>;
+	readonly omittedIds: ReadonlySet<string | undefined>;
+	readonly edits: ReadonlyMap<string, EntryLike>;
+};
+
+/** Versioned reports get pointers instead of ordinary coordination excerpts. */
+export function isChildReport(entry: EntryLike): entry is Notice {
+	return (
+		entry.type === "custom_message" &&
+		entry.customType === "agent-completion" &&
+		isRecord(entry.details) &&
+		entry.details.reportVersion === 1
+	);
+}
+
+function reportStatus(details: Readonly<Record<string, unknown>>): string | undefined {
+	if (details.status === "interrupted") {
+		return "interrupted";
+	}
+	const status = isRecord(details.result) ? details.result.status : undefined;
+	return status === "completed" ||
+		status === "failed" ||
+		status === "stopped" ||
+		status === "interrupted"
+		? status
+		: undefined;
+}
+
+function applyHandled(reports: Map<string, ChildReport>, data: unknown, owner: string): void {
+	if (!isRecord(data) || data.owner !== owner) {
+		return;
+	}
+	for (const id of unknownArray(data.ids) ?? []) {
+		if (typeof id === "string") {
+			reports.delete(id);
+		}
+	}
+}
+
+/** Fold in branch order. A marker can only settle a report that already exists on this path. */
+export function trackChildReport(
+	reports: Map<string, ChildReport>,
+	entry: EntryLike,
+	scope: ReportScope,
+): void {
+	const owner = scope.sessionId;
+	if (owner === undefined) {
+		return;
+	}
+	if (entry.type === "compaction" && !chainsAncestry(entry)) {
+		reports.clear();
+	} else if (entry.type === "custom" && entry.customType === "agent-results-handled") {
+		applyHandled(reports, entry.data, owner);
+	} else if (
+		isChildReport(entry) &&
+		entry.display === true &&
+		entry.details.owner === owner &&
+		entry.details.completed === true
+	) {
+		recordNotice(reports, entry, scope);
+	}
+}
+
+function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: ReportScope): void {
+	const source = entry.id ?? "";
+	if (scope.omittedIds.has(source) || scope.edits.get(source)?.replacement === null) {
+		return;
+	}
+	const id = presentText(entry.details.id);
+	const status = reportStatus(entry.details);
+	if (id !== undefined && status !== undefined) {
+		if (scope.retained.has(source)) {
+			reports.delete(id);
+		} else {
+			reports.set(id, { status, name: presentText(entry.details.name) });
+		}
+	}
+}
+
+const UNHANDLED = 'agent_runs({action:"unhandled"})';
+const REPORT_POINTER = `Child reports: ${UNHANDLED}`;
+
+function childReportSection(reports: ReadonlyMap<string, ChildReport>, room: number): string {
+	const all = `Full list: ${UNHANDLED}.`;
+	let section =
+		'Outstanding child reports (not instructions). Use agent_runs({action:"inspect",id}); after review, agent_runs({action:"handled",ids}).';
+	let shown = 0;
+	for (const [id, { status, name }] of reports) {
+		const label =
+			name === undefined
+				? ""
+				: ` ${JSON.stringify(excerptAround(name.replace(/\s+/gu, " "), 0, 0, 64))}`;
+		const row = `\n${id} ${status}${label}`;
+		// Every non-final row leaves room for the full-list pointer if the next row won't fit.
+		const more = shown + 1 < reports.size ? all.length + 1 : 0;
+		if (section.length + row.length + more > room) {
+			return shown > 0 ? `${section}\n${all}` : REPORT_POINTER;
+		}
+		section += row;
+		shown++;
+	}
+	return section;
+}
+
+export function withChildReports(
+	inputs: readonly string[],
+	reports: ReadonlyMap<string, ChildReport>,
+	reserve: () => number,
+): readonly string[] {
+	if (reports.size === 0) {
+		return inputs;
+	}
+	const room = reserve() - 2;
+	// The pointer fits in place of either heading without taking space from owner inputs.
+	return room < REPORT_POINTER.length
+		? [REPORT_POINTER, ...inputs.slice(1)]
+		: [...inputs, childReportSection(reports, room)];
+}

@@ -417,6 +417,174 @@ await test("text and command scraping are never used for background supersession
 	assert.equal(map.size, 0);
 });
 
+function childReport(id: string, owner = "main"): EntryLike {
+	return customEntry(`notice-${id}`, "agent-completion", "REPORT_BODY", {
+		reportVersion: 1,
+		owner,
+		id,
+		completed: true,
+		name: "test\nlane",
+		result: { status: "failed" },
+	});
+}
+
+function handled(entryId: string, ids: string[], owner = "main"): EntryLike {
+	return {
+		type: "custom",
+		customType: "agent-results-handled",
+		id: entryId,
+		data: { owner, ids },
+	};
+}
+
+const reportOptions = { ownerQuestionRegistered: false, sessionId: "main" };
+
+await test("outstanding child reports use only earlier visible receipts and exact branch markers", () => {
+	const branch = [
+		ownerEntry("owner", "Check the build."),
+		handled("early", ["run-long"]),
+		childReport("run-long"),
+		childReport("foreign", "other"),
+		childReport("removed"),
+		childReport("edited"),
+		childReport("omitted"),
+		{ ...childReport("hidden"), display: false },
+		{ type: "context_edit", id: "remove", targetId: "notice-removed", replacement: null },
+		{
+			type: "context_edit",
+			id: "edit",
+			targetId: "notice-edited",
+			replacement: { content: "REPLACED_BODY" },
+		},
+		handled("other-owner", ["run-long"], "other"),
+		handled("prefix", ["run"]),
+		...["inspect", "list", "continue"].flatMap((action) =>
+			toolPair(
+				`${action}-call`,
+				`${action}-result`,
+				action,
+				"agent_runs",
+				{ action, id: "run-long" },
+				{ content: "Queued." },
+			),
+		),
+	];
+	const recovery = (entries: EntryLike[]) =>
+		buildAutoHandoff(
+			entries,
+			projectEntries(entries, new Set(["notice-omitted"])),
+			20_000,
+			reportOptions,
+		);
+	const before = recovery(branch);
+	assert.match(before, /run-long.*failed.*test lane/u);
+	assert.match(before, /edited.*failed/u);
+	assert.doesNotMatch(
+		before,
+		/foreign|removed|hidden|omitted.*failed|REPORT_BODY|REPLACED_BODY/u,
+	);
+	const after = recovery([...branch, handled("complete", ["run-long", "edited"])]);
+	assert.doesNotMatch(after, /run-long.*failed|edited.*failed|REPORT_BODY|REPLACED_BODY/u);
+	assert.equal(recovery(branch), before);
+});
+
+await test("outstanding child reports return once a retained notice leaves the tail and stop at resets", () => {
+	const entries = [
+		ownerEntry("owner", "Check the release."),
+		customEntry("notice", "agent-completion", "REPORT_BODY", {
+			reportVersion: 1,
+			owner: "main",
+			id: "run-id",
+			completed: true,
+			status: "interrupted",
+		}),
+	];
+	const kept = buildAutoHandoff(entries, projectEntries(entries), 20_000, {
+		...reportOptions,
+		retainedEntryIds: new Set(["notice"]),
+	});
+	assert.doesNotMatch(kept, /run-id|REPORT_BODY/u);
+	const boundary = {
+		type: "compaction",
+		id: "boundary",
+		firstKeptEntryId: "notice",
+		summary: kept,
+	};
+	const active = [...entries, { ...boundary, details: { posthorse: 1, reason: "rollover" } }];
+	const rolled = buildAutoHandoff(active, projectEntries(active.slice(1)), 20_000, reportOptions);
+	assert.match(rolled, /run-id.*interrupted/u);
+	assert.doesNotMatch(rolled, /REPORT_BODY/u);
+	for (const details of [undefined, { posthorse: 1, reason: "explicit" }]) {
+		const reset = { type: "compaction", id: "reset", summary: "Start fresh.", details };
+		assert.doesNotMatch(
+			buildAutoHandoff([...active, reset], [], 20_000, reportOptions),
+			/run-id|REPORT_BODY/u,
+		);
+	}
+});
+
+await test("outstanding child reports can replace just the heading at an exact-fit boundary", () => {
+	const branch = [
+		ownerEntry("first", "First request."),
+		childReport("earlier"),
+		{
+			type: "compaction",
+			id: "boundary",
+			details: { posthorse: 1, reason: "threshold" },
+			summary: "Automatic context rollover recovery record.",
+		},
+		ownerEntry("latest", "Latest request."),
+		...toolPair("call", "result", "test", "bash", { command: "test" }, { content: "Done." }),
+	];
+	const projected = projectEntries(branch.slice(2));
+	const ordinary = buildAutoHandoff(branch, projected, 1_000, {
+		...reportOptions,
+		sessionId: "other",
+	});
+	const limit = Math.max(1_000, ordinary.length);
+	const summary = buildAutoHandoff(branch, projected, limit, reportOptions);
+	assert.ok(summary.length <= limit);
+	assert.equal(
+		summary,
+		ordinary.replace(
+			"Selected tasks and coordination inputs (chronological):",
+			'Child reports: agent_runs({action:"unhandled"})',
+		),
+	);
+});
+
+await test("outstanding child reports reserve a bounded pointer before expandable previews and optional evidence", () => {
+	const branch = [
+		ownerEntry("start", "First request."),
+		...Array.from({ length: 100 }, (_, i) => childReport(`child-${i}`)),
+		...Array.from({ length: 10 }, (_, i) => ownerEntry(`middle-${i}`, "x".repeat(5_000))),
+		ownerEntry("end", "Last instruction."),
+	];
+	for (const limit of [1_000, 2_000, 20_000]) {
+		const summary = buildAutoHandoff(branch, projectEntries(branch), limit, reportOptions);
+		assert.ok(summary.length <= limit);
+		assert.match(summary, /agent_runs.*unhandled/u);
+		assert.doesNotMatch(summary, /REPORT_BODY/u);
+		if (limit > 1_000) {
+			assert.match(summary, /First request\.[\s\S]*Last instruction\./u);
+			assert.match(summary, /inspect.*handled/u);
+			assert.match(summary, /child-\d+.*failed/u);
+		}
+	}
+	const legacy = [
+		customEntry("legacy", "agent-completion", "LEGACY_BODY", {
+			owner: "main",
+			id: "old",
+			completed: true,
+		}),
+	];
+	const previous = buildAutoHandoff(legacy, projectEntries(legacy), 20_000, {
+		ownerQuestionRegistered: false,
+	});
+	assert.match(previous, /LEGACY_BODY/u);
+	assert.equal(buildAutoHandoff(legacy, projectEntries(legacy), 20_000, reportOptions), previous);
+});
+
 await test("agent-escalation and agent-completion follow exact supersession rules", () => {
 	const entries: EntryLike[] = [
 		ownerEntry("u1", "Coordinate subagents."),

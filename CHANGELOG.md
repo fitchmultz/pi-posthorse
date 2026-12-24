@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Automatic rollover and `/rollover` keep a compact pointer to outstanding child reports from `pi-subagents`, without replaying their contents.
+
 ## 0.10.104 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->

@@ -262,6 +262,68 @@ for (const inline of [false, true]) {
 	);
 }
 
+await test("outstanding child reports survive /rollover and both automatic paths without replay", async (t) => {
+	const h = await fixture(t, {
+		keepRecentTokens: 0,
+		seed(manager) {
+			seedResettableTail(manager);
+			const owner = manager.getSessionId();
+			const report = manager.appendCustomMessageEntry(
+				"agent-completion",
+				`CHILD_BODY ${"a".repeat(32_768)}`,
+				true,
+				{
+					reportVersion: 1,
+					owner,
+					id: "child-123",
+					name: "Check release",
+					completed: true,
+					result: { status: "completed" },
+				},
+			);
+			manager.appendCustomEntry("agent-results-handled", { owner, ids: ["child-123"] });
+			manager.branch(report);
+			manager.appendMessage({
+				role: "user",
+				content: "Use the original branch.",
+				timestamp: 3,
+			});
+		},
+		extension(pi) {
+			registerDump(pi, { size: [600_000, 350_000] });
+		},
+	});
+	await h.session.prompt("/rollover");
+	assert.equal(h.faux.state.callCount, 0);
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("dump", {})),
+		toolTurn(fauxToolCall("dump", {})),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Inspect two outputs.");
+	assert.equal(h.faux.state.callCount, 3);
+	assert.deepEqual(
+		boundaries(h).map((entry) => record(entry.details).reason),
+		["rollover", "threshold", "threshold"],
+	);
+	for (const { summary } of boundaries(h)) {
+		assert.match(summary, /child-123.*completed.*Check release/u);
+		assert.doesNotMatch(summary, /CHILD_BODY/u);
+	}
+	assert.deepEqual(
+		reopenedMessages(h.sessionManager),
+		JSON.parse(JSON.stringify(h.sessionManager.buildSessionContext().messages)),
+	);
+	h.sessionManager.appendCustomEntry("agent-results-handled", {
+		owner: h.sessionManager.getSessionId(),
+		ids: ["child-123"],
+	});
+	seedResettableTail(h.sessionManager);
+	await h.session.prompt("/rollover");
+	assert.equal(h.faux.state.callCount, 3);
+	assert.doesNotMatch(requireValue(boundaries(h)[3]).summary, /child-123|CHILD_BODY/u);
+});
+
 await test("/rollover with keepRecentTokens zero commits only the local recovery record", async (t) => {
 	const evidence = evidenceListener();
 	const h = await fixture(t, {

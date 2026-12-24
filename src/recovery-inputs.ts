@@ -9,6 +9,7 @@ import { chainsAncestry, contextStartBefore } from "./boundary.ts";
 import { contextEdits, delegationPatch } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
+import { isChildReport, trackChildReport, type ChildReport } from "./recovery-reports.ts";
 import {
 	formatRecord,
 	MAX_RECOVERY_RECORD_CHARS,
@@ -40,6 +41,7 @@ function recordAllowance(maxChars: number): number {
 }
 
 type BranchLookup = {
+	readonly reports: ReadonlyMap<string, ChildReport>;
 	readonly edits: ReturnType<typeof contextEdits>;
 	readonly answers: ReadonlyMap<string, string>;
 	readonly delegated: ReadonlySet<string>;
@@ -49,6 +51,7 @@ type BranchLookup = {
 function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
+	options: { readonly sessionId?: string | undefined; readonly retained: ReadonlySet<string> },
 ): Omit<BranchLookup, "answers"> {
 	const omittedIds = new Set(
 		projected
@@ -56,6 +59,8 @@ function createBranchLookup(
 			.map(({ sourceEntry }) => sourceEntry.id),
 	);
 	const edits = contextEdits(entries);
+	const reports = new Map<string, ChildReport>();
+	const scope = { sessionId: options.sessionId, retained: options.retained, edits, omittedIds };
 	const delegated = new Set<string>();
 	const indexById = new Map<string, number>();
 	let inDelegation = false;
@@ -66,12 +71,13 @@ function createBranchLookup(
 			continue;
 		}
 		indexById.set(id, index);
+		trackChildReport(reports, entry, scope);
 		if (inDelegation && entry.message?.role === "user") {
 			// projectedSlice substitutes an edit's id, but authorship belongs to the original input.
 			delegated.add(edits.get(id)?.id ?? id);
 		}
 	}
-	return { edits, delegated, omittedIds, indexById };
+	return { edits, delegated, omittedIds, indexById, reports };
 }
 
 function formatModelRef(
@@ -205,6 +211,9 @@ function inputRecords(
 	superseded?: ReadonlyMap<string, Supersession>,
 ): RecoveryRecord[] {
 	return entries.flatMap((entry) => {
+		if (isChildReport(entry)) {
+			return [];
+		}
 		const record = recoveryRecord(entry, {
 			delegated: lookup.delegated.has(entry.id ?? ""),
 			answer: lookup.answers.get(entry.id ?? ""),
@@ -549,11 +558,13 @@ export function recoveryInputs(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	options: {
+		readonly sessionId?: string | undefined;
 		readonly ownerQuestionRegistered: boolean;
 		readonly retained: ReadonlySet<string>;
 		readonly maxChars: number;
 	},
 ): {
+	readonly reports: ReadonlyMap<string, ChildReport>;
 	readonly fixed: readonly RecoveryRecord[];
 	readonly checkpoint: EntryLike | undefined;
 	readonly skipped: readonly string[];
@@ -567,7 +578,7 @@ export function recoveryInputs(
 	};
 } {
 	const { ownerQuestionRegistered, retained, maxChars } = options;
-	const branch = createBranchLookup(entries, projected);
+	const branch = createBranchLookup(entries, projected, options);
 	const { currentStart, currentBoundary, chainStart, windows } = earlierWindowSlices(
 		entries,
 		branch.indexById,
@@ -625,5 +636,5 @@ export function recoveryInputs(
 			others: others.filter((record) => !priority.has(record.id)),
 		};
 	}
-	return { fixed, checkpoint, skipped, chainStart, select };
+	return { fixed, checkpoint, skipped, chainStart, select, reports: branch.reports };
 }

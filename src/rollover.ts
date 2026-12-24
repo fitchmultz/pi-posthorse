@@ -365,6 +365,7 @@ function thresholdFallback(
 		projected,
 		{
 			host,
+			sessionId: ctx.sessionManager.getSessionId(),
 			toolTokens: toolTokens(),
 			pendingMessages: event.context.pendingMessages,
 			notes: capacity.notes(ctx),
@@ -424,6 +425,7 @@ function prepareRollover(
 		projected,
 		{
 			host,
+			sessionId: ctx.sessionManager.getSessionId(),
 			toolTokens: capacity.toolTokens(),
 			pendingMessages: capacity.pendingMessages,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
