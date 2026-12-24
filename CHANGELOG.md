@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.104 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Rollovers now keep earlier corrections and confirmed answers by default. Extensions can add brief evidence to automatic rollovers. The experimental `/posthorse-handoff` command has been removed.
+
+<!-- npm-release:unreleased:end -->
+
+- Preserve chain corrections by default and add recovery-evidence hook (#314) ([e73fbaa](https://github.com/fitchmultz/pi-posthorse/commit/e73fbaafff240bb9bb5f02e796c69d0c3964abc3))
+
+### What's Changed
+
+- Preserve chain corrections by default and add recovery-evidence hook by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/314
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.103...v0.10.104
 
 ## 0.10.103 - 2026-12-24
 
