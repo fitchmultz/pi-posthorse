@@ -862,14 +862,13 @@ await test("manual rollover strips stale Responses signatures and carries task s
 	const capacity = {
 		host: policyHost({ contextWindow: 100_000, keepRecentTokens: 1 }),
 		toolTokens: 0,
-		providerSummary: false,
 	};
-	const recover = () =>
+	const recover = (providerSummary = false) =>
 		requireValue(
 			automaticRecovery(
 				manager.getBranch(),
 				manager.buildSessionProjection().entries,
-				capacity,
+				{ ...capacity, providerSummary },
 				false,
 			),
 		);
@@ -916,8 +915,17 @@ await test("manual rollover strips stale Responses signatures and carries task s
 		switched.handoff,
 		/Read mission\.md .*keep it current if it matches the active request/i,
 	);
+
+	// A completed reply makes a provider block eligible, but the note predates the switch.
+	manager.appendMessage(assistantWithSignatures({ text: "Reviewing the export.", timestamp: 7 }));
+	const withBlock = recover(true);
+	assert.match(withBlock.handoff, /Actually, skip the tests\. Do not edit the export\./);
+	assert.match(
+		requireValue(withBlock.providerSummary).instructions,
+		/name the active request .*point to the latest note `[^`]*mission\.md` .*read it if relevant and continue the active request/,
+	);
 	manager.appendCompaction("Fresh context.", null, 100, posthorseDetails("explicit"));
-	manager.appendMessage(userMessage("Different mission", 7));
+	manager.appendMessage(userMessage("Different mission", 8));
 	assert.doesNotMatch(
 		recover().handoff,
 		/ORIGINAL_MISSION|CARRIED_DIRECTIVE|mission\.md|Hold the migration|skip the tests/,

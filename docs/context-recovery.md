@@ -66,10 +66,10 @@ describes.
 A rollover with a block differs in these ways:
 
 1. Pi sends one more request to the session's model, with the session's login. Posthorse asks for
-   one line of at most 20 words that names the task, points to the latest note and says to continue the
-   active request. When the session wrote no note, the line points to the recovery record. The line
-   states no progress and no next step: the note, the record and the retained messages hold the
-   task state.
+   one line of at most 20 words that names the active request, points to the latest note and says to
+   read it if relevant and continue the active request. The note may belong to an earlier task.
+   When the session wrote no note, the line points to the recovery record. The line states no
+   progress and no next step: the note, the record and the retained messages hold the task state.
 2. The next request starts with the block. The retained messages follow as the model last saw them,
    and the recovery record follows the retained messages.
 3. Posthorse changes no message before the record. The retained messages start at a completed

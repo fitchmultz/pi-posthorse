@@ -64,8 +64,8 @@ export function providerSummaryInstructions(notePath: string | undefined): strin
 	const pointer =
 		notePath === undefined
 			? "state that the details are in the recovery record below"
-			: `point to the task note \`${notePath}\` and say to read it for that task and continue the active request`;
-	return `Write a summary of one line, at most 20 words: name the task in a few words, then ${pointer}. Do not mention progress, a pending step or a next step. Do not call any tools; respond with the summary text only.`;
+			: `point to the latest note \`${notePath}\` and say to read it if relevant and continue the active request`;
+	return `Write a summary of one line, at most 20 words: name the active request in a few words, then ${pointer}. Do not mention progress, a pending step or a next step. Do not call any tools; respond with the summary text only.`;
 }
 type MessageLike = { readonly role: string };
 /**
