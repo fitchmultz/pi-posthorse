@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.106 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Posthorse asks the model to check each requested outcome before reporting completion and to follow the current request when the latest note belongs to another task.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep each requested outcome in view across Posthorse rollovers (#316) ([0737c84](https://github.com/fitchmultz/pi-posthorse/commit/0737c844e2fe0b538b194e3b343f257ae365ac14))
+
+### What's Changed
+
+- Keep each requested outcome in view across Posthorse rollovers by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/316
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.105...v0.10.106
 
 ## 0.10.105 - 2026-12-24
 
