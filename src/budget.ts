@@ -12,6 +12,7 @@ import {
 	type PolicyContext,
 	type PolicyReader,
 } from "./contracts.ts";
+import { tokenEstimates } from "./host.ts";
 import { journalMedia, textOf } from "./message-text.ts";
 
 export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
@@ -57,6 +58,7 @@ export function policySnapshot(
 	let guidance: string | undefined;
 	let tools: GuidanceTools | undefined;
 	const host: PolicyContext = {
+		estimationModel: ctx.model,
 		getCompactionSettings: () => {
 			settings ??= { ...(livePolicy ?? getPolicy(ctx)) };
 			return settings;
@@ -233,52 +235,56 @@ function reservedGuidanceTokens(
 	const tools = guidanceTools ?? ctx.getGuidanceTools?.() ?? ALL_GUIDANCE_TOOLS;
 	return guidanceTokenCount(buildGuidance(ctx, tools));
 }
-/** Half the fresh capacity after prompt/tool/input overhead remains for continued work. */
-export function freshPayloadChars(
+export function pendingMessageTokens(
+	message: MessageLike,
+	model?: ExtensionContext["model"],
+	estimates = tokenEstimates,
+): number {
+	return estimates.replay(
+		{
+			role: "user",
+			content: [{ type: "text", text: textOf(message) }, ...journalMedia(message.content)],
+			timestamp: 0,
+		},
+		model,
+	);
+}
+type FreshOptions = {
+	readonly pendingMessages?: readonly MessageLike[] | undefined;
+	readonly cap?: number | undefined;
+	readonly guidance?: GuidanceReservation | undefined;
+	readonly guidanceTools?: GuidanceTools | undefined;
+};
+export function freshWindowTokens(
 	ctx: PolicyContext,
 	toolTokens: number,
-	options: {
-		readonly pendingMessages?: readonly MessageLike[] | undefined;
-		readonly cap?: number | undefined;
-		readonly guidance?: GuidanceReservation | undefined;
-		readonly guidanceTools?: GuidanceTools | undefined;
-	} = {},
-): number {
-	const {
-		pendingMessages = [],
-		cap = MAX_HANDOFF_CHARS,
-		guidance = "rebuild",
-		guidanceTools,
-	} = options;
+	options: FreshOptions,
+): { readonly operational: number; readonly hard: number } {
+	const { pendingMessages = [], guidance = "rebuild", guidanceTools } = options;
 	const budget = budgetFor(ctx);
 	if (budget === undefined) {
-		return cap;
+		return { operational: Infinity, hard: Infinity };
 	}
 	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
 	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
 	const promptTokens = systemTokens(ctx) + reservedGuidance;
-	const pendingTokens = pendingMessages.reduce((total, message) => {
-		const media = journalMedia(message.content).map((part) =>
-			part.type === "image" && "data" in part
-				? part
-				: { type: "image" as const, data: "", mimeType: part.mimeType },
-		);
-		return (
-			total +
-			estimateTokens({
-				role: "user",
-				content: [{ type: "text", text: textOf(message) }, ...media],
-				timestamp: 0,
-			})
-		);
-	}, 0);
-	return Math.min(
-		cap,
-		Math.max(
-			0,
-			Math.floor((line - PAGE_MARGIN_TOKENS - promptTokens - toolTokens - pendingTokens) / 2),
-		) * 4,
+	const overhead = pendingMessages.reduce(
+		(total, message) => total + pendingMessageTokens(message, ctx.estimationModel),
+		promptTokens + toolTokens,
 	);
+	return {
+		operational: line - PAGE_MARGIN_TOKENS - overhead,
+		hard: budget.contextWindow - overhead,
+	};
+}
+/** Half the fresh capacity after prompt/tool/input overhead remains for continued work. */
+export function freshPayloadChars(
+	ctx: PolicyContext,
+	toolTokens: number,
+	options: FreshOptions = {},
+): number {
+	const { operational } = freshWindowTokens(ctx, toolTokens, options);
+	return Math.min(options.cap ?? MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
 }
 export function pageCapacity(ctx: PolicyContext, toolTokens: () => number): number {
 	const usage = ctx.getContextUsage();

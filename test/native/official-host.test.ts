@@ -907,8 +907,35 @@ await test("history explains search and read paging through Pi's tool validation
 	);
 });
 
-await test("oversized tool output rolls over without credentials and repeated resets do not nest recovery", async (t) => {
-	const h = await fixture(t, { extension: (pi) => registerDump(pi, { image: FIXTURE_PNG }) });
+await test("preflight retains unseen media with its tool call even when no history is requested", async (t) => {
+	const h = await fixture(t, {
+		keepRecentTokens: 0,
+		extension: (pi) => registerDump(pi, { image: FIXTURE_PNG, size: 80_000 }),
+	});
+	let next: TranscriptMessages | undefined;
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("dump", {})),
+		(ctx) => {
+			next = ctx.messages;
+			return fauxAssistantMessage("Reviewed.");
+		},
+	]);
+	await h.session.prompt(`DISCARD_ME ${"o".repeat(275_000)}`);
+	assert.ok(next);
+	assert.equal(boundaries(h).length, 1);
+	const receipt = next.find((message) => message.role === "toolResult");
+	assert.ok(receipt?.role === "toolResult");
+	assert.deepEqual(
+		receipt.content.filter((part) => part.type === "image"),
+		[FIXTURE_PNG],
+	);
+	assert.deepEqual(unpairedToolResults(next), []);
+	assert.match(textOf(receipt), /DUMP_HEAD.*DUMP_TAIL/);
+	assert.doesNotMatch(requireValue(boundaries(h)[0]).summary, /DUMP_HEAD/);
+});
+
+await test("oversized text output rolls over without credentials and repeated resets do not nest recovery", async (t) => {
+	const h = await fixture(t, { extension: registerDump });
 	const requests: TranscriptMessages[] = [];
 	for (let cycle = 0; cycle < 2; cycle++) {
 		h.faux.setResponses([
@@ -925,25 +952,12 @@ await test("oversized tool output rolls over without credentials and repeated re
 								candidate.message.toolName === "dump",
 						),
 				);
-				assert.match(
-					requireValue(boundaries(h).at(-1)).summary,
-					new RegExp(
-						`\\[1 image: image/png\\] — recover with history read id ${entry.id}`,
-					),
-				);
-				assert.doesNotMatch(
-					requireValue(boundaries(h).at(-1)).summary,
-					new RegExp(FIXTURE_PNG.data.slice(0, 20)),
-				);
+				assert.ok(requireValue(boundaries(h).at(-1)).summary.includes(entry.id));
 				return toolTurn(fauxToolCall("history", { op: "read", id: entry.id }));
 			},
 			fauxAssistantMessage("Done."),
 		]);
 		await h.session.prompt(`OWNER_APPROVAL: inspect only. Cycle ${cycle}.`);
-		assert.deepEqual(
-			toolResult(h, "history").content.filter((part) => part.type === "image"),
-			[FIXTURE_PNG],
-		);
 		assert.match(textOf(toolResult(h, "history")), /\[toolResult\] DUMP_HEAD/);
 		assert.match(textOf(toolResult(h, "history")), /More remains; call history read/);
 	}

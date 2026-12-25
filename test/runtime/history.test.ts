@@ -971,6 +971,7 @@ await test("same-MIME edits and summaries preserve audio, video, and document at
 			timestamp: "3",
 			message: { role: "user", content: [document] },
 		},
+		{ type: "message", id: "reviewed", message: fauxAssistantMessage("Reviewed.") },
 	]);
 	assert.match(handoff, /\[1 audio: audio\/wav\] \(summary only\)/u);
 	assert.match(handoff, /\[1 video: video\/mp4\] \(summary only\)/u);
@@ -1135,7 +1136,10 @@ await test("history returns stored images for a requested entry and summarizes t
 	assert.match(search, /\[img-user\] \[user\] \[1 image: image\/png\]/);
 	assert.doesNotMatch(search, /UE5HREFUQQ|SlBFR0RBVEE/);
 
-	const handoff = automaticHandoff(handlers, context, branch);
+	const handoff = automaticHandoff(handlers, context, [
+		...branch,
+		{ type: "message", id: "reviewed", message: fauxAssistantMessage("Reviewed.") },
+	]);
 	assert.match(
 		handoff,
 		/\[owner input \| 1 \| entry img-user\]\n\[1 image: image\/png\] — recover with history read id img-user/,

@@ -427,6 +427,7 @@ function prepareRollover(
 			sessionId: ctx.sessionManager.getSessionId(),
 			toolTokens: capacity.toolTokens(),
 			pendingMessages: capacity.pendingMessages,
+			reservePending: event.reason === "threshold",
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			notes: capacity.notes(ctx),
 			collectEvidence:

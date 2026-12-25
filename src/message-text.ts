@@ -9,9 +9,9 @@ import {
 	type JournalMedia,
 	type MediaKind,
 	type MessageLike,
+	type ReplyBlock,
 	type ToolCallLike,
 } from "./contracts.ts";
-import type { ReplyBlock } from "./host.ts";
 
 export const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 

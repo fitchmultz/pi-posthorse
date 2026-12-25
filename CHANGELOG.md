@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Automatic rollover keeps new attachments with their request until the model sees them. Large videos no longer fill the next window again after the model has reviewed them.
+
 ## 0.10.108 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->
