@@ -15,22 +15,29 @@ export function completedAssistant(message: AgentMessage): message is Assistant 
 	);
 }
 function pendingStart(entries: Projection): number {
-	let user = entries.length;
-	let result = false;
+	let start = entries.length;
+	const results = new Set<string>();
 	for (let index = entries.length - 1; index >= 0; index--) {
-		const messages = entries[index]?.messages ?? [];
-		const assistant = messages.find(completedAssistant);
-		if (assistant !== undefined) {
-			return result && assistant.content.some((block) => block.type === "toolCall")
-				? index
-				: user;
+		for (const message of entries[index]?.messages ?? []) {
+			if (completedAssistant(message)) {
+				return ownsResults(message, results) ? index : start;
+			}
+			if (message.role === "toolResult") {
+				results.add(message.toolCallId);
+			} else if (results.size === 0 && ["user", "custom"].includes(message.role)) {
+				start = index;
+			}
 		}
-		if (messages.some((message) => message.role === "user")) {
-			user = index;
-		}
-		result ||= messages.some((message) => message.role === "toolResult");
 	}
-	return user;
+	return start;
+}
+function ownsResults(assistant: Assistant, results: ReadonlySet<string>): boolean {
+	const calls = assistant.content.filter((block) => block.type === "toolCall");
+	return (
+		results.size > 0 &&
+		calls.length === results.size &&
+		calls.every((call) => results.has(call.id))
+	);
 }
 export function pendingTurnStart(entries: Projection): number {
 	return tokenEstimates.findPendingTurnStart?.(entries) ?? pendingStart(entries);
@@ -101,7 +108,14 @@ function newSpan(start: number, previous?: Assistant): Span {
 }
 /** Pi places the active checkpoint first, before the retained messages. Its first journal
  * child starts a new measurement epoch, even if the retained messages include an old reply. */
-function measureSpans(entries: Projection, weights: number[], media: readonly boolean[]): void {
+function measureSpans(
+	entries: Projection,
+	weights: number[],
+	mediaTokens: readonly number[],
+): void {
+	const firstInput = entries.findIndex(({ messages }) =>
+		messages.some((message) => message.role !== "system"),
+	);
 	const boundary = checkpointId(entries);
 	const edited = new Set(
 		entries.flatMap(({ sourceEntry }) =>
@@ -111,10 +125,7 @@ function measureSpans(entries: Projection, weights: number[], media: readonly bo
 	let span = newSpan(0);
 	let prefixMediaTokens = 0;
 	for (const [index, { sourceEntry, messages }] of entries.entries()) {
-		if (
-			["context_edit", "model_change", "compaction"].includes(sourceEntry.type) ||
-			edited.has(sourceEntry.id)
-		) {
+		if (resetsUsage(sourceEntry.type, index > firstInput) || edited.has(sourceEntry.id)) {
 			span = newSpan(index + 1);
 			continue;
 		}
@@ -127,9 +138,9 @@ function measureSpans(entries: Projection, weights: number[], media: readonly bo
 		if (assistant !== undefined) {
 			span = nextSpan(weights, span, assistant, index);
 		}
-		if (media[index] === true) {
+		const tokens = mediaTokens[index] ?? 0;
+		if (tokens > 0) {
 			span.media = index;
-			const tokens = weights[index] ?? 0;
 			span.mediaTokens += tokens;
 			prefixMediaTokens += tokens;
 		}
@@ -137,6 +148,11 @@ function measureSpans(entries: Projection, weights: number[], media: readonly bo
 			span.last = index;
 		}
 	}
+}
+function resetsUsage(type: string, afterInput: boolean): boolean {
+	return (
+		type === "context_edit" || type === "compaction" || (type === "model_change" && afterInput)
+	);
 }
 function nextSpan(weights: number[], span: Span, assistant: Assistant, index: number): Span {
 	if (promptTokens(assistant) <= 0) {
@@ -158,6 +174,27 @@ function staticTokens(
 				0,
 			);
 }
+/** Subtract only attachment tokens when the provider reports a modality breakdown. */
+function staticMediaTokens(
+	entry: ProjectedSessionEntry,
+	model: PolicyContext["estimationModel"],
+): number {
+	let total = 0;
+	for (const message of entry.messages) {
+		if (
+			(message.role === "user" ||
+				message.role === "custom" ||
+				message.role === "toolResult") &&
+			typeof message.content !== "string"
+		) {
+			const content = message.content.filter((part) => part.type === "text");
+			total +=
+				tokenEstimates.content(message, model) -
+				tokenEstimates.content({ ...message, content }, model);
+		}
+	}
+	return total;
+}
 export type Costs = readonly {
 	readonly entry: ProjectedSessionEntry;
 	readonly content: number;
@@ -172,7 +209,13 @@ export function retentionCosts(
 	let content = tokenEstimates.computeEntryTokenWeights?.(entries, model);
 	if (content === undefined) {
 		content = entries.map((entry) => staticTokens(entry, model, tokenEstimates.content));
-		measureSpans(entries, content, media);
+		measureSpans(
+			entries,
+			content,
+			entries.map((entry, index) =>
+				media[index] === true ? staticMediaTokens(entry, model) : 0,
+			),
+		);
 	}
 	return entries.map((entry, index) => {
 		const cost = entry.messages.some((message) => message.role !== "system")

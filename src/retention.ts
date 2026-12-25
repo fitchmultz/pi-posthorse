@@ -232,10 +232,10 @@ export function recoveryBudget(
 		guidance: "effective",
 	});
 	const half = Math.floor((operational - mandatory) / 2) * 4;
-	// Unseen input can use the reserve before we give up on a minimum recovery record.
-	const payload =
-		mandatory > 0 ? Math.min((hard - mandatory) * 4, Math.max(MIN_PAGE_CHARS, half)) : half;
-	const limit = Math.min(automaticHandoffCap(host.getContextUsage()?.contextWindow), payload);
+	const cap = automaticHandoffCap(host.getContextUsage()?.contextWindow);
+	// Unseen input can use the reserve. Keep room for the record, not discretionary history.
+	const payload = mandatory > 0 ? Math.min((hard - mandatory) * 4, Math.max(cap, half)) : half;
+	const limit = Math.min(cap, payload);
 	if (limit < MIN_PAGE_CHARS && mandatory > 0) {
 		throw new Error(
 			"Pending media cannot fit in a fresh context. Use a shorter clip, lower the frame rate or resolution, or send a smaller attachment.",

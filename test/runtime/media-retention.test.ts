@@ -170,6 +170,55 @@ await test("preflight protects three unseen clips and scoped instructions, then 
 await test("unpaired results do not turn an incomplete batch into a mandatory tail", () => {
 	const missingResult = batch.filter(({ id }) => id !== "result-1");
 	assert.equal(requireValue(recover(missingResult, 0)).firstKeptEntryId, undefined);
+	const user = message("new", { role: "user", timestamp: 7, content: clips });
+	assert.equal(requireValue(recover([...missingResult, user], 0)).firstKeptEntryId, "scoped");
+	const custom = {
+		id: "notice",
+		type: "custom_message",
+		customType: "attachment",
+		content: clips,
+		display: true,
+	};
+	assert.equal(requireValue(recover([consumed, custom], 0)).firstKeptEntryId, "notice");
+});
+
+await test("leading session settings do not hide the first prompt's media usage", () => {
+	const rows = [
+		{ type: "model_change", id: "model", provider: "google", modelId: "gemini" },
+		{ type: "thinking_level_change", id: "thinking", thinkingLevel: "high" },
+		message("video", { role: "user", timestamp: 1, content: clips }),
+		consumed,
+	];
+	assert.equal(requireValue(recover(rows)).firstKeptEntryId, "reply");
+});
+
+await test("an unseen turn in the reserve still leaves room for a multi-turn recovery record", () => {
+	const earlier = (id: string) =>
+		message(id, { role: "user", content: `${id} ${"t".repeat(4_000)}`, timestamp: 1 });
+	const rows = [
+		earlier("original"),
+		{
+			type: "compaction",
+			id: "checkpoint",
+			summary: "Preserve the previous request.",
+			firstKeptEntryId: "checkpoint",
+			tokensBefore: 410_000,
+		},
+		earlier("prior"),
+		message("answer", reply(30_000, 0, 0)),
+		earlier("latest"),
+		consumed,
+		message("pending", {
+			role: "user",
+			timestamp: 10,
+			content: [{ type: "text", text: "x".repeat(401_000 * 4) }, ...clips],
+		}),
+	];
+	const recovery = requireValue(recover(rows));
+	assert.equal(recovery.firstKeptEntryId, "pending");
+	assert.ok(recovery.handoff.length > 1_000);
+	assert.match(recovery.handoff, /prior/);
+	assert.match(recovery.handoff, /latest/);
 });
 
 await test("a context edit breaks usage continuity", () => {
@@ -232,6 +281,24 @@ await test("a measured modality jump evicts consumed media even when total promp
 		377_000,
 	);
 	assert.equal(requireValue(recover(rows, 40_000)).firstKeptEntryId, "scoped");
+	const mixed = message("mixed", {
+		role: "user",
+		timestamp: 8,
+		content: [{ type: "text", text: "t".repeat(80_000) }, ...clips],
+	});
+	const mixedRows = [
+		message("first", {
+			...earlier,
+			usage: { ...earlier.usage, inputTokensByModality: { video: 1_000 } },
+		}),
+		mixed,
+		answer,
+	];
+	const mixedCosts = retentionCosts(
+		buildSessionProjection(readBranch(mixedRows)).entries,
+		undefined,
+	);
+	assert.equal(mixedCosts.find((cost) => cost.media)?.content, 397_000);
 });
 
 await test("preflight protects unsent input past the soft limit and declines an impossible fresh window", () => {

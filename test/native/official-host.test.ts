@@ -934,6 +934,48 @@ await test("preflight retains unseen media with its tool call even when no histo
 	assert.doesNotMatch(requireValue(boundaries(h)[0]).summary, /DUMP_HEAD/);
 });
 
+await test("history recovers the image and paged text from an oversized receipt after rollover", async (t) => {
+	const h = await fixture(t, {
+		keepRecentTokens: 0,
+		extension: (pi) => registerDump(pi, { image: FIXTURE_PNG, size: 200_000 }),
+	});
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("dump", {})),
+		(ctx) => {
+			assert.ok(ctx.messages.some((message) => message.role === "toolResult"));
+			return fauxAssistantMessage("p".repeat(400_000), { stopReason: "length" });
+		},
+	]);
+	await h.session.prompt("Inspect the large receipt.");
+	const entry = requireValue(
+		h.sessionManager
+			.getBranch()
+			.find(
+				(candidate) =>
+					candidate.type === "message" &&
+					candidate.message.role === "toolResult" &&
+					candidate.message.toolName === "dump",
+			),
+	);
+	h.faux.setResponses([
+		(ctx) => {
+			const { summary } = requireValue(boundaries(h)[0]);
+			assert.ok(summary.includes(`history read id ${entry.id}`));
+			assert.ok(!JSON.stringify(ctx.messages).includes(FIXTURE_PNG.data));
+			return toolTurn(fauxToolCall("history", { op: "read", id: entry.id }));
+		},
+		fauxAssistantMessage("Recovered."),
+	]);
+	await h.session.prompt("Recover the full receipt.");
+	const read = toolResult(h, "history");
+	assert.deepEqual(
+		read.content.filter((part) => part.type === "image"),
+		[FIXTURE_PNG],
+	);
+	assert.match(textOf(read), /\[toolResult\] DUMP_HEAD/);
+	assert.match(textOf(read), /More remains; call history read/);
+});
+
 await test("oversized text output rolls over without credentials and repeated resets do not nest recovery", async (t) => {
 	const h = await fixture(t, { extension: registerDump });
 	const requests: TranscriptMessages[] = [];
@@ -1870,6 +1912,37 @@ await test("native terminating batch keeps its receipt without a reset or unsoli
 	assert.match(textOf(toolResult(h, "dump")), /DUMP_TAIL/);
 });
 
+await test("overflow retries an unanswered media result intact outside the discretionary tail budget", async (t) => {
+	const h = await fixture(t, {
+		keepRecentTokens: 1,
+		seed(manager) {
+			manager.appendMessage({ role: "user", content: "Earlier request.", timestamp: 1 });
+			manager.appendMessage(fauxAssistantMessage("Earlier reply."));
+		},
+		extension: (pi) => registerDump(pi, { size: 80_000, image: FIXTURE_PNG }),
+	});
+	let retry: TranscriptMessages | undefined;
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("dump", {})),
+		overflow(),
+		(ctx) => {
+			retry = ctx.messages;
+			return fauxAssistantMessage("Reviewed.");
+		},
+	]);
+	await h.session.prompt("Review the attached result.");
+	assert.ok(retry);
+	assert.equal(record(requireValue(boundaries(h)[0]).details).reason, "overflow");
+	assert.deepEqual(unpairedToolResults(retry), []);
+	const receipt = retry.find((item) => item.role === "toolResult");
+	assert.ok(receipt?.role === "toolResult");
+	assert.deepEqual(
+		receipt.content.filter((part) => part.type === "image"),
+		[FIXTURE_PNG],
+	);
+	assert.match(textOf(receipt), /DUMP_HEAD.*DUMP_TAIL/);
+});
+
 await test("eligible overflow recovery (keepRecentTokens=1) retries once without summarization", async (t) => {
 	const h = await fixture(t, { keepRecentTokens: 1 });
 	h.faux.setResponses([overflow(), overflow(), fauxAssistantMessage("MUST_NOT_RUN")]);
@@ -2566,12 +2639,6 @@ await test("same-boundary replacement and custom-message references recover comm
 							display: true,
 							content: replacement("CUSTOM"),
 						},
-						{
-							type: "custom_message",
-							customType: "context-pressure",
-							display: false,
-							content: "p".repeat(600_000),
-						},
 					],
 				};
 			});
@@ -2579,6 +2646,15 @@ await test("same-boundary replacement and custom-message references recover comm
 	});
 	h.faux.setResponses([
 		toolTurn(fauxToolCall("dump", {})),
+		(ctx) => {
+			// Let the model see the edited media before pressure makes the receipts historical.
+			const request = JSON.stringify(ctx.messages);
+			assert.doesNotMatch(request, /PRIVATE_BEFORE_REPLACEMENT/);
+			for (const kind of ["OWNER", "TOOL", "CUSTOM"]) {
+				assert.match(request, new RegExp(`${kind}_START`));
+			}
+			return fauxAssistantMessage("p".repeat(600_000), { stopReason: "length" });
+		},
 		() => {
 			handoff = requireValue(boundaries(h)[0]).summary;
 			assert.doesNotMatch(handoff, /entry unknown|PRIVATE_BEFORE_REPLACEMENT/);
@@ -2605,6 +2681,7 @@ await test("same-boundary replacement and custom-message references recover comm
 		fauxAssistantMessage("Recovered replacement evidence."),
 	]);
 	await h.session.prompt("Inspect only, then recover the full boundary evidence.");
+	await h.session.prompt("Read the committed receipts.");
 	assert.ok(handoff !== undefined && handoff.length > 0);
 	const reads = toolResults(h.sessionManager, "history").filter(
 		(message) => isRecord(message.details) && message.details.kind === "history-read",
