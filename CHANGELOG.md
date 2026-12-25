@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.109 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+
 - Automatic rollover keeps new attachments with their request until the model sees them. Large videos no longer fill the next window again after the model has reviewed them.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep new attachments through rollover and retire expensive media after review (#320) ([e3c6cdb](https://github.com/fitchmultz/pi-posthorse/commit/e3c6cdb30d4d9b9ecdb8e888d5702b58e83ec932))
+
+### What's Changed
+
+- Keep new attachments through rollover and retire expensive media after review by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/320
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.108...v0.10.109
 
 ## 0.10.108 - 2026-12-25
 
