@@ -52,7 +52,7 @@ is unchanged. A rollover replaces the older messages, so Claude drops the reason
 retained reply. The replies, the tool calls and the tool results stay.
 
 Pi can prevent that drop with a provider summary block. The provider writes the block, which
-stands where the older messages stood. Posthorse asks Pi for a block at an
+stands where the older messages stood. Posthorse asks Pi for a block at a
 non-overflow automatic rollover that retains recent messages, when both of these conditions are true:
 
 - The host can make the block. [fitchmultz/pi](https://github.com/fitchmultz/pi) can, in builds
@@ -73,9 +73,9 @@ A rollover with a block differs in these ways:
 2. The next request starts with the block. The retained messages follow as the model last saw them,
    and the recovery record follows the retained messages.
 3. Posthorse changes no message before the record. The retained messages start at a completed
-   reply. A task-note reminder among them stays in model input, because Claude drops the reasoning
-   that follows a removed message. The leading system guidance also stays locked to the text the
-   block was signed under.
+   reply. A task-note reminder among them stays in model input, and the leading system guidance
+   stays locked to the text the block was signed under. On the tested Claude route, preserving the
+   prefix kept the retained reasoning valid.
 
 The request adds time and cost to the rollover. With `claude-fable-5-2` and windows of 112,000 to
 326,000 tokens, the request took 3 to 9 seconds and cost 2 to 7 US cents. The provider's prompt
