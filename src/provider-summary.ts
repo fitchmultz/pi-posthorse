@@ -5,8 +5,9 @@ import { isRecord, optionalString } from "./contracts.ts";
  * A one-line summary block written by the provider at an automatic rollover.
  *
  * A host that implements `providerSummary` on a compaction asks the session's model for the block
- * and sends it ahead of the retained tail, which keeps the reasoning of the tail's replies valid.
- * The block carries no task state; the recovery record after the tail and the task note do.
+ * and sends it ahead of the retained tail. On the tested Claude route, preserving the prefix kept
+ * the retained reasoning valid. The block carries no task state; the recovery record after the
+ * tail and the task note do.
  */
 export type ProviderSummaryRequest = { readonly instructions: string };
 type SupportProbe = (model: unknown) => unknown;
@@ -70,10 +71,10 @@ export function providerSummaryInstructions(notePath: string | undefined): strin
 type MessageLike = { readonly role: string };
 /**
  * How many leading messages Pi sends exactly as the provider last saw them. With a block, those
- * are the leading system message and the retained tail up to the record; changing, removing or
- * reordering one makes the provider drop the reasoning of every reply after it. A tail that
- * reaches back across an earlier rollover holds that rollover's record too, so the boundary is
- * the last record.
+ * are the leading system message and the retained tail up to the record. Posthorse avoids changing,
+ * removing, or reordering them. On the tested Claude route, preserving the prefix kept the retained
+ * reasoning valid. A tail that reaches back across an earlier rollover holds that rollover's record
+ * too, so the boundary is the last record.
  */
 export function messagesHeldByProviderSummary(messages: readonly MessageLike[]): number {
 	const [first] = messages;
