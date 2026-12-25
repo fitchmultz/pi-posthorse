@@ -118,7 +118,12 @@ the quality of the work.
 
 Automatic rollover and `/rollover` keep safely paired recent messages according to Pi's effective
 `compaction.keepRecentTokens`. The budget is approximate: Posthorse can shrink the tail past whole
-groups or retain none if no safe group fits. Setting it to zero explicitly keeps no messages.
+groups or retain none if no safe group fits. Setting it to zero drops consumed history.
+Before a request, automatic rollover sets aside room for new media and the rest of its turn,
+including paired tool calls and results. If that turn cannot fit even without older messages,
+Posthorse cancels rollover and suggests a smaller attachment. After the model replies, reported
+prompt growth helps size the media so that replaying it cannot immediately fill the new window.
+
 The recovery record is also bounded, with selected inputs, short tool-result excerpts and entry
 IDs rather than the full discarded conversation. When room remains after the evidence and
 pointers, the index shows more of the other owner inputs and parent assignments. If one is still

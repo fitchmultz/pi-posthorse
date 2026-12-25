@@ -36,6 +36,7 @@ export type GuidanceTools = {
 	readonly getContextRemaining: GuidanceToolAvailability;
 };
 export type PolicyContext = {
+	readonly estimationModel?: ExtensionContext["model"];
 	readonly getCompactionSettings: () => CompactionPolicy;
 	readonly getContextUsage: () => ContextUsage | undefined;
 	readonly getSystemPrompt: () => string;
@@ -47,6 +48,11 @@ export type SnapshotReader = (
 	ctx: ExtensionContext,
 	livePolicy?: CompactionPolicy,
 ) => PolicyContext;
+export type ReplyBlock = {
+	readonly quote: string;
+	readonly reply: string;
+	readonly parts?: readonly { readonly quote: string | null; readonly reply: string }[];
+};
 export type ImageLike = {
 	readonly type: "image";
 	readonly data: string;

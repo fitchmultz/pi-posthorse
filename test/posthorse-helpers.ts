@@ -3,6 +3,7 @@ import { hash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxProvider } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	deepFreeze,
@@ -243,7 +244,7 @@ export async function setup(): Promise<Fixture> {
 		}));
 	const context: TestContext = {
 		cwd: process.cwd(),
-		model: { contextWindow: 100_000 },
+		model: { ...fauxProvider().getModel(), contextWindow: 100_000 },
 		sessionManager: {
 			...indexedBranch([]),
 			getSessionFile: (): string | undefined => undefined,
@@ -396,7 +397,7 @@ export function usageContext(
 ): TestContext {
 	return {
 		...base,
-		model: { contextWindow },
+		model: { ...base.model, contextWindow },
 		getContextUsage: () => ({ tokens, contextWindow, percent: (tokens / contextWindow) * 100 }),
 		getCompactionSettings: () => ({ enabled, reserveTokens }),
 	};

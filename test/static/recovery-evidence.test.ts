@@ -3,7 +3,16 @@ import { test } from "node:test";
 import { buildAutoHandoff } from "../../src/recovery.ts";
 import type { EntryLike } from "../../src/contracts.ts";
 import { noteOperations } from "../../src/note-tool-effects.ts";
-import { setup, automaticHandoff } from "../posthorse-helpers.ts";
+import { setup, automaticHandoff, automaticResult } from "../posthorse-helpers.ts";
+import { record } from "../harness.ts";
+
+/** The record describes discarded receipts. Unseen media stays in the live tail instead. */
+function discardedHandoff(entries: readonly EntryLike[]): string {
+	const projected = entries.flatMap((sourceEntry) =>
+		sourceEntry.message === undefined ? [] : [{ sourceEntry, messages: [sourceEntry.message] }],
+	);
+	return buildAutoHandoff(entries, projected, 20_000, { ownerQuestionRegistered: false });
+}
 
 await test("automatic handoff carries trailing synchronous results, with entry ids and no base64", async () => {
 	const { handlers, context } = await setup();
@@ -12,7 +21,7 @@ await test("automatic handoff carries trailing synchronous results, with entry i
 		data: "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
 		mimeType: "image/png",
 	};
-	const batch: Record<string, unknown>[] = [
+	const batch: EntryLike[] = [
 		{
 			type: "compaction",
 			details: { posthorse: 1, reason: "explicit" },
@@ -31,6 +40,7 @@ await test("automatic handoff carries trailing synchronous results, with entry i
 			timestamp: "2",
 			message: {
 				role: "assistant",
+				stopReason: "toolUse",
 				content: [
 					{ type: "text", text: "ASSISTANT PROSE" },
 					{
@@ -89,7 +99,9 @@ await test("automatic handoff carries trailing synchronous results, with entry i
 			},
 		},
 	];
-	const handoff = automaticHandoff(handlers, context, batch);
+	const pending = record(record(automaticResult(handlers, context, batch)).compaction);
+	assert.equal(pending.firstKeptEntryId, "assistant-1");
+	const handoff = discardedHandoff(batch);
 	assert.ok(handoff.length <= 20_000);
 	assert.match(
 		handoff,
@@ -114,7 +126,7 @@ await test("automatic handoff carries trailing synchronous results, with entry i
 	assert.match(handoff, /FIRST read obsolete-checkpoint\.md/);
 
 	for (const stopReason of ["error", "aborted", "length"]) {
-		const interrupted = automaticHandoff(handlers, context, [
+		const interrupted = discardedHandoff([
 			...batch,
 			{
 				type: "message",
@@ -170,7 +182,11 @@ await test("automatic handoff carries trailing synchronous results, with entry i
 			type: "message",
 			id: "assistant-2",
 			timestamp: "6",
-			message: { role: "assistant", stopReason: "stop", content: "All done." },
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "All done." }],
+			},
 		},
 	]);
 	assert.doesNotMatch(consumed, /Tool result evidence|FAILURE DETAIL|ENOENT/);
@@ -332,7 +348,11 @@ await test("async receipt recovery shares the handoff header budget across earli
 			{
 				type: "message",
 				id: `response-${index}`,
-				message: { role: "assistant", stopReason: "stop", content: "Complete" },
+				message: {
+					role: "assistant",
+					stopReason: "stop",
+					content: [{ type: "text", text: "Complete" }],
+				},
 			},
 		);
 	}
@@ -1239,7 +1259,7 @@ await test("automatic recovery ignores relative file-tool note paths whose worki
 await test("automatic recovery summarizes non-image media in owner inputs and tool results without base64", async () => {
 	const { handlers, context } = await setup();
 	const blobRef = `${"b".repeat(64)}.wav`;
-	const handoff = automaticHandoff(handlers, context, [
+	const batch: EntryLike[] = [
 		{
 			type: "message",
 			id: "owner-audio",
@@ -1321,7 +1341,10 @@ await test("automatic recovery summarizes non-image media in owner inputs and to
 				],
 			},
 		},
-	]);
+	];
+	const pending = record(record(automaticResult(handlers, context, batch)).compaction);
+	assert.equal(pending.firstKeptEntryId, "call-entry");
+	const handoff = discardedHandoff(batch);
 	assert.match(
 		handoff,
 		/\[owner input \| 1 \| entry owner-audio\]\n\[1 audio: audio\/wav\] \(summary only\)/u,

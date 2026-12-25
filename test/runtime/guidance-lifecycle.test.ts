@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
-import { buildGuidance, freshPayloadChars, ALL_GUIDANCE_TOOLS } from "../../src/budget.ts";
-import type { EntryLike, PolicyContext } from "../../src/contracts.ts";
-import type { ToolInfo } from "../../src/host.ts";
+import {
+	buildGuidance,
+	freshPayloadChars,
+	pendingMessageTokens,
+	ALL_GUIDANCE_TOOLS,
+} from "../../src/budget.ts";
+import type { EntryLike, MessageLike, PolicyContext } from "../../src/contracts.ts";
+import { hostTokenEstimates, type ToolInfo } from "../../src/host.ts";
 import {
 	WINDOW_GUIDANCE_TYPE,
 	activeGuidanceTools,
@@ -342,58 +347,68 @@ await test("deferred rollover tools remain visible in guidance and match freshPa
 	}
 });
 
-await test("freshPayloadChars counts audio, video, and document pending attachments like images", () => {
+await test("pending estimates pass the original media, options and deferred image references to Pi", () => {
 	// Keep capacity uncapped by MAX_HANDOFF_CHARS so every attachment shifts the payload budget.
 	const contextWindow = 16_384 + 20_000;
 	const policy = host(contextWindow);
 	const cap = 100_000;
 	const base = freshPayloadChars(policy, 0, { cap });
-	const imageRef = freshPayloadChars(policy, 0, {
-		cap,
-		pendingMessages: [
-			{ role: "user", content: [{ type: "image", data: "", mimeType: "image/png" }] },
-		],
-	});
-	assert.ok(imageRef < base, "an image attachment reduces freshPayloadChars");
-	const delta = base - imageRef;
 	const attachments = [
+		{ type: "image", blobRef: `${"a".repeat(64)}.png`, mimeType: "image/png" },
 		{ type: "audio", data: "QUJD", mimeType: "audio/wav" },
 		{
 			type: "video",
 			mimeType: "video/mp4",
 			source: { kind: "file", path: "/tmp/clip.mp4", size: 1024, mtimeMs: 1 },
+			options: { startSec: 10, endSec: 26, fps: 24, resolution: "high" },
 		},
 		{
 			type: "document",
 			filename: "brief.pdf",
 			mimeType: "application/pdf",
 			data: "JVBERi0=",
+			options: { startPage: 1, endPage: 4 },
 		},
 	];
 	for (const attachment of attachments) {
-		assert.equal(
+		assert.ok(
 			freshPayloadChars(policy, 0, {
 				cap,
 				pendingMessages: [{ role: "user", content: [attachment] }],
-			}),
-			imageRef,
-			`${attachment.type} reserves the same pending budget as an image`,
+			}) < base,
+			`${attachment.type} reduces the pending budget`,
 		);
 	}
-	assert.equal(
-		freshPayloadChars(policy, 0, {
-			cap,
-			pendingMessages: [{ role: "user", content: attachments }],
-		}),
-		freshPayloadChars(policy, 0, {
-			cap,
-			pendingMessages: [
-				{
-					role: "user",
-					content: attachments.map(() => ({ type: "image", data: "", mimeType: "" })),
-				},
-			],
-		}),
-	);
-	assert.ok(delta > 0);
+	const content = [{ type: "text", text: "Inspect." }, ...attachments];
+	const enhanced = hostTokenEstimates({
+		estimateTokens(message: MessageLike) {
+			assert.deepEqual(message.content, content);
+			return 107_520;
+		},
+		estimateContentTokens: () => 1,
+	});
+	assert.equal(pendingMessageTokens({ role: "user", content }, undefined, enhanced), 107_520);
+});
+
+await test("official Pi's image-only estimator reserves non-image attachments exactly once", () => {
+	const official = hostTokenEstimates({
+		estimateTokens(message: MessageLike) {
+			assert.ok(Array.isArray(message.content));
+			return (
+				message.content.filter(
+					(block: MessageLike) => "type" in block && block.type === "image",
+				).length * 1_200
+			);
+		},
+	});
+	const content = [
+		{ type: "image", data: "YQ==", mimeType: "image/png" },
+		{ type: "audio", data: "YQ==", mimeType: "audio/wav" },
+		{ type: "document", data: "YQ==", mimeType: "application/pdf" },
+		{ type: "video", data: "YQ==", mimeType: "video/mp4" },
+	];
+	assert.equal(official.computeEntryTokenWeights, undefined);
+	assert.equal(official.findPendingTurnStart, undefined);
+	assert.equal(official.replay({ role: "toolResult", content }), 4_800);
+	assert.equal(pendingMessageTokens({ role: "user", content }, undefined, official), 4_800);
 });

@@ -4352,7 +4352,8 @@ await test("retained pre-rollover tail stays ordered before compactionSummary af
 		reserveTokens: 16_384,
 		keepRecentTokens: 20_000,
 		extension(pi) {
-			registerDump(pi, { size: 320_000 });
+			// Cross the line on the video receipt, not when preflight sees the image prompt.
+			registerDump(pi, { size: 280_000 });
 			pi.registerTool({
 				name: "watch_video",
 				label: "Watch video",
@@ -4363,7 +4364,7 @@ await test("retained pre-rollover tail stays ordered before compactionSummary af
 						content: [
 							{
 								type: "text",
-								text: "Attached video demo.mp4 (video/mp4, 42,000 bytes) for native video inspection.",
+								text: `Attached video demo.mp4 (video/mp4, 42,000 bytes) for native video inspection. ${"v".repeat(48_000)}`,
 							},
 						],
 						details: { mode: "native", path: "/tmp/demo.mp4", format: "mp4" },

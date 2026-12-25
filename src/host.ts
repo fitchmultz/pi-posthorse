@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import type {
 	ContextEventResult,
@@ -6,16 +7,96 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionHandler,
+	ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import {
+	ESTIMATED_IMAGE_CHARS,
 	OWNER_QUESTION_TOOL,
 	isRecord,
 	presentText,
 	type EntryLike,
 	type Immutable,
+	type MessageLike,
 	type ProjectedEntry,
+	type ReplyBlock,
 } from "./contracts.ts";
+import { journalMedia } from "./message-text.ts";
+
+type Model = ExtensionContext["model"];
+type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
+
+/** Retention measures visible history, not the provider's opaque replay credentials. */
+function sizingAssistantBlock(block: AssistantBlock): AssistantBlock {
+	switch (block.type) {
+		case "thinking":
+			return { type: "thinking", thinking: block.thinking };
+		case "text":
+			return { type: "text", text: block.text };
+		case "toolCall":
+			return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
+	}
+}
+function sizingMessage(message: AgentMessage): AgentMessage {
+	return message.role === "assistant"
+		? { ...message, content: message.content.map(sizingAssistantBlock) }
+		: message;
+}
+type MessageEstimator = (message: MessageLike, hidden?: undefined, model?: Model) => number;
+type TokenHost = {
+	readonly estimateTokens: MessageEstimator;
+	readonly estimateContentTokens?: MessageEstimator;
+	readonly computeEntryTokenWeights?: (
+		entries: readonly ProjectedSessionEntry[],
+		model?: Model,
+	) => number[];
+	readonly findPendingTurnStart?: (entries: readonly ProjectedSessionEntry[]) => number;
+};
+function isTokenHost(host: unknown): host is TokenHost {
+	return (
+		isRecord(host) &&
+		typeof host.estimateTokens === "function" &&
+		["estimateContentTokens", "computeEntryTokenWeights", "findPendingTurnStart"].every(
+			(key) => host[key] === undefined || typeof host[key] === "function",
+		)
+	);
+}
+
+/** Official Pi counts images but ignores other journal media. Keep its per-attachment floor
+ * without changing the blocks passed to a host that understands their metadata. */
+export function hostTokenEstimates(host: unknown = sdk): {
+	readonly replay: (message: MessageLike, model?: Model) => number;
+	readonly content: (message: AgentMessage, model?: Model) => number;
+	readonly computeEntryTokenWeights: TokenHost["computeEntryTokenWeights"];
+	readonly findPendingTurnStart: TokenHost["findPendingTurnStart"];
+} {
+	if (!isTokenHost(host)) {
+		throw new Error("Pi token estimation is unavailable.");
+	}
+	const {
+		estimateTokens,
+		estimateContentTokens,
+		computeEntryTokenWeights,
+		findPendingTurnStart,
+	} = host;
+	function replay(message: MessageLike, model?: Model): number {
+		const tokens = estimateTokens(message, undefined, model);
+		if (estimateContentTokens !== undefined) {
+			return tokens;
+		}
+		const other = journalMedia(message.content).filter((part) => part.type !== "image");
+		return tokens + other.length * (ESTIMATED_IMAGE_CHARS / 4);
+	}
+	return {
+		replay,
+		content: (message: AgentMessage, model?: Model): number =>
+			estimateContentTokens?.(message, undefined, model) ??
+			replay(sizingMessage(message), model),
+		computeEntryTokenWeights,
+		findPendingTurnStart,
+	};
+}
+export const tokenEstimates = hostTokenEstimates();
 
 const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
 const INVALID_EXECUTION_CWD =
@@ -38,11 +119,6 @@ export function onReadOnlyContext(pi: Pick<ExtensionAPI, "on">, handler: Context
 	Reflect.apply(pi.on, pi, subscription);
 }
 
-export type ReplyBlock = {
-	readonly quote: string;
-	readonly reply: string;
-	readonly parts?: readonly { readonly quote: string | null; readonly reply: string }[];
-};
 export function isReplyParser(value: unknown): value is (text: string) => ReplyBlock | null {
 	return typeof value === "function";
 }

@@ -1,0 +1,319 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { buildSessionProjection, parseSessionEntries } from "@earendil-works/pi-coding-agent";
+import { posthorseDetails, type PolicyContext } from "../../src/contracts.ts";
+import { hostTokenEstimates, tokenEstimates } from "../../src/host.ts";
+import { retentionCosts } from "../../src/retention-cost.ts";
+import { automaticRecovery } from "../../src/retention.ts";
+import { requireValue } from "../harness.ts";
+
+function message(id: string, value: unknown) {
+	return { id, type: "message", message: value };
+}
+function reply(input: number, cacheRead: number, cacheWrite: number) {
+	const assistant = fauxAssistantMessage("Clips reviewed.");
+	return {
+		...assistant,
+		provider: "google",
+		model: "gemini",
+		usage: {
+			...assistant.usage,
+			input,
+			cacheRead,
+			cacheWrite,
+			totalTokens: input + cacheRead + cacheWrite,
+		},
+	};
+}
+const clips = [16, 23, 17].map((seconds, index) => ({
+	type: "video",
+	mimeType: "video/mp4",
+	source: { kind: "file", path: `/clip-${index}.mp4`, size: 1024, mtimeMs: 1 },
+	options: {
+		startSec: 0,
+		endSec: seconds,
+		fps: 24,
+		resolution: "high",
+		processing: "static",
+		layers: ["frames"],
+	},
+}));
+const calls = clips.map((clip, index) => ({
+	...fauxToolCall("read", { path: clip.source.path }),
+	id: `read-${index}`,
+	thoughtSignature: "opaque",
+}));
+const batch = [
+	message("ask", { role: "user", timestamp: 1, content: "Inspect the three clips." }),
+	message("calls", { ...reply(6_000, 25_000, 5_000), content: calls, stopReason: "toolUse" }),
+	...calls.map((call, index) =>
+		message(`result-${index}`, {
+			role: "toolResult",
+			toolName: "read",
+			toolCallId: call.id,
+			isError: false,
+			timestamp: 3 + index,
+			content: [clips[index]],
+		}),
+	),
+	{
+		id: "scoped",
+		type: "custom_message",
+		customType: "scoped-instructions",
+		content: "Directory instructions",
+		display: false,
+	},
+];
+const consumed = message("reply", reply(13_044, 300_000, 100_000));
+
+await test("the official fallback removes opaque signatures for content sizing without mutating history", () => {
+	const assistant = fauxAssistantMessage([
+		{ type: "thinking", thinking: "plan", thinkingSignature: "secret" },
+		{ type: "text", text: "result", textSignature: "secret" },
+		{ ...fauxToolCall("read", {}), thoughtSignature: "secret" },
+	]);
+	const fallback = hostTokenEstimates({
+		estimateTokens: (entry: unknown) =>
+			JSON.stringify(entry).includes("secret") ? 100_000 : 10,
+	});
+	assert.equal(fallback.content(assistant), 10);
+	assert.equal(fallback.replay(assistant), 100_000);
+});
+
+// Use Pi's journal reader so the same fixture works on the image-only official SDK.
+type Rows = readonly { readonly id: string }[];
+function readBranch(rows: Rows) {
+	const journal = rows
+		.map((row, index) =>
+			JSON.stringify({
+				...row,
+				parentId: rows[index - 1]?.id ?? null,
+				timestamp: "2026-12-25T10:00:00Z",
+			}),
+		)
+		.join("\n");
+	return parseSessionEntries(journal).filter((entry) => entry.type !== "session");
+}
+function recover(
+	rows: Rows,
+	keepRecentTokens = 20_000,
+	firstKeptEntryId?: string,
+	estimationModel?: PolicyContext["estimationModel"],
+) {
+	const entries = readBranch(rows);
+	return automaticRecovery(
+		entries,
+		buildSessionProjection(entries).entries,
+		{
+			host: {
+				estimationModel,
+				getCompactionSettings: () => ({
+					enabled: true,
+					reserveTokens: 64_000,
+					keepRecentTokens,
+				}),
+				getContextUsage: () => ({ contextWindow: 464_000, tokens: 413_044, percent: 89 }),
+				getSystemPrompt: () => "Review media.",
+			},
+			toolTokens: 1_000,
+			firstKeptEntryId,
+		},
+		false,
+	);
+}
+
+await test("preflight protects three unseen clips and scoped instructions, then rollover 18 evicts all three after a 377k prompt jump", () => {
+	const model = {
+		...fauxProvider().getModel(),
+		id: "gemini-4-neon",
+		api: "google-generative-ai",
+	};
+	const preflight = requireValue(recover(batch, 1, "scoped", model));
+	assert.equal(preflight.firstKeptEntryId, "calls");
+	const projected = buildSessionProjection(readBranch(batch)).entries;
+	const costs = retentionCosts(projected, model);
+	if (tokenEstimates.computeEntryTokenWeights !== undefined) {
+		assert.equal(
+			costs.filter((cost) => cost.media).reduce((sum, cost) => sum + cost.content, 0),
+			376_320,
+		);
+	}
+	assert.equal(requireValue(recover([...batch, consumed])).firstKeptEntryId, "scoped");
+	assert.equal(
+		requireValue(recover([...batch, consumed], 20_000, "reply")).firstKeptEntryId,
+		"reply",
+	);
+	const boundary = {
+		id: "rollover-17",
+		type: "compaction",
+		firstKeptEntryId: preflight.firstKeptEntryId,
+		summary: preflight.handoff,
+		details: posthorseDetails("threshold"),
+		tokensBefore: 410_000,
+	};
+	const after = requireValue(recover([...batch, boundary, consumed], 20_000, "calls"));
+	assert.equal(after.firstKeptEntryId, "scoped");
+	const next = {
+		...boundary,
+		id: "rollover-18",
+		firstKeptEntryId: after.firstKeptEntryId,
+		summary: after.handoff,
+	};
+	const replay = buildSessionProjection(readBranch([...batch, boundary, consumed, next]));
+	assert.equal(
+		retentionCosts(replay.entries, model).some((cost) => cost.media),
+		false,
+	);
+});
+
+await test("unpaired results do not turn an incomplete batch into a mandatory tail", () => {
+	const missingResult = batch.filter(({ id }) => id !== "result-1");
+	assert.equal(requireValue(recover(missingResult, 0)).firstKeptEntryId, undefined);
+	const user = message("new", { role: "user", timestamp: 7, content: clips });
+	assert.equal(requireValue(recover([...missingResult, user], 0)).firstKeptEntryId, "scoped");
+	const custom = {
+		id: "notice",
+		type: "custom_message",
+		customType: "attachment",
+		content: clips,
+		display: true,
+	};
+	assert.equal(requireValue(recover([consumed, custom], 0)).firstKeptEntryId, "notice");
+});
+
+await test("leading session settings do not hide the first prompt's media usage", () => {
+	const rows = [
+		{ type: "model_change", id: "model", provider: "google", modelId: "gemini" },
+		{ type: "thinking_level_change", id: "thinking", thinkingLevel: "high" },
+		message("video", { role: "user", timestamp: 1, content: clips }),
+		consumed,
+	];
+	assert.equal(requireValue(recover(rows)).firstKeptEntryId, "reply");
+});
+
+await test("an unseen turn in the reserve still leaves room for a multi-turn recovery record", () => {
+	const earlier = (id: string) =>
+		message(id, { role: "user", content: `${id} ${"t".repeat(4_000)}`, timestamp: 1 });
+	const rows = [
+		earlier("original"),
+		{
+			type: "compaction",
+			id: "checkpoint",
+			summary: "Preserve the previous request.",
+			firstKeptEntryId: "checkpoint",
+			tokensBefore: 410_000,
+		},
+		earlier("prior"),
+		message("answer", reply(30_000, 0, 0)),
+		earlier("latest"),
+		consumed,
+		message("pending", {
+			role: "user",
+			timestamp: 10,
+			content: [{ type: "text", text: "x".repeat(401_000 * 4) }, ...clips],
+		}),
+	];
+	const recovery = requireValue(recover(rows));
+	assert.equal(recovery.firstKeptEntryId, "pending");
+	assert.ok(recovery.handoff.length > 1_000);
+	assert.match(recovery.handoff, /prior/);
+	assert.match(recovery.handoff, /latest/);
+});
+
+await test("a context edit breaks usage continuity", () => {
+	const edit = {
+		type: "context_edit",
+		targetId: "ask",
+		replacement: { content: "Revised" },
+		id: "edit",
+	};
+	assert.equal(requireValue(recover([...batch, edit, consumed])).firstKeptEntryId, "ask");
+});
+
+await test("a consumed unsigned media span over the replay ceiling can leave an empty tail", () => {
+	const plain = message("first", reply(1_000, 0, 0));
+	const media = message("video", { role: "user", content: clips, timestamp: 5 });
+	assert.equal(
+		requireValue(recover([plain, media, consumed], 20_000, "video")).firstKeptEntryId,
+		"reply",
+	);
+	const answer = message("reply", {
+		...reply(378_044, 0, 0),
+		content: [{ type: "text", text: "r".repeat(820_000) }],
+	});
+	assert.equal(
+		requireValue(recover([plain, media, answer], 5_000, "video")).firstKeptEntryId,
+		undefined,
+	);
+});
+
+await test("a provider or model change starts a new prompt baseline", () => {
+	for (const change of [{ provider: "different" }, { model: "different" }]) {
+		const switched = message("reply", { ...reply(413_000, 0, 0), ...change });
+		assert.equal(requireValue(recover([...batch, switched])).firstKeptEntryId, "ask");
+	}
+});
+
+await test("a measured modality jump evicts consumed media even when total prompt usage shrinks", () => {
+	const next = reply(1_000, 0, 0);
+	const earlier = reply(400_000, 0, 0);
+	const prompt = message("calls", {
+		...earlier,
+		content: calls,
+		stopReason: "toolUse",
+		usage: { ...earlier.usage, inputTokensByModality: { video: 1_000 } },
+	});
+	const answer = message("reply", {
+		...next,
+		usage: {
+			...next.usage,
+			input: 390_000,
+			totalTokens: 390_000,
+			inputTokensByModality: { video: 378_000 },
+		},
+	});
+	const note = message("text", { role: "user", timestamp: 7, content: "t".repeat(80_000) });
+	const rows = [prompt, ...batch.slice(2), note, answer];
+	const costs = retentionCosts(buildSessionProjection(readBranch(rows)).entries, undefined);
+	assert.equal(
+		costs.filter((cost) => cost.media).reduce((sum, cost) => sum + cost.content, 0),
+		377_000,
+	);
+	assert.equal(requireValue(recover(rows, 40_000)).firstKeptEntryId, "scoped");
+	const mixed = message("mixed", {
+		role: "user",
+		timestamp: 8,
+		content: [{ type: "text", text: "t".repeat(80_000) }, ...clips],
+	});
+	const mixedRows = [
+		message("first", {
+			...earlier,
+			usage: { ...earlier.usage, inputTokensByModality: { video: 1_000 } },
+		}),
+		mixed,
+		answer,
+	];
+	const mixedCosts = retentionCosts(
+		buildSessionProjection(readBranch(mixedRows)).entries,
+		undefined,
+	);
+	assert.equal(mixedCosts.find((cost) => cost.media)?.content, 397_000);
+});
+
+await test("preflight protects unsent input past the soft limit and declines an impossible fresh window", () => {
+	const pending = (tokens: number) =>
+		message("pending", {
+			role: "user",
+			timestamp: 8,
+			content: [{ type: "text", text: "a".repeat(tokens * 4) }, ...clips],
+		});
+	assert.equal(
+		requireValue(recover([consumed, pending(401_000)], 0)).firstKeptEntryId,
+		"pending",
+	);
+	assert.throws(
+		() => recover([consumed, pending(464_000)], 0),
+		/shorter clip.*frame rate.*resolution.*smaller attachment/,
+	);
+});
