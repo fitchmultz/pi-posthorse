@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On supported Fitch Pi builds, GPT-6.3 Astra can carry a full-window summary across automatic rollover even when no recent messages fit.
+- Claude can continue without a task note and keeps its retained replies free of extra markers that invalidate thinking.
+
 ## 0.10.107 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->

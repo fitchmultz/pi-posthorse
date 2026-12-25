@@ -33,7 +33,7 @@ This keeps recent messages and a short recovery record, then sends your message.
 
 Posthorse uses Pi’s [compaction settings](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#settings). Keep only one compaction extension active. With too little usable context, automatic rollover falls back to Pi’s normal compaction and `/rollover` reports the problem instead.
 
-On Fitch Pi, an automatic rollover that keeps recent messages can trigger an extra paid request for a [one-line provider summary block](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/context-recovery.md#provider-summary-blocks). It points to the note or recovery record, not a progress summary. Eligible Anthropic Messages and OpenAI Responses models support this, excluding personal ChatGPT sign-in on OpenAI Responses. Official Pi skips that request.
+On Fitch Pi, an automatic rollover can trigger an extra paid request for a [provider summary block](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/context-recovery.md#provider-summary-blocks). Claude can use a one-line pointer to preserve recent thinking. On builds with full-window compaction, GPT-6.3 Astra can carry an encrypted summary into the next window even when no recent messages fit. Neither replaces the note or recovery record. Official Pi and personal ChatGPT sign-in on OpenAI Responses skip that request.
 
 Notes are plaintext, usually in `.pi/notes/`. Linked worktrees share notes; forks get private copies. Retrieved content goes to your model provider. See [storage and privacy](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#data-and-privacy) before committing notes or updating a Git-installed package.
 

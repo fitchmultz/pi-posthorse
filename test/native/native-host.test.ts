@@ -2644,7 +2644,10 @@ await test("a rollover drafted at the end of a turn gets a provider summary bloc
 	const stored = record(record(boundary).providerSummary);
 	assert.deepEqual(stored.block, h.block);
 	assert.equal(stored.reason, undefined);
-	assert.match(requireValue(h.instructions[0]), /the details are in the recovery record below/);
+	assert.match(
+		requireValue(h.instructions[0]),
+		/say to continue the active request using the retained context/,
+	);
 	const firstKept = messageEntry(h.sessionManager.getEntry(boundary.firstKeptEntryId)).message;
 	assert.equal(firstKept.role, "assistant");
 	h.heldAfterRollover();

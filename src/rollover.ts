@@ -38,9 +38,10 @@ import {
 	type ManualPlan,
 } from "./new-context-command.ts";
 import {
-	hostMakesProviderSummary,
+	hostProviderSummaryScope,
 	messagesHeldByProviderSummary,
 	type ProviderSummaryRequest,
+	type ProviderSummaryScope,
 } from "./provider-summary.ts";
 import { hasRetainedRolloverMarker } from "./recovery.ts";
 import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working-set.ts";
@@ -185,13 +186,11 @@ function reorderRetainedTail(
 ): BorrowedMessage[] {
 	const prefix = filtered.slice(0, summaryIndex);
 	const rawRetained = filtered.slice(summaryIndex + 1, end);
-	const retained =
-		messagesHeldByProviderSummary(filtered) === 0
-			? stripRetainedThinkingSignatures(rawRetained)
-			: rawRetained;
+	const held = messagesHeldByProviderSummary(filtered);
+	const retained = held === 0 ? stripRetainedThinkingSignatures(rawRetained) : rawRetained;
 	const after = filtered.slice(end);
 	const startsWithAssistant =
-		retained.find((message) => message.role !== "system")?.role === "assistant";
+		held === 0 && retained.find((message) => message.role !== "system")?.role === "assistant";
 	if (startsWithAssistant) {
 		prefix.push({
 			role: "custom",
@@ -333,8 +332,8 @@ type Preparation<Draft> =
 function automaticProviderSummary(
 	ctx: ExtensionContext,
 	projected: readonly ProjectedEntry[],
-): boolean {
-	return hostMakesProviderSummary(ctx.model, {
+): ProviderSummaryScope | undefined {
+	return hostProviderSummaryScope(ctx.model, {
 		isUsingOAuth: isOAuthModel(ctx),
 		lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
 	});
@@ -436,7 +435,7 @@ function prepareRollover(
 			fileOps,
 			// Only automatic threshold rollover may ask the provider for a block.
 			providerSummary:
-				event.reason === "threshold" && automaticProviderSummary(ctx, projected),
+				event.reason === "threshold" ? automaticProviderSummary(ctx, projected) : undefined,
 		},
 		ownerQuestionRegistered,
 	);

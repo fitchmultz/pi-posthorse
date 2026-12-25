@@ -21,6 +21,7 @@ import {
 	PROVIDER_SUMMARY_TOKENS,
 	providerSummaryInstructions,
 	type ProviderSummaryRequest,
+	type ProviderSummaryScope,
 } from "./provider-summary.ts";
 import { buildAutoRecovery } from "./recovery.ts";
 import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working-set.ts";
@@ -36,8 +37,7 @@ type RecoveryCapacity = {
 	readonly cwd?: string | undefined;
 	readonly fileOps?: PreparationFileOps | undefined;
 	readonly collectEvidence?: RecoveryEvidenceCollector | undefined;
-	/** The host will ask the provider for a summary block, which needs an assistant message first in the tail. */
-	readonly providerSummary?: boolean | undefined;
+	readonly providerSummary?: ProviderSummaryScope | undefined;
 };
 type ProjectionEntry = Readonly<ProjectedSessionEntry>;
 const CUT_ROLES = new Set([
@@ -58,7 +58,7 @@ function safeStart(entry: ProjectionEntry): boolean {
 	);
 }
 /**
- * A provider summary block stands for the request that produced the tail's first message, so
+ * A prefix summary block stands for the request that produced the tail's first message, so
  * that message must be a reply the provider completed.
  */
 function assistantStart(entry: ProjectionEntry): boolean {
@@ -213,8 +213,8 @@ function retainedTail(
 	projected: readonly ProjectionEntry[],
 	capacity: RecoveryCapacity,
 	maxTokens: number,
+	requiresAssistantStart: boolean,
 ): RetainedTail {
-	const requiresAssistantStart = capacity.providerSummary === true;
 	const empty: RetainedTail = {
 		firstKeptEntryId: undefined,
 		ids: new Set(),
@@ -274,11 +274,12 @@ export function automaticRecovery(
 	}
 	const { payload, limit } = budget;
 	// A summary block is counted against the tail budget before any tail is chosen.
-	const asksProvider = capacity.providerSummary === true;
+	const scope = capacity.providerSummary;
 	const retained = retainedTail(
 		projected,
 		capacity,
-		Math.floor((payload - limit) / 4) - (asksProvider ? PROVIDER_SUMMARY_TOKENS : 0),
+		Math.floor((payload - limit) / 4) - (scope === undefined ? 0 : PROVIDER_SUMMARY_TOKENS),
+		scope === "prefix",
 	);
 	const { handoff, primaryNotePath, fileLists } = buildAutoRecovery(entries, projected, limit, {
 		sessionId: capacity.sessionId,
@@ -297,12 +298,10 @@ export function automaticRecovery(
 		handoff,
 		firstKeptEntryId: retained.firstKeptEntryId,
 		fileLists,
-		// Without a tail there is no reasoning to keep, so the host is not asked for a block.
+		// A full-window block is useful even when no literal messages fit.
 		providerSummary:
-			!asksProvider || retained.firstKeptEntryId === undefined
-				? undefined
-				: {
-						instructions: providerSummaryInstructions(primaryNotePath),
-					},
+			scope === "window" || (scope === "prefix" && retained.firstKeptEntryId !== undefined)
+				? { instructions: providerSummaryInstructions(primaryNotePath) }
+				: undefined,
 	};
 }
