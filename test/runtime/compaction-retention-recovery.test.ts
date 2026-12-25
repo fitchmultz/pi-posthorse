@@ -362,7 +362,7 @@ await test("3B: only prefix summaries require a completed reply at the start of 
 		projectedMessage("a2", assistantWithSignatures({ text: "Second answer", timestamp: 4 })),
 	];
 	const entries = projected.map((entry) => entry.sourceEntry);
-	const recover = (providerSummary: boolean | ProviderSummaryScope, keepRecentTokens = 100) =>
+	const recover = (providerSummary: ProviderSummaryScope, keepRecentTokens = 100) =>
 		requireValue(
 			automaticRecovery(
 				entries,
@@ -379,7 +379,6 @@ await test("3B: only prefix summaries require a completed reply at the start of 
 	const prefix = recover("prefix");
 	assert.equal(prefix.firstKeptEntryId, "a2");
 	assert.ok(prefix.providerSummary);
-	assert.deepEqual(recover(true), prefix);
 	const fullWindow = recover("window");
 	assert.equal(fullWindow.firstKeptEntryId, "u2");
 	assert.ok(fullWindow.providerSummary);
@@ -938,7 +937,7 @@ await test("manual rollover strips stale Responses signatures and carries task s
 		host: policyHost({ contextWindow: 100_000, keepRecentTokens: 1 }),
 		toolTokens: 0,
 	};
-	const recover = (providerSummary = false) =>
+	const recover = (providerSummary?: ProviderSummaryScope) =>
 		requireValue(
 			automaticRecovery(
 				manager.getBranch(),
@@ -993,7 +992,7 @@ await test("manual rollover strips stale Responses signatures and carries task s
 
 	// A completed reply makes a provider block eligible, but the note predates the switch.
 	manager.appendMessage(assistantWithSignatures({ text: "Reviewing the export.", timestamp: 7 }));
-	const withBlock = recover(true);
+	const withBlock = recover("prefix");
 	assert.match(withBlock.handoff, /Actually, skip the tests\. Do not edit the export\./);
 	assert.match(
 		requireValue(withBlock.providerSummary).instructions,

@@ -37,8 +37,7 @@ type RecoveryCapacity = {
 	readonly cwd?: string | undefined;
 	readonly fileOps?: PreparationFileOps | undefined;
 	readonly collectEvidence?: RecoveryEvidenceCollector | undefined;
-	/** Older callers use true for a prefix summary. */
-	readonly providerSummary?: boolean | ProviderSummaryScope | undefined;
+	readonly providerSummary?: ProviderSummaryScope | undefined;
 };
 type ProjectionEntry = Readonly<ProjectedSessionEntry>;
 const CUT_ROLES = new Set([
@@ -275,12 +274,11 @@ export function automaticRecovery(
 	}
 	const { payload, limit } = budget;
 	// A summary block is counted against the tail budget before any tail is chosen.
-	const scope = capacity.providerSummary === true ? "prefix" : capacity.providerSummary;
-	const asksProvider = scope === "prefix" || scope === "window";
+	const scope = capacity.providerSummary;
 	const retained = retainedTail(
 		projected,
 		capacity,
-		Math.floor((payload - limit) / 4) - (asksProvider ? PROVIDER_SUMMARY_TOKENS : 0),
+		Math.floor((payload - limit) / 4) - (scope === undefined ? 0 : PROVIDER_SUMMARY_TOKENS),
 		scope === "prefix",
 	);
 	const { handoff, primaryNotePath, fileLists } = buildAutoRecovery(entries, projected, limit, {
