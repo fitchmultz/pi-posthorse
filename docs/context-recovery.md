@@ -21,7 +21,7 @@ With Posthorse loaded:
 
 | Path                               | What the next context receives                                                        | Summary-model call                                                                               |
 | ---------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Supported automatic rollover       | A bounded recovery record and a safe recent-message tail, reduced if necessary to fit | No progress summary. Fitch Pi may request a [one-line provider block](#provider-summary-blocks). |
+| Supported automatic rollover       | A bounded recovery record and a safe recent-message tail, reduced if necessary to fit | No progress summary. Fitch Pi may request a [provider-specific block](#provider-summary-blocks). |
 | Idle `/rollover`                   | A safe recent tail followed by the same kind of recovery record                       | No, including on Fitch Pi                                                                        |
 | Idle `/new-context`                | A clean checkpoint with pointers to task notes, without prior conversation            | No                                                                                               |
 | Explicit `new_context`             | Optional handoff, with no prior messages retained                                     | No                                                                                               |
@@ -43,7 +43,22 @@ for the stock algorithm.
 
 ## Provider summary blocks
 
-Fitch Pi can ask eligible Anthropic Messages and OpenAI Responses models for a one-line pointer to task state. This is an extra provider call, not a generated account of progress. Official Pi skips it. The reasoning behavior measured below is specific to Claude.
+At an automatic threshold rollover, Fitch Pi can ask eligible Anthropic Messages and OpenAI
+Responses models (including Codex and Azure) for a block. This is an extra paid call. Official Pi,
+personal ChatGPT sign-in on OpenAI Responses and overflow recovery skip it. The host and provider
+determine what the block covers. Keep using notes for exact task state.
+
+### GPT-6.3 Astra on OpenAI Responses
+
+On Fitch Pi builds with [full-window compaction](https://github.com/fitchmultz/pi/blob/main/packages/coding-agent/docs/compaction.md#provider-summary-block),
+Pi sends the entire active window, including recent reasoning, to OpenAI before changing the
+prefix. The next request carries the retained messages and tool results, then the encrypted block,
+then the recovery record. The retained messages can start with a user message. Pi can still
+request the block when no messages fit or `compaction.keepRecentTokens` is zero.
+
+The block can carry conclusions from recent reasoning but is lossy. Pi keeps the original
+reasoning items in the journal rather than replaying them under a changed prefix, where OpenAI
+can reject them. Older Fitch Pi builds use the prefix behavior described below.
 
 ### Claude reasoning in the retained tail
 
@@ -51,31 +66,23 @@ A Claude model accepts the reasoning of an earlier reply only while every messag
 is unchanged. A rollover replaces the older messages, so Claude drops the reasoning in every
 retained reply. The replies, the tool calls and the tool results stay.
 
-Pi can prevent that drop with a provider summary block. The provider writes the block, which
-stands where the older messages stood. Posthorse asks Pi for a block at a
-non-overflow automatic rollover that retains recent messages, when both of these conditions are true:
-
-- The host can make the block. [fitchmultz/pi](https://github.com/fitchmultz/pi) can, in builds
-  that include [fitchmultz/pi#443](https://github.com/fitchmultz/pi/pull/443). Official Pi cannot.
-- The host reports support for the session's model on Anthropic Messages or OpenAI Responses
-  (including Codex and Azure). Personal Sign in with ChatGPT on OpenAI Responses is excluded.
-
-With any other host or model, a rollover sends no request and works as the rest of this guide
-describes.
+Pi can prevent that drop with a [prefix summary block](https://github.com/fitchmultz/pi/pull/443).
+The provider writes the block, which stands where the older messages stood. Posthorse requests it
+only when the retained messages start with a completed assistant reply.
 
 A rollover with a block differs in these ways:
 
 1. Pi sends one more request to the session's model, with the session's login. Posthorse asks for
    one line of at most 20 words that names the active request, points to the latest note and says to
    read it if relevant and continue the active request. The note may belong to an earlier task.
-   When the session wrote no note, the line points to the recovery record. The line states no
+   Without a note, it says to continue the active request using the retained context. It states no
    progress and no next step: the note, the record and the retained messages hold the task state.
 2. The next request starts with the block. The retained messages follow as the model last saw them,
    and the recovery record follows the retained messages.
-3. Posthorse changes no message before the record. The retained messages start at a completed
-   reply. A task-note reminder among them stays in model input, and the leading system guidance
-   stays locked to the text the block was signed under. On the tested Claude route, preserving the
-   prefix kept the retained reasoning valid.
+3. Posthorse adds no marker before the retained reply and changes no message before the record.
+   A task-note reminder among the retained messages stays in model input. The leading system
+   guidance stays locked to the text the block was signed under. On the tested Claude route,
+   preserving the prefix kept the retained reasoning valid.
 
 The request adds time and cost to the rollover. With `claude-fable-5-2` and windows of 112,000 to
 326,000 tokens, the request took 3 to 9 seconds and cost 2 to 7 US cents. The provider's prompt

@@ -25,7 +25,10 @@ import {
 import { NOTES_BINDING, NOTES_TOUCH, type NoteBinding } from "../../src/note-scopes.ts";
 import {
 	hostMakesProviderSummary,
+	hostProviderSummaryScope,
 	isPersonalSignInWithChatGPT,
+	providerSummaryInstructions,
+	type ProviderSummaryScope,
 } from "../../src/provider-summary.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { renderSessionNotes } from "../../src/recovery-notes.ts";
@@ -313,6 +316,7 @@ await test("3B: personal SIWC detection skips personal SIWC while preserving Wor
 	);
 	assert.equal(isPersonalSignInWithChatGPT(openaiResponses, { isUsingOAuth: false }), false);
 	assert.equal(isPersonalSignInWithChatGPT(directCodex, { isUsingOAuth: true }), false);
+	assert.equal(hostProviderSummaryScope(openaiResponses, { isUsingOAuth: true }), undefined);
 	if ("supportsProviderSummary" in PiAi) {
 		assert.equal(hostMakesProviderSummary(openaiResponses, { isUsingOAuth: true }), false);
 		assert.equal(hostMakesProviderSummary(secondaryResponses, { isUsingOAuth: true }), false);
@@ -332,7 +336,63 @@ await test("3B: personal SIWC detection skips personal SIWC while preserving Wor
 		);
 		assert.equal(hostMakesProviderSummary(openaiResponses, { isUsingOAuth: false }), true);
 		assert.equal(hostMakesProviderSummary(directCodex, { isUsingOAuth: true }), true);
+		assert.equal(
+			hostProviderSummaryScope(openaiResponses, { isUsingOAuth: false }),
+			"getProviderSummaryScope" in PiAi ? "window" : "prefix",
+		);
+		assert.equal(
+			hostProviderSummaryScope({
+				provider: "anthropic",
+				api: "anthropic-messages",
+				id: "claude-sonnet-5-5",
+				compat: { ...responsesCompat, supportsMidConvoToolChanges: true },
+			}),
+			"prefix",
+		);
+	} else {
+		assert.equal(hostProviderSummaryScope(openaiResponses), undefined);
 	}
+});
+
+await test("3B: only prefix summaries require a completed reply at the start of the tail", () => {
+	const projected = [
+		projectedMessage("u1", userMessage("First question")),
+		projectedMessage("a1", assistantWithSignatures({ text: "First answer" })),
+		projectedMessage("u2", userMessage("Follow-up", 3)),
+		projectedMessage("a2", assistantWithSignatures({ text: "Second answer", timestamp: 4 })),
+	];
+	const entries = projected.map((entry) => entry.sourceEntry);
+	const recover = (providerSummary: boolean | ProviderSummaryScope, keepRecentTokens = 100) =>
+		requireValue(
+			automaticRecovery(
+				entries,
+				projected,
+				{
+					host: policyHost({ contextWindow: 100_000, keepRecentTokens }),
+					toolTokens: 0,
+					firstKeptEntryId: "u2",
+					providerSummary,
+				},
+				false,
+			),
+		);
+	const prefix = recover("prefix");
+	assert.equal(prefix.firstKeptEntryId, "a2");
+	assert.ok(prefix.providerSummary);
+	assert.deepEqual(recover(true), prefix);
+	const fullWindow = recover("window");
+	assert.equal(fullWindow.firstKeptEntryId, "u2");
+	assert.ok(fullWindow.providerSummary);
+	assert.equal(recover("prefix", 0).providerSummary, undefined);
+	const noTail = recover("window", 0);
+	assert.equal(noTail.firstKeptEntryId, undefined);
+	assert.ok(noTail.providerSummary);
+});
+
+await test("3B: a note-less summary points to retained context, not a future recovery record", () => {
+	const instructions = providerSummaryInstructions(undefined);
+	assert.match(instructions, /say to continue the active request using the retained context/);
+	assert.doesNotMatch(instructions, /recovery record/);
 });
 
 await test("3B: context_with_system strips dead pre-compaction thinkingSignature without providerSummary.block and preserves post-compaction & block-backed signatures", async () => {
@@ -519,6 +579,21 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 		withBlock,
 		undefined,
 		"valid providerSummary.block tails must not be reordered or stripped",
+	);
+	const tail = [
+		retainedAssistant,
+		retainedEncryptedOnly,
+		retainedAnthropic,
+		retainedAnthropicRedacted,
+	];
+	const reordered = await runContextHandlers(
+		[blockSystem, summaryMessage, ...tail, postCompactionAssistant],
+		ctx,
+	);
+	assert.deepEqual(
+		record(reordered).messages,
+		[blockSystem, ...tail, summaryMessage, postCompactionAssistant],
+		"no [Retained pre-rollover tail] marker or signature changes under a provider block",
 	);
 });
 

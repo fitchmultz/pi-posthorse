@@ -11,7 +11,7 @@ import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
  * What a rollover retains: where Pi keeps the tail, which entries it holds, and how it must start.
- * A provider summary block stands for the request that produced the tail's first message, so that
+ * A prefix summary block stands for the request that produced the tail's first message, so that
  * message must be a reply the provider completed.
  */
 export type RetainedTail = {
