@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.10.107 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: fix rollover typo and scope reasoning claim to tested Claude route (#317) ([492bd12](https://github.com/fitchmultz/pi-posthorse/commit/492bd12144a00e89833c9e2db17c843464ab561e))
+
+### What's Changed
+
+- docs: fix rollover typo and scope retained-reasoning claim to tested Claude route by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/317
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.106...v0.10.107
+
 ## 0.10.106 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
