@@ -89,6 +89,21 @@ for (const scope of ["global", "project"]) {
 				: projectStore(project);
 		const live = selectGeneration(project);
 		const pinned = realpathSync(live);
+		const previous =
+			scope === "global"
+				? join(dirname(moved), basename(pinned))
+				: projectStore(project, `github.com/acme/${basename(pinned)}`);
+		mkdirSync(previous, { recursive: true });
+		writeFileSync(join(previous, "earlier.md"), "before upgrade");
+		writeFileSync(join(previous, "conflict.md"), "pinned version");
+		mkdirSync(moved, { recursive: true });
+		writeFileSync(join(moved, "conflict.md"), "stable version");
+		assert.equal(notesDir(live), moved);
+		assert.equal(readFileSync(join(moved, "earlier.md"), "utf8"), "before upgrade");
+		assert.equal(readFileSync(join(moved, "conflict.md"), "utf8"), "stable version");
+		assert.deepEqual(readdirSync(previous), ["conflict.md"]);
+		assert.equal(readFileSync(join(previous, "conflict.md"), "utf8"), "pinned version");
+
 		const worktree = join(project, "worktree");
 		git(pinned, "worktree", "add", "--detach", worktree);
 		const local = writeCheckoutNote(pinned, "pinned");

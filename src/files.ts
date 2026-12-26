@@ -256,7 +256,7 @@ function notesRoot(root: string): string {
 function isPackageResolver(value: unknown): value is (path: string) => string {
 	return typeof value === "function";
 }
-function packageRelativePath(installs: string, root: string): string | undefined {
+function packageInstallPath(root: string): string {
 	// Only the store key follows Pi's selector. Git discovery and migration use the pinned checkout.
 	let install = root;
 	if (isPackageResolver(resolveGitPackagePath)) {
@@ -269,17 +269,41 @@ function packageRelativePath(installs: string, root: string): string | undefined
 			install = next;
 		}
 	}
-	const path = relative(installs, install);
+	return install;
+}
+function packageRelativePath(installs: string, root: string): string | undefined {
+	const path = relative(installs, root);
 	return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)
 		? path
 		: undefined;
 }
-function projectPackageNotes(root: string, cwd: string): string | undefined {
+type PackageStore = { readonly destination: string; readonly previous: string | undefined };
+function packageStore(
+	installs: string,
+	checkout: string,
+	pinned: string,
+	directory: (path: string) => string,
+): PackageStore | undefined {
+	const install = packageInstallPath(checkout);
+	const path = packageRelativePath(installs, install);
+	if (path === undefined) {
+		return;
+	}
+	// Older versions keyed notes by the pinned generation, even when cwd uses the live symlink.
+	const logicalRoot = checkout === pinned ? install : packageInstallPath(pinned);
+	const previous =
+		logicalRoot === pinned ? undefined : packageRelativePath(realpathSync(installs), pinned);
+	return {
+		destination: directory(path),
+		previous: previous === undefined ? undefined : directory(previous),
+	};
+}
+function projectPackageNotes(root: string, cwd: string): PackageStore | undefined {
 	// Ordinary projects cannot be package installs. Avoid probing every ancestor again.
 	if (!cwd.includes(CONFIG_DIR_NAME)) {
 		return undefined;
 	}
-	let moved: string | undefined;
+	let moved: PackageStore | undefined;
 	let checkout = root;
 	for (let dir = cwd; dirname(dir) !== dir; dir = dirname(dir)) {
 		// Retain the logical checkout path when a package container or source segment is linked.
@@ -289,12 +313,12 @@ function projectPackageNotes(root: string, cwd: string): string | undefined {
 		if (basename(dir) !== "git" || basename(dirname(dir)) !== CONFIG_DIR_NAME) {
 			continue;
 		}
-		const path = packageRelativePath(dir, checkout);
-		if (path !== undefined) {
-			// Flat full keys keep arbitrary Git URL prefix paths out of one another's note stores.
-			const key = hash("sha256", path.replaceAll(sep, "/"), "hex");
-			moved = join(realpathSync(dirname(dir)), "package-notes", key, "notes");
-		}
+		moved =
+			packageStore(dir, checkout, root, (path) => {
+				// Flat full keys keep arbitrary Git URL prefix paths out of one another's note stores.
+				const key = hash("sha256", path.replaceAll(sep, "/"), "hex");
+				return join(realpathSync(dirname(dir)), "package-notes", key, "notes");
+			}) ?? moved;
 	}
 	// The outermost package container also protects packages installed inside another package.
 	return moved;
@@ -303,21 +327,24 @@ function projectPackageNotes(root: string, cwd: string): string | undefined {
  * Pi's package manager installs Git sources in <agent>/git or <project>/.pi/git and runs
  * `git clean -fdx` inside their checkouts on update. Keep notes alongside, not inside, that tree.
  */
-function packageNotes(root: string, cwd: string, checkout: string): string | undefined {
+function packageNotes(root: string, cwd: string, checkout: string): PackageStore | undefined {
 	// Pi cleans only the checkouts; folders that hold several of them keep their own notes.
 	if (root !== checkout && !existsSync(join(root, ".git"))) {
 		return;
 	}
 	const agentDir = getAgentDir();
 	const installs = join(agentDir, "git");
-	const path = packageRelativePath(
+	const global = packageStore(
 		existsSync(installs) ? realpathSync(installs) : installs,
 		root,
+		root,
+		(path) => join(agentDir, "notes", path),
 	);
-	return path === undefined
-		? (projectPackageNotes(root, cwd) ??
-				(root === cwd ? undefined : projectPackageNotes(root, root)))
-		: join(agentDir, "notes", path);
+	return (
+		global ??
+		projectPackageNotes(root, cwd) ??
+		(root === cwd ? undefined : projectPackageNotes(root, root))
+	);
 }
 /** A hard link publishes a complete note without replacing a concurrent writer's file. */
 function tryLinkNote(source: string, target: string): boolean {
@@ -412,6 +439,14 @@ function mergeCheckoutNotes(local: string, moved: string): void {
 		}
 	}
 }
+function migrateDir(source: string, destination: string): void {
+	if (
+		!samePath(source, destination) &&
+		lstatSync(source, { throwIfNoEntry: false })?.isDirectory() === true
+	) {
+		moveCheckoutNotes(source, destination);
+	}
+}
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
 export function notesDir(cwd: string): string {
 	const checkout = gitWorktreeRoot(cwd);
@@ -420,12 +455,13 @@ export function notesDir(cwd: string): string {
 	}
 	const root = notesRoot(checkout);
 	const local = join(root, CONFIG_DIR_NAME, "notes");
-	const moved = packageNotes(root, cwd, checkout);
-	if (
-		moved !== undefined &&
-		lstatSync(local, { throwIfNoEntry: false })?.isDirectory() === true
-	) {
-		moveCheckoutNotes(local, moved);
+	const store = packageNotes(root, cwd, checkout);
+	if (store === undefined) {
+		return local;
 	}
-	return moved ?? local;
+	if (store.previous !== undefined) {
+		migrateDir(store.previous, store.destination);
+	}
+	migrateDir(local, store.destination);
+	return store.destination;
 }
