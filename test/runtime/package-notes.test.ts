@@ -17,7 +17,9 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import * as sdk from "@earendil-works/pi-coding-agent";
 import { isPublicationTemporaryName, notesDir } from "../../src/files.ts";
+import { isolateAgentDir, requireForkCapability } from "../host-helpers.ts";
 
 function projectStore(project: string, identity = "github.com/acme/tool"): string {
 	return join(project, ".pi", "package-notes", hash("sha256", identity, "hex"), "notes");
@@ -54,6 +56,77 @@ function updateCheckout(checkout: string): void {
 	// when the selected commit changes (the same cleanup can retry after interruption).
 	git(checkout, "reset", "--hard", "HEAD");
 	git(checkout, "clean", "-fdx");
+}
+
+function selectGeneration(project: string): string {
+	const parent = join(project, ".pi", "git", "github.com", "acme");
+	mkdirSync(parent, { recursive: true });
+	const generation = mkdtempSync(join(parent, ".pi-git-"));
+	mkdirSync(`${generation}.state`);
+	writeFileSync(join(`${generation}.state`, "owner"), "tool");
+	symlinkSync(basename(generation), join(parent, "tool"), "dir");
+	return packageCheckout(project);
+}
+
+for (const scope of ["global", "project"]) {
+	await test(`${scope} package notes follow the install across Git generations`, (t) => {
+		if (
+			!requireForkCapability(
+				t,
+				typeof Reflect.get(sdk, "resolveGitPackagePath") === "function",
+				"resolveGitPackagePath",
+			)
+		) {
+			return;
+		}
+		const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-package-generation-")));
+		t.after(() => rmSync(project, { recursive: true, force: true }));
+		const agent = join(project, scope === "global" ? ".pi" : "agent");
+		isolateAgentDir(t, agent);
+		const moved =
+			scope === "global"
+				? join(agent, "notes", "github.com", "acme", "tool")
+				: projectStore(project);
+		const live = selectGeneration(project);
+		const pinned = realpathSync(live);
+		const previous =
+			scope === "global"
+				? join(dirname(moved), basename(pinned))
+				: projectStore(project, `github.com/acme/${basename(pinned)}`);
+		mkdirSync(previous, { recursive: true });
+		writeFileSync(join(previous, "earlier.md"), "before upgrade");
+		writeFileSync(join(previous, "conflict.md"), "pinned version");
+		mkdirSync(moved, { recursive: true });
+		writeFileSync(join(moved, "conflict.md"), "stable version");
+		assert.equal(notesDir(live), moved);
+		assert.equal(readFileSync(join(moved, "earlier.md"), "utf8"), "before upgrade");
+		assert.equal(readFileSync(join(moved, "conflict.md"), "utf8"), "stable version");
+		assert.deepEqual(readdirSync(previous), ["conflict.md"]);
+		assert.equal(readFileSync(join(previous, "conflict.md"), "utf8"), "pinned version");
+
+		const worktree = join(project, "worktree");
+		git(pinned, "worktree", "add", "--detach", worktree);
+		const local = writeCheckoutNote(pinned, "pinned");
+		fs.unlinkSync(live);
+		selectGeneration(project);
+		const current = writeCheckoutNote(live, "current");
+
+		assert.equal(notesDir(worktree), moved);
+		assert.equal(existsSync(local), false);
+		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "pinned");
+		assert.equal(readFileSync(join(current, "task", "state.md"), "utf8"), "current");
+		assert.equal(notesDir(join(pinned, "src")), moved);
+		assert.equal(notesDir(realpathSync(live)), moved);
+		assert.equal(notesDir(live), moved);
+
+		const nested = realpathSync(selectGeneration(live));
+		assert.equal(
+			notesDir(nested),
+			scope === "global"
+				? join(moved, ".pi", "git", "github.com", "acme", "tool")
+				: projectStore(project, "github.com/acme/tool/.pi/git/github.com/acme/tool"),
+		);
+	});
 }
 
 await test("project package notes migrate outside the checkout and survive Pi's update cleanup", () => {

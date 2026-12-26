@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Notes for Git packages in Fitch Pi stay with the package across updates, including in linked worktrees. (PIF-450)
+- Pi can show Posthorse update notes for npm installs. (PIF-450)
+
 ## 0.10.110 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->

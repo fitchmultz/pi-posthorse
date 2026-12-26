@@ -15,6 +15,7 @@
 		"url": "git+https://github.com/fitchmultz/pi-posthorse.git"
 	},
 	"files": [
+		"CHANGELOG.md",
 		"dist",
 		"index.ts",
 		"ui.ts",
