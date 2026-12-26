@@ -261,6 +261,7 @@ async function interactiveFork(h: HostFixture, entryId: string) {
 
 await test("fork notes retain deleted-worktree source roots across projects and interactive descendants", async (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-note-worktrees-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const main = join(root, "main");
 	const worktree = join(root, "task");
 	execFileSync("git", ["init", "-b", "main", main]);
