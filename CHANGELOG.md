@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.110 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) (#319) ([0062a9e](https://github.com/fitchmultz/pi-posthorse/commit/0062a9e4809a7556d6b5ac005d6be0ab9ece3745))
+
+### What's Changed
+
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/319
+- Clean up the temporary Git checkout after the fork notes test by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/321
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.109...v0.10.110
+
 ## 0.10.109 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->
