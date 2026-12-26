@@ -28,10 +28,13 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+import * as sdk from "@earendil-works/pi-coding-agent";
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { samePath } from "./paths.ts";
+
+const { CONFIG_DIR_NAME, getAgentDir } = sdk;
+const resolveGitPackagePath: unknown = Reflect.get(sdk, "resolveGitPackagePath");
 
 async function lstatOrMissing(path: string) {
 	try {
@@ -250,8 +253,23 @@ function notesRoot(root: string): string {
 		return root;
 	} // Orphaned worktrees retain local notes.
 }
+function isPackageResolver(value: unknown): value is (path: string) => string {
+	return typeof value === "function";
+}
 function packageRelativePath(installs: string, root: string): string | undefined {
-	const path = relative(installs, root);
+	// Only the store key follows Pi's selector. Git discovery and migration use the pinned checkout.
+	let install = root;
+	if (isPackageResolver(resolveGitPackagePath)) {
+		// The host resolves the innermost package first when installs are nested.
+		for (;;) {
+			const next = resolveGitPackagePath(install);
+			if (next === install) {
+				break;
+			}
+			install = next;
+		}
+	}
+	const path = relative(installs, install);
 	return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)
 		? path
 		: undefined;
