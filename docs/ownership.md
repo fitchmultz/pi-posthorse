@@ -48,18 +48,23 @@ header rewrite does not update the top-level directory timestamp. Membership and
 share file metadata only inside that search. Detached `background-commands` job trees and
 `.pi-agent-browser-artifacts` captures are not journal directories.
 
-Only a project-wide `history` search opens the SQLite cache in the host agent directory's
+Only project-wide `history` searches populate the SQLite cache in the host agent directory's
 `cache/posthorse`. Each sessions root has its own database with two tables: immediate directory
-listings and session headers, including sibling fork edges. On an in-memory cache miss, the
-search loads the corresponding table once and checks its entries against fresh asynchronous
-file stats. A changed directory listing also prunes deleted files and vanished subtrees. The
-cache contains private paths and session identifiers; it can be discarded between searches.
-Turns, compactions and archive reads never maintain it.
+listings and session headers, including sibling fork edges. A parsed header shared by several
+launch roots is persisted separately in each archive. The 16 most recently used archives track
+committed headers weakly. Unchanged database and WAL files let warm searches skip SQLite;
+SQLite's schema version distinguishes in-place rebuilds. A changed directory
+listing also prunes deleted files and vanished subtrees. The cache contains private paths and
+session identifiers; it can be discarded between searches. Turns, compactions and archive reads
+never maintain it. A qualified read can look up a child run journal's file key in memory or
+via the read-only header index. The path is a hint: current project ownership and journal
+headers still determine membership. Without an index entry, lookup walks run directories
+until a filename matches.
 
-Discovery writes run in a short transaction while ripgrep scans the eligible files. If the
-database is unavailable, corrupt or busy, discovery can proceed from the filesystem without
-waiting for a writer. Ripgrep remains the sole full-text prefilter. No journal bodies, search
-terms or line offsets are persisted.
+Discovery writes run in a short transaction while the ripgrep prefilter scans the eligible
+files. If the database is unavailable, corrupt or busy beyond a short timeout, discovery
+proceeds from the filesystem. Ripgrep remains the sole full-text prefilter. No journal bodies,
+search terms or line offsets are persisted.
 
 Session notes share directory entries between full and folder listings. Each lookup rechecks
 directory and file identities and resolves aliases in the requested tree. A recorded write
@@ -162,10 +167,15 @@ Adoption is performed while holding the destination file's native mutation queue
 acquire that queue recursively. Manifest updates acquire a different queue after the note queue;
 no path acquires those locks in reverse order.
 
-Fallback manifest publication marks each claim with its owner's PID and process start time.
-Automatic recovery removes only claims with a verifiably dead marked owner. An unmarked legacy
-claim directory is never removed automatically; publication fails with the path to remove after
-confirming no other Pi process is publishing that manifest.
+Fallback manifest publication, used on filesystems without hard links, claims the destination with
+a directory containing a unique marker, PID and process start time. A dead or recycled PID
+releases the claim; a slow live publisher keeps it, and a live PID without a verified start time
+keeps its claim too. A successful process start lookup is reused for that process. Identity probes
+and retries share a one-second wait budget before reporting a busy destination. Automatic recovery
+removes only claims with a verifiably dead marked owner. An unmarked legacy claim directory is
+never removed automatically; publication fails with the path to remove after confirming no other
+Pi process is publishing that manifest. While holding the claim, the publisher checks again for a
+completed manifest and renames the staged file only when the destination is still absent.
 
 `notesDir()` moves a checkout-local notes directory outside a Pi package on first use. If the directory reappears, missing files move into the existing store. Conflicting files stay in place and the relocated store takes precedence.
 
