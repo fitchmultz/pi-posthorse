@@ -5,9 +5,9 @@ import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
 
-const [, , dir, cwd, query] = process.argv;
+const [, , dir, cwd, query, currentFile] = process.argv;
 assert.ok(dir !== undefined && cwd !== undefined && query !== undefined);
-const scope = { dir, cwd };
+const scope = { dir, cwd, currentFile };
 const list = mock.method(fs, "readdir");
 const open = fs.open.bind(fs);
 let spawns = 0;

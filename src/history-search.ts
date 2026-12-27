@@ -1,7 +1,7 @@
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, type HistoryParams } from "./history.ts";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { destinationHistoryDir } from "./session-project-scope.ts";
+import { headerReader, projectRunContext, resolveProjectLayout } from "./session-project-scope.ts";
 import { openArchive } from "./sqlite-archive.ts";
 import type { ArchiveOffsets } from "./archive-filter.ts";
 import { searchIndexed } from "./archive-index.ts";
@@ -280,12 +280,32 @@ async function scanArchive(
 function archiveCurrent(scope: SessionScope) {
 	return scope.detachedCurrentFile ?? scope.currentFile;
 }
-function searchCache(source: HistorySource, scope: SessionScope, signal?: AbortSignal) {
+async function searchScan(source: HistorySource, scope: SessionScope, signal?: AbortSignal) {
 	signal?.throwIfAborted();
-	return openArchive(
-		source.agentDir?.() ?? getAgentDir(),
-		dirname(destinationHistoryDir(scope, scope.cwd)),
-	);
+	const agentDir = source.agentDir?.() ?? getAgentDir();
+	// The launch root is known before reading any journal. Cache the ancestry there
+	// so the next process can resolve the layout without reopening those headers.
+	const run = projectRunContext(scope);
+	const root = run?.sessionsRoot ?? dirname(resolve(scope.dir));
+	let local = openArchive(agentDir, root);
+	try {
+		const probe = sessionScan(signal, local);
+		// Runs already know their root. Defer sibling discovery until the branch needs it.
+		const layout =
+			run === undefined ? await resolveProjectLayout(scope, probe.readHeader) : undefined;
+		if (layout === undefined || layout.sessionsRoot === root) {
+			return { archive: local, scan: probe, layout };
+		}
+		// A custom-directory fork indexes runs under its ancestor's sessions root.
+		const archive = openArchive(agentDir, layout.sessionsRoot);
+		local.close();
+		local = archive;
+		const scan = { known: probe.known, readHeader: headerReader(signal, probe.known, archive) };
+		return { archive, scan, layout };
+	} catch (error) {
+		local.close();
+		throw error;
+	}
 }
 async function archivedMatches(
 	source: HistorySource,
@@ -302,9 +322,8 @@ async function archivedMatches(
 	const currentFile = archiveCurrent(scope);
 	const current = presentText(currentFile);
 	let skipped = 0;
-	const archive = searchCache(source, scope, search.signal);
+	const { archive, scan, layout } = await searchScan(source, scope, search.signal);
 	try {
-		const scan = sessionScan(search.signal, archive);
 		// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
 		if (current === undefined || (await scan.readHeader(current)) === undefined) {
 			skipped = branchMatches(source, search.query, search.active.inContext, accumulator);
@@ -319,6 +338,7 @@ async function archivedMatches(
 				needles,
 			},
 			scan,
+			layout,
 		)) {
 			const inCurrent = current !== undefined && samePath(file, current);
 			skipped += await scanArchive(
@@ -340,7 +360,7 @@ async function archivedMatches(
 		}
 		return skipped;
 	} finally {
-		archive?.close();
+		archive.close();
 	}
 }
 function branchMatches(

@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
-import type { FileStatFingerprint } from "./bounded-cache.ts";
+import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	NESTED_QUESTION_TYPE,
 	PARENT_TASK_LABEL,
@@ -21,7 +21,7 @@ import {
 	type SessionLine,
 } from "./session-lines.ts";
 import { membership } from "./session-membership.ts";
-import type { ArchiveCache } from "./sqlite-archive.ts";
+import { archivedRun, type ArchiveCache } from "./sqlite-archive.ts";
 import {
 	destinationHistoryDir,
 	fileSource,
@@ -263,13 +263,12 @@ export function sessionScan(
 export async function currentSessionFile(
 	scope: SessionScope,
 	fileKey: string | undefined,
-	signal: AbortSignal | undefined,
+	readHeader: HeaderReader,
 ): Promise<ScopedSessionFile | undefined> {
 	const file = presentText(scope.currentFile);
 	if (file === undefined) {
 		return undefined;
 	}
-	const readHeader = headerReader(signal);
 	if ((await readHeader(file)) === undefined) {
 		return undefined;
 	}
@@ -294,6 +293,7 @@ type AgentRunDiscovery = {
 	readonly belongs: (file: string) => Promise<boolean>;
 	readonly ownerByFile: Map<string, string>;
 	readonly directOwnerFiles: Set<string>;
+	readonly fileKeyMatch?: ((file: string) => boolean) | undefined;
 };
 
 async function agentRunOwnerDirs(
@@ -370,18 +370,14 @@ async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]
 		return [];
 	}
 	const ownerDirs = await agentRunOwnerDirs(agentRunsDir, input.readHeader.archive);
-	if (ownerDirs.size === 0) {
-		return [];
-	}
 	const targets = await eligibleOwnerTargets(input, ownerDirs);
-	const groups = await Promise.all(
-		targets.map(async (target) => ({
-			target,
-			files: await sessionFiles(join(agentRunsDir, target.id), input.readHeader.archive),
-		})),
-	);
+	const filesFor = (target: AgentRunTarget) =>
+		sessionFiles(join(agentRunsDir, target.id), input.readHeader.archive, input.fileKeyMatch);
+	const groups =
+		input.fileKeyMatch === undefined ? await Promise.all(targets.map(filesFor)) : undefined;
 	const discovered: string[] = [];
-	for (const { target, files } of groups) {
+	for (const [index, target] of targets.entries()) {
+		const files = groups?.[index] ?? (await filesFor(target));
 		for (const file of files) {
 			const resolved = resolve(file);
 			const key = pathComparisonKey(resolved);
@@ -391,6 +387,9 @@ async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]
 			} else {
 				input.directOwnerFiles.add(key);
 			}
+		}
+		if (input.fileKeyMatch !== undefined && discovered.length > 0) {
+			break;
 		}
 	}
 	return discovered;
@@ -439,12 +438,36 @@ type ProjectFileDiscovery = {
 	readonly layout: ProjectLayout;
 	readonly currentFile?: string | undefined;
 	readonly currentSessionId?: string | undefined;
+	readonly fileKey?: string | undefined;
+	readonly agentDir?: string | undefined;
 	readonly fileKeyMatch?: ((file: string) => boolean) | undefined;
 	readonly readHeader: HeaderReader;
 	readonly belongs: (file: string) => Promise<boolean>;
 	readonly ownerByFile: Map<string, string>;
 	readonly directOwnerFiles: Set<string>;
 };
+
+// The ten-character key hashes the entire relative path. Keep the reverse mapping for
+// results we actually yielded, and consult the persisted index after a process restart.
+const runLocators = new BoundedCache<string, string>({ maxEntries: 4096, touchOnGet: true });
+function indexedRun(input: ProjectFileDiscovery): { file: string; owner: string } | undefined {
+	const { fileKey, agentDir, layout } = input;
+	if (fileKey === undefined || layout.agentRunsDir === undefined) {
+		return;
+	}
+	const file =
+		runLocators.get(`${layout.sessionsRoot}\0${fileKey}`) ??
+		(agentDir === undefined ? undefined : archivedRun(agentDir, layout.sessionsRoot, fileKey));
+	if (file === undefined) {
+		return;
+	}
+	const source = fileSource(file, layout);
+	const [dir, owner] = source.split("/");
+	if (dir !== "agent-runs" || owner === undefined || !matchesFileKey(source, fileKey)) {
+		return;
+	}
+	return { file, owner };
+}
 
 async function collectBaseProjectFiles(
 	layout: ProjectLayout,
@@ -553,13 +576,49 @@ async function hasEligibleCandidate(
 	return false;
 }
 
+async function directRun(
+	input: ProjectFileDiscovery,
+	run: ReturnType<typeof indexedRun>,
+	baseFiles: readonly string[],
+): Promise<string[]> {
+	if (run === undefined) {
+		// For a pre-index ID try the active owners before walking sibling projects.
+		return discoverAgentRunFiles({ ...input, projectFiles: [] });
+	}
+	const hinted = baseFiles.filter((file) => basename(file).includes(run.owner));
+	for (const candidates of [hinted, baseFiles]) {
+		const owners = await matchingProjectOwners(
+			candidates,
+			new Set([run.owner]),
+			input.readHeader,
+		);
+		const owner = owners.get(run.owner);
+		if (owner !== undefined && (await input.belongs(owner))) {
+			input.ownerByFile.set(pathComparisonKey(run.file), owner);
+			return [run.file];
+		}
+	}
+	return [];
+}
 async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise<string[]> {
 	const archive = input.readHeader.archive;
+	const run = indexedRun(input);
+	if (
+		run !== undefined &&
+		[input.currentSessionId, input.layout.currentRunOwnerId].includes(run.owner)
+	) {
+		input.directOwnerFiles.add(pathComparisonKey(run.file));
+		return [run.file];
+	}
 	const baseFiles = await collectBaseProjectFiles(input.layout, input.currentFile, archive);
 	if (input.fileKeyMatch !== undefined) {
 		const directBase = baseFiles.filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(directBase, input.belongs)) {
 			return uniquePaths(directBase);
+		}
+		const directRuns = await directRun(input, run, baseFiles);
+		if (directRuns.length > 0) {
+			return directRuns;
 		}
 	}
 	const siblingDirs = await siblingSessionDirs(input.layout, archive);
@@ -589,6 +648,7 @@ async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise
 		belongs: input.belongs,
 		ownerByFile: input.ownerByFile,
 		directOwnerFiles: input.directOwnerFiles,
+		fileKeyMatch: input.fileKeyMatch,
 	});
 	const agentForks = collectDescendants(agentRunFiles, childrenByParent, visited);
 	return uniquePaths([...eligibleBase, ...forkFiles, ...agentRunFiles, ...agentForks]);
@@ -610,9 +670,10 @@ function sessionFileCandidates(
 export async function* scopedSessionFiles(
 	scope: SessionScope,
 	{ known, readHeader } = sessionScan(scope.signal),
+	resolvedLayout?: ProjectLayout,
 ): AsyncGenerator<ScopedSessionFile> {
 	scope.signal?.throwIfAborted();
-	const layout = await resolveProjectLayout(scope, readHeader);
+	const layout = resolvedLayout ?? (await resolveProjectLayout(scope, readHeader));
 	const ownerByFile = new Map<string, string>();
 	const directOwnerFiles = new Set<string>();
 	const belongs = membership({
@@ -638,6 +699,8 @@ export async function* scopedSessionFiles(
 		layout,
 		currentFile: scope.currentFile,
 		currentSessionId: scope.currentSessionId,
+		fileKey: scope.fileKey,
+		agentDir: scope.agentDir,
 		fileKeyMatch,
 		readHeader,
 		belongs,
@@ -664,10 +727,14 @@ export async function* scopedSessionFiles(
 	)) {
 		// Close each header stream before opening another.
 		if (await canScan(file)) {
+			const source = fileSource(file, layout);
+			if (source.startsWith("agent-runs/")) {
+				runLocators.set(`${layout.sessionsRoot}\0${shortKey(source)}`, file);
+			}
 			yield {
 				file,
 				candidates,
-				source: fileSource(file, layout),
+				source,
 				subagent: isSubagentFile(file, layout),
 			};
 		}

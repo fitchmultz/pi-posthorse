@@ -7,7 +7,7 @@ import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts
 import { gitWorktreeRoot, ignoreMissingPath } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
-import type { ArchiveCache } from "./sqlite-archive.ts";
+import type { ArchiveCache, CachedHeader } from "./sqlite-archive.ts";
 import type {
 	SessionScope,
 	SessionFile,
@@ -97,32 +97,38 @@ async function readDirEntries(path: string, archive?: ArchiveCache): Promise<Ses
 	}
 }
 
-/** Breadth-first, like readdirSync's recursive order, reading each level concurrently. */
-export async function sessionFiles(dir: string, archive?: ArchiveCache): Promise<string[]> {
-	const files: string[] = [];
-	let level = [dir];
-	while (level.length > 0) {
-		const next: string[] = [];
-		const entries = await Promise.all(level.map((path) => readDirEntries(path, archive)));
-		for (const [index, directory] of level.entries()) {
-			const listing = entries[index];
-			if (listing === undefined) {
-				continue;
+/** Scan each level concurrently for searches. A single-key lookup stops at its first match. */
+export async function sessionFiles(
+	dir: string,
+	archive?: ArchiveCache,
+	match?: (file: string) => boolean,
+): Promise<string[]> {
+	const files: string[][] = [];
+	const queue = [dir];
+	for (let index = 0; index < queue.length;) {
+		const batch = queue.slice(index, match === undefined ? queue.length : index + 1);
+		index += batch.length;
+		const entries = await Promise.all(
+			batch.map(async (path) => ({ path, listing: await readDirEntries(path, archive) })),
+		);
+		for (const { path, listing } of entries) {
+			const found = match === undefined ? undefined : listing.files.find(match);
+			if (found !== undefined) {
+				return [found];
 			}
-			for (const file of listing.files) {
-				files.push(file);
+			if (match === undefined) {
+				files.push(listing.files);
 			}
 			// Detached job control/log directories and browser captures aren't session trees.
 			for (const name of listing.dirs.filter(
 				(child) =>
 					child !== "background-commands" && child !== ".pi-agent-browser-artifacts",
 			)) {
-				next.push(join(directory, name));
+				queue.push(join(path, name));
 			}
 		}
-		level = next;
 	}
-	return files;
+	return files.flat();
 }
 
 type JournalStats = Map<string, FileStatFingerprint>;
@@ -209,7 +215,7 @@ function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
 	}
 }
 
-const cachedHeaders = new StatCache<SessionHeaderInfo | undefined>(MAX_CACHED_HEADERS);
+const cachedHeaders = new StatCache<CachedHeader>(MAX_CACHED_HEADERS);
 
 type HeaderChunkStep =
 	| { readonly done: true; readonly header: SessionHeaderInfo | undefined }
@@ -279,18 +285,15 @@ async function scanSessionHeader(
 	}
 }
 
+type HeaderContext = {
+	signal: AbortSignal | undefined;
+	known: JournalStats | undefined;
+	archive: ArchiveCache | undefined;
+};
 async function readSessionHeader(
 	file: string,
 	key: string,
-	{
-		signal,
-		known,
-		archive,
-	}: {
-		signal: AbortSignal | undefined;
-		known: JournalStats | undefined;
-		archive: ArchiveCache | undefined;
-	},
+	{ signal, known, archive }: HeaderContext,
 ): Promise<SessionHeaderInfo | undefined> {
 	signal?.throwIfAborted();
 	try {
@@ -299,18 +302,17 @@ async function readSessionHeader(
 			return undefined;
 		}
 		const cached = cachedHeaders.get(key, info);
+		let entry: CachedHeader;
 		if (cached !== undefined) {
-			return cached.value;
+			entry = cached.value;
+		} else {
+			const row = archive?.header(file, info);
+			const header = row === undefined ? await scanSessionHeader(file, signal) : row.value;
+			entry = { header };
+			cachedHeaders.set(key, info, entry);
 		}
-		const persisted = archive?.header(file, info);
-		if (persisted !== undefined) {
-			cachedHeaders.set(key, info, persisted.value);
-			return persisted.value;
-		}
-		const header = await scanSessionHeader(file, signal);
-		cachedHeaders.set(key, info, header);
-		archive?.saveHeader(file, info, header);
-		return header;
+		archive?.rememberHeader(file, info, entry);
+		return entry.header;
 	} catch (error) {
 		signal?.throwIfAborted();
 		if (isIgnorableDiscoveryError(error)) {
@@ -746,10 +748,9 @@ function existingAgentRunsDir(sessionsRoot: string, projectDir: string): string 
 
 function chooseSessionsRoot(localDir: string, rootDir: string): string {
 	const rootParent = dirname(rootDir);
-	if (basename(rootParent) === "sessions" || isEncodedSessionDir(basename(rootDir))) {
-		return rootParent;
-	}
-	return dirname(localDir);
+	return basename(rootParent) === "sessions" || isEncodedSessionDir(basename(rootDir))
+		? rootParent
+		: dirname(localDir);
 }
 
 async function resolveRootAgentRunMainLayout(
@@ -818,18 +819,20 @@ async function resolveMainSessionLayout(
 	};
 }
 
+export function projectRunContext(scope: SessionScope): AgentRunContext | undefined {
+	const currentFile = presentText(scope.currentFile);
+	return agentRunContext(currentFile === undefined ? scope.dir : dirname(currentFile));
+}
+
 export async function resolveProjectLayout(
 	scope: SessionScope,
 	readHeader: HeaderReader,
 ): Promise<ProjectLayout> {
-	const dir = resolve(scope.dir);
 	const cwd = resolve(scope.cwd);
-	const currentFile = presentText(scope.currentFile);
-	const runCtx = agentRunContext(currentFile === undefined ? dir : dirname(currentFile));
-	if (runCtx === undefined) {
-		return resolveMainSessionLayout(scope, dir, cwd, readHeader);
-	}
-	return resolveAgentRunLayout(scope, cwd, runCtx, readHeader);
+	const runCtx = projectRunContext(scope);
+	return runCtx === undefined
+		? resolveMainSessionLayout(scope, resolve(scope.dir), cwd, readHeader)
+		: resolveAgentRunLayout(scope, cwd, runCtx, readHeader);
 }
 
 export function fileSource(file: string, layout: ProjectLayout): string {

@@ -20,6 +20,7 @@ export type SessionScope = {
 	readonly parentSession?: string | undefined;
 	readonly signal?: AbortSignal | undefined;
 	readonly fileKey?: string | undefined;
+	readonly agentDir?: string | undefined;
 	/** Raw-text needles; files without any of them are skipped. */
 	readonly needles?: readonly string[] | undefined;
 };

@@ -10,6 +10,8 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -18,7 +20,8 @@ import { fileURLToPath } from "node:url";
 import type { FileStatFingerprint } from "../../src/bounded-cache.ts";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
 import { sessionListing } from "../../src/session-project-scope.ts";
-import { sessionScan } from "../../src/session-files.ts";
+import { scopedSessionFiles, sessionScan } from "../../src/session-files.ts";
+import { shortKey } from "../../src/message-text.ts";
 import { openArchive } from "../../src/sqlite-archive.ts";
 
 function fixture(t: TestContext) {
@@ -52,9 +55,13 @@ function fixture(t: TestContext) {
 			}),
 			"",
 		].join("\n");
-	const cold = (query: string) => {
+	const cold = (query: string, fork?: { dir: string; currentFile: string }) => {
 		const probe = fileURLToPath(new URL("../archive-probe.ts", import.meta.url));
-		const text = execFileSync(process.execPath, [probe, dir, root, query], {
+		const args = [probe, fork?.dir ?? dir, root, query];
+		if (fork !== undefined) {
+			args.push(fork.currentFile);
+		}
+		const text = execFileSync(process.execPath, args, {
 			encoding: "utf8",
 			env: { ...process.env, PI_CODING_AGENT_DIR: root },
 		});
@@ -71,6 +78,328 @@ function fixture(t: TestContext) {
 	};
 	return { root, dir, sessions, database, search, cold, journal };
 }
+
+await test("reading a child result by file key touches only the selected run, not its siblings", async (t) => {
+	const { root, dir, sessions, journal, cold } = fixture(t);
+	writeFileSync(join(dir, "owner.jsonl"), journal("owner"));
+	for (let i = 0; i < 100; i++) {
+		const run = join(sessions, "agent-runs", "owner", `run-${i}`);
+		const sibling = join(sessions, `project-${i}`, "nested");
+		mkdirSync(run, { recursive: true });
+		mkdirSync(sibling, { recursive: true });
+		writeFileSync(join(run, "child.jsonl"), journal(`child-${i}`));
+		writeFileSync(join(sibling, "other.jsonl"), journal(`other-${i}`));
+	}
+	const source = "agent-runs/owner/run-73/child.jsonl";
+	const fileKey = shortKey(source);
+	// Search in a separate process: this reader has no listings, headers or locators in memory.
+	assert.ok(JSON.stringify(cold("child-73").result).includes(`child-73@${fileKey}`));
+	const stats = t.mock.method(fs, "stat");
+	const reads = t.mock.method(fs, "readdir");
+	const opens = t.mock.method(fs, "open");
+	syncBuiltinESMExports();
+	try {
+		for (const agentDir of [root, undefined]) {
+			const found: string[] = [];
+			for await (const item of scopedSessionFiles({
+				dir,
+				cwd: root,
+				currentSessionId: "owner",
+				fileKey,
+				agentDir,
+			})) {
+				found.push(item.source);
+			}
+			assert.deepEqual(found, [source]);
+		}
+		assert.equal(reads.mock.callCount(), 0);
+		const touched = new Set(
+			[...stats.mock.calls, ...opens.mock.calls].map((call) => String(call.arguments[0])),
+		);
+		assert.deepEqual([...touched], [join(sessions, source)]);
+	} finally {
+		stats.mock.restore();
+		reads.mock.restore();
+		opens.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("an agent-run search satisfied by its branch skips sibling layout discovery", async (t) => {
+	const { root, sessions } = fixture(t);
+	const scope = { dir: join(sessions, "agent-runs", "owner", "run"), cwd: root };
+	mkdirSync(scope.dir, { recursive: true });
+	const source: HistorySource = {
+		launchScope: scope,
+		agentDir: () => root,
+		projectScope: () => scope,
+		projection: () => [],
+		branch: () =>
+			["one", "two"].map((id) => ({
+				type: "message",
+				id,
+				message: { role: "user", content: `branch marker ${id}` },
+			})),
+		entry: () => undefined,
+	};
+	const reads = t.mock.method(fs, "readdir");
+	syncBuiltinESMExports();
+	try {
+		const result = await historyMatches(
+			source,
+			{ op: "search", all: true, query: "branch marker", limit: 1 },
+			undefined,
+			(message) => {
+				throw new Error(message);
+			},
+		);
+		assert.ok(result.hits.some((hit) => hit.id === "two"));
+		assert.equal(reads.mock.callCount(), 0);
+	} finally {
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("a fork outside the sessions root persists its child locator under the ancestor layout", async (t) => {
+	const { root, dir, sessions, journal, cold } = fixture(t);
+	const local = join(root, "custom", "local");
+	const fork = { dir: local, currentFile: join(local, "fork.jsonl") };
+	mkdirSync(fork.dir, { recursive: true });
+	const parent = join(dir, "parent.jsonl");
+	writeFileSync(parent, journal("parent"));
+	writeFileSync(fork.currentFile, journal("fork", parent));
+	const source = "agent-runs/fork/run/child.jsonl";
+	mkdirSync(join(sessions, "agent-runs", "fork", "run"), { recursive: true });
+	writeFileSync(join(sessions, source), journal("child"));
+	const fileKey = shortKey(source);
+	assert.ok(JSON.stringify(cold("child", fork).result).includes(`child@${fileKey}`));
+	const replay = cold("child", fork);
+	assert.equal(replay.discoveryOpens, 0);
+	assert.ok(JSON.stringify(replay.result).includes(`child@${fileKey}`));
+	const reads = t.mock.method(fs, "readdir");
+	syncBuiltinESMExports();
+	try {
+		const found: string[] = [];
+		for await (const file of scopedSessionFiles({
+			...fork,
+			cwd: root,
+			currentSessionId: "fork",
+			agentDir: root,
+			fileKey,
+		})) {
+			found.push(file.source);
+		}
+		assert.deepEqual(found, [source]);
+		assert.equal(reads.mock.callCount(), 0);
+	} finally {
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("two custom launch roots each persist their shared ancestor from one process", async (t) => {
+	const { root, dir, journal, cold } = fixture(t);
+	const parent = join(dir, "parent.jsonl");
+	writeFileSync(parent, journal("parent"));
+	const fork = (id: string) => {
+		const home = join(root, id, "local");
+		mkdirSync(home, { recursive: true });
+		const currentFile = join(home, "fork.jsonl");
+		writeFileSync(currentFile, journal(id, parent));
+		return { dir: home, currentFile, cwd: root };
+	};
+	const first = fork("first");
+	const second = fork("second");
+	const search = async (scope: typeof first) =>
+		historyMatches(
+			{
+				launchScope: scope,
+				projectScope: () => scope,
+				agentDir: () => root,
+				branch: () => [],
+				projection: () => [],
+				entry: () => undefined,
+			},
+			{ op: "search", all: true, query: "parent" },
+			undefined,
+			(message) => {
+				throw new Error(message);
+			},
+		);
+	await search(first);
+	await search(second);
+	// The last writer's close can checkpoint each root's WAL.
+	await search(first);
+	await search(second);
+	const close = t.mock.method(DatabaseSync.prototype, "close");
+	await search(first);
+	await search(second);
+	assert.equal(close.mock.callCount(), 0);
+	const replay = cold("parent", second);
+	assert.ok(JSON.stringify(replay.result).includes("shared-marker parent"));
+	assert.equal(replay.discoveryOpens, 0);
+});
+
+await test("shared headers retain only the 16 most recently used archive identities", async (t) => {
+	const { root, dir, journal } = fixture(t);
+	const parent = join(dir, "ancestor.jsonl");
+	writeFileSync(parent, journal("ancestor"));
+	const read = async (index: number) => {
+		const archive = openArchive(root, join(root, `custom-${index}`));
+		try {
+			assert.equal(
+				(await sessionScan(undefined, archive).readHeader(parent))?.id,
+				"ancestor",
+			);
+		} finally {
+			archive.close();
+		}
+	};
+	for (let i = 0; i < 16; i++) {
+		await read(i);
+		await read(i);
+	}
+	await read(0);
+	const close = t.mock.method(DatabaseSync.prototype, "close");
+	await read(16);
+	await read(0);
+	assert.equal(close.mock.callCount(), 1);
+	await read(1);
+	assert.equal(close.mock.callCount(), 2);
+});
+
+await test("a pre-index child lookup stops at the matching directory instead of launching every probe", async (t) => {
+	const { root, dir, sessions, journal } = fixture(t);
+	const owner = join(sessions, "agent-runs", "owner");
+	for (let i = 0; i < 50; i++) {
+		const run = join(owner, `run-${i}`);
+		mkdirSync(run, { recursive: true });
+		writeFileSync(join(run, "child.jsonl"), journal(`child-${i}`));
+	}
+	const runs = await fs.readdir(owner, { withFileTypes: true });
+	const middle = Math.floor(runs.length / 2);
+	const target = runs[middle];
+	assert.ok(target);
+	const source = `agent-runs/owner/${target.name}/child.jsonl`;
+	const stats = t.mock.method(fs, "stat");
+	const reads = t.mock.method(fs, "readdir");
+	syncBuiltinESMExports();
+	try {
+		const found: string[] = [];
+		for await (const item of scopedSessionFiles({
+			dir,
+			cwd: root,
+			currentSessionId: "owner",
+			fileKey: shortKey(source),
+		})) {
+			found.push(item.source);
+		}
+		assert.deepEqual(found, [source]);
+		const expected = runs.slice(0, middle + 1).map((run) => join(owner, run.name));
+		for (const calls of [stats.mock.calls, reads.mock.calls]) {
+			const entered = calls
+				.map((call) => String(call.arguments[0]))
+				.filter((path) => path.startsWith(owner + sep) && !path.endsWith(".jsonl"));
+			assert.deepEqual(entered, expected);
+		}
+	} finally {
+		stats.mock.restore();
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("a recreated archive receives unchanged in-memory headers from the next search", async (t) => {
+	const { root, dir, sessions, database, search, journal, cold } = fixture(t);
+	const path = join(dir, "unchanged.jsonl");
+	writeFileSync(path, journal("unchanged"));
+	await search("unchanged");
+	unlinkSync(database);
+	// Another process may have already initialized the new database at this path.
+	const replacement = openArchive(root, sessions);
+	try {
+		assert.equal(replacement.header(path, statSync(path)), undefined);
+	} finally {
+		replacement.close();
+	}
+	assert.equal((await search("unchanged")).hits.length, 1);
+	const replay = cold("unchanged");
+	assert.equal(replay.discoveryOpens, 0);
+	assert.ok(JSON.stringify(replay.result).includes("shared-marker unchanged"));
+});
+
+for (const timing of ["between searches", "after commit before close", "at connection close"]) {
+	await test(`rebuilding the headers table ${timing} repopulates unchanged journals`, async (t) => {
+		const { root, sessions, dir, database, journal, search } = fixture(t);
+		const file = join(dir, "unchanged.jsonl");
+		writeFileSync(file, journal("unchanged"));
+		await search("unchanged");
+		const db = new DatabaseSync(database);
+		t.after(() => db.close());
+		const ddl = db.prepare("SELECT sql FROM sqlite_schema WHERE name='headers'").get()?.sql;
+		assert.ok(typeof ddl === "string");
+		const rebuild = () =>
+			db.exec(
+				`DROP TABLE headers; ${ddl}; CREATE INDEX runs ON headers(run_key) WHERE run_key IS NOT NULL;`,
+			);
+		const pending = timing === "between searches" ? undefined : openArchive(root, sessions);
+		try {
+			if (pending !== undefined) {
+				pending.saveHeader(file, statSync(file), { id: "unchanged", cwd: root });
+				await pending.persist();
+			}
+			if (timing === "at connection close") {
+				const close = t.mock.method(
+					DatabaseSync.prototype,
+					"close",
+					function (this: DatabaseSync) {
+						close.mock.restore();
+						this.close();
+						rebuild();
+					},
+				);
+			} else {
+				rebuild();
+			}
+		} finally {
+			pending?.close();
+		}
+		const count = db.prepare("SELECT count(*) AS n FROM headers");
+		assert.equal(count.get()?.n, 0);
+		await search("unchanged");
+		assert.equal(count.get()?.n, 1);
+	});
+}
+
+await test("warm project searches skip SQLite and cold opens do not renegotiate WAL", async (t) => {
+	const { dir, journal, search } = fixture(t);
+	const exec = t.mock.method(DatabaseSync.prototype, "exec");
+	const close = t.mock.method(DatabaseSync.prototype, "close");
+	writeFileSync(join(dir, "first.jsonl"), journal("first"));
+	const open = t.mock.method(fs, "open");
+	syncBuiltinESMExports();
+	try {
+		await search("absent");
+		assert.equal(close.mock.callCount(), 1);
+		assert.equal(open.mock.callCount(), 1);
+		await search("absent");
+		assert.equal(close.mock.callCount(), 2);
+		await search("absent");
+		assert.equal(close.mock.callCount(), 2);
+		assert.equal(open.mock.callCount(), 1);
+	} finally {
+		open.mock.restore();
+		syncBuiltinESMExports();
+	}
+	writeFileSync(join(dir, "second.jsonl"), journal("second"));
+	assert.equal((await search("second")).hits.length, 1);
+	assert.equal(close.mock.callCount(), 3);
+	assert.equal(
+		exec.mock.calls.filter((call) => /journal_mode\s*=\s*wal/iu.test(call.arguments[0])).length,
+		1,
+	);
+});
 
 await test("only project searches persist discovery; a new process skips every unchanged directory read and header open but still uses ripgrep", async (t) => {
 	const { root, dir, sessions, database, search, cold, journal } = fixture(t);
@@ -161,7 +490,7 @@ await test("a fresh process replaces an obsolete schema and preserves the rebuil
 		CREATE TABLE listings(path TEXT PRIMARY KEY);
 		PRAGMA user_version=0;`);
 	assert.deepEqual(cold("absent").result, JSON.parse(JSON.stringify(miss)));
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
 	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
 	assert.equal(
 		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
@@ -203,7 +532,6 @@ await test("a persisted listing is visible on the same cache and later pruning r
 		`${JSON.stringify({ type: "session", version: 3, id: "a", cwd: root })}\n${JSON.stringify({ type: "message", id: "m", parentId: null, message: { role: "user", content: "hello" } })}\n`,
 	);
 	const archive = openArchive(root, root);
-	assert.ok(archive);
 	const fileInfo = statSync(journalPath);
 	assert.equal(archive.header(journalPath, fileInfo), undefined);
 	const scan = sessionScan(undefined, archive);
@@ -255,7 +583,6 @@ await test("point lookups validate individual rows and saveListing prunes only i
 	const dirListing = join(dir, "root.jsonl");
 	const database = join(root, "cache", "posthorse", `${hash("sha256", root)}.sqlite`);
 	const archive = openArchive(root, root);
-	assert.ok(archive);
 	archive.saveHeader(removedListing, fingerprint(5), { id: "removed-a", cwd: root });
 	archive.saveHeader(dirListing, fingerprint(6), { id: "root", cwd: root });
 	archive.saveHeader(keptListing, fingerprint(7), { id: "kept-c" });
@@ -275,7 +602,6 @@ await test("point lookups validate individual rows and saveListing prunes only i
 	archive.close();
 
 	const reopened = openArchive(root, root);
-	assert.ok(reopened);
 	assert.deepEqual(reopened.listing(dir, fingerprint(1)), {
 		dirs: ["gone", "kept"],
 		files: [dirListing],
@@ -294,7 +620,6 @@ await test("point lookups validate individual rows and saveListing prunes only i
 	// A fresh cache instance has no in-memory listing yet; saving the changed directory
 	// must still fetch its previous row and prune vanished files and subtrees.
 	const writer = openArchive(root, root);
-	assert.ok(writer);
 	writer.saveListing(dir, fingerprint(1, 3_000), {
 		dirs: ["kept"],
 		files: [join(dir, "new.jsonl")],
