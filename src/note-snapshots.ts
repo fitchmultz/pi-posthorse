@@ -230,8 +230,6 @@ export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promi
 	return copyNote(note, notePath(binding, note.path));
 }
 
-// Only legacy directories without any owner marker expire by age.
-const LEGACY_CLAIM_AGE_MS = 60_000;
 function remainingMs(deadline: number): number {
 	return Math.max(0, Math.ceil(deadline - performance.now()));
 }
@@ -327,6 +325,18 @@ async function deadPublisher(
 	const live = pid === process.pid ? attempt.start : await processStart(pid, attempt.deadline);
 	return live !== "" && recorded !== live;
 }
+async function isUnmarkedClaim(claim: string): Promise<boolean> {
+	const info = await lstat(claim).catch(ignoreMissingPath);
+	if (info === undefined || !info.isDirectory()) {
+		return false;
+	}
+	try {
+		return (await readdir(claim)).length === 0;
+	} catch (error) {
+		ignoreMissingPath(error);
+		return false;
+	}
+}
 async function recoverClaim(claim: string, attempt: ClaimAttempt): Promise<void> {
 	const info = await lstat(claim).catch(ignoreMissingPath);
 	if (!info) {
@@ -342,7 +352,8 @@ async function recoverClaim(claim: string, attempt: ClaimAttempt): Promise<void>
 		) {
 			// A competing reaper cannot unlink a successor's unique marker.
 			await unlink(join(claim, marker));
-		} else if (markers.length !== 0 || Date.now() - info.mtimeMs < LEGACY_CLAIM_AGE_MS) {
+		} else {
+			// An unmarked legacy claim cannot be distinguished from a paused older publisher.
 			throw Object.assign(new Error(`Manifest already claimed: ${claim}`), {
 				code: "EEXIST",
 			});
@@ -380,6 +391,14 @@ async function claimManifest(path: string, claim: string): Promise<string | unde
 			if (await lstat(path).catch(ignoreMissingPath)) {
 				return undefined;
 			}
+			if (await isUnmarkedClaim(claim)) {
+				throw Object.assign(
+					new Error(
+						`Manifest claim ${claim} has no owner metadata and cannot be verified stale. Confirm no other Pi process is publishing ${path}, then remove that directory and retry.`,
+					),
+					{ code: "EBUSY" },
+				);
+			}
 			throw Object.assign(
 				new Error(`Timed out waiting for manifest publication at ${path}.`),
 				{
@@ -393,27 +412,31 @@ async function claimManifest(path: string, claim: string): Promise<string | unde
 	return undefined;
 }
 async function installClaim(claim: string, start: string): Promise<string | undefined> {
-	// Publish the owner and lock together. A directory rename cannot replace a nonempty claim.
+	// Write the complete owner marker first, then reserve the claim with an atomic mkdir
+	// so no existing claim, including an unmarked legacy one, can be replaced.
 	const stage = await mkdtemp(join(dirname(claim), ".staging-"));
 	const marker = `${process.pid}-${randomUUID()}`;
-	let staged = false;
+	const staged = join(stage, marker);
 	try {
-		await writeFile(join(stage, marker), start, { flag: "wx" });
-		staged = true;
-		await rename(stage, claim);
-		return join(claim, marker);
-	} catch (error) {
-		await rm(stage, { recursive: true, force: true });
-		const code = errorCode(error);
-		if (
-			staged &&
-			(code === "EEXIST" ||
-				code === "ENOTEMPTY" ||
-				(process.platform === "win32" && code === "EPERM"))
-		) {
-			return undefined;
+		await writeFile(staged, start, { flag: "wx" });
+		try {
+			await mkdir(claim);
+		} catch (error) {
+			const code = errorCode(error);
+			if (code === "EEXIST" || (process.platform === "win32" && code === "EPERM")) {
+				return undefined;
+			}
+			throw error;
 		}
-		throw error;
+		try {
+			await rename(staged, join(claim, marker));
+		} catch (error) {
+			await rmdir(claim).catch(ignoreMissingPath);
+			throw error;
+		}
+		return join(claim, marker);
+	} finally {
+		await rm(stage, { recursive: true, force: true });
 	}
 }
 /** A link publishes complete bytes without replacing a competing writer's manifest. */

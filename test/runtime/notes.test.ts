@@ -277,7 +277,7 @@ await test("a short in-flight identity probe cannot degrade a concurrent fork or
 		let now = 0;
 		Object.defineProperty(process, "platform", { value: "win32" });
 		performance.now = () => now;
-		const { lstat, rename } = fs;
+		const { lstat, mkdir, rename } = fs;
 		fs.lstat = async (file, ...args) => {
 			// Both probes request 900 ms, but the second deadline is 100 ms later.
 			if (file === path(first) || file === path(second)) now += 100;
@@ -290,14 +290,16 @@ await test("a short in-flight identity probe cannot degrade a concurrent fork or
 		};
 		fs.link = async () => { throw Object.assign(new Error("no links"), {code:"EPERM"}); };
 		let raced = false;
-		fs.rename = async (from,to) => {
-			if (to === path(first) + ".claim" && !raced) {
+		fs.mkdir = async (file, ...args) => {
+			if (file === path(first) + ".claim" && !raced) {
 				raced = true;
 				throw Object.assign(new Error("another writer"), {code:"EEXIST"});
 			}
-			if (to.endsWith(".claim")) {
-				const [marker] = await fs.readdir(from);
-				identities.push(await fs.readFile(join(from,marker),"utf8"));
+			return mkdir(file, ...args);
+		};
+		fs.rename = async (from,to) => {
+			if (to.startsWith(path(first)+".claim") || to.startsWith(path(second)+".claim")) {
+				identities.push(await fs.readFile(from,"utf8"));
 			}
 			return rename(from,to);
 		};
@@ -366,9 +368,8 @@ await test("an earlier fork stops waiting without cancelling a later fork's iden
 		};
 		fs.link=async()=>{throw Object.assign(new Error("no links"),{code:"EPERM"});};
 		fs.rename=async(from,to)=>{
-			if (to.endsWith(".claim")) {
-				const [marker]=await fs.readdir(from);
-				identities.push(await fs.readFile(join(from,marker),"utf8"));
+			if (to.startsWith(path(first)+".claim") || to.startsWith(path(second)+".claim")) {
+				identities.push(await fs.readFile(from,"utf8"));
 			}
 			return rename(from,to);
 		};
@@ -434,7 +435,11 @@ for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
 				false,
 			);
 			assert.deepEqual(
-				renames.mock.calls.map(({ arguments: [, destination] }) => destination),
+				renames.mock.calls.map(({ arguments: [, destination] }) =>
+					String(destination).startsWith(`${path}.claim${sep}`)
+						? `${path}.claim`
+						: destination,
+				),
 				[`${path}.claim`, path],
 			);
 			assert.equal(copies.mock.callCount(), 0);
@@ -484,7 +489,7 @@ await test("fork manifest publication preserves the first process's data", async
 	assert.deepEqual(readdirSync(container), ["manifest.json"]);
 });
 
-await test("without hard links a crashed or abandoned claim does not strand a fork", async (t) => {
+await test("without hard links an unmarked legacy claim fails closed and a dead marked claim recovers", async (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-abandoned-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const owner = requireValue(SessionManager.inMemory(root).getHeader());
@@ -509,6 +514,17 @@ await test("without hard links a crashed or abandoned claim does not strand a fo
 	try {
 		mkdirSync(claim, { recursive: true });
 		utimesSync(claim, 1, 1);
+		await assert.rejects(ensureManifest(binding), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.equal((error as NodeJS.ErrnoException).code, "EBUSY");
+			assert.match(error.message, /no owner metadata/);
+			assert.ok(error.message.includes(claim));
+			assert.match(error.message, /remove/);
+			return true;
+		});
+		assert.equal(existsSync(manifest), false);
+		assert.deepEqual(readdirSync(claim), []);
+		rmSync(claim, { recursive: true });
 		await ensureManifest(binding);
 		assert.equal(readFileSync(manifest, "utf8"), JSON.stringify(binding));
 		unlinkSync(manifest);
@@ -574,20 +590,20 @@ for (const contention of ["claimed", "win32 EPERM"]) {
 		const links = t.mock.method(fsPromises, "link", () => {
 			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 		});
-		const { rename } = fsPromises;
+		const { mkdir } = fsPromises;
 		const platform = requireValue(Object.getOwnPropertyDescriptor(process, "platform"));
-		const moves = t.mock.method(
+		const creates = t.mock.method(
 			fsPromises,
-			"rename",
-			async (...args: Parameters<typeof rename>) => {
-				if (args[1] === `${path}.claim`) {
+			"mkdir",
+			async (...args: Parameters<typeof mkdir>) => {
+				if (args[0] === `${path}.claim`) {
 					writeFileSync(path, winner, { flag: "wx" });
 					if (contention === "win32 EPERM") {
 						Object.defineProperty(process, "platform", { value: "win32" });
 						throw Object.assign(new Error("destination exists"), { code: "EPERM" });
 					}
 				}
-				await rename(...args);
+				await mkdir(...args);
 			},
 		);
 		syncBuiltinESMExports();
@@ -596,7 +612,7 @@ for (const contention of ["claimed", "win32 EPERM"]) {
 			assert.equal(readFileSync(path, "utf8"), winner);
 		} finally {
 			Object.defineProperty(process, "platform", platform);
-			moves.mock.restore();
+			creates.mock.restore();
 			links.mock.restore();
 			syncBuiltinESMExports();
 		}
@@ -696,7 +712,7 @@ await test("a recycled live PID with a different start time cannot retain a mani
 	}
 });
 
-for (const window of ["readdir", "unlink", "rmdir", "rename"] as const) {
+for (const window of ["readdir", "unlink", "mkdir"] as const) {
 	await test(`losing the stale claim ${window} race accepts the in-flight winner's manifest`, async (t) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-recovery-race-")));
 		t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -707,11 +723,7 @@ for (const window of ["readdir", "unlink", "rmdir", "rename"] as const) {
 		const claim = `${path}.claim`;
 		const marker = join(claim, `${process.pid}-${randomUUID()}`);
 		mkdirSync(claim, { recursive: true });
-		if (window === "unlink") {
-			writeFileSync(marker, "earlier-process-start");
-		} else {
-			utimesSync(claim, 1, 1);
-		}
+		writeFileSync(marker, "earlier-process-start");
 		const binding = {
 			version: 1,
 			kind: "fork",
@@ -747,7 +759,7 @@ for (const window of ["readdir", "unlink", "rmdir", "rename"] as const) {
 		const links = t.mock.method(fsPromises, "link", () => {
 			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 		});
-		const { readdir, unlink, rmdir, rename } = fsPromises;
+		const { mkdir, readdir, unlink } = fsPromises;
 		// Start the peer before the bounded claim wait; SDK loading is not contention.
 		const publishing = promisify(execFile)(
 			process.execPath,
@@ -784,21 +796,13 @@ for (const window of ["readdir", "unlink", "rmdir", "rename"] as const) {
 			async (file: Parameters<typeof unlink>[0]) =>
 				window === "unlink" && file === marker ? race(() => unlink(file)) : unlink(file),
 		);
-		const removals = t.mock.method(
+		const mkdirs = t.mock.method(
 			fsPromises,
-			"rmdir",
-			async (...args: Parameters<typeof rmdir>) =>
-				window === "rmdir" && args[0] === claim
-					? race(() => rmdir(...args))
-					: rmdir(...args),
-		);
-		const moves = t.mock.method(
-			fsPromises,
-			"rename",
-			async (...args: Parameters<typeof rename>) =>
-				window === "rename" && args[1] === claim
-					? race(() => rename(...args))
-					: rename(...args),
+			"mkdir",
+			async (...args: Parameters<typeof mkdir>) =>
+				window === "mkdir" && args[0] === claim
+					? race(() => mkdir(...args))
+					: mkdir(...args),
 		);
 		syncBuiltinESMExports();
 		try {
@@ -811,8 +815,7 @@ for (const window of ["readdir", "unlink", "rmdir", "rename"] as const) {
 		} finally {
 			listings.mock.restore();
 			unlinks.mock.restore();
-			removals.mock.restore();
-			moves.mock.restore();
+			mkdirs.mock.restore();
 			links.mock.restore();
 			syncBuiltinESMExports();
 			if (peer.stdin?.writable === true) {
