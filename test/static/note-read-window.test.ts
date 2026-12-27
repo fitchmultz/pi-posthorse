@@ -148,6 +148,71 @@ await test("readNoteWindow flushes truncated UTF-8 before an ASCII fast-path chu
 	}
 });
 
+await test("readNoteWindow revalidates cached lengths when a writer appends during a read", async (t) => {
+	const base = "a".repeat(200_000);
+	const appended = " appended text";
+	const path = writeTemporary(t, "growing.md", base);
+	const tailPath = writeTemporary(t, "growing-tail.md", "tail");
+	assert.deepEqual(await readNoteWindow(path, 0, 10), {
+		window: base.slice(0, 11),
+		offset: 0,
+		total: base.length,
+	});
+	assert.deepEqual(await readNoteWindow(tailPath, 0, 10), {
+		window: "tail",
+		offset: 0,
+		total: 4,
+	});
+	const pending = new Map<string, string>([
+		[path, appended],
+		[tailPath, appended],
+	]);
+	const open = fsPromises.open.bind(fsPromises);
+	const spy = t.mock.method(
+		fsPromises,
+		"open",
+		async (...args: Parameters<typeof fsPromises.open>) => {
+			const handle = await open(...args);
+			if (args[0] !== path && args[0] !== tailPath) {
+				return handle;
+			}
+			const stat = handle.stat.bind(handle);
+			let firstStat = true;
+			t.mock.method(handle, "stat", async (...params: Parameters<typeof handle.stat>) => {
+				const result = await stat(...params);
+				if (firstStat && typeof args[0] === "string") {
+					firstStat = false;
+					const suffix = pending.get(args[0]);
+					if (suffix !== undefined) {
+						pending.delete(args[0]);
+						fs.appendFileSync(args[0], suffix);
+					}
+				}
+				return result;
+			});
+			return handle;
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		const expected = base + appended;
+		assert.deepEqual(await readNoteWindow(path, 1000, 100), {
+			window: expected.slice(1000, 1101),
+			offset: 1000,
+			total: expected.length,
+		});
+		const expectedTail = `tail${appended}`;
+		assert.deepEqual(await readNoteWindow(tailPath, 4, 100), {
+			window: expectedTail.slice(4, 105),
+			offset: 4,
+			total: expectedTail.length,
+		});
+	} finally {
+		spy.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
 await test("readNoteWindow reuses cached lengths and invalidates on edits and binary changes", async (t) => {
 	const content = `${"a".repeat(1024 * 512)}${"é".repeat(1000)}`;
 	const path = writeTemporary(t, "large.md", content);

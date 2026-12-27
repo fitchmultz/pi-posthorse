@@ -30,7 +30,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import * as sdk from "@earendil-works/pi-coding-agent";
-import { StatCache } from "./bounded-cache.ts";
+import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { samePath } from "./paths.ts";
@@ -208,6 +208,53 @@ function cachedReadingTotal(
 	}
 	return total >= cachedTotal || total > start + limit ? cachedTotal : undefined;
 }
+type OpenFileCheck = {
+	readonly file: FileHandle;
+	readonly info: FileStatFingerprint;
+	readonly signal: AbortSignal | undefined;
+};
+async function fileStatMatches(check: OpenFileCheck): Promise<boolean> {
+	const current = await check.file.stat();
+	check.signal?.throwIfAborted();
+	return matchesStat(current, check.info);
+}
+type NotePage = {
+	readonly window: string;
+	readonly offset: number;
+	readonly total: number;
+};
+type CachedNote = {
+	readonly result?: NotePage | undefined;
+	readonly cachedTotal: number | undefined;
+};
+async function earlyCachedNote(
+	check: OpenFileCheck,
+	offset: number,
+	cachedTotal: number | undefined,
+): Promise<CachedNote> {
+	const total = cachedEndTotal(offset, cachedTotal);
+	if (total === undefined) {
+		return { cachedTotal };
+	}
+	if (!(await fileStatMatches(check))) {
+		return { cachedTotal: undefined };
+	}
+	return { result: { window: "", offset, total }, cachedTotal };
+}
+async function cachedNoteResult(
+	reader: NoteWindowReader,
+	check: OpenFileCheck,
+	cachedTotal: number | undefined,
+): Promise<CachedNote> {
+	const total = reader.stopTotal(cachedTotal);
+	if (total === undefined) {
+		return { cachedTotal };
+	}
+	if (!(await fileStatMatches(check))) {
+		return { cachedTotal: undefined };
+	}
+	return { result: reader.result(total), cachedTotal };
+}
 class NoteWindowReader {
 	readonly buffer = Buffer.alloc(64 * 1024);
 	readonly #decoder = new StringDecoder("utf8");
@@ -274,11 +321,13 @@ export async function readNoteWindow(
 	try {
 		const info = await file.stat();
 		signal?.throwIfAborted();
-		const cachedTotal = noteLengths.get(path, info)?.value;
-		const earlyTotal = cachedEndTotal(offset, cachedTotal);
-		if (earlyTotal !== undefined) {
-			return { window: "", offset, total: earlyTotal };
+		const check = { file, info, signal };
+		let cachedTotal = noteLengths.get(path, info)?.value;
+		const early = await earlyCachedNote(check, offset, cachedTotal);
+		if (early.result !== undefined) {
+			return early.result;
 		}
+		cachedTotal = early.cachedTotal;
 		const reader = new NoteWindowReader(offset, limit);
 		while (true) {
 			const { bytesRead } = await file.read(reader.buffer);
@@ -292,10 +341,11 @@ export async function readNoteWindow(
 				noteLengths.delete(path);
 				return;
 			}
-			const completeTotal = reader.stopTotal(cachedTotal);
-			if (completeTotal !== undefined) {
-				return reader.result(completeTotal);
+			const cached = await cachedNoteResult(reader, check, cachedTotal);
+			if (cached.result !== undefined) {
+				return cached.result;
 			}
+			cachedTotal = cached.cachedTotal;
 		}
 	} finally {
 		await file.close();
