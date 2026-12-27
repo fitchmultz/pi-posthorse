@@ -36,6 +36,14 @@ import { samePath } from "./paths.ts";
 const { CONFIG_DIR_NAME, getAgentDir } = sdk;
 const resolveGitPackagePath: unknown = Reflect.get(sdk, "resolveGitPackagePath");
 
+/** A discovered entry or one of its parent directories can disappear before use. */
+export function ignoreMissingPath(error: unknown): undefined {
+	const code = errorCode(error);
+	if (code !== "ENOENT" && code !== "ENOTDIR") {
+		throw error instanceof Error ? error : new Error(String(error));
+	}
+}
+
 async function lstatOrMissing(path: string) {
 	try {
 		return await lstat(path);
@@ -99,7 +107,7 @@ export function isPublicationTemporaryName(name: string): boolean {
 		name,
 	);
 }
-function publicationTemporaryPath(target: string): string {
+export function publicationTemporaryPath(target: string): string {
 	return join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
 }
 /** Same-directory replacement; pre-rename failures preserve the old note and its metadata. */

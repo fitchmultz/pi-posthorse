@@ -7,7 +7,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue, record, stringValue } from "../harness.ts";
 import { buildGuidance } from "../../src/budget.ts";
 import { wrapGuidanceSection } from "../../src/guidance-placement.ts";
-import { buildAutoHandoff } from "../../src/recovery.ts";
+import { buildAutoRecovery } from "../../src/recovery.ts";
 import {
 	type TestContext,
 	emptyProjection,
@@ -90,9 +90,9 @@ await test("a minimum-budget automatic record keeps a complete history pointer w
 		})),
 	];
 	for (const [index, entries] of branches.entries()) {
-		const handoff = buildAutoHandoff(entries, [], 1_000, {
+		const handoff = buildAutoRecovery(entries, [], 1_000, {
 			ownerQuestionRegistered: false,
-		});
+		}).handoff;
 		assert.ok(handoff.length <= 1_000);
 		assert.match(
 			handoff,
@@ -243,7 +243,7 @@ await test("long parent assignments share spare room without displacing earlier 
 	const prefix = "a".repeat(119);
 	const short = "b".repeat(210);
 	const render = (limit: number, expanded: boolean) =>
-		buildAutoHandoff(
+		buildAutoRecovery(
 			[
 				request("task", "Start."),
 				{
@@ -268,7 +268,7 @@ await test("long parent assignments share spare room without displacing earlier 
 			[],
 			limit,
 			{ ownerQuestionRegistered: false },
-		);
+		).handoff;
 	for (const limit of [1000, 2000, 2400]) {
 		const actual = render(limit, true);
 		assert.ok(actual.length <= limit);
@@ -1254,6 +1254,40 @@ await test("small-context configurations are unsupported; larger ones derive hon
 		);
 		assert.match(unknown, /not known until the next model response/);
 	}
+});
+
+await test("settlement drops prepared tool costs and run-specific hidden tools", async () => {
+	const { handlers, tools, context: base } = await setup();
+	const context = usageContext(base, 32_768, 1000);
+	tools.set("codemode", requireValue(tools.get("history")));
+	const prepare = (name: string) =>
+		projectContext(handlers, context, [
+			{
+				role: "system",
+				content: "",
+				timestamp: 0,
+				toolsAdded: [
+					{ name, description: "x".repeat(100_000), parameters: { type: "object" } },
+				],
+			},
+		]);
+	const reset = () => run(tools, "new_context", { handoff: "continue" }, context);
+	await requireValue(handlers.get("before_agent_start"))(
+		{
+			systemPromptOptions: { sections: {}, hiddenTools: ["hidden"] },
+		},
+		context,
+	);
+	prepare("hidden");
+	await reset();
+	prepare("visible");
+	await assert.rejects(reset(), /limit 0/u);
+	await handlers.get("session_shutdown")?.({ reason: "quit" }, context);
+	await assert.rejects(reset(), /limit 0/u);
+	await requireValue(handlers.get("agent_settled"))({}, context);
+	await reset();
+	prepare("hidden");
+	await assert.rejects(reset(), /limit 0/u);
 });
 
 await test("fresh payload budgets count the system prompt and cancel unsafe automatic recovery", async () => {

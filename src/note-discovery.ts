@@ -1,8 +1,8 @@
 import { readdir, stat } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { errorCode, presentText, type EntryLike } from "./contracts.ts";
-import { isPublicationTemporaryName } from "./files.ts";
+import { presentText, type EntryLike } from "./contracts.ts";
+import { ignoreMissingPath, isPublicationTemporaryName } from "./files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import type { NoteFile } from "./note-inventory.ts";
 import {
@@ -19,7 +19,6 @@ import {
 	scopesOf,
 	type ForkBinding,
 	type NoteAddress,
-	type NoteIdentity,
 	type NoteScope,
 	type NoteSeed,
 } from "./note-scopes.ts";
@@ -39,7 +38,6 @@ type DiscoveryOptions = {
 };
 type ComparisonOptions = DiscoveryOptions & { readonly notice: (message: string) => void };
 type DigestCache = {
-	readonly identity: NoteIdentity;
 	readonly digest: string;
 	readonly revision: number;
 };
@@ -51,12 +49,8 @@ async function projectScopes(
 		{ scope: { root: session.binding.root, scope: "" }, manifest: undefined },
 	];
 	const directory = join(session.binding.root, ".forks");
-	const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
-		if (errorCode(error) === "ENOENT") {
-			return [];
-		}
-		throw error;
-	});
+	const entries =
+		(await readdir(directory, { withFileTypes: true }).catch(ignoreMissingPath)) ?? [];
 	const candidates = entries.filter(
 		(entry) =>
 			!entry.name.startsWith(".staging-") && !(entry.isFile() && entry.name === ".DS_Store"),
@@ -145,12 +139,7 @@ async function readReference(
 	if (target.kind === "own") {
 		return;
 	}
-	const info = await stat(target.path).catch((error: unknown) => {
-		if (errorCode(error) === "ENOENT") {
-			return;
-		}
-		throw error;
-	});
+	const info = await stat(target.path).catch(ignoreMissingPath);
 	if (info?.isFile() !== true) {
 		return;
 	}
@@ -232,14 +221,10 @@ export class NoteDiscovery {
 			? previous.files
 			: undefined;
 	}
-	readonly #digests = new Map<string, DigestCache>();
+	readonly #digests = new WeakMap<DiscoveredNote, DigestCache>();
 	#knownDigest(note: DiscoveredNote, revision: number): string | undefined {
-		const cached = this.#digests.get(note.path);
-		if (
-			cached !== undefined &&
-			cached.revision === revision &&
-			sameIdentity(cached.identity, note)
-		) {
+		const cached = this.#digests.get(note);
+		if (cached?.revision === revision) {
 			return cached.digest;
 		}
 		if (revision === 0 && note.seed !== undefined && sameIdentity(note.seed.identity, note)) {
@@ -263,7 +248,7 @@ export class NoteDiscovery {
 			if (!sameIdentity(note, await stat(note.path))) {
 				return;
 			}
-			this.#digests.set(note.path, { identity: note, digest, revision });
+			this.#digests.set(note, { digest, revision });
 			return digest;
 		} catch (error) {
 			signal?.throwIfAborted();

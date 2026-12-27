@@ -522,16 +522,3 @@ export function sessionNotesEvidence(
 		},
 	};
 }
-export function renderSessionNotes(
-	chainEntries: readonly EntryLike[],
-	allEntries: readonly EntryLike[],
-	projected: readonly ProjectedEntry[],
-	options: NoteSources & {
-		readonly span: RetainedSpan | undefined;
-		readonly maxChars: number;
-	},
-): string | undefined {
-	return sessionNotesEvidence(chainEntries, allEntries, projected, options).section(
-		options.maxChars,
-	);
-}

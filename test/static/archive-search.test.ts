@@ -278,6 +278,36 @@ await test(
 	},
 );
 
+for (const mode of ["streaming", "indexed"]) {
+	await test(`${mode} history skips a journal removed immediately before open`, async (t) => {
+		const { file, write } = fixture(t);
+		write([user("gone", null, "needle")]);
+		const info = await fs.stat(file);
+		const { open } = fs;
+		const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+			if (args[0] === file) {
+				await fs.unlink(file);
+			}
+			return open(...args);
+		});
+		syncBuiltinESMExports();
+		try {
+			if (mode === "streaming") {
+				assert.deepEqual(await fullScan(file, "needle"), []);
+			} else {
+				await searchIndexed(file, { info, starts: [0] }, undefined, {
+					needed: () => "all",
+					match: () => assert.fail("removed journal produced a hit"),
+				});
+			}
+			assert.equal(spy.mock.callCount(), 1);
+		} finally {
+			spy.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
 await test("searchIndexed rejects a journal replaced between stat and open so streaming runs instead", async (t) => {
 	const { file, write } = fixture(t);
 	write([user("old", null, "beacon alpha")]);

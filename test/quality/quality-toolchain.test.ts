@@ -1,12 +1,68 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { objectValue, readObject } from "../../scripts/quality-settings.ts";
 import { repository, runCli } from "../quality-support.ts";
+
+for (const [signal, status] of [
+	["INT", 130],
+	["TERM", 143],
+] as const) {
+	await test(
+		`release controls reap npm and keep only explicit evidence on ${signal}`,
+		{
+			skip: process.platform === "win32",
+		},
+		(t) => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-controls-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			const evidence = signal === "TERM" ? join(root, "explicit") : "";
+			writeFileSync(
+				join(root, "npm"),
+				`#!/usr/bin/env bash
+if [[ "$1" == run ]]; then
+  echo "$$" > "$RUNNER_TEMP/pid"
+  kill -${signal} "$PPID"
+  sleep 1
+fi
+`,
+				{ mode: 0o755 },
+			);
+			const result = spawnSync("bash", ["scripts/release-quality-controls.sh"], {
+				cwd: repository,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: [root, process.env.PATH].join(delimiter),
+					RUNNER_TEMP: root,
+					PI_RELEASE_QUALITY_EVIDENCE: evidence,
+				},
+			});
+			assert.equal(result.status, status, result.stderr);
+			const pid = Number(readFileSync(join(root, "pid"), "utf8"));
+			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+			assert.deepEqual(
+				readdirSync(root).sort(),
+				evidence === "" ? ["npm", "pid"] : ["explicit", "npm", "pid"],
+			);
+			if (evidence !== "") {
+				assert.ok(existsSync(join(evidence, "baseline.raw.log")));
+			}
+		},
+	);
+}
 
 await test("the actual verify command rejects a different invoking npm before any child gate", async () => {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-toolchain-"));

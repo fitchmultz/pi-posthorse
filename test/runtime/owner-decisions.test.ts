@@ -11,7 +11,7 @@ import {
 	indexLine,
 	type RecoveryRecord,
 } from "../../src/recovery-records.ts";
-import { buildAutoHandoff } from "../../src/recovery.ts";
+import { buildAutoRecovery } from "../../src/recovery.ts";
 import { FIXTURE_PNG } from "../host-helpers.ts";
 
 const { buildSessionProjection, SessionManager } = sdk;
@@ -64,10 +64,10 @@ function reply(manager: sdk.SessionManager, details: unknown) {
 }
 function recover(manager: sdk.SessionManager, retained: string[] = [], registered = true) {
 	const entries = manager.getBranch();
-	return buildAutoHandoff(entries, buildSessionProjection(entries).entries, MAX_HANDOFF_CHARS, {
+	return buildAutoRecovery(entries, buildSessionProjection(entries).entries, MAX_HANDOFF_CHARS, {
 		ownerQuestionRegistered: registered,
 		retainedEntryIds: new Set(retained),
-	});
+	}).handoff;
 }
 function roll(manager: sdk.SessionManager, kept: string | null = null) {
 	manager.appendCompaction(
@@ -520,9 +520,9 @@ await test("adjacent context never takes room from the mission or directives and
 	manager.appendMessage({ role: "user", content: "Only the legend.", timestamp: 2 });
 	const entries = manager.getBranch();
 	const tightHandoff = (branch: typeof entries) =>
-		buildAutoHandoff(branch, buildSessionProjection(branch).entries, 2_000, {
+		buildAutoRecovery(branch, buildSessionProjection(branch).entries, 2_000, {
 			ownerQuestionRegistered: false,
-		});
+		}).handoff;
 	const tight = tightHandoff(entries);
 	assert.ok(tight.length <= 2_000);
 	assert.equal(

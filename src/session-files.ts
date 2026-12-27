@@ -3,13 +3,13 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
 import type { FileStatFingerprint } from "./bounded-cache.ts";
 import {
-	errorCode,
 	NESTED_QUESTION_TYPE,
 	PARENT_TASK_LABEL,
 	presentText,
 	type EntryLike,
 	type WindowedEntry,
 } from "./contracts.ts";
+import { ignoreMissingPath } from "./files.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
@@ -184,20 +184,22 @@ export async function* sessionWindowEntries(
 	wanted: LineFilter = () => true,
 	matcher?: LineMatcher,
 ): AsyncGenerator<WindowedEntry> {
-	if (!existsSync(file)) {
-		return;
-	}
 	const project = windowProjection();
-	for await (const line of sessionLines(file, signal, matcher)) {
-		const candidate = await readEntry(line, wanted);
-		if (candidate === undefined) {
-			continue;
+	try {
+		for await (const line of sessionLines(file, signal, matcher)) {
+			const candidate = await readEntry(line, wanted);
+			if (candidate === undefined) {
+				continue;
+			}
+			const state = project(candidate.entry);
+			const item = candidate.selected ? toWindowedEntry(candidate.entry, state) : undefined;
+			if (item !== undefined) {
+				yield item;
+			}
 		}
-		const state = project(candidate.entry);
-		const item = candidate.selected ? toWindowedEntry(candidate.entry, state) : undefined;
-		if (item !== undefined) {
-			yield item;
-		}
+	} catch (error) {
+		signal?.throwIfAborted();
+		ignoreMissingPath(error);
 	}
 }
 /** Bound each prefilter batch while preserving the order chosen by newestFirst. */
@@ -301,10 +303,8 @@ async function agentRunOwnerDirs(
 	try {
 		return new Set((await sessionListing(agentRunsDir, archive)).dirs);
 	} catch (error) {
-		if (errorCode(error) === "ENOENT") {
-			return new Set();
-		}
-		throw error;
+		ignoreMissingPath(error);
+		return new Set();
 	}
 }
 
@@ -430,10 +430,8 @@ async function siblingSessionDirs(
 			.map((name) => join(layout.sessionsRoot, name))
 			.filter((dir) => !excluded.has(pathComparisonKey(dir)));
 	} catch (error) {
-		if (errorCode(error) === "ENOENT") {
-			return [];
-		}
-		throw error;
+		ignoreMissingPath(error);
+		return [];
 	}
 }
 

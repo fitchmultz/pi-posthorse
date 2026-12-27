@@ -183,15 +183,15 @@ export function createPosthorse(
 			guidance,
 			projection,
 		});
+		const resetPrompt = () => {
+			preparedTokens = undefined;
+			promptOptions = undefined;
+		};
+		pi.on("agent_settled", resetPrompt);
+		pi.on("session_tree", resetPrompt);
 		pi.on("session_start", async (_event, ctx) => {
-			preparedTokens = undefined;
+			resetPrompt();
 			await notes.get(ctx);
-		});
-		pi.on("session_tree", () => {
-			preparedTokens = undefined;
-		});
-		pi.on("session_shutdown", () => {
-			preparedTokens = undefined;
 		});
 		registerNoteGuards(pi, notes);
 		registerNotes(pi, policy, pages, notes);

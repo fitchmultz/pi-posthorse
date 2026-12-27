@@ -262,18 +262,6 @@ export function persistSuppressedReminders(
 		entryIds: [...entryIds],
 	} satisfies SuppressedReminderRecord);
 }
-/**
- * Reminders that no longer describe this window or budget leave the context. When Pi compaction is
- * off, no reminder can fire again, so every reminder is stale.
- */
-export function staleReminderPredicate(
-	messages: readonly ContextMessage[],
-	ctx: SessionContext,
-	host: PolicyContext,
-	reminders: ReminderLookup,
-): StaleReminderPredicate {
-	return reminderFilter(messages, ctx, host, reminders).stale;
-}
 const REMINDER_BUFFER_TOKENS = 32_000;
 type ReminderDecision =
 	| {

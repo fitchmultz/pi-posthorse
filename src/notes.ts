@@ -32,7 +32,7 @@ import {
 	type PolicyContext,
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
-import { isBinary, publishFile, readNoteWindow } from "./files.ts";
+import { ignoreMissingPath, isBinary, publishFile, readNoteWindow } from "./files.ts";
 import { notePath, scopeDirectory } from "./note-scopes.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import {
@@ -383,9 +383,13 @@ async function noteHits(
 				if (lastMiss.get(note) === filter.lower) {
 					return [];
 				}
+				const bytes = await readFile(note.path, { signal }).catch(ignoreMissingPath);
+				if (bytes === undefined) {
+					return [];
+				}
 				const hits = matchingLines(
 					() => noteLabel(note, session, inventory.labeled),
-					await readFile(note.path, { signal }),
+					bytes,
 					filter,
 				);
 				if (hits.length === 0) {

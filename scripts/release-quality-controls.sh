@@ -4,11 +4,34 @@ set -euo pipefail
 source_root="$(git rev-parse --show-toplevel)"
 source_sha="$(git rev-parse --verify 'HEAD^{commit}')"
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-release-quality.XXXXXX")"
+child=
+cleanup() {
+  trap '' INT TERM
+  if [[ -n "$child" ]]; then
+    kill -TERM -- "-$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Give npm and all its gates their own process group so cancellation reaches both.
+set -m
+run_npm() {
+  local status=0
+  npm "$@" &
+  child=$!
+  wait "$child" || status=$?
+  child=
+  return "$status"
+}
+
 worktree="$scratch/checkout"
-evidence="${PI_RELEASE_QUALITY_EVIDENCE:-$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-quality-evidence.XXXXXX")}"
+evidence="${PI_RELEASE_QUALITY_EVIDENCE:-$scratch/evidence}"
 mkdir -p "$evidence"
 evidence="$(cd "$evidence" && pwd -P)"
-trap 'rm -rf -- "$scratch"' EXIT
 
 # Use the candidate's real verify pipeline, with one product module and one test.
 # A failed gate must not hide failures (or successes) from the remaining gates.
@@ -28,15 +51,18 @@ ln -s "$source_root/node_modules" node_modules
 {
   printf 'source=%s\ntree=%s\n' "$source_sha" "$source_tree"
   node --version
-  npm --version
-  npm ls --depth=0
-} | tee "$evidence/source.txt"
-printf 'Evidence: %s\n' "$evidence"
+  run_npm --version
+  run_npm ls --depth=0
+} > "$evidence/source.txt"
+cat "$evidence/source.txt"
+if [[ -n "${PI_RELEASE_QUALITY_EVIDENCE:-}" ]]; then
+  printf 'Evidence: %s\n' "$evidence"
+fi
 
 run_command() {
   local name=$1 script=$2 status=0
   printf '\n--- %s: npm run %s ---\n' "$name" "$script"
-  npm run "$script" > "$evidence/$name.raw.log" 2>&1 || status=$?
+  run_npm run "$script" > "$evidence/$name.raw.log" 2>&1 || status=$?
   if ! node --input-type=module - "$evidence/$name.raw.log" "$evidence/$name.log" <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";

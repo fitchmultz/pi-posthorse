@@ -9,6 +9,7 @@ import fs, {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	unlinkSync,
@@ -26,6 +27,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createEditTool, SessionManager } from "@earendil-works/pi-coding-agent";
 import { isCallable, requireValue, record, stringValue } from "../harness.ts";
 import { forkScope, NOTES_BINDING } from "../../src/note-scopes.ts";
+import { ensureManifest } from "../../src/note-snapshots.ts";
 import { setup, toolText, run, notesIn } from "../posthorse-helpers.ts";
 
 await test("append reads only the final byte, including queued appends to an unterminated note", async (t) => {
@@ -118,6 +120,213 @@ await test("folder pages and local writes reuse siblings, including their search
 	}
 });
 
+await test("a malformed fork header rejects note ownership before creating a scope", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-header-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const sessionManager = SessionManager.inMemory(cwd);
+	sessionManager.newSession({ parentSession: join(cwd, "parent.jsonl") });
+	const header = requireValue(sessionManager.getHeader());
+	t.mock.method(sessionManager, "getHeader", () => ({ ...header, timestamp: "not a date" }));
+	const { tools, context } = await setup();
+	await assert.rejects(
+		run(tools, "notes", { op: "list" }, { ...context, cwd, sessionManager }),
+		/invalid session timestamp/iu,
+	);
+	assert.equal(existsSync(join(cwd, ".pi", "notes", ".forks")), false);
+});
+
+await test("concurrent first writes in a fork never read a partial manifest", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-publish-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const sessionManager = SessionManager.inMemory(cwd);
+	sessionManager.newSession({ parentSession: join(cwd, "parent.jsonl") });
+	const scope = join(cwd, ".pi", "notes", forkScope(requireValue(sessionManager.getHeader())));
+	const { tools, context } = await setup();
+	const write = (path: string) =>
+		requireValue(tools.get("notes")).execute(
+			path,
+			{ op: "write", path, content: path },
+			undefined,
+			{ ...context, cwd, sessionManager },
+		);
+	// Pause the first exclusive write after creation, before any bytes are visible.
+	const { writeFile } = fsPromises;
+	const writing = mock.method(
+		fsPromises,
+		"writeFile",
+		async (...args: Parameters<typeof writeFile>) => {
+			writing.mock.restore();
+			syncBuiltinESMExports();
+			const [path, data, options] = args;
+			assert.equal(typeof path, "string");
+			const handle = await fsPromises.open(stringValue(path), "wx");
+			try {
+				await write("second");
+				await handle.writeFile(data, options);
+			} finally {
+				await handle.close();
+			}
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await write("first");
+	} finally {
+		writing.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.deepEqual(readdirSync(scope).sort(), ["first", "second"]);
+	assert.deepEqual(readdirSync(join(scope, "..")).sort(), ["manifest.json", "notes"]);
+});
+
+for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
+	await test(`fork manifests publish one complete file when links return ${code}`, async (t) => {
+		const root = mkdtempSync(join(tmpdir(), "posthorse-no-links-"));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const owner = requireValue(SessionManager.inMemory(root).getHeader());
+		const scope = forkScope(owner);
+		const container = join(root, scope, "..");
+		const path = join(container, "manifest.json");
+		const links = mock.method(fsPromises, "link", () => {
+			throw Object.assign(new Error("no links"), { code });
+		});
+		const writes = mock.method(fsPromises, "writeFile");
+		const renames = mock.method(fsPromises, "rename");
+		syncBuiltinESMExports();
+		try {
+			const publish = (name: string) =>
+				ensureManifest({
+					version: 1,
+					kind: "fork",
+					owner,
+					root,
+					scope,
+					source: null,
+					seeds: [],
+					absent: [name],
+				});
+			await Promise.all([publish("one"), publish("two")]);
+			const first = readFileSync(path, "utf8");
+			await publish("three");
+			assert.equal(readFileSync(path, "utf8"), first);
+			assert.deepEqual(readdirSync(container), ["manifest.json"]);
+			assert.equal(
+				writes.mock.calls.some(({ arguments: [file] }) => file === path),
+				false,
+			);
+			assert.deepEqual(
+				renames.mock.calls.map(({ arguments: [, destination] }) => destination),
+				[path],
+			);
+		} finally {
+			links.mock.restore();
+			writes.mock.restore();
+			renames.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+await test("fork manifest publication preserves the first process's data", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-fork-race-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const binding = { version: 1, kind: "fork", owner, scope, root, source: null, seeds: [] };
+	const script = `
+			import { ensureManifest, readManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+			const binding = JSON.parse(process.argv[1]);
+			await ensureManifest(binding);
+			const winner = await readManifest(process.argv[2]);
+			console.log(winner.absent[0]);
+		`;
+	const results = await Promise.allSettled(
+		["first", "second"].map((name) =>
+			promisify(execFile)(process.execPath, [
+				"--input-type=module",
+				"-e",
+				script,
+				JSON.stringify({ ...binding, absent: [name] }),
+				join(root, scope),
+			]),
+		),
+	);
+	const published = results.map((result) => {
+		if (result.status === "rejected") {
+			assert.fail(String(result.reason));
+		}
+		return result.value.stdout.trim();
+	});
+	assert.equal(published[0], published[1]);
+	assert.ok(["first", "second"].includes(requireValue(published[0])));
+	assert.deepEqual(readdirSync(container), ["manifest.json"]);
+});
+
+await test("without hard links a second process cannot publish between the check and rename", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const path = join(container, "manifest.json");
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: ["first"],
+	} as const;
+	const script = `
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		fs.link = async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); };
+		syncBuiltinESMExports();
+		try {
+			await ensureManifest({ ...JSON.parse(process.argv[1]), absent: ["second"] });
+			console.log("published");
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			console.log("contended");
+		}
+	`;
+	const links = mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const { rename } = fsPromises;
+	const renames = mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			const { stdout } = await promisify(execFile)(process.execPath, [
+				"--input-type=module",
+				"-e",
+				script,
+				JSON.stringify(binding),
+			]);
+			assert.equal(stdout.trim(), "contended");
+			assert.equal(existsSync(path), false);
+			assert.ok(existsSync(`${path}.claim`));
+			return rename(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest(binding);
+		assert.equal(renames.mock.callCount(), 1);
+		assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
+		assert.deepEqual(readdirSync(container), ["manifest.json"]);
+	} finally {
+		links.mock.restore();
+		renames.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
 await test("fork appends reuse validated manifests and refresh adopted copy groups", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-adopt-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -150,6 +359,22 @@ await test("fork appends reuse validated manifests and refresh adopted copy grou
 	assert.equal(readFileSync(join(root, "task"), "utf8"), "parent");
 	await write("parent");
 	assert.match(await list(), /task \[current; read .+; identical copies:/u);
+	// Moving the directory away and back preserves the file's inode and timestamps.
+	const parked = join(cwd, "parked");
+	renameSync(join(root, scope), parked);
+	assert.doesNotMatch(await list(), /identical copies/u);
+	renameSync(parked, join(root, scope));
+	const streams = mock.method(fs, "createReadStream");
+	syncBuiltinESMExports();
+	try {
+		assert.match(await list(), /identical copies/u);
+		assert.ok(
+			streams.mock.calls.some(({ arguments: [path] }) => path === join(root, scope, "task")),
+		);
+	} finally {
+		streams.mock.restore();
+		syncBuiltinESMExports();
+	}
 	const search = async () => toolText(await notes({ op: "search", query: "updated" }));
 	assert.match(await search(), /No notes match/u);
 	const reads = mock.method(fsPromises, "readFile");
@@ -693,6 +918,35 @@ async function withObservedStats<T>(
 		observed.mock.restore();
 		syncBuiltinESMExports();
 	}
+}
+
+for (const change of ["remove file", "remove folder", "replace folder with file"]) {
+	await test(`notes search keeps sibling hits after stat: ${change}`, async (t) => {
+		const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-search-")));
+		t.after(() => rmSync(cwd, { recursive: true, force: true }));
+		const root = join(cwd, ".pi", "notes");
+		const target = join(root, "gone");
+		mkdirSync(root, { recursive: true });
+		writeFileSync(join(root, "kept"), "needle");
+		if (change === "remove file") {
+			writeFileSync(target, "needle");
+		} else {
+			mkdirSync(target);
+		}
+		const { tools, context } = await setup();
+		const result = await withObservedStats(
+			(path) => {
+				if (path === target) {
+					rmSync(target, { recursive: true });
+					if (change === "replace folder with file") {
+						writeFileSync(target, "replacement");
+					}
+				}
+			},
+			() => run(tools, "notes", { op: "search", query: "needle" }, { ...context, cwd }),
+		);
+		assert.equal(toolText(result), "kept:1: needle");
+	});
 }
 
 await test("notes list and search skip entries removed while an earlier folder is walked", async () => {

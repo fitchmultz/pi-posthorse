@@ -2,6 +2,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { MAX_INDEX_ROWS, type ArchiveOffsets } from "./archive-filter.ts";
 import { matchesStat, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, WindowedEntry } from "./contracts.ts";
+import { ignoreMissingPath } from "./files.ts";
 import { toWindowedEntry, windowProjection, type HistoryState } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
 import { entryHead } from "./session-files.ts";
@@ -171,7 +172,10 @@ export async function searchIndexed(
 	signal: AbortSignal | undefined,
 	visit: Visit,
 ): Promise<boolean> {
-	const handle = await open(file, "r");
+	const handle = await open(file, "r").catch(ignoreMissingPath);
+	if (handle === undefined) {
+		return true;
+	}
 	try {
 		const { info, starts } = candidates;
 		if (!matchesStat(await handle.stat(), info)) {
