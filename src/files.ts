@@ -223,38 +223,11 @@ type NotePage = {
 	readonly offset: number;
 	readonly total: number;
 };
-type CachedNote = {
-	readonly result?: NotePage | undefined;
-	readonly cachedTotal: number | undefined;
+type NoteRead = OpenFileCheck & {
+	readonly path: string;
+	readonly offset: number;
+	readonly limit: number;
 };
-async function earlyCachedNote(
-	check: OpenFileCheck,
-	offset: number,
-	cachedTotal: number | undefined,
-): Promise<CachedNote> {
-	const total = cachedEndTotal(offset, cachedTotal);
-	if (total === undefined) {
-		return { cachedTotal };
-	}
-	if (!(await fileStatMatches(check))) {
-		return { cachedTotal: undefined };
-	}
-	return { result: { window: "", offset, total }, cachedTotal };
-}
-async function cachedNoteResult(
-	reader: NoteWindowReader,
-	check: OpenFileCheck,
-	cachedTotal: number | undefined,
-): Promise<CachedNote> {
-	const total = reader.stopTotal(cachedTotal);
-	if (total === undefined) {
-		return { cachedTotal };
-	}
-	if (!(await fileStatMatches(check))) {
-		return { cachedTotal: undefined };
-	}
-	return { result: reader.result(total), cachedTotal };
-}
 class NoteWindowReader {
 	readonly buffer = Buffer.alloc(64 * 1024);
 	readonly #decoder = new StringDecoder("utf8");
@@ -307,6 +280,34 @@ class NoteWindowReader {
 		return { window: this.window, offset: this.start, total };
 	}
 }
+async function scanNoteWindow(
+	read: NoteRead,
+	cachedTotal: number | undefined,
+): Promise<NotePage | undefined> {
+	const { file, info, signal, offset, limit } = read;
+	let total = cachedTotal;
+	const reader = new NoteWindowReader(offset, limit);
+	while (true) {
+		const { bytesRead } = await file.read(reader.buffer);
+		signal?.throwIfAborted();
+		if (bytesRead === 0) {
+			reader.flush();
+			noteLengths.set(read.path, info, reader.total);
+			return reader.result();
+		}
+		if (!reader.consume(reader.buffer.subarray(0, bytesRead))) {
+			noteLengths.delete(read.path);
+			return;
+		}
+		const completeTotal = reader.stopTotal(total);
+		if (completeTotal !== undefined) {
+			if (await fileStatMatches(read)) {
+				return reader.result(completeTotal);
+			}
+			total = undefined;
+		}
+	}
+}
 /** Count UTF-16 code units, retaining only the requested page. Binary notes have no text window. */
 export async function readNoteWindow(
 	path: string,
@@ -321,32 +322,16 @@ export async function readNoteWindow(
 	try {
 		const info = await file.stat();
 		signal?.throwIfAborted();
-		const check = { file, info, signal };
+		const read: NoteRead = { path, file, info, signal, offset, limit };
 		let cachedTotal = noteLengths.get(path, info)?.value;
-		const early = await earlyCachedNote(check, offset, cachedTotal);
-		if (early.result !== undefined) {
-			return early.result;
+		const earlyTotal = cachedEndTotal(offset, cachedTotal);
+		if (earlyTotal !== undefined) {
+			if (await fileStatMatches(read)) {
+				return { window: "", offset, total: earlyTotal };
+			}
+			cachedTotal = undefined;
 		}
-		cachedTotal = early.cachedTotal;
-		const reader = new NoteWindowReader(offset, limit);
-		while (true) {
-			const { bytesRead } = await file.read(reader.buffer);
-			signal?.throwIfAborted();
-			if (bytesRead === 0) {
-				reader.flush();
-				noteLengths.set(path, info, reader.total);
-				return reader.result();
-			}
-			if (!reader.consume(reader.buffer.subarray(0, bytesRead))) {
-				noteLengths.delete(path);
-				return;
-			}
-			const cached = await cachedNoteResult(reader, check, cachedTotal);
-			if (cached.result !== undefined) {
-				return cached.result;
-			}
-			cachedTotal = cached.cachedTotal;
-		}
+		return await scanNoteWindow(read, cachedTotal);
 	} finally {
 		await file.close();
 	}

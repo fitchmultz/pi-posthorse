@@ -196,6 +196,7 @@ export class ArchiveCache {
 				JSON.stringify(listing.dirs),
 				files,
 			);
+			this.listings?.delete(path);
 		});
 	}
 	private prune(path: string, previous: readonly string[], current: readonly string[]): void {

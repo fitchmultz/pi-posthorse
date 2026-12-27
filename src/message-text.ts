@@ -176,14 +176,21 @@ function blockText(part: unknown): string {
 	}
 	return `${toolIdentity(call.name, call.namespace)} ${safeJsonStringify(call.arguments ?? {})}${call.id === undefined ? "" : `\nCall ID: ${call.id}`}${executionArgumentsText(call)}`;
 }
-export function contentText(content: unknown): string {
+export function contentTextParts(content: unknown): readonly string[] {
 	if (typeof content === "string") {
-		return content;
+		return content === "" ? [] : [content];
 	}
-	return (unknownArray(content) ?? [])
-		.map(blockText)
-		.filter((text) => text !== "")
-		.join("\n");
+	const parts: string[] = [];
+	for (const part of unknownArray(content) ?? []) {
+		const text = blockText(part);
+		if (text !== "") {
+			parts.push(text);
+		}
+	}
+	return parts;
+}
+export function contentText(content: unknown): string {
+	return typeof content === "string" ? content : contentTextParts(content).join("\n");
 }
 export type SkillInvocation = { name: string; start: number; argsStart: number; end: number };
 /** Pi restores queued prompts joined by blank lines. Only look for another command

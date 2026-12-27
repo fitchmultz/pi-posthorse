@@ -13,6 +13,7 @@ import { nestedAnswer } from "./owner-answers.ts";
 import {
 	assistantFailure,
 	contentText,
+	contentTextParts,
 	excerptAround,
 	journalImages,
 	journalMedia,
@@ -60,55 +61,88 @@ function entryLabel(entry: EntryLike, delegated: boolean): string {
 		? `[custom:${entry.customType ?? "unknown"}]`
 		: `[${entry.type ?? "unknown"}]`;
 }
-function flattenMessage(message: MessageLike): string {
-	if (message.role === "bashExecution") {
-		if (message.excludeFromContext === true) {
-			return "(excluded from model context by Pi)";
+function messageTextParts(message: MessageLike): readonly string[] {
+	if (typeof message.content === "string") {
+		if (message.content !== "") {
+			return [message.content];
 		}
-		return `$ ${message.command ?? ""}\n${message.output ?? ""}`;
+	} else {
+		const parts = contentTextParts(message.content);
+		if (parts.length > 0) {
+			return parts;
+		}
+	}
+	if (message.role === "system" && isRecord(message.sections)) {
+		const sections: string[] = [];
+		for (const section of Object.values(message.sections)) {
+			if (typeof section === "string" && section !== "") {
+				sections.push(section);
+			}
+		}
+		if (sections.length > 0) {
+			return [sections.join("\n\n")];
+		}
+	}
+	return [];
+}
+function messageBodyParts(message: MessageLike): readonly string[] {
+	if (message.role === "bashExecution") {
+		return [
+			message.excludeFromContext === true
+				? "(excluded from model context by Pi)"
+				: `$ ${message.command ?? ""}\n${message.output ?? ""}`,
+		];
 	}
 	const identity =
 		message.role === "toolResult"
 			? `Tool: ${toolIdentity(message.toolName, message.namespace)}${message.toolCallId === undefined ? "" : `\nCall ID: ${message.toolCallId}`}`
 			: "";
-	const parts = [
-		textOf(message),
+	return [
+		...messageTextParts(message),
 		assistantFailure(message),
 		mediaSummary(journalMedia(message.content)),
 		identity,
-	];
-	return parts.filter((part) => part !== "").join("\n");
+	].filter((part) => part !== "");
 }
-export function flattenEntry(
-	entry: EntryLike,
-	label = entryLabel(entry, false),
-): string | undefined {
+function contentBodyParts(content: unknown): readonly string[] {
+	return [...contentTextParts(content), mediaSummary(journalMedia(content))].filter(
+		(part) => part !== "",
+	);
+}
+function entryBodyParts(entry: EntryLike): readonly string[] | undefined {
 	switch (entry.type) {
 		case "message":
-			return `${label} ${flattenMessage(entry.message ?? {})}`;
+			return messageBodyParts(entry.message ?? {});
 		case "compaction":
-		case "branch_summary":
-			return `${label} ${entry.summary ?? ""}`;
+		case "branch_summary": {
+			const summary = entry.summary ?? "";
+			return summary === "" ? [] : [summary];
+		}
 		case "custom_message":
-			return `${label} ${entryBodyText(entry.content)}`;
+			return contentBodyParts(entry.content);
 		case "custom": {
 			const answer = nestedAnswer(entry);
-			return answer === undefined ? undefined : `${label} ${answer}`;
+			if (answer === undefined) {
+				return undefined;
+			}
+			return answer === "" ? [] : [answer];
 		}
 		case "context_edit":
 			return entry.replacement === undefined || entry.replacement === null
 				? undefined
-				: `${label} ${entryBodyText(entry.replacement.content)}`;
+				: contentBodyParts(entry.replacement.content);
 		case undefined:
 			return undefined;
 		default:
 			return undefined;
 	}
 }
-function entryBodyText(content: unknown): string {
-	return [contentText(content), mediaSummary(journalMedia(content))]
-		.filter((part) => part !== "")
-		.join("\n");
+export function flattenEntry(
+	entry: EntryLike,
+	label = entryLabel(entry, false),
+): string | undefined {
+	const parts = entryBodyParts(entry);
+	return parts === undefined ? undefined : `${label} ${parts.join("\n")}`;
 }
 function ownAssistantText(message: MessageLike): string[] {
 	const originals: string[] = [];
@@ -228,112 +262,15 @@ export function historyHit(
 		headerLength: header.length,
 	};
 }
-type QueryMatcher = (text: string | undefined) => boolean;
-function contentMayMatch(content: unknown, mayContain: QueryMatcher): boolean {
-	if (typeof content === "string") {
-		return mayContain(content);
-	}
-	const parts = unknownArray(content);
-	if (parts === undefined) {
-		return false;
-	}
-	for (const part of parts) {
-		if (mayContain(contentText([part]))) {
-			return true;
-		}
-	}
-	return false;
-}
-function mediaMayMatch(content: unknown, mayContain: QueryMatcher): boolean {
-	if (!Array.isArray(content)) {
-		return false;
-	}
-	const media = journalMedia(content);
-	return media.length > 0 && mayContain(mediaSummary(media));
-}
-function sectionsMayMatch(sections: unknown, mayContain: QueryMatcher): boolean {
-	if (!isRecord(sections)) {
-		return false;
-	}
-	for (const section of Object.values(sections)) {
-		if (typeof section === "string" && mayContain(section)) {
-			return true;
-		}
-	}
-	return false;
-}
-function bodyMayMatch(content: unknown, mayContain: QueryMatcher): boolean {
-	return contentMayMatch(content, mayContain) || mediaMayMatch(content, mayContain);
-}
-function bashExecutionMayMatch(message: MessageLike, mayContain: QueryMatcher): boolean {
-	return message.excludeFromContext === true
-		? mayContain("(excluded from model context by Pi)")
-		: mayContain(message.command) || mayContain(message.output);
-}
-function toolResultMayMatch(message: MessageLike, mayContain: QueryMatcher): boolean {
-	const callId = message.toolCallId === undefined ? "" : `\nCall ID: ${message.toolCallId}`;
-	return mayContain(`Tool: ${toolIdentity(message.toolName, message.namespace)}${callId}`);
-}
-function messageMayMatch(message: MessageLike, mayContain: QueryMatcher): boolean {
-	if (message.role === "bashExecution") {
-		return bashExecutionMayMatch(message, mayContain);
-	}
-	if (bodyMayMatch(message.content, mayContain)) {
-		return true;
-	}
-	if (mayContain(assistantFailure(message))) {
-		return true;
-	}
-	if (message.role === "toolResult") {
-		return toolResultMayMatch(message, mayContain);
-	}
-	return message.role === "system" && sectionsMayMatch(message.sections, mayContain);
-}
-function customEntryMayMatch(entry: EntryLike, mayContain: QueryMatcher): boolean {
-	const answer = nestedAnswer(entry);
-	return answer !== undefined && mayContain(answer);
-}
-function contextEditMayMatch(entry: EntryLike, mayContain: QueryMatcher): boolean {
-	return (
-		entry.replacement !== undefined &&
-		entry.replacement !== null &&
-		bodyMayMatch(entry.replacement.content, mayContain)
-	);
-}
-function typedEntryMayMatch(entry: EntryLike, mayContain: QueryMatcher): boolean {
-	switch (entry.type) {
-		case "message":
-			return messageMayMatch(entry.message ?? {}, mayContain);
-		case "compaction":
-		case "branch_summary":
-			return mayContain(entry.summary);
-		case "custom_message":
-			return bodyMayMatch(entry.content, mayContain);
-		case "custom":
-			return customEntryMayMatch(entry, mayContain);
-		case "context_edit":
-			return contextEditMayMatch(entry, mayContain);
-		case undefined:
-			return false;
-		default:
-			return false;
-	}
-}
-function entryMayMatchQuery(
+export type EntrySearch = (
 	entry: EntryLike,
 	state: HistoryState,
-	mayContain: QueryMatcher,
-): boolean {
-	if (entry.id === undefined || entry.id === "") {
-		return false;
-	}
-	return mayContain(entryLabel(entry, state.delegated)) || typedEntryMayMatch(entry, mayContain);
-}
+	label: string,
+	parts: readonly string[],
+) => boolean;
 const MAX_PREFILTER_QUERY = 2048;
-/** Conservative raw prefilter for simple single-token queries; undefined means scan every entry. */
-export function entryQueryPrefilter(
-	query: string,
-): ((entry: EntryLike, state: HistoryState) => boolean) | undefined {
+/** Conservative prefilter for simple single-token queries over the shared searchable fragments. */
+export function entryQueryPrefilter(query: string): EntrySearch | undefined {
 	if (
 		query.length === 0 ||
 		query.length > MAX_PREFILTER_QUERY ||
@@ -342,9 +279,10 @@ export function entryQueryPrefilter(
 		return undefined;
 	}
 	const pattern = new RegExp(`${RegExp.escape(query)}|[^\\x00-\\x7F]`, "iu");
-	const mayContain: QueryMatcher = (text) =>
-		text !== undefined && text !== "" && pattern.test(text);
-	return (entry, state) => entryMayMatchQuery(entry, state, mayContain);
+	return (entry, _state, label, parts) =>
+		entry.id !== undefined &&
+		entry.id !== "" &&
+		(pattern.test(label) || parts.some((part) => pattern.test(part)));
 }
 function entryContent(entry: EntryLike): unknown {
 	switch (entry.type) {
@@ -363,11 +301,15 @@ export type HistoryState = {
 	readonly delegated: boolean;
 	readonly userInput: boolean;
 };
-export function toWindowedEntry(entry: EntryLike, state: HistoryState): WindowedEntry | undefined {
+function windowedEntry(
+	entry: EntryLike,
+	state: HistoryState,
+	label: string,
+	parts: readonly string[],
+): WindowedEntry | undefined {
 	const id = entry.id;
-	const label = entryLabel(entry, state.delegated);
-	const text = flattenEntry(entry, label);
-	if (id === undefined || id === "" || text === undefined || text === "") {
+	const text = `${label} ${parts.join("\n")}`;
+	if (id === undefined || id === "" || text === "") {
 		return undefined;
 	}
 	return {
@@ -378,6 +320,11 @@ export function toWindowedEntry(entry: EntryLike, state: HistoryState): Windowed
 		text,
 		images: journalImages(entryContent(entry)),
 	};
+}
+export function toWindowedEntry(entry: EntryLike, state: HistoryState): WindowedEntry | undefined {
+	const label = entryLabel(entry, state.delegated);
+	const parts = entryBodyParts(entry);
+	return parts === undefined ? undefined : windowedEntry(entry, state, label, parts);
 }
 function historyState(entry: EntryLike, inherited: HistoryState, userInput: boolean): HistoryState {
 	const windowId = isWindow(entry) ? (entry.id ?? inherited.windowId) : inherited.windowId;
@@ -411,7 +358,7 @@ export function windowProjection(): (entry: EntryLike) => HistoryState {
 }
 export function* reverseWindowEntries(
 	entries: readonly EntryLike[],
-	include?: (entry: EntryLike, state: HistoryState) => boolean,
+	include?: EntrySearch,
 ): Generator<WindowedEntry> {
 	// Preserve parent-relative window labels without normalizing the whole branch.
 	// ponytail: ancestry still scans metadata; a native window-aware iterator could remove that cost.
@@ -419,10 +366,18 @@ export function* reverseWindowEntries(
 	const windows = entries.map((entry) => ({ entry, state: project(entry) }));
 	for (let index = windows.length - 1; index >= 0; index--) {
 		const item = windows[index];
-		if (item === undefined || (include !== undefined && !include(item.entry, item.state))) {
+		if (item === undefined) {
 			continue;
 		}
-		const windowed = toWindowedEntry(item.entry, item.state);
+		const label = entryLabel(item.entry, item.state.delegated);
+		const parts = entryBodyParts(item.entry);
+		if (
+			parts === undefined ||
+			(include !== undefined && !include(item.entry, item.state, label, parts))
+		) {
+			continue;
+		}
+		const windowed = windowedEntry(item.entry, item.state, label, parts);
 		if (windowed !== undefined) {
 			yield windowed;
 		}

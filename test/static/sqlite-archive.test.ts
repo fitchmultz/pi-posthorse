@@ -182,6 +182,33 @@ await test("a busy writer or corrupt database cannot hide a changed journal", as
 	assert.deepEqual(busy, JSON.parse(JSON.stringify(live)));
 });
 
+await test("a persisted listing is visible on the same cache and later pruning removes orphan headers", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-persisted-listing-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const dir = join(root, "sessions", "project");
+	const file = join(dir, "a.jsonl");
+	const fingerprint = (ino: number, mtimeMs = 1_000): FileStatFingerprint => ({
+		dev: 1,
+		ino,
+		size: 10,
+		mtimeMs,
+		ctimeMs: mtimeMs,
+	});
+	const archive = openArchive(root, root);
+	assert.ok(archive);
+	archive.saveHeader(file, fingerprint(10), { id: "a" });
+	archive.saveListing(dir, fingerprint(1), { dirs: [], files: [file] });
+	await archive.persist();
+	assert.deepEqual(archive.listing(dir, fingerprint(1)), { dirs: [], files: [file] });
+	archive.saveListing(dir, fingerprint(1, 2_000), { dirs: [], files: [] });
+	await archive.persist();
+	archive.close();
+	const db = new DatabaseSync(join(root, "cache", "posthorse", `${hash("sha256", root)}.sqlite`));
+	t.after(() => db.close());
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 0);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM listings").get()?.n, 1);
+});
+
 await test("point lookups validate individual rows and saveListing prunes only its path", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-point-archive-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
