@@ -452,8 +452,8 @@ function recoveryAncestry(
 		.reduce((chars, record) => chars + record.text.length, 0);
 	let room = recordAllowance(options.maxChars) - held;
 	const seen = new Set([...options.current.map((record) => record.id), ...options.retained]);
-	const models = entryModels(entries);
 	const { windows } = options;
+	const models = windows.length > 0 ? entryModels(entries) : new Map<string, string>();
 	const directiveCache = new Map<number, readonly RecoveryRecord[]>();
 	const directivesAt = (index: number): readonly RecoveryRecord[] => {
 		const cached = directiveCache.get(index);

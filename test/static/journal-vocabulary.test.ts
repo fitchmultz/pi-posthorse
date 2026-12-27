@@ -54,6 +54,36 @@ await test("receipt lines parse inside multi-line tool results, not only alone",
 	});
 });
 
+await test("receipt parsing keeps marker precedence and rejects non-receipt text", () => {
+	assert.equal(extractNotesResultTarget("No notes were changed."), undefined);
+	assert.equal(extractNotesResultTarget("prefix Wrote /workspace/.pi/notes/a.md"), undefined);
+	assert.equal(extractNotesResultTarget("Wrote"), undefined);
+	assert.equal(extractNotesResultTarget("Appended to \r\n"), undefined);
+	assert.equal(extractNotesResultTarget("File:"), undefined);
+	assert.deepEqual(
+		extractNotesResultTarget(
+			[
+				"File: /workspace/.pi/notes/a.md",
+				"Wrote /workspace/.pi/notes/b.md",
+				"Appended to /workspace/.pi/notes/c.md",
+			].join("\n"),
+		),
+		{ kind: "full-write", rawPath: "/workspace/.pi/notes/b.md" },
+	);
+	assert.deepEqual(
+		extractNotesResultTarget(
+			["File: /workspace/.pi/notes/a.md", "Appended to /workspace/.pi/notes/c.md"].join("\n"),
+		),
+		{ kind: "partial-write", rawPath: "/workspace/.pi/notes/c.md" },
+	);
+	assert.deepEqual(
+		extractNotesResultTarget(
+			["leading", "File: /workspace/.pi/notes/a.md", "trailing"].join("\n"),
+		),
+		{ kind: "read", rawPath: "/workspace/.pi/notes/a.md" },
+	);
+});
+
 await test("the notes directory header parses back to the directory", () => {
 	for (const dir of ["/workspace/.pi/notes", "/w/notes with spaces"]) {
 		assert.equal(notesDirectoryOf(notesDirectoryHeader(dir)), dir);

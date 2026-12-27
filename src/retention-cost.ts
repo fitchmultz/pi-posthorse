@@ -104,6 +104,26 @@ function chargeSpan(weights: number[], span: Span, next: Assistant, end: number)
 function hasMedia(message: AgentMessage): boolean {
 	return "content" in message && journalMedia(message.content).length > 0;
 }
+function blockHasOpaqueSignature(block: Assistant["content"][number]): boolean {
+	switch (block.type) {
+		case "thinking":
+			return block.thinkingSignature !== undefined && block.thinkingSignature !== "";
+		case "text":
+			return block.textSignature !== undefined && block.textSignature !== "";
+		case "toolCall":
+			return block.thoughtSignature !== undefined && block.thoughtSignature !== "";
+	}
+}
+/** Opaque provider replay fields that content sizing excludes. */
+export function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
+	return (
+		entry.sourceEntry.type !== "compaction" &&
+		entry.messages.some(
+			(message) =>
+				message.role === "assistant" && message.content.some(blockHasOpaqueSignature),
+		)
+	);
+}
 function checkpointId(entries: Projection): string | undefined {
 	const checkpoint = entries[0]?.sourceEntry;
 	return checkpoint?.type === "compaction" ? checkpoint.id : undefined;
@@ -212,8 +232,10 @@ export function retentionCosts(
 ): Costs {
 	const media = entries.map((entry) => entry.messages.some(hasMedia));
 	let content = tokenEstimates.computeEntryTokenWeights?.(entries, model);
+	let staticContent: readonly number[] | undefined;
 	if (content === undefined) {
-		content = entries.map((entry) => staticTokens(entry, model, tokenEstimates.content));
+		staticContent = entries.map((entry) => staticTokens(entry, model, tokenEstimates.content));
+		content = [...staticContent];
 		measureSpans(
 			entries,
 			content,
@@ -226,11 +248,15 @@ export function retentionCosts(
 		const cost = entry.messages.some((message) => message.role !== "system")
 			? (content[index] ?? 0)
 			: 0;
+		const replay =
+			staticContent !== undefined && media[index] !== true && !entryHasOpaqueSignatures(entry)
+				? (staticContent[index] ?? 0)
+				: staticTokens(entry, model, tokenEstimates.replay);
 		return {
 			entry,
 			media: media[index] === true,
 			content: cost,
-			replay: Math.max(cost, staticTokens(entry, model, tokenEstimates.replay)),
+			replay: Math.max(cost, replay),
 		};
 	});
 }

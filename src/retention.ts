@@ -1,4 +1,3 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
 	type ProjectedSessionEntry,
@@ -7,6 +6,7 @@ import { activeBoundaryIndex } from "./boundary.ts";
 import { freshWindowTokens } from "./budget.ts";
 import {
 	completedAssistant,
+	entryHasOpaqueSignatures,
 	pendingTurnStart,
 	retentionCosts,
 	type Costs,
@@ -69,28 +69,6 @@ function assistantStart(entry: ProjectionEntry): boolean {
 	const [first] = visibleMessages(entry);
 	return (
 		entry.sourceEntry.type !== "compaction" && first !== undefined && completedAssistant(first)
-	);
-}
-type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
-
-function blockHasOpaqueSignature(block: AssistantBlock): boolean {
-	switch (block.type) {
-		case "thinking":
-			return block.thinkingSignature !== undefined && block.thinkingSignature !== "";
-		case "text":
-			return block.textSignature !== undefined && block.textSignature !== "";
-		case "toolCall":
-			return block.thoughtSignature !== undefined && block.thoughtSignature !== "";
-	}
-}
-function hasOpaqueSignatures(entries: readonly ProjectionEntry[]): boolean {
-	return entries.some(
-		(entry) =>
-			entry.sourceEntry.type !== "compaction" &&
-			visibleMessages(entry).some(
-				(message) =>
-					message.role === "assistant" && message.content.some(blockHasOpaqueSignature),
-			),
 	);
 }
 /** An ordinary message may straddle the target. A consumed attachment must fit in full. */
@@ -206,7 +184,7 @@ function historyCut(history: Costs, keep: number, prepared: number): number {
 	if (history.some((cost) => cost.media)) {
 		return Math.max(prepared, projectedCut(history, keep));
 	}
-	if (prepared >= 0 && !hasOpaqueSignatures(history.map(({ entry }) => entry))) {
+	if (prepared >= 0 && !history.some(({ entry }) => entryHasOpaqueSignatures(entry))) {
 		return prepared;
 	}
 	return projectedCut(history, keep);

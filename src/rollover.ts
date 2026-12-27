@@ -399,14 +399,22 @@ function thresholdFallback(
 type RolloverPreparation =
 	| Preparation<Parameters<typeof rolloverDraft>[2]>
 	| { readonly kind: "cancel" };
+type CompactionResources = CommandResources & {
+	readonly projection?: ProjectionCache | undefined;
+};
 function compactionCancelled(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
 	return event.signal.aborted || ctx.signal?.aborted === true;
+}
+function projectedEntries(ctx: ExtensionContext, projection: ProjectionCache | undefined) {
+	return projection === undefined
+		? ctx.sessionManager.buildSessionProjection().entries
+		: projection.read(ctx).entries;
 }
 function prepareRollover(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
-	capacity: CommandResources & { readonly pendingMessages: readonly MessageLike[] },
+	capacity: CompactionResources & { readonly pendingMessages: readonly MessageLike[] },
 ): RolloverPreparation {
 	const host = capacity.policy(ctx, event.preparation.settings);
 	const budget = budgetFor(host);
@@ -417,7 +425,7 @@ function prepareRollover(
 		return { kind: "delegate" };
 	}
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
-	const projected = ctx.sessionManager.buildSessionProjection().entries;
+	const projected = projectedEntries(ctx, capacity.projection);
 	const fileOps = preparationFileOps(event.preparation);
 	const recovery = automaticRecovery(
 		event.branchEntries,
@@ -463,7 +471,7 @@ function prepareCompaction(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
-	capacity: CommandResources & { readonly plan: ManualPlan | undefined },
+	capacity: CompactionResources & { readonly plan: ManualPlan | undefined },
 ): RolloverPreparation {
 	if (compactionCancelled(event, ctx)) {
 		return { kind: "cancel" };
@@ -477,7 +485,7 @@ function prepareCompaction(
 		pendingMessages: plan?.pendingMessages ?? [],
 	});
 }
-function registerCompaction(pi: ExtensionAPI, capacity: CommandResources): void {
+function registerCompaction(pi: ExtensionAPI, capacity: CompactionResources): void {
 	const takeCommand = registerContextCommands(pi, capacity);
 	pi.on("session_before_compact", (event, ctx) => {
 		let request: ReturnType<typeof takeCommand>;
@@ -551,7 +559,7 @@ export function registerRollover(
 		toolTokens: activeToolTokens,
 		notes: resources.notes,
 	};
-	registerCompaction(pi, capacity);
+	registerCompaction(pi, { ...capacity, projection: resources.projection });
 	pi.on("turn_end", (event, ctx) => {
 		const { reset, terminates } = resetRequests.settle(event.toolResults, {
 			aborted: event.outcome === "aborted" || ctx.signal?.aborted === true,

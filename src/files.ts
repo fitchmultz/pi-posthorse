@@ -1,3 +1,4 @@
+import { isAscii } from "node:buffer";
 import { hash, randomUUID } from "node:crypto";
 import {
 	copyFileSync,
@@ -29,6 +30,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import * as sdk from "@earendil-works/pi-coding-agent";
+import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { samePath } from "./paths.ts";
@@ -176,6 +178,136 @@ export async function* lfChunks(
 }
 /** Git's heuristic: a NUL in the first 8,000 bytes marks binary content. */
 const BINARY_SAMPLE_BYTES = 8_000;
+/** Exact UTF-16 lengths of recently read notes, validated against file stat metadata. */
+const noteLengths = new StatCache<number>(1024);
+function binarySampleHasNul(bytes: Uint8Array, bytesSeen: number): boolean {
+	return (
+		bytesSeen < BINARY_SAMPLE_BYTES &&
+		bytes.subarray(0, BINARY_SAMPLE_BYTES - bytesSeen).includes(0)
+	);
+}
+function asciiWindowSlice(bytes: Buffer, total: number, start: number, limit: number): string {
+	if (total > start + limit || total + bytes.length <= start) {
+		return "";
+	}
+	const from = Math.max(0, start - total);
+	const to = Math.min(bytes.length, start + limit + 1 - total);
+	return from < to ? bytes.toString("latin1", from, to) : "";
+}
+function cachedEndTotal(offset: number, cachedTotal: number | undefined): number | undefined {
+	return cachedTotal !== undefined && offset >= cachedTotal ? cachedTotal : undefined;
+}
+function cachedReadingTotal(
+	total: number,
+	start: number,
+	limit: number,
+	cachedTotal: number | undefined,
+): number | undefined {
+	if (cachedTotal === undefined) {
+		return undefined;
+	}
+	return total >= cachedTotal || total > start + limit ? cachedTotal : undefined;
+}
+type OpenFileCheck = {
+	readonly file: FileHandle;
+	readonly info: FileStatFingerprint;
+	readonly signal: AbortSignal | undefined;
+};
+async function fileStatMatches(check: OpenFileCheck): Promise<boolean> {
+	const current = await check.file.stat();
+	check.signal?.throwIfAborted();
+	return matchesStat(current, check.info);
+}
+type NotePage = {
+	readonly window: string;
+	readonly offset: number;
+	readonly total: number;
+};
+type NoteRead = OpenFileCheck & {
+	readonly path: string;
+	readonly offset: number;
+	readonly limit: number;
+};
+class NoteWindowReader {
+	readonly buffer = Buffer.alloc(64 * 1024);
+	readonly #decoder = new StringDecoder("utf8");
+	readonly #limit: number;
+	bytesSeen = 0;
+	total = 0;
+	window = "";
+	start: number;
+	#decoderMayHavePending = false;
+	constructor(offset: number, limit: number) {
+		this.start = offset;
+		this.#limit = limit;
+	}
+	accumulate(text: string): void {
+		// Keep one unit of lookahead until the final, budget-dependent cut.
+		if (this.total <= this.start + this.#limit && this.total + text.length > this.start) {
+			if (this.start >= this.total) {
+				this.start = this.total + codePointBoundary(text, this.start - this.total);
+			}
+			this.window += text.slice(
+				Math.max(0, this.start - this.total),
+				this.start + this.#limit + 1 - this.total,
+			);
+		}
+		this.total += text.length;
+	}
+	consume(bytes: Buffer): boolean {
+		if (binarySampleHasNul(bytes, this.bytesSeen)) {
+			return false;
+		}
+		this.bytesSeen += bytes.length;
+		const ascii = isAscii(bytes);
+		// Pending UTF-8 bytes must flush through the decoder before an ASCII fast path.
+		if (ascii && !this.#decoderMayHavePending) {
+			this.window += asciiWindowSlice(bytes, this.total, this.start, this.#limit);
+			this.total += bytes.length;
+		} else {
+			this.accumulate(this.#decoder.write(bytes));
+			this.#decoderMayHavePending = !ascii;
+		}
+		return true;
+	}
+	flush(): void {
+		this.accumulate(this.#decoder.end());
+	}
+	stopTotal(cachedTotal: number | undefined): number | undefined {
+		return cachedReadingTotal(this.total, this.start, this.#limit, cachedTotal);
+	}
+	result(total = this.total) {
+		return { window: this.window, offset: this.start, total };
+	}
+}
+async function scanNoteWindow(
+	read: NoteRead,
+	cachedTotal: number | undefined,
+): Promise<NotePage | undefined> {
+	const { file, info, signal, offset, limit } = read;
+	let total = cachedTotal;
+	const reader = new NoteWindowReader(offset, limit);
+	while (true) {
+		const { bytesRead } = await file.read(reader.buffer);
+		signal?.throwIfAborted();
+		if (bytesRead === 0) {
+			reader.flush();
+			noteLengths.set(read.path, info, reader.total);
+			return reader.result();
+		}
+		if (!reader.consume(reader.buffer.subarray(0, bytesRead))) {
+			noteLengths.delete(read.path);
+			return;
+		}
+		const completeTotal = reader.stopTotal(total);
+		if (completeTotal !== undefined) {
+			if (await fileStatMatches(read)) {
+				return reader.result(completeTotal);
+			}
+			total = undefined;
+		}
+	}
+}
 /** Count UTF-16 code units, retaining only the requested page. Binary notes have no text window. */
 export async function readNoteWindow(
 	path: string,
@@ -188,38 +320,18 @@ export async function readNoteWindow(
 	signal?.throwIfAborted();
 	const file = await open(path, "r");
 	try {
-		const buffer = Buffer.alloc(64 * 1024);
-		const decoder = new StringDecoder("utf8");
-		let bytesSeen = 0;
-		let total = 0;
-		let window = "";
-		let start = offset;
-		const accumulate = (text: string) => {
-			// Keep one unit of lookahead until the final, budget-dependent cut.
-			if (total <= start + limit && total + text.length > start) {
-				if (start >= total) {
-					start = total + codePointBoundary(text, start - total);
-				}
-				window += text.slice(Math.max(0, start - total), start + limit + 1 - total);
+		const info = await file.stat();
+		signal?.throwIfAborted();
+		const read: NoteRead = { path, file, info, signal, offset, limit };
+		let cachedTotal = noteLengths.get(path, info)?.value;
+		const earlyTotal = cachedEndTotal(offset, cachedTotal);
+		if (earlyTotal !== undefined) {
+			if (await fileStatMatches(read)) {
+				return { window: "", offset, total: earlyTotal };
 			}
-			total += text.length;
-		};
-		while (true) {
-			const { bytesRead } = await file.read(buffer);
-			signal?.throwIfAborted();
-			const bytes = buffer.subarray(0, bytesRead);
-			if (
-				bytesSeen < BINARY_SAMPLE_BYTES &&
-				bytes.subarray(0, BINARY_SAMPLE_BYTES - bytesSeen).includes(0)
-			) {
-				return;
-			}
-			bytesSeen += bytesRead;
-			accumulate(bytesRead === 0 ? decoder.end() : decoder.write(bytes));
-			if (bytesRead === 0) {
-				return { window, offset: start, total };
-			}
+			cachedTotal = undefined;
 		}
+		return await scanNoteWindow(read, cachedTotal);
 	} finally {
 		await file.close();
 	}
