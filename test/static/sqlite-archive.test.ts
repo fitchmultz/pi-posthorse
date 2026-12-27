@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -377,17 +378,36 @@ await test("warm project searches skip SQLite and cold opens do not renegotiate 
 	const exec = t.mock.method(DatabaseSync.prototype, "exec");
 	const close = t.mock.method(DatabaseSync.prototype, "close");
 	writeFileSync(join(dir, "first.jsonl"), journal("first"));
-	const open = t.mock.method(fs, "open");
+	// Discovery reads headers before ripgrep starts; hosts without rg then stream
+	// eligible journals, so count only journal opens that precede the first spawn.
+	let spawns = 0;
+	const onSpawn = () => {
+		spawns++;
+	};
+	subscribe("child_process", onSpawn);
+	t.after(() => unsubscribe("child_process", onSpawn));
+	const rawOpen = fs.open.bind(fs);
+	let discoveryOpens = 0;
+	const open = t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+		if (spawns === 0 && String(args[0]).endsWith(".jsonl")) {
+			discoveryOpens++;
+		}
+		return rawOpen(...args);
+	});
 	syncBuiltinESMExports();
+	const searchFresh = (query: string) => {
+		spawns = 0;
+		return search(query);
+	};
 	try {
-		await search("absent");
+		await searchFresh("absent");
 		assert.equal(close.mock.callCount(), 1);
-		assert.equal(open.mock.callCount(), 1);
-		await search("absent");
+		assert.equal(discoveryOpens, 1);
+		await searchFresh("absent");
 		assert.equal(close.mock.callCount(), 2);
-		await search("absent");
+		await searchFresh("absent");
 		assert.equal(close.mock.callCount(), 2);
-		assert.equal(open.mock.callCount(), 1);
+		assert.equal(discoveryOpens, 1);
 	} finally {
 		open.mock.restore();
 		syncBuiltinESMExports();
