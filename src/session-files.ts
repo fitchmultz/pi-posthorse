@@ -737,30 +737,8 @@ export async function* scopedSessionFiles(
 		}
 		return;
 	};
-	const ownerFiles = new Map<string, Promise<string | undefined>>();
-	let ownerScan: Promise<void> = Promise.resolve();
-	const findOwnerFile = (ownerId: string): Promise<string | undefined> => {
-		const cached = ownerFiles.get(ownerId);
-		if (cached !== undefined) {
-			return cached;
-		}
-		const indexed = indexedOwnerFiles.get(ownerId);
-		if (indexed !== undefined) {
-			const hit = Promise.resolve(indexed);
-			ownerFiles.set(ownerId, hit);
-			return hit;
-		}
-		const pending = ownerScan.then(async () => {
-			const discovered = indexedOwnerFiles.get(ownerId);
-			return discovered ?? scanOwnerFiles(ownerId);
-		});
-		ownerFiles.set(ownerId, pending);
-		ownerScan = pending.then(
-			() => undefined,
-			() => undefined,
-		);
-		return pending;
-	};
+	const findOwnerFile = async (ownerId: string): Promise<string | undefined> =>
+		indexedOwnerFiles.get(ownerId) ?? scanOwnerFiles(ownerId);
 	const belongs = membership({
 		cwd: layout.projectCwd,
 		localCwd: layout.localCwd,
