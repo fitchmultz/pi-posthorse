@@ -263,6 +263,70 @@ await test("fork manifest publication preserves the first process's data", async
 	assert.deepEqual(readdirSync(container), ["manifest.json"]);
 });
 
+await test("without hard links a second process cannot publish between the check and rename", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const path = join(container, "manifest.json");
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: ["first"],
+	} as const;
+	const script = `
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		fs.link = async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); };
+		syncBuiltinESMExports();
+		try {
+			await ensureManifest({ ...JSON.parse(process.argv[1]), absent: ["second"] });
+			console.log("published");
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			console.log("contended");
+		}
+	`;
+	const links = mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const { rename } = fsPromises;
+	const renames = mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			const { stdout } = await promisify(execFile)(process.execPath, [
+				"--input-type=module",
+				"-e",
+				script,
+				JSON.stringify(binding),
+			]);
+			assert.equal(stdout.trim(), "contended");
+			assert.equal(existsSync(path), false);
+			assert.ok(existsSync(`${path}.claim`));
+			return rename(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest(binding);
+		assert.equal(renames.mock.callCount(), 1);
+		assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
+		assert.deepEqual(readdirSync(container), ["manifest.json"]);
+	} finally {
+		links.mock.restore();
+		renames.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
 await test("fork appends reuse validated manifests and refresh adopted copy groups", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-adopt-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));

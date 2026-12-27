@@ -9,6 +9,7 @@ import {
 	readFile,
 	rename,
 	rm,
+	rmdir,
 	stat,
 	utimes,
 	writeFile,
@@ -237,14 +238,20 @@ async function publishManifest(temporary: string, path: string): Promise<boolean
 			throw error;
 		}
 	}
-	// Without hard links, serialize local creators on the fork directory.
-	// saveAdoption already holds the manifest path's queue.
+	// Queue local creators on the fork directory (saveAdoption holds the manifest queue).
+	// Only the process that created the claim may rename or remove it.
 	return withFileMutationQueue(dirname(path), async () => {
-		if (await lstat(path).catch(ignoreMissingPath)) {
-			return false;
+		const claim = `${path}.claim`;
+		await mkdir(claim);
+		try {
+			if (await lstat(path).catch(ignoreMissingPath)) {
+				return false;
+			}
+			await rename(temporary, path);
+			return true;
+		} finally {
+			await rmdir(claim).catch(ignoreMissingPath);
 		}
-		await rename(temporary, path);
-		return true;
 	});
 }
 /** Empty initialized scopes publish their manifest when the first note is created. */
