@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,8 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { FileStatFingerprint } from "../../src/bounded-cache.ts";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
+import { sessionListing } from "../../src/session-project-scope.ts";
+import { sessionScan } from "../../src/session-files.ts";
 import { openArchive } from "../../src/sqlite-archive.ts";
 
 function fixture(t: TestContext) {
@@ -186,27 +188,36 @@ await test("a persisted listing is visible on the same cache and later pruning r
 	const root = mkdtempSync(join(tmpdir(), "posthorse-persisted-listing-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const dir = join(root, "sessions", "project");
-	const file = join(dir, "a.jsonl");
-	const fingerprint = (ino: number, mtimeMs = 1_000): FileStatFingerprint => ({
-		dev: 1,
-		ino,
-		size: 10,
-		mtimeMs,
-		ctimeMs: mtimeMs,
-	});
+	mkdirSync(dir, { recursive: true });
+	const journalPath = join(dir, "a.jsonl");
+	writeFileSync(
+		journalPath,
+		`${JSON.stringify({ type: "session", version: 3, id: "a", cwd: root })}\n${JSON.stringify({ type: "message", id: "m", parentId: null, message: { role: "user", content: "hello" } })}\n`,
+	);
 	const archive = openArchive(root, root);
 	assert.ok(archive);
-	assert.equal(archive.header(file, fingerprint(10)), undefined);
-	archive.saveHeader(file, fingerprint(10), { id: "a" });
-	archive.saveListing(dir, fingerprint(1), { dirs: [], files: [file] });
-	await archive.persist();
-	assert.deepEqual(archive.listing(dir, fingerprint(1)), { dirs: [], files: [file] });
-	assert.deepEqual(archive.header(file, fingerprint(10)), {
-		value: { id: "a", cwd: undefined, parentSession: undefined },
+	const fileInfo = statSync(journalPath);
+	assert.equal(archive.header(journalPath, fileInfo), undefined);
+	const scan = sessionScan(undefined, archive);
+	assert.deepEqual(await scan.readHeader(journalPath), {
+		id: "a",
+		cwd: root,
+		parentSession: undefined,
 	});
-	archive.saveListing(dir, fingerprint(1, 2_000), { dirs: [], files: [] });
+	await sessionListing(dir, archive);
 	await archive.persist();
-	assert.equal(archive.header(file, fingerprint(10)), undefined);
+	assert.deepEqual(archive.listing(dir, statSync(dir)), {
+		dirs: [],
+		files: [journalPath],
+	});
+	assert.deepEqual(archive.header(journalPath, fileInfo), {
+		value: { id: "a", cwd: root, parentSession: undefined },
+	});
+	unlinkSync(journalPath);
+	await sessionListing(dir, archive);
+	await archive.persist();
+	assert.deepEqual(archive.listing(dir, statSync(dir)), { dirs: [], files: [] });
+	assert.equal(archive.header(journalPath, fileInfo), undefined);
 	archive.close();
 	const db = new DatabaseSync(join(root, "cache", "posthorse", `${hash("sha256", root)}.sqlite`));
 	t.after(() => db.close());
