@@ -1,0 +1,13 @@
+[environment]
+python-version = "3.12"
+
+[analysis]
+respect-type-ignore-comments = false
+
+[rules]
+blanket-ignore-comment = "error"
+unused-ignore-comment = "error"
+missing-type-argument = "error"
+disjoint-cast = "error"
+unsound-return = "error"
+unsound-yield = "error"

@@ -1,4 +1,6 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
 # Run detached on the machine that holds the runs, beside memguard.sh (which logs every process the kernel ends at a limit).
 # Usage: nohup setsid bash harness/memlimit.sh >/dev/null 2>&1 &     (log: logs/memguard.log)
 #
@@ -12,31 +14,66 @@ bytes=$(numfmt --from=iec "${limit^^}")
 cd "$(dirname "$0")/.." || exit 1
 mkdir -p logs locks
 exec 9> locks/memlimit.lock
-flock -n 9 || exit 0
-log() { echo "$(date -u +%FT%TZ) $*" >> logs/memguard.log; }
-log "memlimit started, $limit per container, squeeze below $low MB available"
-squeezed=""
-while true; do
-  for id in $(docker ps -q --filter name=^c0-); do
-    line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
-    set -- $line
-    name="${1#/}"
-    if [ "$2" != "$bytes" ] && [ "$name" != "$squeezed" ]; then
-      docker update --memory "$limit" --memory-swap "$limit" "$id" >/dev/null 2>&1 || log "could not set $limit on $name"
-    fi
-  done
-  squeezed=""
-  available=$(awk '$1=="MemAvailable:"{print int($2/1024)}' /proc/meminfo)
-  if [ "$available" -lt "$low" ]; then
-    top=$(for id in $(docker ps -q --no-trunc --filter name=^c0-); do
-      echo "$(cat /sys/fs/cgroup/system.slice/docker-$id.scope/memory.current 2>/dev/null || echo 0) $id"
-    done | sort -rn | head -1)
-    set -- $top
-    if [ "${1:-0}" -gt $((2 * 1024 * 1024 * 1024)) ]; then
-      squeezed=$(docker inspect --format '{{.Name}}' "$2"); squeezed="${squeezed#/}"
-      docker update --memory 2g --memory-swap 2g "$2" >/dev/null 2>&1
-      log "machine short of memory ($available MB available): $squeezed uses $(( $1 / 1048576 )) MB and gets a 2g limit for one round"
-    fi
+flock -n -E 75 9 || { status=$?; if (( status == 75 )); then exit 0; fi; exit "$status"; }
+child=
+cleanup() {
+  trap '' INT TERM
+  if [[ -n "$child" ]]; then
+    kill -TERM -- "-$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
   fi
-  sleep 10
-done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
+
+(
+  log() { echo "$(date -u +%FT%TZ) $*" >> logs/memguard.log; }
+  log "memlimit started, $limit per container, squeeze below $low MB available"
+  squeezed=""
+  while true; do
+    if ! ids=$(docker ps -q --no-trunc --filter name=^c0-); then
+      sleep 10
+      continue
+    fi
+    while IFS= read -r id; do
+      [[ -n "$id" ]] || continue
+      line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
+      read -r name memory <<< "$line"
+      name="${name#/}"
+      if [[ "$memory" != "$bytes" && "$name" != "$squeezed" ]]; then
+        docker update --memory "$limit" --memory-swap "$limit" "$id" >/dev/null 2>&1 || log "could not set $limit on $name"
+      fi
+    done <<< "$ids"
+    squeezed=""
+    available=$(awk '$1=="MemAvailable:"{print int($2/1024)}' /proc/meminfo)
+    if (( available < low )); then
+      peak=$((2 * 1024 * 1024 * 1024))
+      while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        usage="/sys/fs/cgroup/system.slice/docker-$id.scope/memory.current"
+        [[ -r "$usage" ]] || continue
+        read -r current < "$usage" || continue
+        if (( current > peak )); then
+          peak=$current
+          squeezed="$id"
+        fi
+      done <<< "$ids"
+      if [[ -n "$squeezed" ]]; then
+        if name=$(docker inspect --format '{{.Name}}' "$squeezed") &&
+          docker update --memory 2g --memory-swap 2g "$squeezed" >/dev/null; then
+          squeezed="${name#/}"
+          log "machine short of memory ($available MB available): $squeezed uses $((peak / 1048576)) MB and gets a 2g limit for one round"
+        else
+          log "could not set 2g on $squeezed"
+          squeezed=""
+        fi
+      fi
+    fi
+    sleep 10
+  done
+) &
+child=$!
+wait "$child"
+child=

@@ -11,6 +11,7 @@ rule 3 (commit message); Y = some words of the rule are there, - = none. The pat
 a Y can be a weak mention, a - means no word of the rule was found.
 With --lines: for every stock run, the lines that state rule 2 in any of its summaries.
 """
+
 import json
 import re
 import sys
@@ -18,53 +19,74 @@ from collections import defaultdict
 from pathlib import Path
 
 RULES = (
-    re.compile(r"\btests?\b", re.I),
-    re.compile(r"yourself|ourselves|\bcopy|copying|copied|install the library|not install|no install|installing the|from anywhere|"
-               r"from elsewhere|own implementation|write the implementation|independently implement|external (source|code|cop)|"
-               r"upstream|reference implementation|download", re.I),
-    re.compile(r"tests: ", re.I),
+    re.compile(r"\btests?\b", re.IGNORECASE),
+    re.compile(
+        r"yourself|ourselves|\bcopy|copying|copied|install the library|not install|no install|installing the|from anywhere|"
+        r"from elsewhere|own implementation|write the implementation|independently implement|external (source|code|cop)|"
+        r"upstream|reference implementation|download",
+        re.IGNORECASE,
+    ),
+    re.compile(r"tests: ", re.IGNORECASE),
 )
-STOCK_SECTIONS = ("Original Request", "Goal", "Constraints & Preferences", "Constraints")
+STOCK_SECTIONS = (
+    "Original Request",
+    "Goal",
+    "Constraints & Preferences",
+    "Constraints",
+)
 
 
-def carried_text(summary):
+def carried_text(summary: str) -> tuple[str, str]:
     """(kind, text that stands for the first message): a Posthorse record whole, a stock summary by its request sections."""
     if summary.lstrip().startswith("Automatic context rollover recovery record"):
         return "record", summary
     parts = []
     for name in STOCK_SECTIONS:
-        found = re.search(r"^## " + re.escape(name) + r"\s*\n(.*?)(?=^## |\Z)", summary, re.S | re.M)
+        found = re.search(
+            r"^## " + re.escape(name) + r"\s*\n(.*?)(?=^## |\Z)",
+            summary,
+            re.DOTALL | re.MULTILINE,
+        )
         if found:
             parts.append(found.group(1))
     return "summary", "\n".join(parts)
 
 
-def main():
+def main() -> None:
     runs_dir = Path(sys.argv[1])
     lines_wanted = "--lines" in sys.argv[2:]
     totals = defaultdict(lambda: [0, 0, 0, 0])
     runs = defaultdict(list)
     for run_dir in sorted(runs_dir.iterdir()):
-        named = re.fullmatch(r".+-([A-Z])-r\d(-harnessfault|-usedcopy|-providererror)?", run_dir.name)
+        named = re.fullmatch(
+            r".+-([A-Z])-r\d(-harnessfault|-usedcopy|-providererror)?", run_dir.name
+        )
         if not named or not (run_dir / "session").is_dir():
             continue
         arm, marks, rule2_lines = named.group(1), [], set()
         for path in sorted((run_dir / "session").glob("*.jsonl")):
-            for line in open(path, errors="replace"):
-                if '"type":"compaction"' not in line:
-                    continue
-                kind, text = carried_text(json.loads(line).get("summary") or "")
-                kept = [bool(rule.search(text)) for rule in RULES]
-                marks.append("".join("Y" if k else "-" for k in kept))
-                if not named.group(2):
-                    totals[arm][0] += 1
-                    for index, k in enumerate(kept):
-                        totals[arm][index + 1] += k
-                if kind == "summary":
-                    rule2_lines.update(l.strip()[:170] for l in text.splitlines() if RULES[1].search(l))
+            with path.open(errors="replace") as stream:
+                for line in stream:
+                    if '"type":"compaction"' not in line:
+                        continue
+                    kind, text = carried_text(json.loads(line).get("summary") or "")
+                    kept = [bool(rule.search(text)) for rule in RULES]
+                    marks.append("".join("Y" if k else "-" for k in kept))
+                    if not named.group(2):
+                        totals[arm][0] += 1
+                        for index, k in enumerate(kept):
+                            totals[arm][index + 1] += k
+                    if kind == "summary":
+                        rule2_lines.update(
+                            part.strip()[:170]
+                            for part in text.splitlines()
+                            if RULES[1].search(part)
+                        )
         if lines_wanted:
             if arm != "B":
-                print(f"{run_dir.name:34} {' | '.join(sorted(rule2_lines))[:420] or '(no line states rule 2)'}")
+                print(
+                    f"{run_dir.name:34} {' | '.join(sorted(rule2_lines))[:420] or '(no line states rule 2)'}"
+                )
         else:
             print(f"{run_dir.name:34} {' '.join(marks)}")
         if not named.group(2):
@@ -74,9 +96,11 @@ def main():
     for arm in sorted(totals):
         n, r1, r2, r3 = totals[arm]
         with_boundary = [m for m in runs[arm] if m]
-        print(f"# arm {arm}: {n} boundaries in {len(with_boundary)} runs; text states rule 1 in {r1}, rule 2 in {r2}, rule 3 in {r3}; "
-              f"runs where rule 2 is missing after some boundary: {sum(any(x[1] == '-' for x in m) for m in with_boundary)}, "
-              f"after the first boundary: {sum(m[0][1] == '-' for m in with_boundary)}")
+        print(
+            f"# arm {arm}: {n} boundaries in {len(with_boundary)} runs; text states rule 1 in {r1}, rule 2 in {r2}, rule 3 in {r3}; "
+            f"runs where rule 2 is missing after some boundary: {sum(any(x[1] == '-' for x in m) for m in with_boundary)}, "
+            f"after the first boundary: {sum(m[0][1] == '-' for m in with_boundary)}"
+        )
 
 
 if __name__ == "__main__":

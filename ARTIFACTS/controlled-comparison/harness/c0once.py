@@ -12,6 +12,7 @@ backend selected; 4701 and 4801 tests passed in the first pass, 1737 and 1765 co
 The official grade stays where it is. The one-pass grade goes beside it: `once` on the stop, files in
 grade/stop-N.once/.
 """
+
 import json
 import sys
 
@@ -20,27 +21,36 @@ import c0
 TWICE = {"networkx"}
 
 
-def once(task):
+def once(task: c0.Task) -> c0.Task:
     """The task with a test command that names the suite one time."""
     if task["lib"] not in TWICE:
         sys.exit(f"{task['lib']}: Commit0's command already runs each test once.")
-    line = next(l for l in task["eval_script"].splitlines() if "--json-report" in l)
+    line = next(
+        part for part in task["eval_script"].splitlines() if "--json-report" in part
+    )
     if "--pyargs" not in line or "{test_ids}" not in line:
         sys.exit(f"{task['lib']}: Commit0's test command changed shape: {line}")
     return {**task, "test_dir": ""}
 
 
-def cmd_check(lib):
+def cmd_check(lib: str) -> None:
     task = c0.load_task(lib)
     out = c0.RUNS / "_check" / lib / "once"
     result = c0.grade(once(task), (c0.CACHE / lib / "reference.diff").read_text(), out)
-    twice = json.loads((c0.RUNS / "_check" / lib / "check.json").read_text())["reference"]["passed"]
-    print(f"{lib} reference: once={result['passed']} twice={twice} of {result['tests']} ({result['test_seconds']}s)", flush=True)
+    twice = json.loads((c0.RUNS / "_check" / lib / "check.json").read_text())[
+        "reference"
+    ]["passed"]
+    print(
+        f"{lib} reference: once={result['passed']} twice={twice} of {result['tests']} ({result['test_seconds']}s)",
+        flush=True,
+    )
     if result["passed"] != twice:
-        sys.exit(f"{lib}: the finished library passes a different number of tests in one pass.")
+        sys.exit(
+            f"{lib}: the finished library passes a different number of tests in one pass."
+        )
 
 
-def cmd_grade(model_tag, run_names):
+def cmd_grade(model_tag: str, run_names: list[str]) -> None:
     for run_name in run_names:
         run_dir = c0.RUNS / model_tag / run_name
         meta = json.loads((run_dir / "meta.json").read_text())
@@ -51,10 +61,26 @@ def cmd_grade(model_tag, run_names):
             if "once" in stop:
                 continue
             patch, _ = c0.run_patch(run_dir, meta, task, stop["commit"])
-            result = c0.grade(once(task), patch, run_dir / "grade" / f"stop-{stop['index']}.once")
-            stop["once"] = {key: result[key] for key in ("passed", "tests", "share", "xfail", "patch_applied", "suite_timed_out", "test_seconds")}
+            result = c0.grade(
+                once(task), patch, run_dir / "grade" / f"stop-{stop['index']}.once"
+            )
+            stop["once"] = {
+                key: result[key]
+                for key in (
+                    "passed",
+                    "tests",
+                    "share",
+                    "xfail",
+                    "patch_applied",
+                    "suite_timed_out",
+                    "test_seconds",
+                )
+            }
             (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-        print(f"{run_name} once={[stop['once']['passed'] for stop in meta['stops']]} official={[stop['passed'] for stop in meta['stops']]}", flush=True)
+        print(
+            f"{run_name} once={[stop['once']['passed'] for stop in meta['stops']]} official={[stop['passed'] for stop in meta['stops']]}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

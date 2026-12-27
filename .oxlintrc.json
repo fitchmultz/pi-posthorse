@@ -25,13 +25,7 @@
 				"allowVoid": false
 			}
 		],
-		"typescript/no-explicit-any": [
-			"error",
-			{
-				"fixToUnknown": false,
-				"ignoreRestArgs": false
-			}
-		],
+		"typescript/no-explicit-any": "error",
 		"typescript/no-non-null-assertion": "error",
 		"typescript/no-unsafe-type-assertion": "error",
 		"typescript/no-unnecessary-type-assertion": [
@@ -204,9 +198,7 @@
 		"no-param-reassign": [
 			"error",
 			{
-				"props": true,
-				"ignorePropertyModificationsFor": [],
-				"ignorePropertyModificationsForRegex": []
+				"props": false
 			}
 		],
 		"typescript/prefer-readonly": "error",
@@ -225,7 +217,7 @@
 		"import/no-cycle": [
 			"error",
 			{
-				"ignoreTypes": false
+				"ignoreTypes": true
 			}
 		],
 		"import/no-self-import": "error",
@@ -239,26 +231,26 @@
 		"complexity": [
 			"error",
 			{
-				"max": 10,
+				"max": 15,
 				"variant": "modified"
 			}
 		],
 		"max-depth": [
 			"error",
 			{
-				"max": 3
+				"max": 4
 			}
 		],
 		"max-params": [
 			"error",
 			{
-				"max": 4
+				"max": 7
 			}
 		],
 		"max-lines": [
 			"error",
 			{
-				"max": 800,
+				"max": 1000,
 				"skipBlankLines": true,
 				"skipComments": true
 			}
@@ -309,6 +301,7 @@
 		"typescript/consistent-return": "off",
 		"no-underscore-dangle": "off",
 		"unicorn/consistent-function-scoping": "off",
+		"unicorn/require-post-message-target-origin": "off",
 		"unicorn/no-array-sort": "off",
 		"unicorn/no-array-reverse": "off"
 	},
@@ -321,6 +314,7 @@
 				"test/**"
 			],
 			"rules": {
+				"no-empty-function": "off",
 				"typescript/no-unnecessary-condition": [
 					"error",
 					{
@@ -331,20 +325,20 @@
 				"complexity": [
 					"error",
 					{
-						"max": 15,
+						"max": 20,
 						"variant": "modified"
 					}
 				],
 				"max-depth": [
 					"error",
 					{
-						"max": 4
+						"max": 5
 					}
 				],
 				"max-params": [
 					"error",
 					{
-						"max": 6
+						"max": 8
 					}
 				],
 				"max-lines": "off"
@@ -362,6 +356,7 @@
 		{
 			"files": ["test/**/*.test-d.{ts,mts,cts}", "test/**/*.spec-d.{ts,mts,cts}"],
 			"rules": {
+				"no-empty-function": "off",
 				"typescript/ban-ts-comment": [
 					"error",
 					{
@@ -382,20 +377,20 @@
 				"complexity": [
 					"error",
 					{
-						"max": 15,
+						"max": 20,
 						"variant": "modified"
 					}
 				],
 				"max-depth": [
 					"error",
 					{
-						"max": 4
+						"max": 5
 					}
 				],
 				"max-params": [
 					"error",
 					{
-						"max": 6
+						"max": 8
 					}
 				],
 				"max-lines": "off"

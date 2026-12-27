@@ -22,11 +22,12 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 
 - Keep the complete public official-Pi path working and probe fork-only capabilities (such as `supportsProviderSummary` and background `codemode`) from the loaded host SDK rather than inferring from version strings.
 - Both idle commands use Pi's manual compaction hook. Claim only their one-shot tokens, never request a provider summary or delegate a claimed command to native summarization, and leave `/compact` alone.
-- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) and the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) ([adoption record and local profiles](docs/quality.md)). Keep lint, compiler and formatter suppressions out of maintained source, including bulk lint baselines. Only dedicated negative type tests under `test/` may describe an expected compiler error.
+- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md), [Strict Oxlint and Oxfmt](https://fitchhub.com/standards/oxlint-oxfmt.md), and [Python](https://fitchhub.com/standards/python.md) standards ([adoption record and local profiles](docs/quality.md)). Keep lint, compiler, and formatter suppressions out of JS/TS, including bulk lint baselines. Only dedicated negative type tests under `test/` may describe an expected compiler error. Python tool exceptions must name the rule and explain the harness contract inline.
 
 ## Verification
 
 - Docs: `npm run format:check`. Host checks: `npm run check:compat` (typecheck and tests).
+- Run `npm run check:assets` with Ruff, ty, ShellCheck, and actionlint on `PATH` for the comparison harness, release script, and workflows. Use `ruff format --no-cache ARTIFACTS/controlled-comparison/harness` to format Python. Run `npm run quality:probes` after changing verification policy.
 - Run `npm ci --ignore-scripts` and invoke `npm run verify` with Node 24 or 26 and the exact npm version declared in `package.json#packageManager` (`scripts/toolchain-policy.ts` rejects mismatched invoking npm binaries):
   ```bash
   BASH_ENV=/dev/null npm exec --yes --package="$(node -p 'require("./package.json").packageManager')" -- npm run verify

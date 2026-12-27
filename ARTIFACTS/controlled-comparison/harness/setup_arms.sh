@@ -1,16 +1,42 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
 # Usage: setup_arms.sh POSTHORSE_VERSION
 # Creates the two Pi config directories. Arm A is official Pi alone. Arm B adds one package: Posthorse.
 # Both use Pi's default compaction settings, written out so the run records them.
-set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 version="${1:?usage: setup_arms.sh POSTHORSE_VERSION}"
 pi="$root/pi-official/node_modules/.bin/pi"
+mkdir -p "$root/agents"
+staging=$(mktemp -d "$root/agents/.setup.XXXXXXXX")
+child=
+cleanup() {
+  trap '' INT TERM
+  if [[ -n "$child" ]]; then
+    kill -TERM -- "-$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  rm -rf -- "$staging"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
+
 for arm in A B; do
-  dir="$root/agents/$arm"
-  rm -rf "$dir"
-  mkdir -p "$dir"
-  printf '%s\n' '{ "compaction": { "enabled": true, "reserveTokens": 16384, "keepRecentTokens": 20000 } }' > "$dir/settings.json"
+  mkdir "$staging/$arm"
+  printf '%s\n' '{ "compaction": { "enabled": true, "reserveTokens": 16384, "keepRecentTokens": 20000 } }' > "$staging/$arm/settings.json"
 done
-PI_CODING_AGENT_DIR="$root/agents/B" PI_SKIP_VERSION_CHECK=1 "$pi" install "npm:pi-posthorse@$version"
-PI_CODING_AGENT_DIR="$root/agents/B" PI_SKIP_VERSION_CHECK=1 "$pi" list
+(
+  export PI_CODING_AGENT_DIR="$staging/B" PI_SKIP_VERSION_CHECK=1
+  "$pi" install "npm:pi-posthorse@$version"
+  "$pi" list
+) &
+child=$!
+wait "$child"
+child=
+
+for arm in A B; do
+  rm -rf -- "$root/agents/$arm"
+  mv -- "$staging/$arm" "$root/agents/$arm"
+done

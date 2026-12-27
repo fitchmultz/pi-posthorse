@@ -1,38 +1,61 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
 # Run detached on the machine that holds the runs. Gives every harness container (agent and grading, both sides) the same memory limit,
 # so one runaway test process cannot take the whole machine. The kernel then ends the largest process inside that
 # container only. Added during the main run at 22:14Z Nov 10 after a test process in one run reached 34 GB.
 # Usage: nohup setsid bash harness/memguard.sh >/dev/null 2>&1 &     (log: logs/memguard.log)
 limit="${MEMGUARD_LIMIT:-8g}"
 cd "$(dirname "$0")/.." || exit 1
-mkdir -p logs
+mkdir -p logs locks
 exec 9> locks/memguard.lock
-flock -n 9 || exit 0
-echo "$(date -u +%FT%TZ) memguard started, limit $limit per container" >> logs/memguard.log
-while true; do
-  for id in $(docker ps -q --filter name=^c0-); do
-    line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
-    set -- $line
-    if [ "$2" = "0" ]; then
-      if docker update --memory "$limit" --memory-swap "$limit" "$id" >/dev/null 2>&1; then
-        echo "$(date -u +%FT%TZ) limit $limit set on ${1#/}" >> logs/memguard.log
-      else
-        echo "$(date -u +%FT%TZ) could not set the limit on ${1#/}" >> logs/memguard.log
+flock -n -E 75 9 || { status=$?; if (( status == 75 )); then exit 0; fi; exit "$status"; }
+child=
+cleanup() {
+  trap '' INT TERM
+  if [[ -n "$child" ]]; then
+    kill -TERM -- "-$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
+
+(
+  echo "$(date -u +%FT%TZ) memguard started, limit $limit per container" >> logs/memguard.log
+  while true; do
+    if ! ids=$(docker ps -q --no-trunc --filter name=^c0-); then
+      sleep 10
+      continue
+    fi
+    while IFS= read -r id; do
+      [[ -n "$id" ]] || continue
+      line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
+      read -r name bytes <<< "$line"
+      name="${name#/}"
+      if [[ "$bytes" == 0 ]]; then
+        if docker update --memory "$limit" --memory-swap "$limit" "$id" >/dev/null 2>&1; then
+          echo "$(date -u +%FT%TZ) limit $limit set on $name" >> logs/memguard.log
+        else
+          echo "$(date -u +%FT%TZ) could not set the limit on $name" >> logs/memguard.log
+        fi
       fi
-    fi
+      events="/sys/fs/cgroup/system.slice/docker-$id.scope/memory.events"
+      [[ -r "$events" ]] || continue
+      kills=$(awk '$1=="oom_kill"{print $2}' "$events") || continue
+      seen_file="locks/memguard-kills-$name"
+      seen=0
+      if [[ -f "$seen_file" ]]; then read -r seen < "$seen_file" || seen=0; fi
+      if (( ${kills:-0} > seen )); then
+        echo "$(date -u +%FT%TZ) memory limit reached in $name: $kills processes ended so far" >> logs/memguard.log
+        echo "$kills" > "$seen_file"
+      fi
+    done <<< "$ids"
+    sleep 10
   done
-  # Containers the kernel ended a process in since the last look.
-  for id in $(docker ps -q --filter name=^c0-); do
-    events="/sys/fs/cgroup/system.slice/docker-$(docker inspect --format '{{.Id}}' "$id").scope/memory.events"
-    [ -r "$events" ] || continue
-    kills=$(awk '$1=="oom_kill"{print $2}' "$events")
-    name=$(docker inspect --format '{{.Name}}' "$id"); name="${name#/}"
-    seen_file="locks/memguard-kills-$name"
-    seen=$(cat "$seen_file" 2>/dev/null || echo 0)
-    if [ "${kills:-0}" -gt "$seen" ]; then
-      echo "$(date -u +%FT%TZ) memory limit reached in $name: $kills processes ended so far" >> logs/memguard.log
-      echo "$kills" > "$seen_file"
-    fi
-  done
-  sleep 10
-done
+) &
+child=$!
+wait "$child"
+child=

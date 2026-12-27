@@ -1,11 +1,36 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
 # Usage: c0batch.sh LIST_FILE PARALLEL
 # LIST_FILE has one run per line: LIB ARM REP [c0.py run options]. Finished runs are skipped, cut-off runs start again.
 # Output goes to logs/c0batch.log. Start it detached: nohup setsid harness/c0batch.sh LIST 4 >/dev/null 2>&1 &
 here="$(cd "$(dirname "$0")" && pwd)"
-cd "$here/.."
+cd "$here/.." || exit 1
 mkdir -p logs
-export C0_PARALLEL="${C0_PARALLEL:-$2}"  # set it beforehand when several batches run side by side
-echo "batch $1 started $(date -u +%Y-%m-%dT%H:%M:%SZ) with $2 side by side" >> logs/c0batch.log
-grep -v '^\s*\(#\|$\)' "$1" | xargs -P "$2" -L 1 bash "$here/c0run.sh" >> logs/c0batch.log 2>&1
-echo "batch $1 finished $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> logs/c0batch.log
+export C0_PARALLEL="${C0_PARALLEL:-$2}"  # set beforehand for batches running side by side
+jobs_file=$(mktemp)
+child=
+cleanup() {
+  trap '' INT TERM
+  if [[ -n "$child" ]]; then
+    kill -TERM -- "-$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  rm -f -- "$jobs_file"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
+
+awk '!/^[[:space:]]*(#|$)/' "$1" > "$jobs_file"
+{
+  echo "batch $1 started $(date -u +%FT%TZ) with $2 side by side"
+  if [[ -s "$jobs_file" ]]; then
+    xargs -P "$2" -L 1 bash "$here/c0run.sh" < "$jobs_file" 2>&1 &
+    child=$!
+    wait "$child"
+    child=
+  fi
+  echo "batch $1 finished $(date -u +%FT%TZ)"
+} >> logs/c0batch.log
