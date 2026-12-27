@@ -196,12 +196,17 @@ await test("a persisted listing is visible on the same cache and later pruning r
 	});
 	const archive = openArchive(root, root);
 	assert.ok(archive);
+	assert.equal(archive.header(file, fingerprint(10)), undefined);
 	archive.saveHeader(file, fingerprint(10), { id: "a" });
 	archive.saveListing(dir, fingerprint(1), { dirs: [], files: [file] });
 	await archive.persist();
 	assert.deepEqual(archive.listing(dir, fingerprint(1)), { dirs: [], files: [file] });
+	assert.deepEqual(archive.header(file, fingerprint(10)), {
+		value: { id: "a", cwd: undefined, parentSession: undefined },
+	});
 	archive.saveListing(dir, fingerprint(1, 2_000), { dirs: [], files: [] });
 	await archive.persist();
+	assert.equal(archive.header(file, fingerprint(10)), undefined);
 	archive.close();
 	const db = new DatabaseSync(join(root, "cache", "posthorse", `${hash("sha256", root)}.sqlite`));
 	t.after(() => db.close());

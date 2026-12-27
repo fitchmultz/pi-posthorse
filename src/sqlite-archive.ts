@@ -91,6 +91,8 @@ export class ArchiveCache {
 			}
 			this.db.exec("COMMIT");
 			this.writes.length = 0;
+			this.headers?.clear();
+			this.listings?.clear();
 		} catch {
 			this.disable();
 		}
