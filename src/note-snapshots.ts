@@ -7,6 +7,7 @@ import {
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
 	readdir,
 	readFile,
 	rename,
@@ -420,10 +421,14 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 		unlink(staged).catch(() => {
 			/* Cleanup must not replace claim contention or failure. */
 		});
-	let written = false;
+	// Exclusive open establishes ownership before writing: a collision never unlinks another
+	// publisher's marker, while a write or close failure still discards our own file.
+	const handle = await open(staged, "wx");
+	let closed = false;
 	try {
-		await writeFile(staged, start, { flag: "wx" });
-		written = true;
+		await handle.writeFile(start, "utf8");
+		await handle.close();
+		closed = true;
 		try {
 			await mkdir(claim);
 		} catch (error) {
@@ -442,9 +447,12 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 		}
 		return join(claim, marker);
 	} catch (error) {
-		if (written) {
-			await discardStaged();
+		if (!closed) {
+			await handle.close().catch(() => {
+				/* Preserve the staging failure if closing also fails. */
+			});
 		}
+		await discardStaged();
 		throw error;
 	}
 }

@@ -1017,6 +1017,99 @@ await test("staging cleanup failure on claim contention preserves the competing 
 	}
 });
 
+await test("manifest claim staging write failure removes the created marker", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-staging-write-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const stagingPrefix = join(container, ".staging-");
+	const staged: string[] = [];
+	const { open } = fsPromises;
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		const [file, flags] = args;
+		if (typeof file === "string" && file.startsWith(stagingPrefix) && flags === "wx") {
+			staged.push(file);
+			const write = handle.writeFile.bind(handle);
+			handle.writeFile = async (data, options) => {
+				await write(data, options);
+				throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+			};
+		}
+		return handle;
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(ensureManifest(binding), { code: "ENOSPC" });
+		assert.equal(staged.length, 1);
+		assert.equal(existsSync(requireValue(staged[0])), false);
+		assert.deepEqual(readdirSync(container), []);
+	} finally {
+		opens.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("manifest claim staging collision preserves another writer's marker", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-staging-collision-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const stagingPrefix = join(container, ".staging-");
+	const foreign: string[] = [];
+	const { open } = fsPromises;
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const [file, flags] = args;
+		if (typeof file === "string" && file.startsWith(stagingPrefix) && flags === "wx") {
+			writeFileSync(file, "other publisher");
+			foreign.push(file);
+			throw Object.assign(new Error("staging exists"), { code: "EEXIST" });
+		}
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(ensureManifest(binding), { code: "EEXIST" });
+		assert.equal(foreign.length, 1);
+		const marker = requireValue(foreign[0]);
+		assert.equal(readFileSync(marker, "utf8"), "other publisher");
+		assert.deepEqual(readdirSync(container), [relative(container, marker)]);
+	} finally {
+		opens.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
 await test("fork appends reuse validated manifests and refresh adopted copy groups", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-adopt-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
