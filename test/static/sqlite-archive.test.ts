@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -206,7 +214,8 @@ await test("a persisted listing is visible on the same cache and later pruning r
 	});
 	await sessionListing(dir, archive);
 	await archive.persist();
-	assert.deepEqual(archive.listing(dir, statSync(dir)), {
+	const listedInfo = statSync(dir);
+	assert.deepEqual(archive.listing(dir, listedInfo), {
 		dirs: [],
 		files: [journalPath],
 	});
@@ -214,6 +223,8 @@ await test("a persisted listing is visible on the same cache and later pruning r
 		value: { id: "a", cwd: root, parentSession: undefined },
 	});
 	unlinkSync(journalPath);
+	const shifted = new Date(listedInfo.mtimeMs - 10_000);
+	utimesSync(dir, shifted, shifted);
 	await sessionListing(dir, archive);
 	await archive.persist();
 	assert.deepEqual(archive.listing(dir, statSync(dir)), { dirs: [], files: [] });
