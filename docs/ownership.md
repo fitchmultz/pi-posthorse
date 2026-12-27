@@ -162,6 +162,11 @@ Adoption is performed while holding the destination file's native mutation queue
 acquire that queue recursively. Manifest updates acquire a different queue after the note queue;
 no path acquires those locks in reverse order.
 
+Fallback manifest publication marks each claim with its owner's PID and process start time.
+Automatic recovery removes only claims with a verifiably dead marked owner. An unmarked legacy
+claim directory is never removed automatically; publication fails with the path to remove after
+confirming no other Pi process is publishing that manifest.
+
 `notesDir()` moves a checkout-local notes directory outside a Pi package on first use. If the directory reappears, missing files move into the existing store. Conflicting files stay in place and the relocated store takes precedence.
 
 Notes read, list, and search offsets refer to live content, not a frozen snapshot. Each call

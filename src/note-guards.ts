@@ -264,6 +264,13 @@ function legacyTarget(raw: string, captured: CapturedCall): string | undefined {
 const MAX_TRACKED_CALLS = 1_024;
 export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 	let pathMode: Promise<CorePathMode> | undefined;
+	const probe = (cwd: string) => {
+		pathMode ??= hostPathMode(cwd).catch((error: unknown) => {
+			pathMode = undefined;
+			throw error;
+		});
+		return pathMode;
+	};
 	const calls = new BoundedCache<string, CapturedCall>({ maxEntries: MAX_TRACKED_CALLS });
 	const originalPaths = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
 	pi.on("tool_execution_start", (event) => {
@@ -279,9 +286,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 			return;
 		}
 		const executionCwd = queryExecutionCwd(pi.events, ctx);
-		const mode = isCoreFileTool(event.toolName)
-			? await (pathMode ??= hostPathMode(ctx.cwd))
-			: "literal";
+		const mode = isCoreFileTool(event.toolName) ? await probe(ctx.cwd) : "literal";
 		const cwd = operations.some(
 			(operation) =>
 				!isAbsoluteToolPath(

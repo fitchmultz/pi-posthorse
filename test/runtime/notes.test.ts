@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
 import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs, {
 	appendFileSync,
 	chmodSync,
@@ -20,7 +22,7 @@ import fs, {
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import pathModule, { join, relative, sep } from "node:path";
 import { test, mock } from "node:test";
 import { promisify } from "node:util";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -179,6 +181,223 @@ await test("concurrent first writes in a fork never read a partial manifest", as
 	assert.deepEqual(readdirSync(join(scope, "..")).sort(), ["manifest.json", "notes"]);
 });
 
+await test("existing manifests skip the identity probe and a slow probe shares the claim deadline", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-deadline-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	};
+	const path = join(root, scope, "..", "manifest.json");
+	mkdirSync(join(root, scope, ".."), { recursive: true });
+	writeFileSync(path, JSON.stringify(binding));
+	// An isolated publisher has no cached identity. Advance its clock at the initial
+	// stat and probe instead of measuring subprocess startup or scheduler delay.
+	const script = `
+		import assert from "node:assert/strict";
+		import child from "node:child_process";
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		const binding = JSON.parse(process.argv[1]);
+		const path = process.argv[2];
+		let now = 0;
+		const probes = [];
+		Object.defineProperty(process, "platform", { value: "win32" });
+		performance.now = () => now;
+		const stat = fs.lstat;
+		fs.lstat = (file, ...args) => {
+			if (file === path) now += 100;
+			return stat(file, ...args);
+		};
+		fs.link = async () => { throw Object.assign(new Error("no links"), {code:"EPERM"}); };
+		child.execFile = (file, args, options) => {
+			probes.push(options.timeout);
+			now += options.timeout;
+			throw new Error("probe timed out");
+		};
+		syncBuiltinESMExports();
+		await ensureManifest(binding);
+		assert.deepEqual(probes, []);
+		await fs.unlink(path);
+		await ensureManifest(binding);
+		assert.equal(await fs.readFile(path, "utf8"), JSON.stringify(binding));
+		assert.deepEqual(probes, [900]);
+		await fs.unlink(path);
+		await fs.mkdir(path + ".claim");
+		await fs.writeFile(path + ".claim/" + process.ppid + "-" + crypto.randomUUID(), "live owner");
+		await assert.rejects(ensureManifest(binding), {code:"EBUSY"});
+		assert.deepEqual(probes, [900, 900]);
+	`;
+	await promisify(execFile)(
+		process.execPath,
+		["--input-type=module", "-e", script, JSON.stringify(binding), path],
+		{ timeout: 15000 },
+	);
+});
+
+await test("a short in-flight identity probe cannot degrade a concurrent fork or its own retry", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-concurrent-identity-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	};
+	const script = `
+		import assert from "node:assert/strict";
+		import child from "node:child_process";
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { join } from "node:path";
+		import { promisify } from "node:util";
+		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		const first = JSON.parse(process.argv[1]);
+		const second = {...first, root:join(first.root, "second")};
+		const path = b => join(b.root, b.scope, "..", "manifest.json");
+		const started = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		const probes = [];
+		const identities = [];
+		let now = 0;
+		Object.defineProperty(process, "platform", { value: "win32" });
+		performance.now = () => now;
+		const { lstat, mkdir, rename } = fs;
+		fs.lstat = async (file, ...args) => {
+			// Both probes request 900 ms, but the second deadline is 100 ms later.
+			if (file === path(first) || file === path(second)) now += 100;
+			try {
+				return await lstat(file, ...args);
+			} finally {
+				// Let the second caller request its identity before completing the first.
+				if (file === path(second)) setImmediate(resume.resolve);
+			}
+		};
+		fs.link = async () => { throw Object.assign(new Error("no links"), {code:"EPERM"}); };
+		let raced = false;
+		fs.mkdir = async (file, ...args) => {
+			if (file === path(first) + ".claim" && !raced) {
+				raced = true;
+				throw Object.assign(new Error("another writer"), {code:"EEXIST"});
+			}
+			return mkdir(file, ...args);
+		};
+		fs.rename = async (from,to) => {
+			if (to.startsWith(path(first)+".claim") || to.startsWith(path(second)+".claim")) {
+				identities.push(await fs.readFile(from,"utf8"));
+			}
+			return rename(from,to);
+		};
+		child.execFile = Object.assign(() => {}, { [promisify.custom]: async (file,args,options) => {
+			probes.push(options.timeout);
+			if (probes.length === 1) {
+				started.resolve();
+				await resume.promise;
+				throw new Error("probe failed");
+			}
+			return {stdout:"verified"};
+		}});
+		syncBuiltinESMExports();
+		const pending = ensureManifest(first);
+		await started.promise;
+		await Promise.all([pending,ensureManifest(second)]);
+		assert.deepEqual(probes,[900,900]);
+		assert.deepEqual(identities,["verified","verified"]);
+	`;
+	await promisify(execFile)(
+		process.execPath,
+		["--input-type=module", "-e", script, JSON.stringify(binding)],
+		{ timeout: 15000 },
+	);
+});
+
+await test("an earlier fork stops waiting without cancelling a later fork's identity probe", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-shared-deadline-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	};
+	const script = `
+		import assert from "node:assert/strict";
+		import child from "node:child_process";
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { join } from "node:path";
+		import { promisify } from "node:util";
+		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		const first = JSON.parse(process.argv[1]);
+		const second = {...first, root:join(first.root, "second")};
+		const path = b => join(b.root,b.scope,"..","manifest.json");
+		const waiting=Promise.withResolvers(), started=Promise.withResolvers(), finish=Promise.withResolvers();
+		let now=0, probes=0;
+		const identities=[];
+		Object.defineProperty(process, "platform", { value: "win32" });
+		performance.now=()=>now;
+		const { lstat,rename }=fs;
+		fs.lstat=async(file,...args)=>{
+			if (file===path(first)) {
+				waiting.resolve();
+				await started.promise;
+				now=990;
+			}
+			return lstat(file,...args);
+		};
+		fs.link=async()=>{throw Object.assign(new Error("no links"),{code:"EPERM"});};
+		fs.rename=async(from,to)=>{
+			if (to.startsWith(path(first)+".claim") || to.startsWith(path(second)+".claim")) {
+				identities.push(await fs.readFile(from,"utf8"));
+			}
+			return rename(from,to);
+		};
+		child.execFile=Object.assign(()=>{}, { [promisify.custom]:async()=>{
+			probes++;
+			started.resolve();
+			await finish.promise;
+			return {stdout:"later"};
+		}});
+		syncBuiltinESMExports();
+		const early=ensureManifest(first);
+		await waiting.promise;
+		now=900;
+		const late=ensureManifest(second);
+		await early;
+		assert.deepEqual(identities,[""]);
+		finish.resolve();
+		await late;
+		assert.deepEqual(identities,["","later"]);
+		assert.equal(probes,1);
+	`;
+	await promisify(execFile)(
+		process.execPath,
+		["--input-type=module", "-e", script, JSON.stringify(binding)],
+		{ timeout: 15000 },
+	);
+});
+
 for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
 	await test(`fork manifests publish one complete file when links return ${code}`, async (t) => {
 		const root = mkdtempSync(join(tmpdir(), "posthorse-no-links-"));
@@ -192,6 +411,7 @@ for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
 		});
 		const writes = mock.method(fsPromises, "writeFile");
 		const renames = mock.method(fsPromises, "rename");
+		const copies = mock.method(fsPromises, "copyFile");
 		syncBuiltinESMExports();
 		try {
 			const publish = (name: string) =>
@@ -215,13 +435,19 @@ for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
 				false,
 			);
 			assert.deepEqual(
-				renames.mock.calls.map(({ arguments: [, destination] }) => destination),
-				[path],
+				renames.mock.calls.map(({ arguments: [, destination] }) =>
+					String(destination).startsWith(`${path}.claim${sep}`)
+						? `${path}.claim`
+						: destination,
+				),
+				[`${path}.claim`, path],
 			);
+			assert.equal(copies.mock.callCount(), 0);
 		} finally {
 			links.mock.restore();
 			writes.mock.restore();
 			renames.mock.restore();
+			copies.mock.restore();
 			syncBuiltinESMExports();
 		}
 	});
@@ -263,7 +489,344 @@ await test("fork manifest publication preserves the first process's data", async
 	assert.deepEqual(readdirSync(container), ["manifest.json"]);
 });
 
-await test("without hard links a second process cannot publish between the check and rename", async (t) => {
+await test("without hard links an unmarked legacy claim fails closed and a dead marked claim recovers", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-abandoned-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const manifest = join(container, "manifest.json");
+	const claim = `${manifest}.claim`;
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	syncBuiltinESMExports();
+	try {
+		mkdirSync(claim, { recursive: true });
+		utimesSync(claim, 1, 1);
+		await assert.rejects(ensureManifest(binding), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.equal((error as NodeJS.ErrnoException).code, "EBUSY");
+			assert.match(error.message, /no owner metadata/);
+			assert.ok(error.message.includes(claim));
+			assert.match(error.message, /remove/);
+			return true;
+		});
+		assert.equal(existsSync(manifest), false);
+		assert.deepEqual(readdirSync(claim), []);
+		rmSync(claim, { recursive: true });
+		await ensureManifest(binding);
+		assert.equal(readFileSync(manifest, "utf8"), JSON.stringify(binding));
+		unlinkSync(manifest);
+		// Missing identity is never evidence of PID reuse, even after a long pause.
+		mkdirSync(claim);
+		const unknown = join(claim, `${process.pid}-${randomUUID()}`);
+		writeFileSync(unknown, "");
+		await assert.rejects(ensureManifest(binding), { code: "EBUSY" });
+		utimesSync(unknown, 1, 1);
+		await assert.rejects(ensureManifest(binding), { code: "EBUSY" });
+		assert.ok(existsSync(unknown));
+		rmSync(claim, { recursive: true });
+		// Exit with the actual fallback claim held, without running its finally block.
+		const crash = `
+			import fs from "node:fs/promises";
+			import { syncBuiltinESMExports } from "node:module";
+			import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+			fs.link = async () => { throw Object.assign(new Error("no links"), {code:"ENOTSUP"}); };
+			const rename = fs.rename;
+			fs.rename = (from, to) => {
+				if (to === process.argv[2]) process.exit(0);
+				return rename(from, to);
+			};
+			syncBuiltinESMExports();
+			await ensureManifest(JSON.parse(process.argv[1]));
+			process.exitCode = 1;
+		`;
+		await promisify(execFile)(process.execPath, [
+			"--input-type=module",
+			"-e",
+			crash,
+			JSON.stringify(binding),
+			manifest,
+		]);
+		assert.ok(existsSync(claim));
+		await ensureManifest(binding);
+		assert.equal(readFileSync(manifest, "utf8"), JSON.stringify(binding));
+		assert.equal(existsSync(claim), false);
+	} finally {
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+for (const contention of ["claimed", "win32 EPERM"]) {
+	await test(`a fallback publisher rechecks for a winner after a claim race (${contention})`, async (t) => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-exclusive-")));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const owner = requireValue(SessionManager.inMemory(root).getHeader());
+		const scope = forkScope(owner);
+		const path = join(root, scope, "..", "manifest.json");
+		const binding = {
+			version: 1,
+			kind: "fork",
+			owner,
+			scope,
+			root,
+			source: null,
+			seeds: [],
+			absent: ["first"],
+		} as const;
+		const winner = JSON.stringify({ ...binding, absent: ["second"] });
+		const links = t.mock.method(fsPromises, "link", () => {
+			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+		});
+		const { mkdir } = fsPromises;
+		const platform = requireValue(Object.getOwnPropertyDescriptor(process, "platform"));
+		const creates = t.mock.method(
+			fsPromises,
+			"mkdir",
+			async (...args: Parameters<typeof mkdir>) => {
+				if (args[0] === `${path}.claim`) {
+					writeFileSync(path, winner, { flag: "wx" });
+					if (contention === "win32 EPERM") {
+						Object.defineProperty(process, "platform", { value: "win32" });
+						throw Object.assign(new Error("destination exists"), { code: "EPERM" });
+					}
+				}
+				await mkdir(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		try {
+			await ensureManifest(binding);
+			assert.equal(readFileSync(path, "utf8"), winner);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			creates.mock.restore();
+			links.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+for (const race of ["ENOTEMPTY", "EEXIST", "ENOENT"]) {
+	await test(`manifest cleanup preserves a successor after marker removal (${race})`, async (t) => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-release-")));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const owner = requireValue(SessionManager.inMemory(root).getHeader());
+		const scope = forkScope(owner);
+		const path = join(root, scope, "..", "manifest.json");
+		const claim = `${path}.claim`;
+		const successor = join(claim, `${process.pid}-${randomUUID()}`);
+		const binding = {
+			version: 1,
+			kind: "fork",
+			owner,
+			scope,
+			root,
+			source: null,
+			seeds: [],
+			absent: [],
+		} as const;
+		const links = t.mock.method(fsPromises, "link", () => {
+			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+		});
+		const { rmdir, unlink } = fsPromises;
+		const markers = t.mock.method(
+			fsPromises,
+			"unlink",
+			async (file: Parameters<typeof unlink>[0]) => {
+				if (race === "ENOENT" && typeof file === "string" && file.startsWith(claim + sep)) {
+					unlinkSync(file);
+				}
+				await unlink(file);
+			},
+		);
+		const cleanup = t.mock.method(
+			fsPromises,
+			"rmdir",
+			async (...args: Parameters<typeof rmdir>) => {
+				if (args[0] === claim) {
+					assert.deepEqual(readdirSync(claim), []);
+					writeFileSync(successor, "next publisher");
+					if (race === "EEXIST") {
+						throw Object.assign(new Error("successor exists"), { code: "EEXIST" });
+					}
+				}
+				await rmdir(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		try {
+			await ensureManifest(binding);
+			assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
+			assert.equal(readFileSync(successor, "utf8"), "next publisher");
+		} finally {
+			markers.mock.restore();
+			cleanup.mock.restore();
+			links.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+await test("a recycled live PID with a different start time cannot retain a manifest claim", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-recycled-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const path = join(root, scope, "..", "manifest.json");
+	const claim = `${path}.claim`;
+	mkdirSync(claim, { recursive: true });
+	writeFileSync(join(claim, `${process.pid}-${randomUUID()}`), "earlier-process-start");
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest({
+			version: 1,
+			kind: "fork",
+			owner,
+			scope,
+			root,
+			source: null,
+			seeds: [],
+			absent: [],
+		});
+		assert.ok(existsSync(path));
+		assert.equal(existsSync(claim), false);
+	} finally {
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+for (const window of ["readdir", "unlink", "mkdir"] as const) {
+	await test(`losing the stale claim ${window} race accepts the in-flight winner's manifest`, async (t) => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-recovery-race-")));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const owner = requireValue(SessionManager.inMemory(root).getHeader());
+		const scope = forkScope(owner);
+		const container = join(root, scope, "..");
+		const path = join(container, "manifest.json");
+		const claim = `${path}.claim`;
+		const marker = join(claim, `${process.pid}-${randomUUID()}`);
+		mkdirSync(claim, { recursive: true });
+		writeFileSync(marker, "earlier-process-start");
+		const binding = {
+			version: 1,
+			kind: "fork",
+			owner,
+			scope,
+			root,
+			source: null,
+			seeds: [],
+			absent: ["first"],
+		} as const;
+		const winner = { ...binding, absent: ["second"] };
+		const script = `
+		import { once } from "node:events";
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		fs.link = async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); };
+		const rename = fs.rename;
+		fs.rename = async (from, to) => {
+			if (to === process.argv[2]) {
+				const resume = once(process.stdin, "data");
+				console.log("claimed");
+				await resume;
+			}
+			return rename(from, to);
+		};
+		syncBuiltinESMExports();
+		const start = once(process.stdin, "data");
+		console.log("ready");
+		await start;
+		await ensureManifest(JSON.parse(process.argv[1]));
+	`;
+		const links = t.mock.method(fsPromises, "link", () => {
+			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+		});
+		const { mkdir, readdir, unlink } = fsPromises;
+		// Start the peer before the bounded claim wait; SDK loading is not contention.
+		const publishing = promisify(execFile)(
+			process.execPath,
+			["--input-type=module", "-e", script, JSON.stringify(winner), path],
+			{ timeout: 15000 },
+		);
+		const peer = publishing.child;
+		const signal = () => Promise.race([once(requireValue(peer.stdout), "data"), publishing]);
+		let started = false;
+		const race = async <T>(attempt: () => Promise<T>) => {
+			if (started) {
+				return attempt();
+			}
+			started = true;
+			try {
+				const claimed = signal();
+				requireValue(peer.stdin).write("start");
+				await claimed;
+				assert.equal(existsSync(path), false);
+				assert.ok(existsSync(claim));
+				const result = await attempt();
+				assert.equal(window, "readdir", "The in-flight publisher already owns the claim");
+				return result;
+			} finally {
+				peer.stdin?.end("publish");
+			}
+		};
+		const listings = t.mock.method(fsPromises, "readdir", async (file: string) =>
+			window === "readdir" && file === claim ? race(() => readdir(file)) : readdir(file),
+		);
+		const unlinks = t.mock.method(
+			fsPromises,
+			"unlink",
+			async (file: Parameters<typeof unlink>[0]) =>
+				window === "unlink" && file === marker ? race(() => unlink(file)) : unlink(file),
+		);
+		const mkdirs = t.mock.method(
+			fsPromises,
+			"mkdir",
+			async (...args: Parameters<typeof mkdir>) =>
+				window === "mkdir" && args[0] === claim
+					? race(() => mkdir(...args))
+					: mkdir(...args),
+		);
+		syncBuiltinESMExports();
+		try {
+			await signal();
+			await ensureManifest(binding);
+			assert.ok(started);
+			await publishing;
+			assert.equal(readFileSync(path, "utf8"), JSON.stringify(winner));
+			assert.deepEqual(readdirSync(container), ["manifest.json"]);
+		} finally {
+			listings.mock.restore();
+			unlinks.mock.restore();
+			mkdirs.mock.restore();
+			links.mock.restore();
+			syncBuiltinESMExports();
+			if (peer.stdin?.writable === true) {
+				peer.kill();
+			}
+			await publishing;
+		}
+	});
+}
+
+await test("without hard links a slow live publisher retains its claim through publication", async (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const owner = requireValue(SessionManager.inMemory(root).getHeader());
@@ -290,7 +853,7 @@ await test("without hard links a second process cannot publish between the check
 			await ensureManifest({ ...JSON.parse(process.argv[1]), absent: ["second"] });
 			console.log("published");
 		} catch (error) {
-			if (error.code !== "EEXIST") throw error;
+			if (error.code !== "EBUSY" || !error.message.includes("Timed out")) throw error;
 			console.log("contended");
 		}
 	`;
@@ -302,12 +865,15 @@ await test("without hard links a second process cannot publish between the check
 		fsPromises,
 		"rename",
 		async (...args: Parameters<typeof rename>) => {
-			const { stdout } = await promisify(execFile)(process.execPath, [
-				"--input-type=module",
-				"-e",
-				script,
-				JSON.stringify(binding),
-			]);
+			if (args[1] !== path) {
+				return rename(...args);
+			}
+			utimesSync(`${path}.claim`, 1, 1);
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				["--input-type=module", "-e", script, JSON.stringify(binding)],
+				{ timeout: 15000 },
+			);
 			assert.equal(stdout.trim(), "contended");
 			assert.equal(existsSync(path), false);
 			assert.ok(existsSync(`${path}.claim`));
@@ -317,12 +883,229 @@ await test("without hard links a second process cannot publish between the check
 	syncBuiltinESMExports();
 	try {
 		await ensureManifest(binding);
-		assert.equal(renames.mock.callCount(), 1);
+		assert.equal(
+			renames.mock.calls.filter(({ arguments: args }) => args[1] === path).length,
+			1,
+		);
 		assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
 		assert.deepEqual(readdirSync(container), ["manifest.json"]);
 	} finally {
 		links.mock.restore();
 		renames.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("staging cleanup failure cannot strand an installed manifest claim", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-cleanup-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const path = join(container, "manifest.json");
+	const claim = `${path}.claim`;
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const stagingPrefix = join(container, ".staging-");
+	const busy = (target: Parameters<typeof rm>[0]) => {
+		if (typeof target === "string" && target.startsWith(stagingPrefix)) {
+			throw Object.assign(new Error("staging busy"), { code: "EBUSY" });
+		}
+	};
+	const { rm, unlink } = fsPromises;
+	const removals = t.mock.method(fsPromises, "rm", async (...args: Parameters<typeof rm>) => {
+		busy(args[0]);
+		await rm(...args);
+	});
+	const unlinks = t.mock.method(
+		fsPromises,
+		"unlink",
+		async (...args: Parameters<typeof unlink>) => {
+			busy(args[0]);
+			await unlink(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest(binding);
+		assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
+		assert.equal(existsSync(claim), false);
+		assert.deepEqual(readdirSync(container), ["manifest.json"]);
+	} finally {
+		removals.mock.restore();
+		unlinks.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("staging cleanup failure on claim contention preserves the competing manifest", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-contention-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const path = join(container, "manifest.json");
+	const claim = `${path}.claim`;
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: ["first"],
+	} as const;
+	const winner = JSON.stringify({ ...binding, absent: ["second"] });
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const { mkdir } = fsPromises;
+	const creates = t.mock.method(
+		fsPromises,
+		"mkdir",
+		async (...args: Parameters<typeof mkdir>) => {
+			if (args[0] === claim) {
+				writeFileSync(path, winner, { flag: "wx" });
+				throw Object.assign(new Error("claim exists"), { code: "EEXIST" });
+			}
+			await mkdir(...args);
+		},
+	);
+	const stagingPrefix = join(container, ".staging-");
+	const busy = (target: Parameters<typeof rm>[0]) => {
+		if (typeof target === "string" && target.startsWith(stagingPrefix)) {
+			throw Object.assign(new Error("staging busy"), { code: "EBUSY" });
+		}
+	};
+	const { rm, unlink } = fsPromises;
+	const removals = t.mock.method(fsPromises, "rm", async (...args: Parameters<typeof rm>) => {
+		busy(args[0]);
+		await rm(...args);
+	});
+	const unlinks = t.mock.method(
+		fsPromises,
+		"unlink",
+		async (...args: Parameters<typeof unlink>) => {
+			busy(args[0]);
+			await unlink(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest(binding);
+		assert.equal(readFileSync(path, "utf8"), winner);
+		assert.equal(existsSync(claim), false);
+	} finally {
+		creates.mock.restore();
+		removals.mock.restore();
+		unlinks.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("manifest claim staging write failure removes the created marker", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-staging-write-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const stagingPrefix = join(container, ".staging-");
+	const staged: string[] = [];
+	const { open } = fsPromises;
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		const [file, flags] = args;
+		if (typeof file === "string" && file.startsWith(stagingPrefix) && flags === "wx") {
+			staged.push(file);
+			const write = handle.writeFile.bind(handle);
+			handle.writeFile = async (data, options) => {
+				await write(data, options);
+				throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+			};
+		}
+		return handle;
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(ensureManifest(binding), { code: "ENOSPC" });
+		assert.equal(staged.length, 1);
+		assert.equal(existsSync(requireValue(staged[0])), false);
+		assert.deepEqual(readdirSync(container), []);
+	} finally {
+		opens.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("manifest claim staging collision preserves another writer's marker", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-staging-collision-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const stagingPrefix = join(container, ".staging-");
+	const foreign: string[] = [];
+	const { open } = fsPromises;
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const [file, flags] = args;
+		if (typeof file === "string" && file.startsWith(stagingPrefix) && flags === "wx") {
+			writeFileSync(file, "other publisher");
+			foreign.push(file);
+			throw Object.assign(new Error("staging exists"), { code: "EEXIST" });
+		}
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(ensureManifest(binding), { code: "EEXIST" });
+		assert.equal(foreign.length, 1);
+		const marker = requireValue(foreign[0]);
+		assert.equal(readFileSync(marker, "utf8"), "other publisher");
+		assert.deepEqual(readdirSync(container), [relative(container, marker)]);
+	} finally {
+		opens.mock.restore();
+		links.mock.restore();
 		syncBuiltinESMExports();
 	}
 });
@@ -1037,6 +1820,45 @@ await test("notes list, folder reads and search let Pi keep running and stop whe
 		await cancelMidWalk({ op: "search", query: "checkpoint" });
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await test("core note guards retry a rejected host path probe and cache its success", async (t) => {
+	const { handlers, context } = await setup();
+	const call = requireValue(handlers.get("tool_call"));
+	const resolve = pathModule.resolve.bind(pathModule);
+	let fail = true;
+	let attempts = 0;
+	const paths = t.mock.method(pathModule, "resolve", (...args: string[]) => {
+		if (args.includes("@a\u00a0b")) {
+			attempts++;
+			if (fail) {
+				throw new Error("temporary path failure");
+			}
+		}
+		return resolve(...args);
+	});
+	syncBuiltinESMExports();
+	const read = async (id: string) =>
+		call({ toolName: "read", toolCallId: id, input: { path: "task.md" } }, context);
+	try {
+		const first = read("first");
+		const concurrent = read("concurrent");
+		await Promise.all([
+			assert.rejects(first, /temporary path failure/),
+			assert.rejects(concurrent, /temporary path failure/),
+		]);
+		const failed = attempts;
+		assert.equal(failed, 1);
+		fail = false;
+		await read("second");
+		const completed = attempts;
+		assert.ok(completed > failed);
+		await read("third");
+		assert.equal(attempts, completed);
+	} finally {
+		paths.mock.restore();
+		syncBuiltinESMExports();
 	}
 });
 
