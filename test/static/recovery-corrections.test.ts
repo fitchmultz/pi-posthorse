@@ -9,7 +9,7 @@ import {
 	type ProjectedEntry,
 } from "../../src/contracts.ts";
 import { parseReplyBlock } from "../../src/host.ts";
-import { buildAutoHandoff } from "../../src/recovery.ts";
+import { buildAutoRecovery } from "../../src/recovery.ts";
 
 function owner(id: string, content: string): EntryLike {
 	return { type: "message", id, timestamp: `time-${id}`, message: { role: "user", content } };
@@ -50,10 +50,10 @@ function recover(
 					: [sourceEntry.message ?? { role: "custom", content: sourceEntry.content }],
 		}));
 	const limit = options.maxChars ?? 20_000;
-	const text = buildAutoHandoff(entries, projected, limit, {
+	const text = buildAutoRecovery(entries, projected, limit, {
 		ownerQuestionRegistered: options.registered ?? true,
 		retainedEntryIds: new Set(options.retained),
-	});
+	}).handoff;
 	assert.ok(text.length <= limit, `${text.length} > ${limit}`);
 	return text;
 }

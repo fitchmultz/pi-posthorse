@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { EntryLike, ProjectedEntry } from "../../src/contracts.ts";
-import { buildAutoHandoff } from "../../src/recovery.ts";
+import { buildAutoRecovery } from "../../src/recovery.ts";
 import { supersededCoordinationMap } from "../../src/recovery-coordination.ts";
 
 function projectEntries(
@@ -197,10 +197,10 @@ await test("background-command-complete is superseded by later notice or targete
 		inRetainedTail: true,
 	});
 
-	const handoff = buildAutoHandoff(entries, projected, 20_000, {
+	const handoff = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: retained,
-	});
+	}).handoff;
 	assert.match(
 		handoff,
 		/\[visible background-command-complete coordination input \(not direct owner input\); superseded by entry bg-resolved in retained tail \| 2026-11-16T10:02:00Z \| entry bg-unknown\]/,
@@ -242,10 +242,10 @@ await test("list-form background_command status never supersedes a failed notice
 		supersededCoordinationMap(base, baseProjected, { retained: new Set() }).get("bg-fail"),
 		undefined,
 	);
-	const unSupersededHandoff = buildAutoHandoff(base, baseProjected, 20_000, {
+	const unSupersededHandoff = buildAutoRecovery(base, baseProjected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set(["list-status-call", "list-status-res"]),
-	});
+	}).handoff;
 	assert.match(unSupersededHandoff, /FAIL_UNIT_REGRESSION_J1/);
 	assert.doesNotMatch(unSupersededHandoff, /superseded by/);
 
@@ -267,10 +267,10 @@ await test("list-form background_command status never supersedes a failed notice
 		}).get("bg-fail"),
 		{ byEntryId: "single-status-res", inRetainedTail: true },
 	);
-	const supersededHandoff = buildAutoHandoff(withSingleStatus, singleProjected, 20_000, {
+	const supersededHandoff = buildAutoRecovery(withSingleStatus, singleProjected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set(["single-status-call", "single-status-res"]),
-	});
+	}).handoff;
 	assert.doesNotMatch(supersededHandoff, /FAIL_UNIT_REGRESSION_J1/);
 	assert.match(
 		supersededHandoff,
@@ -470,12 +470,12 @@ await test("outstanding child reports use only earlier visible receipts and exac
 		),
 	];
 	const recovery = (entries: EntryLike[]) =>
-		buildAutoHandoff(
+		buildAutoRecovery(
 			entries,
 			projectEntries(entries, new Set(["notice-omitted"])),
 			20_000,
 			reportOptions,
-		);
+		).handoff;
 	const before = recovery(branch);
 	assert.match(before, /run-long.*failed.*test lane/u);
 	assert.match(before, /edited.*failed/u);
@@ -499,10 +499,10 @@ await test("outstanding child reports return once a retained notice leaves the t
 			status: "interrupted",
 		}),
 	];
-	const kept = buildAutoHandoff(entries, projectEntries(entries), 20_000, {
+	const kept = buildAutoRecovery(entries, projectEntries(entries), 20_000, {
 		...reportOptions,
 		retainedEntryIds: new Set(["notice"]),
-	});
+	}).handoff;
 	assert.doesNotMatch(kept, /run-id|REPORT_BODY/u);
 	const boundary = {
 		type: "compaction",
@@ -511,13 +511,18 @@ await test("outstanding child reports return once a retained notice leaves the t
 		summary: kept,
 	};
 	const active = [...entries, { ...boundary, details: { posthorse: 1, reason: "rollover" } }];
-	const rolled = buildAutoHandoff(active, projectEntries(active.slice(1)), 20_000, reportOptions);
+	const rolled = buildAutoRecovery(
+		active,
+		projectEntries(active.slice(1)),
+		20_000,
+		reportOptions,
+	).handoff;
 	assert.match(rolled, /run-id.*interrupted/u);
 	assert.doesNotMatch(rolled, /REPORT_BODY/u);
 	for (const details of [undefined, { posthorse: 1, reason: "explicit" }]) {
 		const reset = { type: "compaction", id: "reset", summary: "Start fresh.", details };
 		assert.doesNotMatch(
-			buildAutoHandoff([...active, reset], [], 20_000, reportOptions),
+			buildAutoRecovery([...active, reset], [], 20_000, reportOptions).handoff,
 			/run-id|REPORT_BODY/u,
 		);
 	}
@@ -537,12 +542,12 @@ await test("outstanding child reports can replace just the heading at an exact-f
 		...toolPair("call", "result", "test", "bash", { command: "test" }, { content: "Done." }),
 	];
 	const projected = projectEntries(branch.slice(2));
-	const ordinary = buildAutoHandoff(branch, projected, 1_000, {
+	const ordinary = buildAutoRecovery(branch, projected, 1_000, {
 		...reportOptions,
 		sessionId: "other",
-	});
+	}).handoff;
 	const limit = Math.max(1_000, ordinary.length);
-	const summary = buildAutoHandoff(branch, projected, limit, reportOptions);
+	const summary = buildAutoRecovery(branch, projected, limit, reportOptions).handoff;
 	assert.ok(summary.length <= limit);
 	assert.equal(
 		summary,
@@ -561,7 +566,12 @@ await test("outstanding child reports reserve a bounded pointer before expandabl
 		ownerEntry("end", "Last instruction."),
 	];
 	for (const limit of [1_000, 2_000, 20_000]) {
-		const summary = buildAutoHandoff(branch, projectEntries(branch), limit, reportOptions);
+		const summary = buildAutoRecovery(
+			branch,
+			projectEntries(branch),
+			limit,
+			reportOptions,
+		).handoff;
 		assert.ok(summary.length <= limit);
 		assert.match(summary, /agent_runs.*unhandled/u);
 		assert.doesNotMatch(summary, /REPORT_BODY/u);
@@ -578,11 +588,14 @@ await test("outstanding child reports reserve a bounded pointer before expandabl
 			completed: true,
 		}),
 	];
-	const previous = buildAutoHandoff(legacy, projectEntries(legacy), 20_000, {
+	const previous = buildAutoRecovery(legacy, projectEntries(legacy), 20_000, {
 		ownerQuestionRegistered: false,
-	});
+	}).handoff;
 	assert.match(previous, /LEGACY_BODY/u);
-	assert.equal(buildAutoHandoff(legacy, projectEntries(legacy), 20_000, reportOptions), previous);
+	assert.equal(
+		buildAutoRecovery(legacy, projectEntries(legacy), 20_000, reportOptions).handoff,
+		previous,
+	);
 });
 
 await test("agent-escalation and agent-completion follow exact supersession rules", () => {
@@ -813,10 +826,10 @@ await test("anchors promotes still-active earlier failure to fixed when later co
 			{ details: { id: "j-stale", status: "failed", exitCode: 3 } },
 		),
 	];
-	const handoff = buildAutoHandoff(entries, projectEntries(entries), 20_000, {
+	const handoff = buildAutoRecovery(entries, projectEntries(entries), 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set(["status-call", "status-res"]),
-	});
+	}).handoff;
 	// Active earlier failure is promoted to fixed (full body quoted); stale later failure is demoted to others.
 	assert.match(handoff, /ACTIVE_FAILURE_J1/);
 	assert.doesNotMatch(handoff, /STALE_FAILURE_J2/);
@@ -1068,10 +1081,10 @@ await test("codemode nestedCalls supersede handled agent_runs and targeted backg
 	assert.equal(map.get("comp-cm-stop"), undefined);
 	assert.equal(map.get("esc-cm-err"), undefined);
 
-	const handoff = buildAutoHandoff(entries, projected, 20_000, {
+	const handoff = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: retained,
-	});
+	}).handoff;
 	assert.doesNotMatch(
 		handoff,
 		/STALE_CM_STATUS_BODY|STALE_CM_BATCH_A|STALE_CM_BATCH_B|STALE_ESC_CONT|STALE_ESC_STOP|STALE_COMP_CONT/u,

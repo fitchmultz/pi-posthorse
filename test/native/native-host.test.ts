@@ -94,7 +94,7 @@ import type { NotesParams } from "../../src/notes.ts";
 import { createNotesStore } from "../../src/note-store.ts";
 import { fileTargets, hostPathMode } from "../../src/core-tool-paths.ts";
 import { bindingsOf, scopeDirectory, touchRecords } from "../../src/note-scopes.ts";
-import { renderSessionNotes } from "../../src/recovery-notes.ts";
+import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { retainFile, retainSession } from "../fixture-files.ts";
 
@@ -694,12 +694,12 @@ await test("recovery clears a file-tool note written through a dot-segment alias
 	await notesCall(h, { op: "write", path: "task.md", content: "" });
 	assert.equal(readFileSync(path, "utf8"), "");
 	assert.equal(
-		renderSessionNotes(
+		sessionNotesEvidence(
 			h.sessionManager.getBranch(),
 			h.sessionManager.getEntries(),
 			h.sessionManager.buildSessionProjection().entries,
-			{ retained: new Set(), span: undefined, maxChars: 10_000 },
-		),
+			{ retained: new Set(), span: undefined },
+		).section(10_000),
 		undefined,
 		"a cleared note must not survive through a file-tool alias",
 	);
@@ -1203,6 +1203,31 @@ await test("switching the notes store evicts initializing and ready sessions", a
 	assert.equal(store.recovery(current).binding?.owner.id, currentId);
 	assert.equal(store.recovery(other).binding, undefined);
 	assert.equal(appended.length, 2);
+});
+
+await test("shutdown before tool_execution_end preserves a pending new_context", async (t) => {
+	const h = await fixture(t, {
+		extension(pi) {
+			pi.on("tool_result", async (event) => {
+				if (event.toolName === "new_context") {
+					await h.session.extensionRunner.emit({
+						type: "session_shutdown",
+						reason: "quit",
+					});
+				}
+			});
+		},
+	});
+	const handoff = "Resume at the final receipt.";
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("new_context", { handoff })),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Save the handoff.");
+	assert.deepEqual(
+		posthorseBoundaries(h.sessionManager).map((entry) => entry.summary),
+		[handoff],
+	);
 });
 
 await test("notes keep captured file effects when shutdown precedes the final receipt", async (t) => {

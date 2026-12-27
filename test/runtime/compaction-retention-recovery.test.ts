@@ -31,7 +31,7 @@ import {
 	type ProviderSummaryScope,
 } from "../../src/provider-summary.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
-import { renderSessionNotes } from "../../src/recovery-notes.ts";
+import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { automaticRecovery } from "../../src/retention.ts";
 import {
 	deepFreeze,
@@ -1150,12 +1150,11 @@ await test("3E: canonicalizes session-local note keys across absPath and empty-l
 			messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
 		}));
 	const section = requireValue(
-		renderSessionNotes(entries, entries, projected, {
+		sessionNotesEvidence(entries, entries, projected, {
 			retained: new Set(),
 			span: undefined,
-			maxChars: 2_000,
 			notes: { binding, entries, destination: notesRoot, fork: undefined },
-		}),
+		}).section(2_000),
 	);
 	const lines = section.split("\n");
 	const writtenMatches = lines.filter((line) => line.includes("frame-throughput.md"));

@@ -23,7 +23,7 @@ import {
 	scopeNoteRelative,
 	type NoteTouchRecord,
 } from "../../src/note-scopes.ts";
-import { renderSessionNotes } from "../../src/recovery-notes.ts";
+import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 
 const scope = { root: "/workspace/.pi/notes", scope: "" };
 const owner = { id: "child", timestamp: "2026-11-12T00:00:00Z" };
@@ -202,11 +202,10 @@ await test("absolute write_files receipts prove retained full writes despite ali
 			["cleared.md", "clear"],
 		],
 	);
-	const rendered = renderSessionNotes(entries, entries, input.projected, {
+	const rendered = sessionNotesEvidence(entries, entries, input.projected, {
 		retained: input.retained,
 		span: { firstId: "batch-call", lastId: "batch-result" },
-		maxChars: 10_000,
-	});
+	}).section(10_000);
 	assert.match(rendered ?? "", /latest full write .* already visible above at entry batch-call/u);
 	assert.doesNotMatch(rendered ?? "", /partial edits|read full note|cleared\.md/u);
 });
@@ -268,11 +267,10 @@ for (const withArguments of [false, true]) {
 				["delete.md", "clear"],
 			],
 		);
-		const rendered = renderSessionNotes(entries, entries, input.projected, {
+		const rendered = sessionNotesEvidence(entries, entries, input.projected, {
 			retained: input.retained,
 			span: undefined,
-			maxChars: 10_000,
-		});
+		}).section(10_000);
 		assert.doesNotMatch(rendered ?? "", /clear\.md|delete\.md/u);
 		assert.match(rendered ?? "", /keep\.md/u);
 	});
@@ -318,11 +316,10 @@ await test("same-receipt calls replay a clear before a later write", () => {
 		["clear", "observed-write"],
 	);
 	assert.match(
-		renderSessionNotes(entries, entries, input.projected, {
+		sessionNotesEvidence(entries, entries, input.projected, {
 			retained: input.retained,
 			span: undefined,
-			maxChars: 10_000,
-		}) ?? "",
+		}).section(10_000) ?? "",
 		/Active note \(written\): task\.md/u,
 	);
 });
@@ -396,15 +393,14 @@ await test("only an intact retained read restores the full text of a previously 
 			item.sourceEntry === result ? { sourceEntry: result, messages: [shown] } : item,
 		);
 		return (
-			renderSessionNotes(entries, entries, projected, {
+			sessionNotesEvidence(entries, entries, projected, {
 				retained: new Set([
 					"call",
 					...(kept ? ["result"] : []),
 					...later.map((e) => e.id ?? ""),
 				]),
 				span: { firstId: "call", lastId: later.at(-1)?.id ?? "result" },
-				maxChars: 10_000,
-			}) ?? ""
+			}).section(10_000) ?? ""
 		);
 	}
 	const restored = render();
@@ -569,11 +565,10 @@ await test("a hidden change through another spelling invalidates only the same l
 			[{ root, scope: "", path: alias, kind: "write" }],
 			"append",
 		);
-		const text = renderSessionNotes(read, [...read, changed], evidence(read).projected, {
+		const text = sessionNotesEvidence(read, [...read, changed], evidence(read).projected, {
 			retained: new Set(["call", "result"]),
 			span: { firstId: "call", lastId: "result" },
-			maxChars: 10_000,
-		});
+		}).section(10_000);
 		assert.ok(text !== undefined);
 		assert.doesNotMatch(text, /entry change/u);
 		return text;
@@ -647,11 +642,10 @@ await test("rollover recovers notes written in a background codemode completion"
 			messages: [{ role: "custom", customType: done.customType, details: done.details }],
 		},
 	];
-	const rendered = renderSessionNotes(input.branch, input.allEntries, projected, {
+	const rendered = sessionNotesEvidence(input.branch, input.allEntries, projected, {
 		retained: new Set(["completed"]),
 		span: undefined,
-		maxChars: 10_000,
-	});
+	}).section(10_000);
 	assert.match(rendered ?? "", /Active note \(written\): task\.md.*read this note now/u);
 	assert.doesNotMatch(rendered ?? "", /failed\.md/u);
 });

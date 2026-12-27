@@ -123,6 +123,15 @@ function recover(
 	);
 }
 
+await test("incomplete journal usage keeps finite retention costs and permits rollover", () => {
+	for (const usage of [{}, { input: 50_000 }, { input: "unknown", cacheRead: 50_000 }]) {
+		const rows = [...batch, message("reply", { ...reply(0, 0, 0), usage })];
+		const costs = retentionCosts(buildSessionProjection(readBranch(rows)).entries, undefined);
+		assert.ok(costs.every(({ content, replay }) => Number.isFinite(content + replay)));
+		assert.ok(recover(rows));
+	}
+});
+
 await test("preflight protects three unseen clips and scoped instructions, then rollover 18 evicts all three after a 377k prompt jump", () => {
 	const model = {
 		...fauxProvider().getModel(),

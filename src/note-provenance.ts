@@ -322,6 +322,9 @@ export async function loadNotesBinding(
 		throw new Error("Pi did not supply the session header for notes ownership.");
 	}
 	const owner = { id: header.id, timestamp: header.timestamp };
+	if (!Number.isFinite(Date.parse(owner.timestamp))) {
+		throw new Error("Invalid session timestamp for notes ownership.");
+	}
 	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast(
 		(binding) => sameOwner(binding.owner, owner) && binding.root === root,
 	);

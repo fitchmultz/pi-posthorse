@@ -544,7 +544,6 @@ export function registerRollover(
 	pi.on("turn_start", resetTurn);
 	pi.on("session_start", resetSession);
 	pi.on("session_tree", resetSession);
-	pi.on("session_shutdown", resetSession);
 	registerReminderFilter(pi, policy, reminders, retainedTail);
 	registerGuidance(pi, policy, resources.guidance, resources.projection);
 	const capacity = {

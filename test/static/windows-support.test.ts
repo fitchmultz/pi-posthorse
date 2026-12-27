@@ -25,7 +25,7 @@ import {
 	uniquePaths,
 } from "../../src/paths.ts";
 import { collectTouches, noteTargetKey } from "../../src/recovery-note-touches.ts";
-import { renderSessionNotes } from "../../src/recovery-notes.ts";
+import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { commandGroups, matchesFileKey } from "../../src/session-files.ts";
 import { fixture, repository } from "../quality-support.ts";
 
@@ -323,11 +323,10 @@ await test("archived Windows note receipts reconcile mixed drive casing and sepa
 		sourceEntry,
 		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
 	}));
-	const rendered = renderSessionNotes(entries, entries, projected, {
+	const rendered = sessionNotesEvidence(entries, entries, projected, {
 		retained: new Set<string>(),
 		span: undefined,
-		maxChars: 10_000,
-	});
+	}).section(10_000);
 	assert.ok(rendered !== undefined);
 	assert.match(
 		rendered,

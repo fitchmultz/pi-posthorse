@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import {
 	copyFile,
+	link,
 	lstat,
 	mkdir,
 	mkdtemp,
@@ -17,7 +18,7 @@ import { pipeline } from "node:stream/promises";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import type { StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
-import { publishFile } from "./files.ts";
+import { ignoreMissingPath, publicationTemporaryPath, publishFile } from "./files.ts";
 import {
 	addressIn,
 	notePath,
@@ -222,6 +223,30 @@ export async function snapshot(
 export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promise<CopyResult> {
 	return copyNote(note, notePath(binding, note.path));
 }
+/** A link publishes complete bytes without replacing a competing writer's manifest. */
+async function publishManifest(temporary: string, path: string): Promise<boolean> {
+	try {
+		await link(temporary, path);
+		return true;
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "EEXIST") {
+			return false;
+		}
+		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV") {
+			throw error;
+		}
+	}
+	// Without hard links, serialize local creators on the fork directory.
+	// saveAdoption already holds the manifest path's queue.
+	return withFileMutationQueue(dirname(path), async () => {
+		if (await lstat(path).catch(ignoreMissingPath)) {
+			return false;
+		}
+		await rename(temporary, path);
+		return true;
+	});
+}
 /** Empty initialized scopes publish their manifest when the first note is created. */
 export async function ensureManifest(
 	binding: NoteBinding,
@@ -239,16 +264,18 @@ export async function ensureManifest(
 		}
 	}
 	await mkdir(dirname(path), { recursive: true });
+	const temporary = publicationTemporaryPath(path);
 	try {
-		await writeFile(path, JSON.stringify(binding), { flag: "wx" });
-	} catch (error) {
-		if (errorCode(error) !== "EEXIST") {
-			throw error;
+		await writeFile(temporary, JSON.stringify(binding), { flag: "wx" });
+		if (await publishManifest(temporary, path)) {
+			return;
 		}
 		const existing = await readManifest(directory, cache);
 		if (existing === undefined || !sameOwner(existing.owner, binding.owner)) {
-			throw new Error(`Preserving unexpected notes manifest at ${path}.`, { cause: error });
+			throw new Error(`Preserving unexpected notes manifest at ${path}.`);
 		}
+	} finally {
+		await rm(temporary, { force: true });
 	}
 }
 

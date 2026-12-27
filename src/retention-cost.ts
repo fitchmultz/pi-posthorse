@@ -43,11 +43,16 @@ export function pendingTurnStart(entries: Projection): number {
 	return tokenEstimates.findPendingTurnStart?.(entries) ?? pendingStart(entries);
 }
 
+function finiteTokens(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
 function promptTokens({ usage }: Assistant): number {
 	if (!isRecord(usage)) {
 		return 0;
 	}
-	return usage.input + usage.cacheRead + usage.cacheWrite;
+	return (
+		finiteTokens(usage.input) + finiteTokens(usage.cacheRead) + finiteTokens(usage.cacheWrite)
+	);
 }
 function modalityTokens({ usage }: Assistant): number | undefined {
 	const counts: unknown = Reflect.get(usage, "inputTokensByModality");
@@ -55,7 +60,7 @@ function modalityTokens({ usage }: Assistant): number | undefined {
 		return undefined;
 	}
 	return [counts.image, counts.audio, counts.video, counts.document].reduce<number>(
-		(sum, value) => sum + (typeof value === "number" ? value : 0),
+		(sum, value) => sum + finiteTokens(value),
 		0,
 	);
 }

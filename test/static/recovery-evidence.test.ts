@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { buildAutoHandoff } from "../../src/recovery.ts";
+import { buildAutoRecovery } from "../../src/recovery.ts";
 import type { EntryLike } from "../../src/contracts.ts";
 import { noteOperations } from "../../src/note-tool-effects.ts";
 import { setup, automaticHandoff, automaticResult } from "../posthorse-helpers.ts";
@@ -11,7 +11,8 @@ function discardedHandoff(entries: readonly EntryLike[]): string {
 	const projected = entries.flatMap((sourceEntry) =>
 		sourceEntry.message === undefined ? [] : [{ sourceEntry, messages: [sourceEntry.message] }],
 	);
-	return buildAutoHandoff(entries, projected, 20_000, { ownerQuestionRegistered: false });
+	return buildAutoRecovery(entries, projected, 20_000, { ownerQuestionRegistered: false })
+		.handoff;
 }
 
 await test("automatic handoff carries trailing synchronous results, with entry ids and no base64", async () => {
@@ -294,15 +295,15 @@ await test("retained edited async receipts are excluded by source identity while
 		},
 	];
 	const entries = [call, result, edit];
-	const discarded = buildAutoHandoff(entries, projected, 20_000, {
+	const discarded = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
-	});
+	}).handoff;
 	assert.match(discarded, /\[result entry edit-entry\]\nAPPROVED_RECEIPT/);
 	assert.doesNotMatch(discarded, /PRIVATE_ORIGINAL_RECEIPT/);
-	const retained = buildAutoHandoff(entries, projected, 20_000, {
+	const retained = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set([call.id, result.id]),
-	});
+	}).handoff;
 	assert.doesNotMatch(retained, /Tool result evidence|APPROVED_RECEIPT|PRIVATE_ORIGINAL_RECEIPT/);
 });
 
@@ -586,10 +587,10 @@ await test("automatic recovery tracks session notes across tools, codemode, cont
 		}));
 
 	// Case 1: Only a partial edit (replace_text) is in the retained tail; the full write was compacted.
-	const partialRetained = buildAutoHandoff(entries, projected, 20_000, {
+	const partialRetained = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set(["retained-partial-call", "retained-partial-res"]),
-	});
+	}).handoff;
 	assert.doesNotMatch(
 		partialRetained,
 		/obsolete\.md|scratch\.md|redacted\.md|failed-note\.md|preview-only\.md/,
@@ -613,7 +614,7 @@ await test("automatic recovery tracks session notes across tools, codemode, cont
 	);
 
 	// Case 2: The full write itself is inside the retained tail -> tell the model not to rewrite it unnecessarily.
-	const fullRetained = buildAutoHandoff(entries, projected, 20_000, {
+	const fullRetained = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set([
 			"compacted-write-call",
@@ -621,7 +622,7 @@ await test("automatic recovery tracks session notes across tools, codemode, cont
 			"retained-partial-call",
 			"retained-partial-res",
 		]),
-	});
+	}).handoff;
 	assert.match(
 		fullRetained,
 		/- Active note \(written\): pi-durable-pr\.md \(\/workspace\/\.pi\/notes\/pi-durable-pr\.md\) \[latest full write is in the retained tail above at entry compacted-write-call, updated at entry retained-partial-call\]/,
@@ -661,7 +662,7 @@ await test("automatic recovery tracks session notes across tools, codemode, cont
 	];
 	const renderFollowing = (following: readonly EntryLike[]) => {
 		const branch: EntryLike[] = [...entries, ...following];
-		return buildAutoHandoff(
+		return buildAutoRecovery(
 			branch,
 			branch.flatMap((sourceEntry) =>
 				sourceEntry.message === undefined
@@ -679,7 +680,7 @@ await test("automatic recovery tracks session notes across tools, codemode, cont
 					...following.map((entry) => entry.id ?? ""),
 				]),
 			},
-		);
+		).handoff;
 	};
 	const replaced = renderFollowing(replacement);
 	assert.match(
@@ -791,9 +792,9 @@ await test("a task note written in the automatic chain supersedes the older chec
 	// Pi projects only the current window. A 6,000-character record quotes the owner input in
 	// full only when no checkpoint shares its room.
 	const recordFor = (entries: readonly EntryLike[], maxChars = 6_000) =>
-		buildAutoHandoff(entries, [{ sourceEntry: owner, messages: [ownerMessage] }], maxChars, {
+		buildAutoRecovery(entries, [{ sourceEntry: owner, messages: [ownerMessage] }], maxChars, {
 			ownerQuestionRegistered: false,
-		});
+		}).handoff;
 	const pointers = "Earlier automatic records skipped (not nested; use history read): auto-1";
 	const activeNote =
 		"- Active note (written): task.md (/workspace/.pi/notes/task.md) [compacted at entry write-call — read this note now]";
@@ -864,24 +865,24 @@ await test("rollover preamble copy distinguishes single-entry, multi-entry, and 
 		timestamp: "2026-11-16T10:00:00Z",
 		message: ownerMessage,
 	};
-	const single = buildAutoHandoff(
+	const single = buildAutoRecovery(
 		[owner],
 		[{ sourceEntry: owner, messages: [ownerMessage] }],
 		20_000,
 		{ ownerQuestionRegistered: false, retainedEntryIds: new Set(["single-retained"]) },
-	);
+	).handoff;
 	assert.match(
 		single,
 		/Context rolled over after entry single-retained\. Earlier turns before entry single-retained left active context and remain available through history; entry single-retained above is the carried-over recent turn from before this rollover\. Their inputs and tool evidence are not repeated in this record; new messages follow below\. Start the new context window from here\./,
 	);
 	assert.doesNotMatch(single, /Recent messages follow separately/);
 
-	const retainNone = buildAutoHandoff(
+	const retainNone = buildAutoRecovery(
 		[owner],
 		[{ sourceEntry: owner, messages: [ownerMessage] }],
 		20_000,
 		{ ownerQuestionRegistered: false },
-	);
+	).handoff;
 	assert.doesNotMatch(
 		retainNone,
 		/Context rolled over after entry|new messages follow below|Recent messages follow separately/,
@@ -993,10 +994,10 @@ await test("secondary written notes soften directives by recency while primary n
 		...notesWrite("w2-primary", "primary.md"),
 		retainedTurn,
 	];
-	const withTail = buildAutoHandoff(multiWindow, project(multiWindow), 20_000, {
+	const withTail = buildAutoRecovery(multiWindow, project(multiWindow), 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set(["tail-msg"]),
-	});
+	}).handoff;
 	assert.match(
 		withTail,
 		/^- Active note \(written\): primary\.md \(\/workspace\/\.pi\/notes\/primary\.md\) \[compacted before entry tail-msg — read this note now\]$/mu,
@@ -1019,9 +1020,9 @@ await test("secondary written notes soften directives by recency while primary n
 	);
 
 	// Retain-none secondary in current window uses "compacted at entry ...; not in window".
-	const withoutTail = buildAutoHandoff(multiWindow, project(multiWindow), 20_000, {
+	const withoutTail = buildAutoRecovery(multiWindow, project(multiWindow), 20_000, {
 		ownerQuestionRegistered: false,
-	});
+	}).handoff;
 	assert.match(
 		withoutTail,
 		/^- Active note \(written\): primary\.md \(\/workspace\/\.pi\/notes\/primary\.md\) \[compacted at entry w2-primary-call — read this note now\]$/mu,
@@ -1042,7 +1043,7 @@ await test("secondary written notes soften directives by recency while primary n
 		observedWrite("effect-sec", "effect-sec.md"),
 		...notesWrite("top-primary", "top-primary.md"),
 	];
-	const mixed = buildAutoHandoff(proofMix, project(proofMix), 20_000, {
+	const mixed = buildAutoRecovery(proofMix, project(proofMix), 20_000, {
 		ownerQuestionRegistered: false,
 		retainedEntryIds: new Set([
 			"full-sec-call",
@@ -1050,7 +1051,7 @@ await test("secondary written notes soften directives by recency while primary n
 			"partial-sec-call",
 			"partial-sec-res",
 		]),
-	});
+	}).handoff;
 	assert.match(
 		mixed,
 		/^- Active note \(written\): top-primary\.md \(\/workspace\/\.pi\/notes\/top-primary\.md\) \[compacted before entry full-sec-call — read this note now\]$/mu,
@@ -1156,9 +1157,9 @@ await test("automatic recovery keeps verified paths from a partially failed edit
 		sourceEntry,
 		messages: [sourceEntry.message],
 	}));
-	const handoff = buildAutoHandoff(entries, projected, 20_000, {
+	const handoff = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
-	});
+	}).handoff;
 	assert.match(handoff, /Active note \(written\): copied\.md/u);
 	assert.doesNotMatch(
 		handoff,
@@ -1199,9 +1200,9 @@ await test("automatic recovery resolves a notes folder read that sent an empty s
 		sourceEntry,
 		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
 	}));
-	const handoff = buildAutoHandoff(entries, projected, 20_000, {
+	const handoff = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
-	});
+	}).handoff;
 	assert.match(
 		handoff,
 		/^- Referenced note \(read\): subdir \(\/workspace\/\.pi\/notes\/subdir\)/mu,
@@ -1246,9 +1247,9 @@ await test("automatic recovery ignores relative file-tool note paths whose worki
 		sourceEntry,
 		messages: [sourceEntry.message],
 	}));
-	const handoff = buildAutoHandoff(entries, projected, 20_000, {
+	const handoff = buildAutoRecovery(entries, projected, 20_000, {
 		ownerQuestionRegistered: false,
-	});
+	}).handoff;
 	assert.match(
 		handoff,
 		/Referenced note \(read\): absolute\.md \(\/workspace\/\.pi\/notes\/absolute\.md\)/u,

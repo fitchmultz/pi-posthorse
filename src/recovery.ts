@@ -513,11 +513,3 @@ export function buildAutoRecovery(
 		fileLists,
 	};
 }
-export function buildAutoHandoff(
-	entries: readonly EntryLike[],
-	projected: readonly ProjectedEntry[],
-	maxChars: number,
-	options: RecoveryOptions,
-): string {
-	return buildAutoRecovery(entries, projected, maxChars, options).handoff;
-}

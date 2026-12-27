@@ -7,7 +7,6 @@ import {
 	createReminderLookup,
 	persistSuppressedReminders,
 	reminderFilter,
-	staleReminderPredicate,
 	type ContextMessage,
 	type ReminderLookup,
 } from "../../src/reminders.ts";
@@ -38,14 +37,14 @@ function lookup(windowId: string): ReminderLookup {
 const ctx = { sessionManager: SessionManager.inMemory() };
 
 await test("a context without reminders never filters a message", () => {
-	const stale = staleReminderPredicate([{ role: "user" }], ctx, host(), lookup("window-1"));
+	const { stale } = reminderFilter([{ role: "user" }], ctx, host(), lookup("window-1"));
 	assert.equal(stale(reminder({ windowId: "old" })), false);
 });
 
 await test("a reminder for the current window and budget survives; another window's does not", () => {
 	const current = reminder(fingerprint);
 	const other = reminder({ ...fingerprint, windowId: "window-0" });
-	const stale = staleReminderPredicate([current, other], ctx, host(), lookup("window-1"));
+	const { stale } = reminderFilter([current, other], ctx, host(), lookup("window-1"));
 	assert.equal(stale(current), false);
 	assert.equal(stale(other), true);
 	assert.equal(stale({ role: "user" }), false);
@@ -53,7 +52,7 @@ await test("a reminder for the current window and budget survives; another windo
 
 await test("disabled compaction makes every reminder stale", () => {
 	for (const usage of [true, false]) {
-		const stale = staleReminderPredicate(
+		const { stale } = reminderFilter(
 			[reminder(fingerprint)],
 			ctx,
 			host({ enabled: false, usage }),

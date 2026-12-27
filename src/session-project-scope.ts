@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } fr
 
 import { BoundedCache, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
-import { gitWorktreeRoot } from "./files.ts";
+import { gitWorktreeRoot, ignoreMissingPath } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
 import type { ArchiveCache } from "./sqlite-archive.ts";
@@ -153,10 +153,8 @@ export async function newestFirst(
 			const info = await journalStat(file, known);
 			return info === undefined ? undefined : { file, info };
 		} catch (error) {
-			if (errorCode(error) === "ENOENT") {
-				return undefined;
-			}
-			throw error;
+			ignoreMissingPath(error);
+			return undefined;
 		}
 	});
 	return stats
@@ -500,9 +498,7 @@ async function listSiblingSessionFiles(
 			.filter((dir) => excludedKey === undefined || pathComparisonKey(dir) !== excludedKey);
 		return (await mapBatch(siblingDirs, (dir) => sessionFiles(dir, archive))).flat();
 	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			throw error;
-		}
+		ignoreMissingPath(error);
 		return [];
 	}
 }

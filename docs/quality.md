@@ -1,6 +1,6 @@
 # Code quality adoption record (Appendix B)
 
-Posthorse follows the [Strict Oxlint and Oxfmt Engineering Standard v6.0](https://fitchhub.com/standards/oxlint-oxfmt/v6.0.md). See [development](development.md) for the frozen install, verification commands and host matrix.
+Posthorse follows the [Agentic Engineering Baseline v1.0](https://fitchhub.com/standards/agent-baseline.md) and the [Strict Oxlint and Oxfmt Engineering Standard v6.0](https://fitchhub.com/standards/oxlint-oxfmt/v6.0.md). See [development](development.md) for the frozen install, verification commands and host matrix.
 
 ## Ownership
 
