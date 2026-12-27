@@ -2,8 +2,27 @@
 
 ## Unreleased
 
+## 0.10.111 - 2026-12-27
+
+<!-- npm-release:unreleased:start -->
+
 - Notes for Git packages in Fitch Pi stay with the package across updates, including in linked worktrees. (PIF-450)
 - Pi can show Posthorse update notes for npm installs. (PIF-450)
+
+<!-- npm-release:unreleased:end -->
+
+- Keep Git package notes across Fitch Pi updates and ship npm update notes (PIF-450) (#322) ([d139849](https://github.com/fitchmultz/pi-posthorse/commit/d139849cf4589feed6723b07ea5daf9765cd0a59))
+
+### What's Changed
+
+- Keep Git package notes across Fitch Pi updates and ship npm update notes (PIF-450) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/322
+- fix: harden rollover lifetimes, concurrent ENOENT/manifest races, and baseline config (PIF-454) by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/323
+- perf: eliminate archive snapshots and hot-path redundant work by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/324
+- Harden note guards and manifest claim recovery by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/326
+- Speed up child history lookup and harden SQLite archive headers by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/325
+- Document archive header caching and manifest claims by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/327
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.110...v0.10.111
 
 ## 0.10.110 - 2026-12-26
 
