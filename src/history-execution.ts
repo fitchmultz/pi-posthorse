@@ -11,6 +11,7 @@ import type { PageAccess } from "./paging.ts";
 import {
 	currentSessionFile,
 	scopedSessionFiles,
+	sessionScan,
 	sessionWindowEntries,
 	type ScopedSessionFile,
 	type SessionScope,
@@ -51,6 +52,7 @@ async function* entryFiles(
 	fileKey: string | undefined,
 	signal: AbortSignal | undefined,
 ): AsyncGenerator<ScopedSessionFile> {
+	const scan = sessionScan(signal);
 	let scope: SessionScope | Error;
 	try {
 		scope = source.projectScope();
@@ -60,7 +62,7 @@ async function* entryFiles(
 	// The open journal can have both launch-relative and detached locators. Check them
 	// before searching peers, even if change_dir selected a different or missing project.
 	if (fileKey !== undefined || scope instanceof Error) {
-		const file = await currentSessionFile(source.launchScope, fileKey, signal);
+		const file = await currentSessionFile(source.launchScope, fileKey, scan.readHeader);
 		if (file !== undefined) {
 			yield file;
 		}
@@ -68,13 +70,19 @@ async function* entryFiles(
 	if (scope instanceof Error) {
 		throw scope;
 	}
-	yield* scopedSessionFiles({
-		...scope,
-		signal,
-		fileKey,
-		needles:
-			fileKey === undefined && /^[\w-]+$/.test(entryId) ? [`"id":"${entryId}"`] : undefined,
-	});
+	yield* scopedSessionFiles(
+		{
+			...scope,
+			signal,
+			fileKey,
+			agentDir: source.agentDir?.(),
+			needles:
+				fileKey === undefined && /^[\w-]+$/.test(entryId)
+					? [`"id":"${entryId}"`]
+					: undefined,
+		},
+		scan,
+	);
 }
 async function findEntry(
 	source: HistorySource,

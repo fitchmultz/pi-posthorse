@@ -8,6 +8,7 @@ import fs, {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -536,4 +537,69 @@ await test("fileKey lookups and agent-run owner resolution avoid scanning unrela
 		found.push(item.file);
 	}
 	assert.deepEqual(found, [ownerFile]);
+});
+
+await test("distinct run owners share sibling listings and header traversal during base fork discovery", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-owner-share-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionsRoot = join(root, "sessions");
+	const projectCwd = join(root, "work", "my-app");
+	const encoded = `--${projectCwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`;
+	const projectDir = join(sessionsRoot, encoded);
+	const siblingDirA = join(sessionsRoot, "--sibling-owner-a--");
+	const siblingDirB = join(sessionsRoot, "--sibling-owner-b--");
+	const agentRunsDir = join(sessionsRoot, "agent-runs");
+	const writeSession = (file: string, header: Record<string, unknown>) => {
+		mkdirSync(join(file, ".."), { recursive: true });
+		writeFileSync(
+			file,
+			`${JSON.stringify({
+				type: "session",
+				version: 3,
+				timestamp: "2026-01-01T00:00:00Z",
+				...header,
+			})}\n`,
+		);
+	};
+	const mainFile = join(projectDir, "2026-01-01T00-00-00-000Z_main.jsonl");
+	writeSession(mainFile, { id: "main", cwd: projectCwd });
+	const ownerAFile = join(siblingDirA, "2026-01-01T00-00-00-000Z_owner-a.jsonl");
+	const ownerBFile = join(siblingDirB, "2026-01-01T00-00-00-000Z_owner-b.jsonl");
+	writeSession(ownerAFile, { id: "owner-a", cwd: projectCwd });
+	writeSession(ownerBFile, { id: "owner-b", cwd: projectCwd });
+	const runAFile = join(agentRunsDir, "owner-a", "run-1", "2026-01-01T00-00-00-000Z_run-a.jsonl");
+	const runBFile = join(agentRunsDir, "owner-b", "run-1", "2026-01-01T00-00-00-000Z_run-b.jsonl");
+	writeSession(runAFile, { id: "run-a", cwd: projectCwd });
+	writeSession(runBFile, { id: "run-b", cwd: projectCwd });
+	const forkAFile = join(projectDir, "2026-01-02T00-00-00-000Z_fork-a.jsonl");
+	const forkBFile = join(projectDir, "2026-01-03T00-00-00-000Z_fork-b.jsonl");
+	writeSession(forkAFile, { id: "fork-a", cwd: projectCwd, parentSession: runAFile });
+	writeSession(forkBFile, { id: "fork-b", cwd: projectCwd, parentSession: runBFile });
+
+	const listingPaths = new Set([sessionsRoot, siblingDirA, siblingDirB]);
+	const statSpy = t.mock.method(fsPromises, "stat");
+	syncBuiltinESMExports();
+	try {
+		const found: string[] = [];
+		for await (const item of scopedSessionFiles({
+			dir: projectDir,
+			cwd: projectCwd,
+			currentFile: mainFile,
+			currentSessionId: "main",
+		})) {
+			found.push(item.source);
+		}
+		assert.ok(found.includes("2026-01-02T00-00-00-000Z_fork-a.jsonl"));
+		assert.ok(found.includes("2026-01-03T00-00-00-000Z_fork-b.jsonl"));
+		for (const dir of listingPaths) {
+			assert.equal(
+				statSpy.mock.calls.filter(({ arguments: [path] }) => String(path) === dir).length,
+				1,
+				`list ${dir} once across owner lookups`,
+			);
+		}
+	} finally {
+		statSpy.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
