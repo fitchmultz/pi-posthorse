@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import {
 	copyFile,
@@ -6,16 +7,20 @@ import {
 	lstat,
 	mkdir,
 	mkdtemp,
+	readdir,
 	readFile,
 	rename,
 	rm,
 	rmdir,
 	stat,
+	unlink,
 	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { setTimeout } from "node:timers/promises";
+import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import type { StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
@@ -224,6 +229,193 @@ export async function snapshot(
 export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promise<CopyResult> {
 	return copyNote(note, notePath(binding, note.path));
 }
+
+// Only legacy directories without any owner marker expire by age.
+const LEGACY_CLAIM_AGE_MS = 60_000;
+function remainingMs(deadline: number): number {
+	return Math.max(0, Math.ceil(deadline - performance.now()));
+}
+let ownStart: string | undefined;
+let pendingStart: { deadline: number; promise: Promise<string> } | undefined;
+async function waitForStart(promise: Promise<string>, deadline: number): Promise<string> {
+	const remaining = Math.max(0, deadline - performance.now());
+	if (remaining === 0) {
+		return "";
+	}
+	const timer = new AbortController();
+	try {
+		return await Promise.race([promise, setTimeout(remaining, "", { signal: timer.signal })]);
+	} finally {
+		timer.abort();
+	}
+}
+async function publisherStart(deadline: number): Promise<string> {
+	if (ownStart !== undefined) {
+		return ownStart;
+	}
+	// Equal relative timeouts can expire at different instants across concurrent forks.
+	if (pendingStart !== undefined && pendingStart.deadline >= deadline) {
+		return pendingStart.deadline === deadline
+			? pendingStart.promise
+			: waitForStart(pendingStart.promise, deadline);
+	}
+	const probe = { deadline, promise: processStart(process.pid, deadline) };
+	pendingStart = probe;
+	const start = await probe.promise;
+	if (pendingStart === probe) {
+		pendingStart = undefined;
+	}
+	if (start !== "") {
+		ownStart = start;
+	}
+	return start;
+}
+type ClaimAttempt = { readonly start: string; readonly deadline: number };
+async function processStart(pid: number, deadline: number): Promise<string> {
+	try {
+		if (process.platform === "linux" || process.platform === "android") {
+			// /proc/<pid>/stat field 22, after the parenthesized command (which can contain spaces).
+			const statLine = await readFile(`/proc/${pid}/stat`, "utf8");
+			return statLine.slice(statLine.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+		}
+		// Check at spawn time: execFile treats a zero timeout as unlimited.
+		const now = performance.now();
+		if (deadline <= now) {
+			return "";
+		}
+		const options = { timeout: Math.ceil(deadline - now), killSignal: "SIGKILL" } as const;
+		const { stdout } =
+			process.platform === "win32"
+				? await promisify(execFile)(
+						"powershell.exe",
+						[
+							"-NoProfile",
+							"-Command",
+							`(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Ticks`,
+						],
+						options,
+					)
+				: await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
+						...options,
+						env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+					});
+		return stdout.trim();
+	} catch {
+		// A restricted host may allow a liveness probe but not access to process metadata.
+		return "";
+	}
+}
+async function deadPublisher(
+	claim: string,
+	marker: string,
+	attempt: ClaimAttempt,
+): Promise<boolean> {
+	const match = /^([1-9]\d*)-[\da-f-]{36}$/u.exec(marker);
+	if (match === null) {
+		return false;
+	}
+	const pid = Number(match[1]);
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		return errorCode(error) === "ESRCH";
+	}
+	const recorded = await readFile(join(claim, marker), "utf8");
+	if (recorded === "") {
+		return false;
+	}
+	const live = pid === process.pid ? attempt.start : await processStart(pid, attempt.deadline);
+	return live !== "" && recorded !== live;
+}
+async function recoverClaim(claim: string, attempt: ClaimAttempt): Promise<void> {
+	const info = await lstat(claim).catch(ignoreMissingPath);
+	if (!info) {
+		return;
+	}
+	if (info.isDirectory()) {
+		const markers = await readdir(claim);
+		const [marker] = markers;
+		if (
+			markers.length === 1 &&
+			marker !== undefined &&
+			(await deadPublisher(claim, marker, attempt))
+		) {
+			// A competing reaper cannot unlink a successor's unique marker.
+			await unlink(join(claim, marker));
+		} else if (markers.length !== 0 || Date.now() - info.mtimeMs < LEGACY_CLAIM_AGE_MS) {
+			throw Object.assign(new Error(`Manifest already claimed: ${claim}`), {
+				code: "EEXIST",
+			});
+		}
+		await rmdir(claim);
+	}
+}
+async function tryClaim(claim: string, attempt: ClaimAttempt): Promise<string | undefined> {
+	try {
+		await recoverClaim(claim, attempt);
+	} catch (error) {
+		const code = errorCode(error);
+		// Another publisher removed the old marker or installed a successor.
+		if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") {
+			return undefined;
+		}
+		throw error;
+	}
+	return installClaim(claim, attempt.start);
+}
+
+// A suspended owner keeps its claim, but cannot hold our local mutation queue forever.
+const CLAIM_WAIT_MS = 1_000;
+async function claimManifest(path: string, claim: string): Promise<string | undefined> {
+	const deadline = performance.now() + CLAIM_WAIT_MS;
+	let delay = 10;
+	while (!(await lstat(path).catch(ignoreMissingPath))) {
+		const start = await publisherStart(deadline);
+		// A slow identity lookup can exhaust the wait budget without any contention.
+		const marker = await tryClaim(claim, { start, deadline });
+		if (marker !== undefined) {
+			return marker;
+		}
+		if (performance.now() >= deadline) {
+			if (await lstat(path).catch(ignoreMissingPath)) {
+				return undefined;
+			}
+			throw Object.assign(
+				new Error(`Timed out waiting for manifest publication at ${path}.`),
+				{
+					code: "EBUSY",
+				},
+			);
+		}
+		await setTimeout(Math.min(delay, remainingMs(deadline)));
+		delay *= 2;
+	}
+	return undefined;
+}
+async function installClaim(claim: string, start: string): Promise<string | undefined> {
+	// Publish the owner and lock together. A directory rename cannot replace a nonempty claim.
+	const stage = await mkdtemp(join(dirname(claim), ".staging-"));
+	const marker = `${process.pid}-${randomUUID()}`;
+	let staged = false;
+	try {
+		await writeFile(join(stage, marker), start, { flag: "wx" });
+		staged = true;
+		await rename(stage, claim);
+		return join(claim, marker);
+	} catch (error) {
+		await rm(stage, { recursive: true, force: true });
+		const code = errorCode(error);
+		if (
+			staged &&
+			(code === "EEXIST" ||
+				code === "ENOTEMPTY" ||
+				(process.platform === "win32" && code === "EPERM"))
+		) {
+			return undefined;
+		}
+		throw error;
+	}
+}
 /** A link publishes complete bytes without replacing a competing writer's manifest. */
 async function publishManifest(temporary: string, path: string): Promise<boolean> {
 	try {
@@ -239,18 +431,28 @@ async function publishManifest(temporary: string, path: string): Promise<boolean
 		}
 	}
 	// Queue local creators on the fork directory (saveAdoption holds the manifest queue).
-	// Only the process that created the claim may rename or remove it.
 	return withFileMutationQueue(dirname(path), async () => {
 		const claim = `${path}.claim`;
-		await mkdir(claim);
+		const marker = await claimManifest(path, claim);
+		if (marker === undefined) {
+			return false;
+		}
 		try {
+			// A competing publisher may have finished just before we acquired the claim.
 			if (await lstat(path).catch(ignoreMissingPath)) {
 				return false;
 			}
 			await rename(temporary, path);
 			return true;
 		} finally {
-			await rmdir(claim).catch(ignoreMissingPath);
+			await unlink(marker).catch(ignoreMissingPath);
+			await rmdir(claim).catch((error: unknown) => {
+				// Another publisher may already own the nonempty successor.
+				const code = errorCode(error);
+				if (code !== "ENOTEMPTY" && code !== "EEXIST") {
+					ignoreMissingPath(error);
+				}
+			});
 		}
 	});
 }
