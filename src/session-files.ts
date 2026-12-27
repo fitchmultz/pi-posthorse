@@ -616,8 +616,8 @@ async function directRun(
 async function discoverProjectSessionFiles(
 	input: ProjectFileDiscovery,
 	loadBaseFiles: () => Promise<readonly string[]>,
+	loadSiblingFiles: () => Promise<readonly string[]>,
 ): Promise<string[]> {
-	const archive = input.readHeader.archive;
 	const run = indexedRun(input);
 	if (
 		run !== undefined &&
@@ -637,8 +637,7 @@ async function discoverProjectSessionFiles(
 			return directRuns;
 		}
 	}
-	const siblingDirs = await siblingSessionDirs(input.layout, archive);
-	const siblingFiles = (await mapBatch(siblingDirs, (dir) => sessionFiles(dir, archive))).flat();
+	const siblingFiles = await loadSiblingFiles();
 	if (input.fileKeyMatch !== undefined) {
 		const direct = [...baseFiles, ...siblingFiles].filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(direct, input.belongs)) {
@@ -697,30 +696,69 @@ export async function* scopedSessionFiles(
 		baseFilesPromise ??= collectBaseProjectFiles(layout, scope.currentFile, readHeader.archive);
 		return baseFilesPromise;
 	};
+	let siblingFilesPromise: Promise<string[]> | undefined;
+	const loadSiblingFiles = () => {
+		siblingFilesPromise ??= (async () => {
+			const siblingDirs = await siblingSessionDirs(layout, readHeader.archive);
+			return (
+				await mapBatch(siblingDirs, (dir) => sessionFiles(dir, readHeader.archive))
+			).flat();
+		})();
+		return siblingFilesPromise;
+	};
+	const indexedOwnerFiles = new Map<string, string>();
+	const ownerScans = [
+		{ files: undefined as readonly string[] | undefined, index: 0, load: loadBaseFiles },
+		{ files: undefined as readonly string[] | undefined, index: 0, load: loadSiblingFiles },
+	];
+	const scanOwnerFiles = async (ownerId: string): Promise<string | undefined> => {
+		for (const scan of ownerScans) {
+			let files = scan.files;
+			if (files === undefined) {
+				files = await scan.load();
+				scan.files = files;
+			}
+			while (scan.index < files.length) {
+				const file = files[scan.index];
+				const id = file === undefined ? undefined : (await readHeader(file))?.id;
+				scan.index += 1;
+				if (file === undefined || id === undefined) {
+					continue;
+				}
+				let ownerFile = indexedOwnerFiles.get(id);
+				if (ownerFile === undefined) {
+					ownerFile = resolve(file);
+					indexedOwnerFiles.set(id, ownerFile);
+				}
+				if (id === ownerId) {
+					return ownerFile;
+				}
+			}
+		}
+		return;
+	};
 	const ownerFiles = new Map<string, Promise<string | undefined>>();
+	let ownerScan: Promise<void> = Promise.resolve();
 	const findOwnerFile = (ownerId: string): Promise<string | undefined> => {
 		const cached = ownerFiles.get(ownerId);
 		if (cached !== undefined) {
 			return cached;
 		}
-		const pending = (async () => {
-			for (const file of await loadBaseFiles()) {
-				if ((await readHeader(file))?.id === ownerId) {
-					return resolve(file);
-				}
-			}
-			const siblingDirs = await siblingSessionDirs(layout, readHeader.archive);
-			const siblingFiles = (
-				await mapBatch(siblingDirs, (dir) => sessionFiles(dir, readHeader.archive))
-			).flat();
-			for (const file of siblingFiles) {
-				if ((await readHeader(file))?.id === ownerId) {
-					return resolve(file);
-				}
-			}
-			return;
-		})();
+		const indexed = indexedOwnerFiles.get(ownerId);
+		if (indexed !== undefined) {
+			const hit = Promise.resolve(indexed);
+			ownerFiles.set(ownerId, hit);
+			return hit;
+		}
+		const pending = ownerScan.then(async () => {
+			const discovered = indexedOwnerFiles.get(ownerId);
+			return discovered ?? scanOwnerFiles(ownerId);
+		});
 		ownerFiles.set(ownerId, pending);
+		ownerScan = pending.then(
+			() => undefined,
+			() => undefined,
+		);
 		return pending;
 	};
 	const belongs = membership({
@@ -767,6 +805,7 @@ export async function* scopedSessionFiles(
 			directOwnerFiles,
 		},
 		loadBaseFiles,
+		loadSiblingFiles,
 	);
 	const detached = presentText(scope.detachedCurrentFile);
 	const detachedFile = detached === undefined ? undefined : resolve(detached);
