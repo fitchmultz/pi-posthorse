@@ -13,6 +13,10 @@ function statements(db: DatabaseSync) {
 	return {
 		saveHeader: db.prepare(`INSERT OR REPLACE INTO headers VALUES (?,?,?,?,?,?,?,?,?,?)`),
 		saveListing: db.prepare(`INSERT OR REPLACE INTO listings VALUES (?,?,?,?,?,?,?,?)`),
+		getHeader: db.prepare(
+			`SELECT dir,name,dev,ino,size,mtime_ms,ctime_ms,header_id,header_cwd,parent_session FROM headers WHERE dir=? AND name=?`,
+		),
+		getListing: db.prepare(`SELECT * FROM listings WHERE path=?`),
 		prune: db.prepare(
 			`DELETE FROM headers WHERE dir=? AND name NOT IN (SELECT value FROM json_each(?))`,
 		),
@@ -22,23 +26,6 @@ function statements(db: DatabaseSync) {
 }
 
 type Row = Record<string, SQLOutputValue>;
-function snapshot(db: DatabaseSync, table: "headers" | "listings"): Map<string, Row> {
-	const rows = new Map<string, Row>();
-	const query =
-		table === "headers"
-			? "SELECT dir,name,dev,ino,size,mtime_ms,ctime_ms,header_id,header_cwd,parent_session FROM headers"
-			: "SELECT * FROM listings";
-	for (const row of db.prepare(query).iterate()) {
-		if (typeof row.dir === "string" && typeof row.name === "string") {
-			rows.set(join(row.dir, row.name), row);
-		} else if (typeof row.path === "string") {
-			rows.set(row.path, row);
-		} else {
-			throw new Error("Invalid archive path");
-		}
-	}
-	return rows;
-}
 function valid(row: Row | undefined, info: FileStatFingerprint): row is Row {
 	return (
 		row !== undefined &&
@@ -59,16 +46,30 @@ function names(json: unknown): string[] {
 	throw new Error("Invalid archive listing");
 }
 
-/** One bulk read per inventory. Stat validation stays in the asynchronous discovery walk. */
+/** Point lookups stay indexed; stat validation stays in the asynchronous discovery walk. */
 export class ArchiveCache {
 	private db: DatabaseSync | undefined;
 	private readonly sql: ReturnType<typeof statements>;
 	private readonly writes: (() => void)[] = [];
-	private headers?: Map<string, Row>;
-	private listings?: Map<string, Row>;
+	private headers?: Map<string, Row | undefined>;
+	private listings?: Map<string, Row | undefined>;
 	constructor(db: DatabaseSync) {
 		this.db = db;
 		this.sql = statements(db);
+	}
+	private headerRow(path: string): Row | undefined {
+		this.headers ??= new Map();
+		if (!this.headers.has(path)) {
+			this.headers.set(path, this.sql.getHeader.get(dirname(path), basename(path)));
+		}
+		return this.headers.get(path);
+	}
+	private listingRow(path: string): Row | undefined {
+		this.listings ??= new Map();
+		if (!this.listings.has(path)) {
+			this.listings.set(path, this.sql.getListing.get(path));
+		}
+		return this.listings.get(path);
 	}
 	private disable(): void {
 		const db = this.db;
@@ -113,8 +114,7 @@ export class ArchiveCache {
 			return;
 		}
 		try {
-			this.headers ??= snapshot(this.db, "headers");
-			const row = this.headers.get(path);
+			const row = this.headerRow(path);
 			if (!valid(row, info)) {
 				return;
 			}
@@ -162,8 +162,7 @@ export class ArchiveCache {
 			return;
 		}
 		try {
-			this.listings ??= snapshot(this.db, "listings");
-			const row = this.listings.get(path);
+			const row = this.listingRow(path);
 			if (!valid(row, info)) {
 				return;
 			}
@@ -182,7 +181,7 @@ export class ArchiveCache {
 		}
 		this.writes.push(() => {
 			const files = JSON.stringify(listing.files.map((file) => basename(file)));
-			const previous = this.listings?.get(path);
+			const previous = this.listingRow(path);
 			if (previous !== undefined) {
 				this.prune(path, names(previous.dirs), listing.dirs);
 				this.sql.prune.run(path, files);

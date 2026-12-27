@@ -15,8 +15,8 @@ import {
 import { fileIdentity } from "./note-snapshots.ts";
 
 export type NoteFile = NoteIdentity & { readonly path: string };
-/** Maximum overlapped stats; 16, 64 and 256 were equivalent on the measured 212,751-note tree. */
-const WALK_BATCH = 64;
+/** Maximum overlapped stats; 256 measured equivalent on the 212,751-note tree and faster on small temp trees. */
+const WALK_BATCH = 256;
 function statIfPresent(path: string) {
 	return stat(path).catch(ignoreMissingPath);
 }

@@ -16,7 +16,13 @@ import {
 	type WindowedEntry,
 } from "./contracts.ts";
 import { decodeCursor, type HistoryCursor } from "./history-cursor.ts";
-import { contextEdits, historyHit, seenText, reverseWindowEntries } from "./history-entries.ts";
+import {
+	contextEdits,
+	entryQueryPrefilter,
+	historyHit,
+	seenText,
+	reverseWindowEntries,
+} from "./history-entries.ts";
 import { journalMedia, shortKey } from "./message-text.ts";
 import { samePath } from "./paths.ts";
 import {
@@ -344,7 +350,8 @@ function branchMatches(
 	accumulator: SearchProgress,
 ): number {
 	let skipped = 0;
-	for (const item of reverseWindowEntries(source.branch())) {
+	const include = entryQueryPrefilter(query);
+	for (const item of reverseWindowEntries(source.branch(), include)) {
 		const hit = historyHit(item, query);
 		if (hit === undefined) {
 			continue;

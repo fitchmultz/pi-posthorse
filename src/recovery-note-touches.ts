@@ -186,6 +186,13 @@ function resolveNoteTarget(
 export function extractNotesResultTarget(
 	text: string,
 ): { readonly kind: ContentTouchKind; readonly rawPath: string } | undefined {
+	if (
+		!text.includes(NOTE_RECEIPT.wrote) &&
+		!text.includes(NOTE_RECEIPT.appended) &&
+		!text.includes(NOTE_RECEIPT.file)
+	) {
+		return undefined;
+	}
 	for (const [pattern, kind] of receiptPatterns) {
 		const rawPath = pattern.exec(text)?.[1];
 		if (rawPath !== undefined) {
@@ -208,13 +215,17 @@ function collectResultMap(
 			callId !== undefined &&
 			callId !== ""
 		) {
+			let text: string | undefined;
 			results.set(callId, {
 				entryId: item.entryId,
 				sourceId: item.entry.id ?? item.entryId,
 				inRetained: item.inRetained,
 				isError: msg.isError === true,
 				toolName: bareToolName(msg.toolName),
-				text: textOf(msg),
+				get text() {
+					text ??= textOf(msg);
+					return text;
+				},
 				details: msg.details,
 			});
 		}

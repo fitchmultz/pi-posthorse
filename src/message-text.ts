@@ -137,10 +137,18 @@ function toolCallOf(part: unknown): ToolCallLike | undefined {
 	};
 }
 export function toolCalls(content: unknown): ToolCallLike[] {
-	return (unknownArray(content) ?? []).flatMap((part) => {
+	const parts = unknownArray(content);
+	const calls: ToolCallLike[] = [];
+	if (parts === undefined) {
+		return calls;
+	}
+	for (const part of parts) {
 		const call = toolCallOf(part);
-		return call === undefined ? [] : [call];
-	});
+		if (call !== undefined) {
+			calls.push(call);
+		}
+	}
+	return calls;
 }
 export function nestedToolCalls(value: unknown): readonly unknown[] | undefined {
 	return isRecord(value) ? unknownArray(value.calls) : undefined;

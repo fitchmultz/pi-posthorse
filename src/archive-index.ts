@@ -19,7 +19,7 @@ type Row = Range & {
 	readonly visibleId: string | undefined;
 };
 type Index = ReadonlyMap<number, Row>;
-const indexes = new StatCache<Index | undefined>(8);
+const indexes = new StatCache<Index | undefined>(32);
 
 // Once originals fill their lookahead, only a recovery call or result can make another
 // message relevant. Escaped names stay eligible. Classify exact priority in historyHit.

@@ -1,3 +1,4 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionIdentity, type SessionHost, type SessionIdentity } from "./host.ts";
 
 /** A cached value with the session state it was computed from. */
@@ -11,12 +12,28 @@ export type EpochCache<Value> = {
 };
 export type SessionContext = { readonly sessionManager: SessionHost };
 export type SessionProjection = ReturnType<SessionHost["buildSessionProjection"]>;
-export type ProjectionCache = EpochCache<SessionProjection>;
+export type ExtensionProjection = ReturnType<
+	ExtensionContext["sessionManager"]["buildSessionProjection"]
+>;
+export type ProjectionCache = {
+	readonly read: {
+		(ctx: ExtensionContext): ExtensionProjection;
+		(ctx: SessionContext): SessionProjection;
+	};
+	readonly reset: () => void;
+};
 
 export function createProjectionCache(): ProjectionCache {
-	return createEpochCache<SessionProjection>((ctx) =>
+	const cache = createEpochCache<SessionProjection>((ctx) =>
 		ctx.sessionManager.buildSessionProjection(),
 	);
+	// The loaded Pi session manager returns its richer projection type; test hosts use SessionHost.
+	function read(ctx: ExtensionContext): ExtensionProjection;
+	function read(ctx: SessionContext): SessionProjection;
+	function read(ctx: SessionContext): SessionProjection | ExtensionProjection {
+		return cache.read(ctx);
+	}
+	return { read, reset: cache.reset };
 }
 
 function sameSession(left: SessionIdentity, right: SessionIdentity): boolean {

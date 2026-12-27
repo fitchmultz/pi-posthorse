@@ -7,7 +7,9 @@ import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { FileStatFingerprint } from "../../src/bounded-cache.ts";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
+import { openArchive } from "../../src/sqlite-archive.ts";
 
 function fixture(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-cache-"));
@@ -178,4 +180,89 @@ await test("a busy writer or corrupt database cannot hide a changed journal", as
 	const live = await search("new-marker");
 	assert.equal(live.hits.length, 1);
 	assert.deepEqual(busy, JSON.parse(JSON.stringify(live)));
+});
+
+await test("point lookups validate individual rows and saveListing prunes only its path", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-point-archive-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const fingerprint = (ino: number, mtimeMs = 1_000): FileStatFingerprint => ({
+		dev: 1,
+		ino,
+		size: 10,
+		mtimeMs,
+		ctimeMs: mtimeMs,
+	});
+	const dir = join(root, "sessions", "project");
+	const removed = join(dir, "gone");
+	const removedChild = join(removed, "nested");
+	const kept = join(dir, "kept");
+	const removedListing = join(removed, "a.jsonl");
+	const keptListing = join(kept, "c.jsonl");
+	const dirListing = join(dir, "root.jsonl");
+	const database = join(root, "cache", "posthorse", `${hash("sha256", root)}.sqlite`);
+	const archive = openArchive(root, root);
+	assert.ok(archive);
+	archive.saveHeader(removedListing, fingerprint(5), { id: "removed-a", cwd: root });
+	archive.saveHeader(dirListing, fingerprint(6), { id: "root", cwd: root });
+	archive.saveHeader(keptListing, fingerprint(7), { id: "kept-c" });
+	archive.saveListing(removed, fingerprint(2), {
+		dirs: ["nested"],
+		files: [removedListing],
+	});
+	archive.saveListing(removedChild, fingerprint(3), {
+		dirs: [],
+		files: [join(removedChild, "child.jsonl")],
+	});
+	archive.saveListing(kept, fingerprint(4), { dirs: [], files: [keptListing] });
+	archive.saveListing(dir, fingerprint(1), {
+		dirs: ["gone", "kept"],
+		files: [dirListing],
+	});
+	archive.close();
+
+	const reopened = openArchive(root, root);
+	assert.ok(reopened);
+	assert.deepEqual(reopened.listing(dir, fingerprint(1)), {
+		dirs: ["gone", "kept"],
+		files: [dirListing],
+	});
+	assert.equal(reopened.listing(dir, fingerprint(1, 2_000)), undefined);
+	assert.deepEqual(reopened.header(removedListing, fingerprint(5)), {
+		value: { id: "removed-a", cwd: root, parentSession: undefined },
+	});
+	assert.equal(reopened.header(removedListing, fingerprint(5, 2_000)), undefined);
+	assert.equal(reopened.header(join(dir, "missing.jsonl"), fingerprint(9)), undefined);
+	assert.deepEqual(reopened.header(keptListing, fingerprint(7)), {
+		value: { id: "kept-c", cwd: undefined, parentSession: undefined },
+	});
+	reopened.close();
+
+	// A fresh cache instance has no in-memory listing yet; saving the changed directory
+	// must still fetch its previous row and prune vanished files and subtrees.
+	const writer = openArchive(root, root);
+	assert.ok(writer);
+	writer.saveListing(dir, fingerprint(1, 3_000), {
+		dirs: ["kept"],
+		files: [join(dir, "new.jsonl")],
+	});
+	writer.close();
+
+	const db = new DatabaseSync(database);
+	t.after(() => db.close());
+	const headers = db
+		.prepare("SELECT dir, name FROM headers")
+		.all()
+		.map((row) => join(String(row.dir), String(row.name)))
+		.sort();
+	const listings = db
+		.prepare("SELECT path FROM listings")
+		.all()
+		.map((row) => String(row.path))
+		.sort();
+	assert.deepEqual(headers, [keptListing]);
+	assert.deepEqual(listings, [dir, kept].sort());
+	const updated = db.prepare("SELECT dirs, files FROM listings WHERE path=?").get(dir);
+	assert.ok(updated);
+	assert.equal(updated.dirs, JSON.stringify(["kept"]));
+	assert.equal(updated.files, JSON.stringify(["new.jsonl"]));
 });
