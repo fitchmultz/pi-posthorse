@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
 import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import {
@@ -576,6 +576,19 @@ async function hasEligibleCandidate(
 	return false;
 }
 
+function agentRunOwnerId(file: string, layout: ProjectLayout): string | undefined {
+	const { agentRunsDir } = layout;
+	if (agentRunsDir === undefined) {
+		return;
+	}
+	const rel = relative(agentRunsDir, resolve(file));
+	if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+		return;
+	}
+	const [ownerId, ...rest] = rel.split(sep);
+	return ownerId === undefined || ownerId === "" || rest.length === 0 ? undefined : ownerId;
+}
+
 async function directRun(
 	input: ProjectFileDiscovery,
 	run: ReturnType<typeof indexedRun>,
@@ -600,7 +613,10 @@ async function directRun(
 	}
 	return [];
 }
-async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise<string[]> {
+async function discoverProjectSessionFiles(
+	input: ProjectFileDiscovery,
+	loadBaseFiles: () => Promise<readonly string[]>,
+): Promise<string[]> {
 	const archive = input.readHeader.archive;
 	const run = indexedRun(input);
 	if (
@@ -610,7 +626,7 @@ async function discoverProjectSessionFiles(input: ProjectFileDiscovery): Promise
 		input.directOwnerFiles.add(pathComparisonKey(run.file));
 		return [run.file];
 	}
-	const baseFiles = await collectBaseProjectFiles(input.layout, input.currentFile, archive);
+	const baseFiles = await loadBaseFiles();
 	if (input.fileKeyMatch !== undefined) {
 		const directBase = baseFiles.filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(directBase, input.belongs)) {
@@ -676,37 +692,82 @@ export async function* scopedSessionFiles(
 	const layout = resolvedLayout ?? (await resolveProjectLayout(scope, readHeader));
 	const ownerByFile = new Map<string, string>();
 	const directOwnerFiles = new Set<string>();
+	let baseFilesPromise: Promise<string[]> | undefined;
+	const loadBaseFiles = () => {
+		baseFilesPromise ??= collectBaseProjectFiles(layout, scope.currentFile, readHeader.archive);
+		return baseFilesPromise;
+	};
+	const ownerFiles = new Map<string, Promise<string | undefined>>();
+	const findOwnerFile = (ownerId: string): Promise<string | undefined> => {
+		const cached = ownerFiles.get(ownerId);
+		if (cached !== undefined) {
+			return cached;
+		}
+		const pending = (async () => {
+			for (const file of await loadBaseFiles()) {
+				if ((await readHeader(file))?.id === ownerId) {
+					return resolve(file);
+				}
+			}
+			const siblingDirs = await siblingSessionDirs(layout, readHeader.archive);
+			const siblingFiles = (
+				await mapBatch(siblingDirs, (dir) => sessionFiles(dir, readHeader.archive))
+			).flat();
+			for (const file of siblingFiles) {
+				if ((await readHeader(file))?.id === ownerId) {
+					return resolve(file);
+				}
+			}
+			return;
+		})();
+		ownerFiles.set(ownerId, pending);
+		return pending;
+	};
 	const belongs = membership({
 		cwd: layout.projectCwd,
 		localCwd: layout.localCwd,
 		currentFile: scope.currentFile,
 		ancestorFiles: layout.ancestorFiles,
 		readHeader,
-		ownerOf: (file) => {
+		ownerOf: async (file) => {
 			const key = pathComparisonKey(file);
 			const ownerFile = ownerByFile.get(key);
 			if (ownerFile !== undefined) {
 				return { kind: "file", file: ownerFile };
 			}
-			return directOwnerFiles.has(key) ? { kind: "current" } : undefined;
+			if (directOwnerFiles.has(key)) {
+				return { kind: "current" };
+			}
+			const ownerId = agentRunOwnerId(file, layout);
+			if (ownerId === undefined) {
+				return;
+			}
+			if (ownerId === scope.currentSessionId || ownerId === layout.currentRunOwnerId) {
+				return { kind: "current" };
+			}
+			const resolvedOwner = await findOwnerFile(ownerId);
+			return resolvedOwner === undefined ? undefined : { kind: "file", file: resolvedOwner };
 		},
 	});
 	const fileKeyMatch =
 		scope.fileKey === undefined
 			? undefined
 			: (file: string) => matchesFileKey(fileSource(file, layout), scope.fileKey);
-	const files = await discoverProjectSessionFiles({
-		layout,
-		currentFile: scope.currentFile,
-		currentSessionId: scope.currentSessionId,
-		fileKey: scope.fileKey,
-		agentDir: scope.agentDir,
-		fileKeyMatch,
-		readHeader,
-		belongs,
-		ownerByFile,
-		directOwnerFiles,
-	});
+	const files = await discoverProjectSessionFiles(
+		{
+			layout,
+			currentFile: scope.currentFile,
+			currentSessionId: scope.currentSessionId,
+			fileKey: scope.fileKey,
+			agentDir: scope.agentDir,
+			fileKeyMatch,
+			readHeader,
+			belongs,
+			ownerByFile,
+			directOwnerFiles,
+		},
+		loadBaseFiles,
+	);
 	const detached = presentText(scope.detachedCurrentFile);
 	const detachedFile = detached === undefined ? undefined : resolve(detached);
 	const canScan = async (file: string) =>

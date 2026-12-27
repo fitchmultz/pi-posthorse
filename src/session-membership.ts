@@ -15,7 +15,7 @@ export type MembershipConfig = {
 	readonly currentFile?: string | undefined;
 	readonly ancestorFiles?: readonly string[] | undefined;
 	readonly readHeader: HeaderReader;
-	readonly ownerOf: (file: string) => RunOwner;
+	readonly ownerOf: (file: string) => RunOwner | Promise<RunOwner>;
 };
 
 function matchesProjectCwd(headerCwd: string | undefined, config: MembershipConfig): boolean {
@@ -50,7 +50,7 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 				return belongs(resolvedParent);
 			}
 		}
-		const owner = config.ownerOf(resolvedFile);
+		const owner = await config.ownerOf(resolvedFile);
 		if (owner?.kind === "current") {
 			return true;
 		}
