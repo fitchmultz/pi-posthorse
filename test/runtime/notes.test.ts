@@ -896,6 +896,127 @@ await test("without hard links a slow live publisher retains its claim through p
 	}
 });
 
+await test("staging cleanup failure cannot strand an installed manifest claim", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-cleanup-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const path = join(container, "manifest.json");
+	const claim = `${path}.claim`;
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: [],
+	} as const;
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const stagingPrefix = join(container, ".staging-");
+	const busy = (target: Parameters<typeof rm>[0]) => {
+		if (typeof target === "string" && target.startsWith(stagingPrefix)) {
+			throw Object.assign(new Error("staging busy"), { code: "EBUSY" });
+		}
+	};
+	const { rm, unlink } = fsPromises;
+	const removals = t.mock.method(fsPromises, "rm", async (...args: Parameters<typeof rm>) => {
+		busy(args[0]);
+		await rm(...args);
+	});
+	const unlinks = t.mock.method(
+		fsPromises,
+		"unlink",
+		async (...args: Parameters<typeof unlink>) => {
+			busy(args[0]);
+			await unlink(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest(binding);
+		assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
+		assert.equal(existsSync(claim), false);
+		assert.deepEqual(readdirSync(container), ["manifest.json"]);
+	} finally {
+		removals.mock.restore();
+		unlinks.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("staging cleanup failure on claim contention preserves the competing manifest", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-claim-contention-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const owner = requireValue(SessionManager.inMemory(root).getHeader());
+	const scope = forkScope(owner);
+	const container = join(root, scope, "..");
+	const path = join(container, "manifest.json");
+	const claim = `${path}.claim`;
+	const binding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope,
+		root,
+		source: null,
+		seeds: [],
+		absent: ["first"],
+	} as const;
+	const winner = JSON.stringify({ ...binding, absent: ["second"] });
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const { mkdir } = fsPromises;
+	const creates = t.mock.method(
+		fsPromises,
+		"mkdir",
+		async (...args: Parameters<typeof mkdir>) => {
+			if (args[0] === claim) {
+				writeFileSync(path, winner, { flag: "wx" });
+				throw Object.assign(new Error("claim exists"), { code: "EEXIST" });
+			}
+			await mkdir(...args);
+		},
+	);
+	const stagingPrefix = join(container, ".staging-");
+	const busy = (target: Parameters<typeof rm>[0]) => {
+		if (typeof target === "string" && target.startsWith(stagingPrefix)) {
+			throw Object.assign(new Error("staging busy"), { code: "EBUSY" });
+		}
+	};
+	const { rm, unlink } = fsPromises;
+	const removals = t.mock.method(fsPromises, "rm", async (...args: Parameters<typeof rm>) => {
+		busy(args[0]);
+		await rm(...args);
+	});
+	const unlinks = t.mock.method(
+		fsPromises,
+		"unlink",
+		async (...args: Parameters<typeof unlink>) => {
+			busy(args[0]);
+			await unlink(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await ensureManifest(binding);
+		assert.equal(readFileSync(path, "utf8"), winner);
+		assert.equal(existsSync(claim), false);
+	} finally {
+		creates.mock.restore();
+		removals.mock.restore();
+		unlinks.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
 await test("fork appends reuse validated manifests and refresh adopted copy groups", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-adopt-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));

@@ -412,18 +412,24 @@ async function claimManifest(path: string, claim: string): Promise<string | unde
 	return undefined;
 }
 async function installClaim(claim: string, start: string): Promise<string | undefined> {
-	// Write the complete owner marker first, then reserve the claim with an atomic mkdir
-	// so no existing claim, including an unmarked legacy one, can be replaced.
-	const stage = await mkdtemp(join(dirname(claim), ".staging-"));
+	// Stage the complete owner marker in one sibling file, then reserve the claim with an
+	// atomic mkdir so no existing claim, including an unmarked legacy one, can be replaced.
 	const marker = `${process.pid}-${randomUUID()}`;
-	const staged = join(stage, marker);
+	const staged = join(dirname(claim), `.staging-${marker}`);
+	const discardStaged = () =>
+		unlink(staged).catch(() => {
+			/* Cleanup must not replace claim contention or failure. */
+		});
+	let written = false;
 	try {
 		await writeFile(staged, start, { flag: "wx" });
+		written = true;
 		try {
 			await mkdir(claim);
 		} catch (error) {
 			const code = errorCode(error);
 			if (code === "EEXIST" || (process.platform === "win32" && code === "EPERM")) {
+				await discardStaged();
 				return undefined;
 			}
 			throw error;
@@ -435,8 +441,11 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 			throw error;
 		}
 		return join(claim, marker);
-	} finally {
-		await rm(stage, { recursive: true, force: true });
+	} catch (error) {
+		if (written) {
+			await discardStaged();
+		}
+		throw error;
 	}
 }
 /** A link publishes complete bytes without replacing a competing writer's manifest. */
