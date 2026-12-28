@@ -59,6 +59,7 @@ import {
 	DEFAULT_SOFT_REMINDER_THRESHOLD,
 	POSTHORSE_REMINDER_ENTRY_KIND,
 	POSTHORSE_SOFT_REMINDER_TEXT,
+	type DurableMessage,
 	type NoteBodyState,
 	type NotesIndexState,
 	type PosthorseDurableOptions,
@@ -185,8 +186,10 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 	const extension = makeExtension({ compaction: { enabled: false, reserveTokens: 1_000 } });
 	const guidance = extension.sections?.[0];
 	const budget = extension.tools?.find((tool) => tool.name === "get_context_remaining");
-	assert.ok(guidance && budget);
+	const notes = extension.tools?.find((tool) => tool.name === "notes");
+	assert.ok(guidance && budget && notes);
 	const sections: string[] = [];
+	const restrictedSections: string[] = [];
 	const probe = defineExtension({
 		name: "posthorse",
 		sections: [
@@ -196,6 +199,8 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 				assert.match(disabledText ?? "", /rollover is disabled/u);
 				assert.doesNotMatch(disabledText ?? "", /Provider summary:/u);
 				const pinned = { ...input, agent: { ...input.agent, policy: disabled }, policy };
+				const restricted = { ...pinned, agent: { ...pinned.agent, tools: [] } };
+				restrictedSections.push((await guidance.render(restricted, context)) ?? "");
 				const text = await guidance.render(pinned, context);
 				assert.ok(text !== undefined);
 				sections.push(text);
@@ -203,6 +208,7 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 			}),
 		],
 		tools: [
+			notes,
 			defineTool({
 				...budget,
 				async execute(args, api, context) {
@@ -269,6 +275,12 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 		);
 		assert.equal(sections[0]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), false);
 		assert.equal(sections[1]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), true);
+		assert.equal(restrictedSections.length, 2);
+		for (const restricted of restrictedSections) {
+			assert.match(restricted, /Provider summary: window/u);
+			assert.doesNotMatch(restricted, /One routine task-note update reminder/u);
+			assert.equal(restricted.includes(POSTHORSE_SOFT_REMINDER_TEXT), false);
+		}
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
@@ -567,6 +579,82 @@ await test("background compaction uses Posthorse recovery and no-cut history com
 		assert.equal(bgCompaction.data.reason, "threshold");
 		assert.ok(JSON.stringify(bgCompaction.model).includes(AUTO_HANDOFF_PREFIX));
 		assert.equal(faux.state.callCount, beforeBgCalls + 2);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("deferred media contributes to context usage without obscuring owner text", async (t) => {
+	const sha256 = "a".repeat(64);
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		blobRef: `sha256-${sha256}`,
+		sha256,
+		size: 40_960,
+	} as const;
+	const before = { type: "text", text: "Compare this graph" } as const;
+	const after = { type: "text", text: "with the baseline." } as const;
+	const message = {
+		role: "user",
+		content: [before, image, after],
+		timestamp: 1_000,
+	} satisfies DurableMessage;
+	const toolResult = {
+		role: "toolResult",
+		toolName: "read",
+		toolCallId: "graph",
+		isError: false,
+		content: [image],
+		timestamp: 2_000,
+	} satisfies DurableMessage;
+	const estimatedImage = { ...image, data: "" };
+	const expected: Message = {
+		...message,
+		content: [before, estimatedImage, after],
+	};
+	const expectedTool: Message = { ...toolResult, content: [estimatedImage] };
+	const { models } = makeModels();
+	const harness = await makeHarness(new MemoryStorage(), [], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.commit(async (tx) => {
+			const head = await tx.appendEntry(root.id, { kind: "pi.user", head: "self" });
+			const result = await tx.appendEntry(root.id, { kind: "pi.toolResult" });
+			const edit = await tx.appendEntry(root.id, { kind: "test.edit" });
+			// Official Durable's write API only accepts inline images. Replay a persisted page.
+			t.mock.method(tx, "scanEntries", async () => ({
+				items: [
+					{
+						...edit,
+						edits: [{ target: result.id, action: "replace", messages: [toolResult] }],
+					},
+					result,
+					{ ...head, model: [message] },
+				],
+			}));
+			const usage = await activeContextUsage(tx, root.id, {
+				calculateContextTokens,
+				estimateMessageTokens,
+				calculateReplayContextTokens(messages) {
+					assert.deepEqual(messages, [expected, expectedTool]);
+					return messages.reduce((sum, item) => sum + estimateMessageTokens(item), 0);
+				},
+			});
+			assert.equal(
+				usage,
+				estimateMessageTokens(expected) + estimateMessageTokens(expectedTool),
+			);
+		}, BACKGROUND_CONTEXT);
+		assert.equal("data" in image, false);
+		const summary = buildDurableRecoveryRecord({
+			messages: [message],
+			entries: [],
+			notesIndex: undefined,
+			historyPointer: "use history",
+		});
+		assert.match(summary, /Compare this graph with the baseline\./u);
+		assert.equal(summary.includes(image.blobRef), false);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}

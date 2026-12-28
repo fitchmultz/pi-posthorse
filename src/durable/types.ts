@@ -1,6 +1,13 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
+import type {
+	Api,
+	Message,
+	Model,
+	Models,
+	ToolResultMessage,
+	UserMessage,
+} from "@earendil-works/pi-ai";
 import type { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type {
 	AgentDoc,
@@ -25,6 +32,26 @@ import type {
 	section,
 } from "@earendil-works/pi-durable";
 import type { PosthorsePeerCapabilitiesV1 } from "../peer-contract.ts";
+
+type InputPart = ToolResultMessage["content"][number];
+
+export type DeferredPayload = {
+	data?: never;
+	source?: never;
+	blobRef: string;
+};
+
+/** Preserve the loaded host's media kinds and estimation hints without requiring payloads. */
+type StoredMedia<Part> = Part extends { data: string }
+	? Omit<Part, "data" | "source"> & DeferredPayload & { sha256: string; size: number }
+	: never;
+
+type DurableContent = InputPart | StoredMedia<InputPart>;
+
+export type DurableMessage =
+	| Exclude<Message, UserMessage | ToolResultMessage>
+	| (Omit<UserMessage, "content"> & { content: string | DurableContent[] })
+	| (Omit<ToolResultMessage, "content"> & { content: DurableContent[] });
 
 /** Durable tool registration extended with Roam's optional `direct` placement marker. */
 export type PosthorseToolRegistration<

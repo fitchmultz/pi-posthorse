@@ -5,7 +5,8 @@ export const messages = posthorse.messages({
 	en: {
 		notes: "Notes",
 		checkpoint: "Checkpoint reminder",
-		checkpointDetail: "The agent was reminded to update task notes if needed and keep working.",
+		checkpointDetail:
+			"Context reached the pre-rollover checkpoint. Agents with task notes are reminded to refresh them before continuing.",
 		noNotes: "No task notes yet",
 		noMatches: "No matching notes",
 		more: "More results available",

@@ -289,7 +289,10 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				}),
 			),
 		);
-		assert.match(reminder, /Checkpoint reminder.*72% used.*update task notes/su);
+		assert.match(
+			reminder,
+			/Checkpoint reminder.*72% used.*Agents with task notes are reminded to refresh them before continuing\./su,
+		);
 		assert.doesNotMatch(reminder, /<style\b|\sstyle=/iu);
 		function check(
 			name: string,

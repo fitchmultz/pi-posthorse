@@ -2,7 +2,30 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { Message, SystemMessage } from "@earendil-works/pi-ai";
 import type { EntryRecord, JsonObject } from "@earendil-works/pi-durable";
 import { isRecord, unknownArray } from "../core-contracts.ts";
-import type { PosthorseDurablePrimitives } from "./types.ts";
+import type { DeferredPayload, DurableMessage, PosthorseDurablePrimitives } from "./types.ts";
+
+function isStoredMedia(part: unknown): part is DeferredPayload {
+	return (
+		isRecord(part) &&
+		part.data === undefined &&
+		part.source === undefined &&
+		typeof part.blobRef === "string"
+	);
+}
+
+/** Estimators need media metadata, never the bytes behind a stored reference. */
+export function forEstimate(message: DurableMessage): Message {
+	if (message.role === "assistant" || message.role === "system") {
+		return message;
+	}
+	if (typeof message.content === "string") {
+		return { ...message, role: "user", content: message.content };
+	}
+	const content = message.content.map((part) =>
+		isStoredMedia(part) ? { ...part, data: "" } : part,
+	);
+	return { ...message, content };
+}
 
 type ResolvedPolicy = {
 	readonly enabled: boolean;
