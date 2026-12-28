@@ -740,8 +740,9 @@ await test("posthorse.json updates Roam's compaction settings and budget without
 		await harness.ask("Check the configured budget", ctx);
 		const budget = harness.results().find((item) => item.tool === "get_context_remaining");
 		assert.match(budget?.text ?? "", /Rollover line: 64,001 tokens/u);
-		assert.equal(budget?.text.includes("Provider summary: auto"), auto);
-		assert.equal(harness.sections().get("posthorse")?.includes("Provider summary: auto"), auto);
+		// The faux model has no summary scope, even when its host accepts automatic selection.
+		assert.equal(budget?.text.includes("Provider summary:"), false);
+		assert.equal(harness.sections().get("posthorse")?.includes("Provider summary:"), false);
 		await writeFile(path, JSON.stringify({ compaction: { softReminder: { threshold: 1 } } }));
 		const invalid = await config.check(ctx);
 		const file = invalid.files.find((item) => item.name === "posthorse.json");

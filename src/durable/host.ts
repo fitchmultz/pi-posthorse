@@ -207,14 +207,13 @@ export function effectiveProviderSummary(
 	model: Model<Api> | undefined,
 	scope: PosthorseDurablePrimitives["providerSummaryScope"],
 ): DurableCompactionResolution["providerSummary"] {
-	if (requested === undefined || model === undefined) {
+	if (requested === undefined || model === undefined || scope === undefined) {
 		return undefined;
 	}
-	// An auto-capable worker can delegate selection without exposing its own model probe.
-	if (requested === "auto") {
-		return scope === undefined || scope(model) !== undefined ? requested : undefined;
-	}
-	return scope?.(model) === requested ? requested : undefined;
+	const supported = scope(model);
+	return supported !== undefined && (requested === "auto" || requested === supported)
+		? requested
+		: undefined;
 }
 
 export function withDefaultCompactionReserve(

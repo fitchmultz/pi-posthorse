@@ -70,6 +70,7 @@ import { createDurableNoteDocs } from "../../src/durable/notes.ts";
 import { hostSoftReminderConfigured } from "../../src/durable/reminder.ts";
 import { activeContextUsage } from "../../src/durable/core.ts";
 import {
+	effectiveProviderSummary,
 	hostCompactionPolicy,
 	hostContextPrimitives,
 	storedProviderSummary,
@@ -228,6 +229,11 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 	const disabled = { ...policy, enabled: false };
 	assert.equal(hostCompactionPolicy({ policy: { ...policy, reserveTokens: "0" } }), undefined);
 	const { faux, models } = makeModels(16_000);
+	assert.equal(
+		effectiveProviderSummary("auto", faux.getModel(), () => "window"),
+		"auto",
+	);
+	assert.equal(effectiveProviderSummary("auto", faux.getModel(), undefined), undefined);
 	const extension = makeSummarySupportedExtension({
 		compaction: { enabled: false, reserveTokens: 1_000 },
 		models,
@@ -1298,6 +1304,34 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 		await rm(tempDir, { recursive: true, force: true });
+	}
+});
+
+await test("new_context still accepts a handoff when the usable budget equals the page margin", async () => {
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				compaction: { reserveTokens: 15_000, backgroundTokens: 0 },
+			},
+			BACKGROUND_CONTEXT,
+		);
+		const handoff = "Continue with the next step";
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("new_context", { handoff })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("continued"),
+		]);
+		const turn = await root.submit({ type: "input", content: "reset" }, BACKGROUND_CONTEXT);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const entries = await allEntries(root);
+		assert.equal(entries.find((entry) => ResetEntry.is(entry))?.model?.[0]?.content, handoff);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
 	}
 });
 

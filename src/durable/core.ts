@@ -131,13 +131,11 @@ function resetHandoffLimit(
 	if (budget.contextWindow === undefined) {
 		return MAX_HANDOFF_CHARS;
 	}
-	const line =
-		budget.state === "enabled" &&
-		budget.rolloverLine !== undefined &&
-		budget.rolloverLine > PAGE_MARGIN_TOKENS
-			? budget.rolloverLine
-			: budget.contextWindow;
-	const operational = line - PAGE_MARGIN_TOKENS;
+	// The first token that triggers rollover is not usable handoff space.
+	const usable = budget.rolloverLine === undefined ? undefined : budget.rolloverLine - 1;
+	const capacity =
+		usable !== undefined && usable > PAGE_MARGIN_TOKENS ? usable : budget.contextWindow;
+	const operational = capacity - PAGE_MARGIN_TOKENS;
 	return Math.min(MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
 }
 
