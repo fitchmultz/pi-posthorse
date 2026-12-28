@@ -6,7 +6,7 @@ When a long task fills [Pi](https://pi.dev)’s context window, Posthorse starts
 
 ## Install and try it
 
-Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later and Node.js 26.13.1+ (Node 24 is best-effort and not qualified in CI). Run in your shell:
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later and Node.js 26.13.1+ (Node 24.22.3+ within 24.x is best-effort and not qualified in CI). Run in your shell:
 
 ```sh
 pi install npm:pi-posthorse
