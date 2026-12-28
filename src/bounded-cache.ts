@@ -1,7 +1,9 @@
 import type { Stats } from "node:fs";
 
-export type BoundedCacheOptions = {
+export type BoundedCacheOptions<Value = unknown> = {
 	readonly maxEntries: number;
+	readonly maxWeight?: number | undefined;
+	readonly weight?: ((value: Value) => number) | undefined;
 	readonly ttlMs?: number | undefined;
 	readonly touchOnGet?: boolean | undefined;
 	readonly now?: (() => number) | undefined;
@@ -10,21 +12,28 @@ export type BoundedCacheOptions = {
 type TimedEntry<Value> = {
 	readonly value: Value;
 	readonly expiresAt: number | undefined;
+	readonly weight: number;
 };
 
 /**
  * Zero-dependency bounded Map cache supporting FIFO or LRU (`touchOnGet`) eviction and
- * optional monotonic TTL expiration.
+ * optional monotonic TTL expiration and weighted capacity.
  */
 export class BoundedCache<Key, Value> {
 	readonly #entries = new Map<Key, TimedEntry<Value>>();
 	readonly #maxEntries: number;
+	readonly #maxWeight: number | undefined;
+	readonly #weight: ((value: Value) => number) | undefined;
 	readonly #ttlMs: number | undefined;
 	readonly #touchOnGet: boolean;
 	readonly #now: () => number;
+	#totalWeight = 0;
 
-	constructor(options: BoundedCacheOptions) {
+	constructor(options: BoundedCacheOptions<Value>) {
 		this.#maxEntries = Math.max(1, options.maxEntries);
+		this.#maxWeight =
+			options.maxWeight === undefined ? undefined : Math.max(0, options.maxWeight);
+		this.#weight = options.weight;
 		this.#ttlMs = options.ttlMs;
 		this.#touchOnGet = options.touchOnGet === true;
 		this.#now = options.now ?? (() => performance.now());
@@ -40,7 +49,7 @@ export class BoundedCache<Key, Value> {
 			return;
 		}
 		if (entry.expiresAt !== undefined && entry.expiresAt <= this.#now()) {
-			this.#entries.delete(key);
+			this.#deleteEntry(key);
 			return;
 		}
 		if (this.#touchOnGet) {
@@ -51,25 +60,54 @@ export class BoundedCache<Key, Value> {
 	}
 
 	set(key: Key, value: Value): void {
-		this.#entries.delete(key);
-		if (this.#entries.size >= this.#maxEntries) {
+		this.#deleteEntry(key);
+		const weight = this.#entryWeight(value);
+		if (this.#maxWeight !== undefined && weight > this.#maxWeight) {
+			return;
+		}
+		while (
+			this.#entries.size >= this.#maxEntries ||
+			(this.#maxWeight !== undefined && this.#totalWeight + weight > this.#maxWeight)
+		) {
 			const oldest = this.#entries.keys().next();
-			if (oldest.done !== true) {
-				this.#entries.delete(oldest.value);
+			if (oldest.done === true) {
+				break;
 			}
+			this.#deleteEntry(oldest.value);
 		}
 		this.#entries.set(key, {
 			value,
 			expiresAt: this.#ttlMs === undefined ? undefined : this.#now() + this.#ttlMs,
+			weight,
 		});
+		this.#totalWeight += weight;
 	}
 
 	delete(key: Key): boolean {
-		return this.#entries.delete(key);
+		return this.#deleteEntry(key);
 	}
 
 	clear(): void {
 		this.#entries.clear();
+		this.#totalWeight = 0;
+	}
+
+	#entryWeight(value: Value): number {
+		if (this.#weight === undefined) {
+			return 1;
+		}
+		const weight = Math.ceil(this.#weight(value));
+		return Number.isFinite(weight) && weight > 0 ? weight : 1;
+	}
+
+	#deleteEntry(key: Key): boolean {
+		const entry = this.#entries.get(key);
+		if (entry === undefined) {
+			return false;
+		}
+		this.#entries.delete(key);
+		this.#totalWeight -= entry.weight;
+		return true;
 	}
 }
 
@@ -93,9 +131,21 @@ export function matchesStat(entry: FileStatFingerprint, info: FileStatFingerprin
 export class StatCache<Value> {
 	readonly #cache: BoundedCache<string, StatEntry<Value>>;
 
-	constructor(maxEntries: number) {
+	constructor(
+		options:
+			| number
+			| {
+					readonly maxEntries: number;
+					readonly maxWeight?: number | undefined;
+					readonly weight?: ((value: Value) => number) | undefined;
+			  },
+	) {
+		const settings = typeof options === "number" ? { maxEntries: options } : options;
+		const weight = typeof options === "number" ? undefined : options.weight;
 		this.#cache = new BoundedCache<string, StatEntry<Value>>({
-			maxEntries,
+			maxEntries: settings.maxEntries,
+			maxWeight: typeof options === "number" ? undefined : options.maxWeight,
+			weight: weight === undefined ? undefined : (entry) => weight(entry.value),
 			touchOnGet: true,
 		});
 	}

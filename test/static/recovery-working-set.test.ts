@@ -172,13 +172,13 @@ await test("the working set merges actual read ranges and marks confirmed edits"
 		new Set(["tail-overlap-call", "tail-overlap-result", "tail-only-call", "tail-only-result"]),
 	);
 	assert.deepEqual(indexLines(record), [
+		`${path} (read L1, L4-7, L12-13; edited)`,
 		`${join(cwd, "nested-edit.ts")} (edited)`,
 		`${join(cwd, "nested-read.ts")} (read)`,
 		`${join(cwd, "write.ts")} (edited)`,
 		`${join(cwd, "batch.ts")} (edited)`,
 		`${join(cwd, "replace.ts")} (edited)`,
 		`${join(cwd, "patch.ts")} (edited)`,
-		`${path} (read L1, L4-7, L12-13; edited)`,
 	]);
 	assert.match(record, /still visible/);
 	assert.doesNotMatch(record, /\[result entry (?:tail-only|tail-overlap)-result\]/u);
@@ -220,6 +220,9 @@ await test("a large working set fits only in spare handoff room without clipping
 	const tightBaseline = handoff(priorities, new Set(), 1_100);
 	const tight = handoff([...historical, ...priorities], new Set(), 1_100);
 	assert.ok(tight.startsWith(tightBaseline));
+	assert.ok(tightBaseline.length <= 1_100);
+	assert.match(tightBaseline, /entry owner\]\nOwner request\./u);
+	assert.match(tight, /entry owner\]\nOwner request\./u);
 	assert.ok(tight.length <= 1_100);
 	assert.ok(indexLines(tight).length < lines.length);
 });

@@ -6,6 +6,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      automation-ref:
+        description: Reviewed automation commit resolved by the caller; blank resolves the workflow SHA
+        type: string
+        default: ""
       source-ref:
         description: Exact candidate commit; blank uses the caller commit
         type: string
@@ -74,6 +78,7 @@ jobs:
   resolve:
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
     with:
+      automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 

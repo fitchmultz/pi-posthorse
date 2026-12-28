@@ -40,44 +40,12 @@ import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
 
 type RegisteredToolEntry = ToolInfo & { readonly description: string };
 
-function sameToolList(
-	previous: readonly RegisteredToolEntry[],
-	current: readonly RegisteredToolEntry[],
-): boolean {
-	if (previous === current) {
-		return true;
-	}
-	if (previous.length !== current.length) {
-		return false;
-	}
-	for (let index = 0; index < previous.length; index++) {
-		if (previous[index] !== current[index]) {
-			return false;
-		}
-	}
-	return true;
-}
-
-function createRegisteredToolMap(pi: ExtensionAPI): () => ReadonlyMap<string, RegisteredToolEntry> {
-	let cachedTools: readonly RegisteredToolEntry[] | undefined;
-	let cachedMap: ReadonlyMap<string, RegisteredToolEntry> | undefined;
-	return () => {
-		const tools = pi.getAllTools();
-		if (
-			cachedTools !== undefined &&
-			cachedMap !== undefined &&
-			sameToolList(cachedTools, tools)
-		) {
-			return cachedMap;
-		}
-		cachedTools = tools;
-		cachedMap = new Map<string, RegisteredToolEntry>(tools.map((tool) => [tool.name, tool]));
-		return cachedMap;
-	};
+function registeredToolMap(pi: ExtensionAPI): ReadonlyMap<string, RegisteredToolEntry> {
+	return new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
 }
 
 function codemodeModelTools(
-	registeredTools: () => ReadonlyMap<string, RegisteredToolEntry>,
+	pi: ExtensionAPI,
 	tools: Tool[],
 	hiddenAtRunStart: readonly string[],
 	hasCodemodeSection: boolean,
@@ -94,7 +62,7 @@ function codemodeModelTools(
 	if (preparedCodemode === undefined) {
 		return hidden === undefined ? tools : tools.filter((tool) => !hidden.has(tool.name));
 	}
-	const registered = registeredTools();
+	const registered = registeredToolMap(pi);
 	const registeredCodemode = registered.get("codemode");
 	const hidesUnannotatedDirect =
 		registeredCodemode !== undefined &&
@@ -140,10 +108,19 @@ function declarationTokens(toolsAdded: Tool[]): number {
 		? 0
 		: estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
 }
-function activeToolTokens(pi: ExtensionAPI, prepared: number | undefined): number {
-	const active = new Set(pi.getActiveTools());
-	if (prepared !== undefined && active.has("codemode")) {
-		return prepared;
+type PreparedToolCost = { readonly activeTools: string; readonly tokens: number };
+function activeToolsSignature(active: readonly string[]): string {
+	return active.join("\0");
+}
+function activeToolTokens(pi: ExtensionAPI, prepared: PreparedToolCost | undefined): number {
+	const activeList = pi.getActiveTools();
+	const active = new Set(activeList);
+	if (
+		prepared !== undefined &&
+		active.has("codemode") &&
+		prepared.activeTools === activeToolsSignature(activeList)
+	) {
+		return prepared.tokens;
 	}
 	return declarationTokens(
 		pi
@@ -170,6 +147,7 @@ function liveCapabilities(ctx: ExtensionContext) {
 type CapabilityRequest = { readonly requestId: unknown; readonly reply: unknown };
 function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void {
 	let session: ExtensionContext | undefined;
+	let announced: string | undefined;
 	const pending: CapabilityRequest[] = [];
 	const respond = (
 		{ requestId, reply }: CapabilityRequest,
@@ -182,6 +160,19 @@ function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void
 			pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, result);
 		}
 	};
+	const announceChange = (ctx: ExtensionContext) => {
+		session = ctx;
+		const current = liveCapabilities(ctx);
+		const key = JSON.stringify(current);
+		if (key === announced) {
+			return;
+		}
+		announced = key;
+		pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, current);
+	};
+	pi.on("model_select", (_event, ctx) => {
+		announceChange(ctx);
+	});
 	pi.events.on(POSTHORSE_CAPABILITIES_REQUEST, (payload) => {
 		const request = isRecord(payload)
 			? { requestId: payload.requestId, reply: payload.reply ?? payload.callback }
@@ -195,6 +186,7 @@ function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void
 	return (ctx) => {
 		session = ctx;
 		const current = liveCapabilities(ctx);
+		announced = JSON.stringify(current);
 		pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, current);
 		for (const request of pending.splice(0)) {
 			try {
@@ -214,31 +206,36 @@ export function createPosthorse(
 		const readPolicy: PolicyReader = getPolicy ?? createCompactionPolicyReader(pi);
 		const guidance = createWindowGuidance(pi);
 		const projection = createProjectionCache();
-		const registeredTools = createRegisteredToolMap(pi);
 		const policy = (ctx: ExtensionContext, livePolicy?: CompactionPolicy) =>
 			policySnapshot(ctx, readPolicy, livePolicy, {
 				guidance: (target, host) => guidance.resolve(target, host),
 				guidanceTools: () => activeGuidanceTools(pi),
 			});
-		let preparedTokens: number | undefined;
+		let prepared: PreparedToolCost | undefined;
 		let promptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 		pi.on("before_agent_start", (event) => {
 			promptOptions = event.systemPromptOptions;
 		});
 		onReadOnlyContext(pi, ({ messages }) => {
 			// Pi prepares descriptions before this hook, then removes hidden declarations after it.
-			preparedTokens = pi.getActiveTools().includes("codemode")
-				? declarationTokens(
-						codemodeModelTools(
-							registeredTools,
-							getCurrentTools(messages),
-							promptOptions?.hiddenTools ?? [],
-							promptOptions?.sections.codemode !== undefined,
-						),
-					)
-				: undefined;
+			const active = pi.getActiveTools();
+			if (!active.includes("codemode")) {
+				prepared = undefined;
+				return;
+			}
+			prepared = {
+				activeTools: activeToolsSignature(active),
+				tokens: declarationTokens(
+					codemodeModelTools(
+						pi,
+						getCurrentTools(messages),
+						promptOptions?.hiddenTools ?? [],
+						promptOptions?.sections.codemode !== undefined,
+					),
+				),
+			};
 		});
-		const toolTokens = () => activeToolTokens(pi, preparedTokens);
+		const toolTokens = () => activeToolTokens(pi, prepared);
 		const pages = new PageReservations(toolTokens);
 		registerPosthorseMessages(pi);
 		const notes = createNotesStore(pi);
@@ -251,16 +248,19 @@ export function createPosthorse(
 			projection,
 		});
 		const resetPrompt = () => {
-			preparedTokens = undefined;
+			promptOptions = undefined;
+		};
+		const resetPrepared = () => {
+			prepared = undefined;
 			promptOptions = undefined;
 		};
 		pi.on("agent_settled", resetPrompt);
-		pi.on("session_tree", resetPrompt);
+		pi.on("session_tree", resetPrepared);
 		const announce = registerCapabilities(pi);
 		pi.on("session_start", async (event, ctx) => {
 			observeSessionStart(event, ctx);
 			announce(ctx);
-			resetPrompt();
+			resetPrepared();
 			if (!isToolOnlyHost(ctx)) {
 				await notes.get(ctx);
 			}

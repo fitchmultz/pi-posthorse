@@ -16,6 +16,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, mock } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { shortKey } from "../../src/message-text.ts";
 import { scopedSessionFiles } from "../../src/session-files.ts";
@@ -893,7 +894,7 @@ await test("all-session history anchors project scope on immutable session heade
 	}
 });
 
-await test("agent-runs fallback cwd discovery selects the newest matching sibling project directory", async () => {
+async function checkFallbackDiscovery(change: "rewrite" | "remove") {
 	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-sibling-fallback-"));
 	try {
 		const sessionsRoot = join(root, "sessions");
@@ -968,21 +969,65 @@ await test("agent-runs fallback cwd discovery selects the newest matching siblin
 				buildSessionProjection: emptyProjection,
 			},
 		};
-		const hits = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "FALLBACK_DIR_NEEDLE", all: true, limit: 20 },
-				childCtx,
-			),
-		);
+		const search = async () =>
+			toolText(
+				await run(
+					tools,
+					"history",
+					{ op: "search", query: "FALLBACK_DIR_NEEDLE", all: true, limit: 20 },
+					childCtx,
+				),
+			);
+		const hits = await search();
 		assert.match(hits, /FALLBACK_DIR_NEEDLE newest active/);
 		assert.match(hits, /FALLBACK_DIR_NEEDLE child entry/);
 		assert.doesNotMatch(hits, /FALLBACK_DIR_NEEDLE stale copy/);
+
+		const active = readFileSync(activeFile, "utf8");
+		if (change === "rewrite") {
+			// Growing the same inode can change the header, not just append more messages.
+			writeFileSync(activeFile, active.replace("shared-proj", "other-project"));
+			const rewritten = await search();
+			assert.match(rewritten, /FALLBACK_DIR_NEEDLE stale copy/);
+			assert.match(rewritten, /FALLBACK_DIR_NEEDLE child entry/);
+			assert.doesNotMatch(rewritten, /FALLBACK_DIR_NEEDLE newest active/);
+			return;
+		}
+
+		// A warm lookup must follow a restored directory and a replaced anchor file.
+		rmSync(activeDir, { recursive: true });
+		const removed = await search();
+		assert.match(removed, /FALLBACK_DIR_NEEDLE stale copy/);
+		assert.match(removed, /FALLBACK_DIR_NEEDLE child entry/);
+		assert.doesNotMatch(removed, /FALLBACK_DIR_NEEDLE newest active/);
+
+		mkdirSync(activeDir);
+		writeFileSync(activeFile, active.replace("newest active", "recreated active"));
+		const recreated = await search();
+		assert.match(recreated, /FALLBACK_DIR_NEEDLE recreated active/);
+		assert.match(recreated, /FALLBACK_DIR_NEEDLE child entry/);
+		assert.doesNotMatch(recreated, /FALLBACK_DIR_NEEDLE stale copy/);
+
+		writeFileSync(
+			`${activeFile}.new`,
+			active
+				.replace("shared-proj", "other-project")
+				.replace("newest active", "wrong project"),
+		);
+		renameSync(`${activeFile}.new`, activeFile);
+		const replaced = await search();
+		assert.match(replaced, /FALLBACK_DIR_NEEDLE stale copy/);
+		assert.doesNotMatch(replaced, /FALLBACK_DIR_NEEDLE (?:wrong project|recreated active)/);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
-});
+}
+
+await test("agent-runs fallback cwd discovery follows removal and restoration of the selected directory", () =>
+	checkFallbackDiscovery("remove"));
+
+await test("agent-runs fallback cwd discovery rechecks a selected journal rewritten in place", () =>
+	checkFallbackDiscovery("rewrite"));
 
 await test("all-session history walks parentSession chains across canonical checkouts and worktrees without scanning unrelated transcripts", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-worktree-forks-"));
@@ -1459,6 +1504,55 @@ await test("all-session history tags [subagent] only for genuine agent-runs and 
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+await test("a main session forked from a child run can search and read its sibling runs", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-root-agent-run-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const project = join(root, "project");
+	const worktree = join(root, "worktree");
+	const sessions = join(root, "sessions");
+	const projectDir = join(sessions, "main");
+	const runDir = (owner: string, runId: string) => join(sessions, "agent-runs", owner, runId);
+	const journal = (cwd: string, dir: string, label: string) => {
+		const manager = SessionManager.create(cwd, dir);
+		const id = manager.appendMessage({
+			role: "user",
+			content: `ROOT_ARC_NEEDLE ${label}`,
+			timestamp: 1,
+		});
+		manager.appendMessage(fauxAssistantMessage("done"));
+		return { id, file: requireValue(manager.getSessionFile()) };
+	};
+	const child = journal(worktree, runDir("main-a", "first"), "root child");
+	const sibling = journal(worktree, runDir("main-a", "second"), "other child");
+	journal(worktree, runDir("other-owner", "third"), "foreign child");
+	journal(project, projectDir, "project sibling");
+	const manager = SessionManager.forkFrom(child.file, project, projectDir);
+	manager.appendMessage({ role: "user", content: "ROOT_ARC_NEEDLE current main", timestamp: 3 });
+	manager.appendCompaction("new window", null, 1000);
+
+	const { tools, context: base } = await setup();
+	const context = { ...base, cwd: project, sessionManager: manager };
+	const hits = toolText(
+		await run(tools, "history", { op: "search", query: "ROOT_ARC_NEEDLE", all: true }, context),
+	);
+	assert.match(hits, /ROOT_ARC_NEEDLE project sibling/u);
+	assert.match(hits, /ROOT_ARC_NEEDLE root child/u);
+	assert.match(hits, /ROOT_ARC_NEEDLE other child/u);
+	assert.match(hits, /ROOT_ARC_NEEDLE current main/u);
+	assert.doesNotMatch(hits, /ROOT_ARC_NEEDLE foreign child/u);
+	const id = requireValue(
+		hits
+			.split("\n")
+			.find((line) => line.includes("ROOT_ARC_NEEDLE other child"))
+			?.match(/\[([^\]]+@[^\]]+)\]/u)?.[1],
+	);
+	assert.ok(id.startsWith(`${sibling.id}@`));
+	assert.match(
+		toolText(await run(tools, "history", { op: "read", id }, context)),
+		/ROOT_ARC_NEEDLE other child$/u,
+	);
 });
 
 type LoggedRgRun = { readonly cwd: string; readonly args: readonly string[] };

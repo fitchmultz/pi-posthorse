@@ -1,4 +1,3 @@
-import { isAscii } from "node:buffer";
 import { hash } from "node:crypto";
 import {
 	appendFileSync,
@@ -21,10 +20,9 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { toolCards } from "../ui.ts";
+import { toolCards } from "./ui/cards.ts";
 import {
 	DEFAULT_SEARCH_LIMIT,
-	MAX_NOTE_BYTES,
 	MAX_PAGE_CHARS,
 	errorCode,
 	isRecord,
@@ -42,7 +40,6 @@ import {
 	APPEND_METADATA_PREFIX,
 	ignoreMissingPath,
 	isAppendMetadataName,
-	isBinary,
 	publishFile,
 	readNoteWindow,
 } from "./files.ts";
@@ -54,17 +51,14 @@ import {
 	NoteDiscovery,
 	noteLabel,
 	noteLabelLength,
+	noteReadTarget,
+	SEARCH_OFFSET_LIMIT,
+	searchNoteInventory,
 	type DiscoveredNote,
 } from "./note-discovery.ts";
-import { excerpt, excerptAround, pageEnd } from "./message-text.ts";
+import { excerpt, pageEnd } from "./message-text.ts";
 import type { PageAccess } from "./paging.ts";
 
-type NoteHits = {
-	readonly rows: string[];
-	readonly notices: readonly string[];
-	readonly more: boolean;
-	readonly skipped: number;
-};
 /** Paged operations take a fresh policy snapshot after their filesystem awaits. */
 type NotesAccess = {
 	readonly host: () => PolicyContext;
@@ -73,14 +67,8 @@ type NotesAccess = {
 	readonly call: NoteCall;
 	readonly discovery: NoteDiscovery;
 };
-// V8 can reject large escaped literals on the first RegExp.test call.
-const MAX_ASCII_REGEX_QUERY = 2048;
-/** Overlapping reads cut a full search of a 212,000-file notes tree from 39 s to 14 s. */
-const SEARCH_BATCH = 16;
 /** Formatting all 212,751 rows of one listing at once stalled Pi for 156-163 ms. */
 const FORMAT_BATCH = 10_000;
-/** Search rescans up to the requested offset, so this also caps the matches one call keeps. */
-const SEARCH_OFFSET_LIMIT = 1_000_000;
 type Listing = {
 	readonly files: readonly DiscoveredNote[];
 	readonly session: SessionNotes;
@@ -236,7 +224,7 @@ async function readNote(
 	const header =
 		target.kind === "own"
 			? noteReadHeader(path)
-			: `Read-only live reference: notes read ${JSON.stringify({ scope: scopeDirectory(target.address), path: target.address.path })}\n`;
+			: `Read-only live reference: notes read ${noteReadTarget(target.address)}\n`;
 	return pages.deliver(access.host(), { headerChars: header.length }, (chars) => {
 		const end = offset + pageEnd(window, 0, Math.min(chars, limit));
 		const more =
@@ -246,12 +234,16 @@ async function readNote(
 		session.record([{ ...target.address, kind: "read" }], access.call);
 		return textResult(`${header}${window.slice(0, end - offset)}${more}`, [], {
 			kind: "note-read",
+			...(target.kind === "own" ? {} : { readOnly: true }),
 			headerLength: header.length,
 			offset,
 			end,
 			total,
 		});
 	});
+}
+function needsNewlineSeparator(size: number, lastByte: number | undefined): boolean {
+	return size > 0 && lastByte !== 10;
 }
 function appendSeparator(path: string): string {
 	let fd: number;
@@ -266,7 +258,11 @@ function appendSeparator(path: string): string {
 	try {
 		const { size } = fstatSync(fd);
 		const last = Buffer.alloc(1);
-		return size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10 ? "\n" : "";
+		return size > 0 &&
+			readSync(fd, last, 0, 1, size - 1) === 1 &&
+			needsNewlineSeparator(size, last[0])
+			? "\n"
+			: "";
 	} finally {
 		closeSync(fd);
 	}
@@ -388,7 +384,11 @@ function checkIdentity(left: MutationIdentity, right: MutationIdentity) {
 }
 type MutationReceipt = MutationIdentity &
 	(
-		| { readonly status: "committed"; readonly appliedAt: number }
+		| {
+				readonly status: "committed";
+				readonly appliedAt: number;
+				readonly noop?: boolean;
+		  }
 		| { readonly status: "conflict"; readonly message: string }
 	);
 async function readReceipt(
@@ -403,7 +403,12 @@ async function readReceipt(
 	checkIdentity(identity, expected);
 	const { status, appliedAt, message } = receipt;
 	if (status === "committed" && typeof appliedAt === "number") {
-		return { ...identity, status, appliedAt };
+		return {
+			...identity,
+			status,
+			appliedAt,
+			...(receipt.noop === true ? { noop: true } : {}),
+		};
 	}
 	if (status === "conflict" && typeof message === "string") {
 		return { ...identity, status, message };
@@ -413,7 +418,7 @@ async function readReceipt(
 async function settleMutation(files: ReturnType<typeof mutationFiles>, receipt: MutationReceipt) {
 	// Finish the receipt even when cancellation arrives after the mutation.
 	await publishFile(files.receipt, JSON.stringify(receipt));
-	await unlink(files.intent);
+	await unlink(files.intent).catch(ignoreMissingPath);
 }
 function commitMutation({ files, identity }: KeyedMutation) {
 	return settleMutation(files, {
@@ -438,14 +443,35 @@ function sameMutationTarget(recorded: string, current: string): boolean {
 	);
 }
 
-/** Settle an interrupted mutation before another one can make its bytes ambiguous. */
-async function recoverMutation(request: NoteMutation, path: string) {
-	const intent = await readAppendMetadata(path);
-	if (typeof intent?.idempotencyKey !== "string" || typeof intent.canonicalTarget !== "string") {
+function intentTarget(intent: Readonly<Record<string, unknown>> | undefined, path: string) {
+	if (
+		intent === undefined ||
+		typeof intent.idempotencyKey !== "string" ||
+		typeof intent.canonicalTarget !== "string"
+	) {
 		throw new Error("Invalid Posthorse mutation intent at " + path);
 	}
+	return {
+		intent,
+		idempotencyKey: intent.idempotencyKey,
+		canonicalTarget: intent.canonicalTarget,
+	};
+}
+function intentDigestOutcome(
+	digest: string | null,
+	intent: Readonly<Record<string, unknown>>,
+): "committed" | "pending" | "conflict" {
+	if (digest !== null && digest === intent.postDigest) {
+		return "committed";
+	}
+	return digest === intent.preDigest ? "pending" : "conflict";
+}
+/** Settle an interrupted mutation before another one can make its bytes ambiguous. */
+async function recoverMutation(request: NoteMutation, path: string) {
+	const rawIntent = await readAppendMetadata(path);
+	const { intent, idempotencyKey, canonicalTarget } = intentTarget(rawIntent, path);
 	// Case-folded claim names can also collide on a case-sensitive macOS volume.
-	if (!sameMutationTarget(intent.canonicalTarget, request.canonicalTarget)) {
+	if (!sameMutationTarget(canonicalTarget, request.canonicalTarget)) {
 		if (request.keyed?.files.intent === path) {
 			throw new IdempotencyConflict();
 		}
@@ -454,11 +480,7 @@ async function recoverMutation(request: NoteMutation, path: string) {
 	const identity = readIdentity(intent);
 	const relative = identity.relativePath;
 	// The original spelling may be a removed or retargeted alias. Inspect the locked target.
-	const files = mutationFiles(
-		request.session.directory,
-		request.targetHash,
-		intent.idempotencyKey,
-	);
+	const files = mutationFiles(request.session.directory, request.targetHash, idempotencyKey);
 	if (files.intent !== path) {
 		throw new Error("Mismatched Posthorse mutation intent at " + path);
 	}
@@ -469,12 +491,12 @@ async function recoverMutation(request: NoteMutation, path: string) {
 	const bytes = await readFile(request.canonicalTarget, {
 		signal: request.access.signal,
 	}).catch(ignoreMissingPath);
-	const digest = bytes === undefined ? null : hash("sha256", bytes);
-	if (digest !== null && digest === intent.postDigest) {
-		await commitMutation({ files, identity, idempotencyKey: intent.idempotencyKey });
+	const outcome = intentDigestOutcome(bytes === undefined ? null : hash("sha256", bytes), intent);
+	if (outcome === "committed") {
+		await commitMutation({ files, identity, idempotencyKey });
 		return;
 	}
-	if (digest === intent.preDigest) {
+	if (outcome === "pending") {
 		if (request.keyed?.files.intent === path) {
 			checkIdentity(identity, request.keyed.identity);
 		}
@@ -509,7 +531,9 @@ async function stageMutation(
 	const { path, access, op, content } = request;
 	const current = await readFile(path, { signal: access.signal }).catch(ignoreMissingPath);
 	const needsSeparator =
-		op === "append" && current !== undefined && current.length > 0 && current.at(-1) !== 10;
+		op === "append" &&
+		current !== undefined &&
+		needsNewlineSeparator(current.length, current.at(-1));
 	const chunk = needsSeparator ? "\n" + content : content;
 	const bytes = Buffer.from(chunk, "utf8");
 	const pending = {
@@ -526,24 +550,51 @@ async function stageMutation(
 	access.signal?.throwIfAborted();
 	return chunk;
 }
-async function publishMutation(request: NoteMutation) {
+type MutationOutcome = "applied" | "replay" | "noop";
+async function keyedReplay(
+	keyed: KeyedMutation | undefined,
+): Promise<"replay" | "noop" | undefined> {
+	if (keyed === undefined) {
+		return;
+	}
+	const receipt = await readReceipt(keyed.files.receipt, keyed.identity);
+	if (receipt === undefined) {
+		return;
+	}
+	if (receipt.status === "conflict") {
+		throw new Error(receipt.message);
+	}
+	return receipt.noop === true ? "noop" : "replay";
+}
+function isProjectClear(session: SessionNotes, op: "write" | "append", content: string): boolean {
+	return op === "write" && content === "" && session.binding.kind === "project";
+}
+async function settleNoOpClear(keyed: KeyedMutation | undefined): Promise<"noop"> {
+	if (keyed !== undefined) {
+		await settleMutation(keyed.files, {
+			...keyed.identity,
+			status: "committed",
+			appliedAt: Date.now(),
+			noop: true,
+		});
+	}
+	return "noop";
+}
+async function publishMutation(request: NoteMutation): Promise<MutationOutcome> {
 	const { session, path, relative, access, keyed, op, content } = request;
 	await recoverMutations(request);
 	access.signal?.throwIfAborted();
-	if (keyed !== undefined) {
-		const receipt = await readReceipt(keyed.files.receipt, keyed.identity);
-		if (receipt?.status === "conflict") {
-			throw new Error(receipt.message);
-		}
-		if (receipt !== undefined) {
-			return;
-		}
+	const replay = await keyedReplay(keyed);
+	if (replay !== undefined) {
+		return replay;
+	}
+	if (isProjectClear(session, op, content) && validateMutationTarget(request) === undefined) {
+		return settleNoOpClear(keyed);
 	}
 	if (op === "append") {
 		await session.adopt(relative, access.call);
 		access.signal?.throwIfAborted();
 	}
-	await session.prepareWrite();
 	mkdirSync(dirname(path), { recursive: true });
 	let chunk = content;
 	if (keyed !== undefined) {
@@ -565,30 +616,118 @@ async function publishMutation(request: NoteMutation) {
 		[{ root, scope, path: relative, kind: content === "" ? "clear" : "write" }],
 		access.call,
 	);
+	return "applied";
 }
-async function withMutationClaim(claim: string, publish: () => Promise<void>) {
-	const acquired = await withPublicationClaim(claim, publish);
+async function withMutationClaim(claim: string, publish: () => Promise<void>, target: string) {
+	const acquired = await withPublicationClaim(claim, publish, undefined, target);
 	if (!acquired) {
-		throw new Error(`Could not acquire note mutation claim: ${claim}`);
+		throw new Error(`Could not acquire note mutation claim for note ${target} (${claim}).`);
 	}
 }
-async function mutateNote(request: NoteMutation) {
-	const { session, path, targetHash, access } = request;
-	checkUserNote(path, request.canonicalTarget);
-	const claim = join(session.directory, APPEND_METADATA_PREFIX + "claim-" + targetHash);
-	await withFileMutationQueue(path, async () => {
+async function mutateNote(request: NoteMutation): Promise<MutationOutcome> {
+	const { session, path, targetHash, access, keyed, op, content } = request;
+	return withFileMutationQueue(path, async () => {
+		access.signal?.throwIfAborted();
+		const replay = await keyedReplay(keyed);
+		if (replay !== undefined) {
+			return replay;
+		}
+		const existing = validateMutationTarget(request);
+		if (existing === undefined && keyed === undefined && isProjectClear(session, op, content)) {
+			return "noop";
+		}
+		checkUserNote(path, request.canonicalTarget);
+		// Publish the fork manifest before creating directories or claims, so an
+		// interrupted first mutation never leaves an unmanifested notes directory.
+		await session.prepareWrite();
 		access.signal?.throwIfAborted();
 		mkdirSync(session.directory, { recursive: true });
 		// Always acquire the path first, then the key. Recovery never takes a second path.
-		await withMutationClaim(claim, async () => {
-			if (request.keyed === undefined) {
-				await publishMutation(request);
-				return;
-			}
-			// The same key can race on different paths, each with its own path claim.
-			await withMutationClaim(request.keyed.files.claim, () => publishMutation(request));
-		});
+		const claim = join(session.directory, APPEND_METADATA_PREFIX + "claim-" + targetHash);
+		let outcome: MutationOutcome = "applied";
+		await withMutationClaim(
+			claim,
+			async () => {
+				if (keyed === undefined) {
+					outcome = await publishMutation(request);
+					return;
+				}
+				// The same key can race on different paths, each with its own path claim.
+				await withMutationClaim(
+					keyed.files.claim,
+					async () => {
+						outcome = await publishMutation(request);
+					},
+					path,
+				);
+			},
+			path,
+		);
+		return outcome;
 	});
+}
+function describeNoteMutationError(
+	error: unknown,
+	op: "append" | "write",
+	relative: string,
+	path: string,
+): Error {
+	const code = errorCode(error);
+	if (code === "ENOTDIR") {
+		return new Error(
+			`Cannot ${op} note ${JSON.stringify(relative)}: a parent path segment of ${path} is not a directory. Choose another note path or replace the conflicting file.`,
+			{ cause: error },
+		);
+	}
+	if (code === "EISDIR") {
+		return new Error(
+			`Cannot ${op} note ${JSON.stringify(relative)}: ${path} is a directory or other non-regular file. Choose a different note path.`,
+			{ cause: error },
+		);
+	}
+	if (
+		error instanceof Error &&
+		error.message.startsWith("Cannot publish to a non-regular file:")
+	) {
+		return new Error(
+			`Cannot ${op} note ${JSON.stringify(relative)}: ${path} is a non-regular file. Choose a different note path.`,
+			{ cause: error },
+		);
+	}
+	return error instanceof Error ? error : new Error(String(error));
+}
+function validateMutationTarget({ canonicalTarget, relative, op, path }: NoteMutation) {
+	const existing = lstatSync(canonicalTarget, { throwIfNoEntry: false });
+	if (existing !== undefined && !existing.isFile()) {
+		throw Object.assign(
+			new Error(
+				`Cannot ${op} note ${JSON.stringify(relative)}: ${path} is a directory or other non-regular file. Choose a different note path.`,
+			),
+			{ code: existing.isDirectory() ? "EISDIR" : "EINVAL" },
+		);
+	}
+	return existing;
+}
+function keyedMutationFor(
+	session: SessionNotes,
+	relative: string,
+	targetHash: string,
+	op: "write" | "append",
+	content: string,
+	idempotencyKey: string | undefined,
+): KeyedMutation | undefined {
+	if (idempotencyKey === undefined) {
+		return;
+	}
+	return {
+		idempotencyKey,
+		files: mutationFiles(session.directory, targetHash, idempotencyKey),
+		identity: {
+			op,
+			relativePath: relative,
+			contentHash: hash("sha256", JSON.stringify([op, content])),
+		},
+	};
 }
 async function changeNote(
 	session: SessionNotes,
@@ -601,147 +740,48 @@ async function changeNote(
 	if (content === undefined) {
 		throw new Error('"content" is required for op "write" (use "" to clear a note).');
 	}
-	const target = mutationTarget(session, relative);
-	const { path, targetHash } = target;
 	const { idempotencyKey } = params;
+	let path = join(session.directory, relative);
 	try {
-		await mutateNote({
+		const target = mutationTarget(session, relative);
+		path = target.path;
+		const keyed = keyedMutationFor(
+			session,
+			relative,
+			target.targetHash,
+			op,
+			content,
+			idempotencyKey,
+		);
+		const outcome = await mutateNote({
 			session,
 			access,
 			relative,
 			...target,
 			op,
 			content: op === "append" ? content.replace(/\n?$/, "\n") : content,
-			keyed:
-				idempotencyKey === undefined
-					? undefined
-					: {
-							idempotencyKey,
-							files: mutationFiles(session.directory, targetHash, idempotencyKey),
-							identity: {
-								op,
-								relativePath: relative,
-								contentHash: hash("sha256", JSON.stringify([op, content])),
-							},
-						},
+			keyed,
+		});
+		if (outcome === "noop") {
+			return textResult(`No note at ${relative}; nothing to clear.`);
+		}
+		return textResult(op === "append" ? noteAppendReceipt(path) : noteWriteReceipt(path), [], {
+			kind: op === "append" ? "note-append" : "note-write",
+			...(outcome === "replay" ? { replayed: true } : {}),
 		});
 	} catch (error) {
 		if (error instanceof IdempotencyConflict) {
 			return { ...textResult(error.message), isError: true };
 		}
-		throw error;
+		throw describeNoteMutationError(error, op, relative, path);
 	}
-	return op === "append"
-		? textResult(noteAppendReceipt(path), [], { kind: "note-append" })
-		: textResult(noteWriteReceipt(path), [], { kind: "note-write" });
-}
-function searchFilter(query: string) {
-	const ascii =
-		query.length <= MAX_ASCII_REGEX_QUERY && isAscii(Buffer.from(query))
-			? new RegExp(RegExp.escape(query), "i")
-			: undefined;
-	return { lower: query.toLowerCase(), ascii };
-}
-/** One note's matching lines as `path:line: excerpt` rows. */
-function matchingLines(
-	name: () => string,
-	bytes: Buffer,
-	filter: ReturnType<typeof searchFilter>,
-): string[] {
-	if (isBinary(bytes)) {
-		return [];
-	}
-	const query = filter.lower;
-	let text: string;
-	if (filter.ascii !== undefined && isAscii(bytes)) {
-		text = bytes.toString("latin1");
-		if (!filter.ascii.test(text)) {
-			return [];
-		}
-	} else {
-		// Even ASCII queries can match Unicode (İ or K) after lowercasing.
-		text = bytes.toString("utf8");
-		if (!text.toLowerCase().includes(query)) {
-			return [];
-		}
-	}
-	const label = name();
-	return text.split("\n").flatMap((line, index) => {
-		const trimmed = line.trim();
-		const match = trimmed.toLowerCase().indexOf(query);
-		return match === -1
-			? []
-			: [`${label}:${index + 1}: ${excerptAround(trimmed, match, 50, 200)}`];
-	});
-}
-// Keep no note content. Discovery replaces these keys on any file/lineage change.
-const lastMiss = new WeakMap<DiscoveredNote, string>();
-/** Keep one extra match to prove the page has a continuation. */
-async function noteHits(
-	session: SessionNotes,
-	query: string,
-	options: {
-		readonly offset: number;
-		readonly maxRows: number;
-		readonly scope: string | undefined;
-	},
-	access: NotesAccess,
-): Promise<NoteHits> {
-	const { signal } = access;
-	const inventory = await access.discovery.list(session, { scope: options.scope, signal });
-	const notes = inventory.files;
-	const filter = searchFilter(query);
-	const rows: string[] = [];
-	let length = -1;
-	let pageRows = 0;
-	let skipped = 0;
-	for (let start = 0; start < notes.length; start += SEARCH_BATCH) {
-		// A batch of notes over 1 MiB reads nothing that would notice cancellation.
-		signal?.throwIfAborted();
-		// Batches keep note order, so a search stops within one batch of the page limit.
-		const batch = await Promise.all(
-			notes.slice(start, start + SEARCH_BATCH).map(async (note) => {
-				if (note.size > MAX_NOTE_BYTES) {
-					return;
-				}
-				if (lastMiss.get(note) === filter.lower) {
-					return [];
-				}
-				const bytes = await readFile(note.path, { signal }).catch(ignoreMissingPath);
-				if (bytes === undefined) {
-					return [];
-				}
-				const hits = matchingLines(
-					() => noteLabel(note, session, inventory.labeled),
-					bytes,
-					filter,
-				);
-				if (hits.length === 0) {
-					lastMiss.set(note, filter.lower);
-				}
-				return hits;
-			}),
-		);
-		skipped += batch.filter((found) => found === undefined).length;
-		for (const row of batch.flatMap((found) => found ?? [])) {
-			rows.push(row);
-			length += row.length + 1;
-			if (length > options.offset) {
-				pageRows++;
-			}
-			if (pageRows > options.maxRows || length > options.offset + MAX_PAGE_CHARS) {
-				return { rows, notices: inventory.notices, more: true, skipped };
-			}
-		}
-	}
-	return { rows, notices: inventory.notices, more: false, skipped };
 }
 async function searchNotes(
 	session: SessionNotes,
 	params: NotesParams,
 	access: NotesAccess,
 ): Promise<TextResult> {
-	const { host, pages } = access;
+	const { host, pages, discovery, signal } = access;
 	const query = requireValue(params.query, "query", params.op);
 	const offset = params.offset ?? 0;
 	if (offset >= SEARCH_OFFSET_LIMIT) {
@@ -751,12 +791,14 @@ async function searchNotes(
 		);
 	}
 	const maxRows = params.limit ?? DEFAULT_SEARCH_LIMIT;
-	const hits = await noteHits(session, query, { offset, maxRows, scope: params.scope }, access);
+	const inventory = await discovery.list(session, { scope: params.scope, signal });
+	const hits = await searchNoteInventory(session, inventory, query, { offset, maxRows }, signal);
 	return pages.notes(host(), {
 		...hits,
 		maxRows,
 		offset,
 		kind: "notes-search",
+		offsetLimit: SEARCH_OFFSET_LIMIT,
 		empty: `No notes match "${excerpt(query, 200)}".`,
 	});
 }

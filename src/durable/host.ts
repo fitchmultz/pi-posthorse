@@ -1,7 +1,19 @@
-import type { JsonValue } from "@earendil-works/chord/json";
-import type { Message, SystemMessage } from "@earendil-works/pi-ai";
-import type { EntryRecord, JsonObject } from "@earendil-works/pi-durable";
+import type { Api, Message, Model, Models, SystemMessage } from "@earendil-works/pi-ai";
+import type {
+	Agent,
+	CompactionSettings,
+	EntryRecord,
+	HookApi,
+	JsonObject,
+	PromptInput,
+	ToolExecutionApi,
+	ToolRegistration,
+} from "@earendil-works/pi-durable";
 import { isRecord, unknownArray } from "../core-contracts.ts";
+import type {
+	NegotiatedPosthorseComposition,
+	PosthorsePeerCapabilitiesV1,
+} from "../peer-contract.ts";
 import type { DeferredPayload, DurableMessage, PosthorseDurablePrimitives } from "./types.ts";
 
 function isStoredMedia(part: unknown): part is DeferredPayload {
@@ -54,6 +66,247 @@ export function hostCompactionPolicy(holder: unknown): ResolvedPolicy | undefine
 	return isPolicy(policy) ? policy : undefined;
 }
 
+type CompactionSettingsOption = CompactionSettings | (() => CompactionSettings | undefined);
+
+function firstDefined<T>(values: readonly (T | undefined)[]): T | undefined {
+	for (const value of values) {
+		if (value !== undefined) {
+			return value;
+		}
+	}
+	return undefined;
+}
+
+function modelOverrideFor(settings: CompactionSettings | undefined, modelKey: string | undefined) {
+	return modelKey === undefined ? undefined : settings?.modelOverrides?.[modelKey];
+}
+
+function resolveCompactionEnabled(
+	conversation: CompactionSettings | undefined,
+	harness: CompactionSettings | undefined,
+	modelKey: string | undefined,
+	peer: PosthorsePeerCapabilitiesV1,
+	negotiated: NegotiatedPosthorseComposition,
+): boolean {
+	if (negotiated.compactionMode === "off") {
+		return false;
+	}
+	const conversationModel = modelOverrideFor(conversation, modelKey);
+	if (conversationModel?.enabled !== undefined) {
+		return conversationModel.enabled;
+	}
+	if (conversation?.enabled === false) {
+		return false;
+	}
+	const harnessModel = modelOverrideFor(harness, modelKey);
+	return (
+		firstDefined([
+			harnessModel?.enabled,
+			conversation?.enabled,
+			harness?.enabled,
+			peer.contextBudget?.enabled,
+		]) ?? true
+	);
+}
+
+function resolveCompactionReserve(
+	conversation: CompactionSettings | undefined,
+	harness: CompactionSettings | undefined,
+	modelKey: string | undefined,
+	peer: PosthorsePeerCapabilitiesV1,
+): number | undefined {
+	const conversationModel = modelOverrideFor(conversation, modelKey);
+	const harnessModel = modelOverrideFor(harness, modelKey);
+	return firstDefined([
+		conversationModel?.reserveTokens,
+		harnessModel?.reserveTokens,
+		conversation?.reserveTokens,
+		harness?.reserveTokens,
+		peer.contextBudget?.reserveTokens,
+	]);
+}
+
+export type DurableCompactionResolution = {
+	readonly enabled: boolean;
+	readonly reserveTokens: number | undefined;
+	readonly providerSummary?: "prefix" | "window";
+	readonly softReminder?: unknown;
+};
+
+export function resolveDurableModels(
+	configured: Models | (() => Models) | undefined,
+	fallback: Models,
+): Models {
+	return configuredDurableModels(configured) ?? fallback;
+}
+
+export function configuredDurableModels(
+	configured: Models | (() => Models) | undefined,
+): Models | undefined {
+	if (configured === undefined) {
+		return undefined;
+	}
+	return typeof configured === "function" ? configured() : configured;
+}
+
+export function resolveAgentModel(
+	models: Models,
+	agent: Pick<Agent, "model">,
+): Model<Api> | undefined {
+	return agent.model === undefined
+		? undefined
+		: models.getModel(agent.model.provider, agent.model.modelId);
+}
+
+export function resolveAgentCompaction(
+	holder: PromptInput<ToolRegistration> | ToolExecutionApi | HookApi,
+	agent: Agent<ToolRegistration>,
+	peer: PosthorsePeerCapabilitiesV1,
+	negotiated: NegotiatedPosthorseComposition,
+	configured: CompactionSettingsOption | undefined,
+): DurableCompactionResolution {
+	// A run-pinned policy already includes conversation and model overrides.
+	const policy = hostCompactionPolicy(holder) ?? hostCompactionPolicy(agent);
+	if (policy !== undefined) {
+		const enabled = negotiated.compactionMode !== "off" && policy.enabled;
+		return {
+			enabled,
+			reserveTokens: policy.reserveTokens,
+			softReminder: policy.softReminder,
+			...(enabled && policy.providerSummary !== "off"
+				? { providerSummary: policy.providerSummary }
+				: {}),
+		};
+	}
+	const harness = typeof configured === "function" ? configured() : configured;
+	const modelKey =
+		agent.model === undefined ? undefined : `${agent.model.provider}/${agent.model.modelId}`;
+	return {
+		enabled: resolveCompactionEnabled(agent.compaction, harness, modelKey, peer, negotiated),
+		reserveTokens: resolveCompactionReserve(agent.compaction, harness, modelKey, peer),
+	};
+}
+
+export function effectiveProviderSummary(
+	requested: "prefix" | "window" | undefined,
+	model: Model<Api> | undefined,
+	scope: PosthorseDurablePrimitives["providerSummaryScope"],
+): "prefix" | "window" | undefined {
+	if (requested === undefined || model === undefined || scope === undefined) {
+		return undefined;
+	}
+	return scope(model) === requested ? requested : undefined;
+}
+
+export function withDefaultCompactionReserve(
+	compaction: DurableCompactionResolution,
+	defaultReserveTokens: number | undefined,
+): DurableCompactionResolution {
+	if (compaction.reserveTokens !== undefined || defaultReserveTokens === undefined) {
+		return compaction;
+	}
+	return { ...compaction, reserveTokens: defaultReserveTokens };
+}
+
+type DurableBudgetState = "disabled" | "unknown" | "enabled";
+export type DurableBudget = {
+	readonly contextWindow: number | undefined;
+	readonly reserveTokens: number | undefined;
+	readonly state: DurableBudgetState;
+	readonly rolloverLine: number | undefined;
+};
+
+export function durableBudget(
+	compaction: Pick<DurableCompactionResolution, "enabled" | "reserveTokens">,
+	contextWindow: number | undefined,
+): DurableBudget {
+	const hasWindow =
+		contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0;
+	const reserve = compaction.reserveTokens;
+	const hasReserve = reserve !== undefined && Number.isFinite(reserve) && reserve >= 0;
+	if (!compaction.enabled) {
+		return {
+			contextWindow: hasWindow ? contextWindow : undefined,
+			reserveTokens: hasReserve ? reserve : undefined,
+			state: "disabled",
+			rolloverLine: undefined,
+		};
+	}
+	if (!hasWindow) {
+		return {
+			contextWindow: undefined,
+			reserveTokens: hasReserve ? reserve : undefined,
+			state: "unknown",
+			rolloverLine: undefined,
+		};
+	}
+	const window = contextWindow;
+	if (!hasReserve) {
+		return {
+			contextWindow: window,
+			reserveTokens: undefined,
+			state: "enabled",
+			rolloverLine: undefined,
+		};
+	}
+	return {
+		contextWindow: window,
+		reserveTokens: reserve,
+		state: "enabled",
+		rolloverLine: Math.max(0, window - reserve),
+	};
+}
+
+export type DurableToolStatus = "direct" | "callable" | "deferred" | "unavailable";
+
+const CODEMODE_TOOL_NAME = "codemode";
+const TOOL_SEARCH_TOOL_NAME = "tool_search";
+
+function hasScriptExecutor(agent: Pick<Agent, "tools">): boolean {
+	return agent.tools.some((tool) => tool.name === CODEMODE_TOOL_NAME);
+}
+
+function hasToolSearch(agent: Pick<Agent, "tools" | "callable">): boolean {
+	return (
+		agent.tools.some((tool) => tool.name === TOOL_SEARCH_TOOL_NAME) ||
+		(hasScriptExecutor(agent) &&
+			agent.callable.some((tool) => tool.name === TOOL_SEARCH_TOOL_NAME))
+	);
+}
+
+export function durableToolStatus(
+	agent: Pick<Agent, "tools" | "callable" | "deferred">,
+	name: string,
+): DurableToolStatus {
+	if (agent.tools.some((tool) => tool.name === name)) {
+		return "direct";
+	}
+	if (hasScriptExecutor(agent) && agent.callable.some((tool) => tool.name === name)) {
+		return "callable";
+	}
+	if (hasToolSearch(agent) && agent.deferred.some((tool) => tool.name === name)) {
+		return "deferred";
+	}
+	return "unavailable";
+}
+
+export function formatDurableToolReference(
+	name: string,
+	status: DurableToolStatus | undefined,
+	detail?: string,
+): string {
+	const parts: string[] = [];
+	if (status === "deferred") {
+		parts.push("deferred");
+	} else if (status === "callable") {
+		parts.push("callable via tool scripts");
+	}
+	if (detail !== undefined) {
+		parts.push(detail);
+	}
+	return parts.length === 0 ? name : `${name} (${parts.join("; ")})`;
+}
+
 function isMessageEstimator(
 	value: unknown,
 ): value is PosthorseDurablePrimitives["estimateMessageTokens"] {
@@ -66,21 +319,32 @@ function isReplayEstimator(
 	return typeof value === "function";
 }
 
+function isSummaryScopeProbe(
+	value: unknown,
+): value is NonNullable<PosthorseDurablePrimitives["providerSummaryScope"]> {
+	return typeof value === "function";
+}
+
 /** Durable and Roam name the replay estimator like pi-ai's unrelated Usage calculator. */
-export function hostTokenEstimators(
+export function hostContextPrimitives(
 	host: object,
 	fallback: PosthorseDurablePrimitives["estimateMessageTokens"],
 ): Pick<
 	PosthorseDurablePrimitives,
-	"estimateMessageTokens" | "estimateContentTokens" | "calculateReplayContextTokens"
+	| "estimateMessageTokens"
+	| "estimateContentTokens"
+	| "calculateReplayContextTokens"
+	| "providerSummaryScope"
 > {
 	const message: unknown = Reflect.get(host, "estimateMessageTokens");
 	const content: unknown = Reflect.get(host, "estimateContentTokens");
 	const replay: unknown = Reflect.get(host, "calculateContextTokens");
+	const scope: unknown = Reflect.get(host, "getProviderSummaryScope");
 	return {
 		estimateMessageTokens: isMessageEstimator(message) ? message : fallback,
 		...(isMessageEstimator(content) ? { estimateContentTokens: content } : {}),
 		...(isReplayEstimator(replay) ? { calculateReplayContextTokens: replay } : {}),
+		...(isSummaryScopeProbe(scope) ? { providerSummaryScope: scope } : {}),
 	};
 }
 
@@ -121,19 +385,16 @@ type SummaryPayload = JsonObject & {
 
 // EntryRecord.data is already strict JSON. Keep that guarantee while narrowing
 // its nested objects, including the opaque block that must be replayed unchanged.
-function isJsonObject(value: JsonValue | undefined): value is JsonObject {
+function isJsonObject(value: unknown): value is JsonObject {
 	return isRecord(value);
 }
 
-function optionalNumber(value: JsonValue | undefined): boolean {
-	return value === undefined || Number.isFinite(value);
+function optionalNumber(value: unknown): boolean {
+	return value === undefined || (typeof value === "number" && Number.isFinite(value));
 }
 
-function isSummaryPayload(
-	value: JsonValue | undefined,
-	mode: SummaryPayload["scope"],
-): value is SummaryPayload {
-	if (!isJsonObject(value) || !isJsonObject(value.block)) {
+function isSummaryPayload(value: unknown, mode: SummaryPayload["scope"]): value is SummaryPayload {
+	if (!isRecord(value) || !isRecord(value.block)) {
 		return false;
 	}
 	const content = mode === "prefix" ? value.block.content : value.block.encrypted_content;
@@ -151,12 +412,12 @@ function isSummaryPayload(
 	);
 }
 
-function summaryBlock(entry: EntryRecord) {
-	if (entry.kind !== "pi.compaction" || !isJsonObject(entry.data)) {
+function summaryBlock(entry: unknown) {
+	if (!isRecord(entry) || entry.kind !== "pi.compaction" || !isRecord(entry.data)) {
 		return;
 	}
-	const blocks = entry.data.providerSummary;
-	const block = Array.isArray(blocks) && blocks.length === 1 ? blocks[0] : undefined;
+	const blocks = unknownArray(entry.data.providerSummary);
+	const block = blocks?.length === 1 ? blocks[0] : undefined;
 	if (
 		!isJsonObject(block) ||
 		block.type !== "providerSummary" ||
@@ -176,6 +437,11 @@ function summaryBlock(entry: EntryRecord) {
 	return { payload, declarations, boundaryEntry };
 }
 
+/** Whether a Durable compaction entry carries a valid persisted provider-summary block. */
+export function hasStoredProviderSummary(entry: unknown): boolean {
+	return summaryBlock(entry) !== undefined;
+}
+
 /** Native checkpoints store a block instead of model messages. Restore the same
  * leading declarations and window boundary as Durable's context projection. */
 export function storedProviderSummary(entry: EntryRecord):
@@ -184,6 +450,7 @@ export function storedProviderSummary(entry: EntryRecord):
 			readonly messages: readonly Message[];
 			readonly boundary: Message;
 			readonly boundaryEntry: number | undefined;
+			readonly content: string | undefined;
 	  }
 	| undefined {
 	const block = summaryBlock(entry);
@@ -202,5 +469,9 @@ export function storedProviderSummary(entry: EntryRecord):
 		timestamp,
 	} as const;
 	const boundaryEntry = mode === "window" ? block.boundaryEntry : undefined;
-	return { mode, messages: [firstMessage, ...rest], boundary, boundaryEntry };
+	const content =
+		mode === "prefix" && typeof payload.block.content === "string"
+			? payload.block.content
+			: undefined;
+	return { mode, messages: [firstMessage, ...rest], boundary, boundaryEntry, content };
 }

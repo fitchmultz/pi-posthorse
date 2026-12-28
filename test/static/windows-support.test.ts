@@ -26,7 +26,8 @@ import {
 } from "../../src/paths.ts";
 import { collectTouches, noteTargetKey } from "../../src/recovery-note-touches.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
-import { commandGroups, matchesFileKey } from "../../src/session-files.ts";
+import { commandGroups } from "../../src/archive-filter.ts";
+import { matchesFileKey } from "../../src/session-files.ts";
 import { fixture, repository } from "../quality-support.ts";
 
 await test("package manifests omit os allowlists so Windows and other Node platforms install without EBADPLATFORM", () => {

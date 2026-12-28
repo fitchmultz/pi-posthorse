@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+	DEFAULT_COMPACTION_SETTINGS,
 	estimateTokens,
 	type CompactionResult,
 	type ExtensionAPI,
@@ -13,6 +14,7 @@ import { budgetFor, fitsActiveWindow, freshPayloadChars, unsupportedMessage } fr
 import {
 	EMPTY_HANDOFF,
 	POSTHORSE_COMPACTION,
+	formatCount,
 	isRecord,
 	type MessageLike,
 	type PolicyContext,
@@ -56,6 +58,7 @@ type TakeCommand = (
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
 ) => PendingCommand | undefined;
+type Unchanged = { readonly reason: string; readonly hint?: string | undefined };
 
 function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void {
 	if (ctx.hasUI) {
@@ -67,7 +70,20 @@ function notify(ctx: ExtensionContext, message: string, level: "info" | "warning
 	}
 }
 
-function unchangedReason(command: Command, window: WindowSnapshot): string | undefined {
+function keepRecentTokens(host: PolicyContext): number {
+	return (
+		host.getCompactionSettings().keepRecentTokens ??
+		DEFAULT_COMPACTION_SETTINGS.keepRecentTokens
+	);
+}
+function tokenCount(tokens: number): string {
+	return `${formatCount(tokens)} ${tokens === 1 ? "token" : "tokens"}`;
+}
+function actionOf(reason: ManualPlan["reason"]): string {
+	return reason === "explicit" ? "context reset" : "rollover";
+}
+
+function unchangedReason(command: Command, window: WindowSnapshot): Unchanged | undefined {
 	const { branch, projected, host } = window;
 	const conversation = projected.filter((entry) =>
 		entry.messages.some((message) => message.role !== "system"),
@@ -77,7 +93,7 @@ function unchangedReason(command: Command, window: WindowSnapshot): string | und
 		checkpoint === undefined ||
 		(conversation.length === 1 && classifyBoundary(checkpoint.sourceEntry)?.kind === "explicit")
 	) {
-		return "Context is already fresh";
+		return { reason: "Context is already fresh" };
 	}
 	if (command === "new-context") {
 		return undefined;
@@ -91,21 +107,30 @@ function unchangedReason(command: Command, window: WindowSnapshot): string | und
 				sourceEntry.type === "compaction" || retained?.has(sourceEntry.id) === true,
 		)
 	) {
-		return "No new messages since the last compaction";
+		return {
+			reason: "No new messages follow the last checkpoint",
+			hint: "Send a message first, then run /rollover again.",
+		};
 	}
-	return fitsRecentTail(projected, host)
-		? "Context already fits within the retained recent tail"
-		: undefined;
+	if (fitsRecentTail(projected, host)) {
+		const keep = keepRecentTokens(host);
+		return {
+			reason: `The conversation fits within Pi's compaction.keepRecentTokens (${tokenCount(keep)}), so nothing earlier can be compacted`,
+			hint: "Send more messages first or lower compaction.keepRecentTokens.",
+		};
+	}
+	return undefined;
 }
 
 function handleUnchanged(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	window: WindowSnapshot,
-	{ reason, followUp }: { readonly reason: string; readonly followUp: string },
+	{ reason, hint }: Unchanged,
+	followUp: string,
 ): void {
 	if (followUp === "") {
-		notify(ctx, `${reason}.`, "info");
+		notify(ctx, `${reason}.${hint === undefined ? "" : ` ${hint}`}`, "info");
 		return;
 	}
 	const tokens = window.projected.reduce(
@@ -191,9 +216,9 @@ function preflight(
 		host,
 		toolTokens: resources.toolTokens(),
 	};
-	const reason = unchangedReason(command, window);
-	if (reason !== undefined) {
-		handleUnchanged(pi, ctx, window, { reason, followUp });
+	const unchanged = unchangedReason(command, window);
+	if (unchanged !== undefined) {
+		handleUnchanged(pi, ctx, window, unchanged, followUp);
 		return;
 	}
 	const pendingMessages = followUp === "" ? [] : [{ role: "user", content: followUp }];
@@ -235,19 +260,28 @@ async function commitCommand(
 			ctx.compact({ customInstructions: token, onComplete, onError });
 		});
 		if (!matchesDraft(request, result)) {
-			notify(ctx, "Pi did not commit the requested context reset.", "error");
+			notify(
+				ctx,
+				`Pi did not commit the requested ${actionOf(request.plan.reason)}.`,
+				"error",
+			);
 		} else if (followUp !== "") {
 			pi.sendUserMessage(followUp, { deliverAs: "followUp" });
 		}
 	} catch (error) {
 		const cause = request.failure ?? error;
 		const message = cause instanceof Error ? cause.message : String(cause);
-		if (/Nothing to compact|Already compacted/.test(message)) {
-			const shortWindow =
-				"This Pi host can't reset this short window. Your context is unchanged";
+		const suffix = followUp === "" ? "." : "; no message was sent.";
+		if (/Already compacted/.test(message)) {
 			notify(
 				ctx,
-				`${shortWindow}${followUp === "" ? "." : "; no message was sent."}`,
+				`No new messages follow the last checkpoint. Your context is unchanged${suffix}`,
+				"warning",
+			);
+		} else if (/Nothing to compact/.test(message)) {
+			notify(
+				ctx,
+				`Pi found no earlier safe cut to compact. Your context is unchanged${suffix}`,
 				"warning",
 			);
 		} else {
@@ -266,16 +300,20 @@ export function registerContextCommands(
 			description: commands[command],
 			async handler(args, ctx) {
 				const manager = ctx.sessionManager;
-				if (!ctx.isIdle()) {
+				if (pending.has(manager)) {
 					notify(
 						ctx,
-						`Wait for the current turn to finish, then run /${command}.`,
+						"A /new-context or /rollover request is already in progress. Wait for it to finish, then try again.",
 						"warning",
 					);
 					return;
 				}
-				if (pending.has(manager)) {
-					notify(ctx, "A context reset is already in progress.", "warning");
+				if (!ctx.isIdle()) {
+					notify(
+						ctx,
+						`Wait for the current turn or compaction to finish, then run /${command}.`,
+						"warning",
+					);
 					return;
 				}
 				if (ctx.model === undefined) {

@@ -65,7 +65,11 @@ const batch = [
 		display: false,
 	},
 ];
-const consumed = message("reply", reply(13_044, 300_000, 100_000));
+const consumedReply = reply(13_044, 300_000, 100_000);
+const consumed = message("reply", {
+	...consumedReply,
+	usage: { ...consumedReply.usage, inputTokensByModality: { video: 378_000 } },
+});
 
 await test("the official fallback removes opaque signatures for content sizing without mutating history", () => {
 	const assistant = fauxAssistantMessage([

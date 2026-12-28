@@ -22,19 +22,24 @@ export function isPersonalSignInWithChatGPT(
 	model: unknown,
 	options?: ProviderSummarySupportOptions,
 ): boolean {
-	if (!isRecord(model) || options?.isUsingOAuth !== true) {
+	if (!isRecord(model)) {
 		return false;
 	}
 	const provider = optionalString(model.provider);
 	const api = optionalString(model.api);
 	const baseUrl = optionalString(model.baseUrl);
+	// ChatGPT rotation accounts can report personal sign-in through the last assistant API even
+	// when the model registry does not mark the routed model as OAuth.
+	if (provider === "chatgpt-rotate" && options?.lastAssistantApi === "openai-responses") {
+		return true;
+	}
+	if (options?.isUsingOAuth !== true) {
+		return false;
+	}
 	if (provider === "openai" && api === "openai-responses") {
 		return baseUrl === undefined || baseUrl === OPENAI_PUBLIC_BASE_URL;
 	}
-	if (provider === "chatgpt-secondary" && api === "openai-responses") {
-		return true;
-	}
-	return provider === "chatgpt-rotate" && options.lastAssistantApi === "openai-responses";
+	return provider === "chatgpt-secondary" && api === "openai-responses";
 }
 /** Exported by a host that can make the block; it knows which models return one. */
 const hostSupport: unknown = Reflect.get(host, "supportsProviderSummary");

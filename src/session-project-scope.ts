@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
-import { BoundedCache, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
+import { BoundedCache, matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
 import { gitWorktreeRoot, ignoreMissingPath } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
@@ -165,7 +165,11 @@ export async function newestFirst(
 	});
 	return stats
 		.filter((item): item is SessionFile => item !== undefined)
-		.sort((a, b) => b.info.mtimeMs - a.info.mtimeMs);
+		.sort((a, b) =>
+			a.info.mtimeMs === b.info.mtimeMs
+				? a.file.localeCompare(b.file)
+				: b.info.mtimeMs - a.info.mtimeMs,
+		);
 }
 
 function insideDir(dir: string, file: string): boolean {
@@ -444,6 +448,10 @@ type DiscoveredLayout = {
 };
 type CachedSiblingLayout = {
 	readonly anchorFile?: string | undefined;
+	readonly anchorInfo?: FileStatFingerprint | undefined;
+	readonly projectInfo?: FileStatFingerprint | undefined;
+	readonly localInfo?: FileStatFingerprint | undefined;
+	readonly sessionsRootInfo?: FileStatFingerprint | undefined;
 	readonly layout: DiscoveredLayout;
 };
 const resolvedSiblingLayouts = new BoundedCache<string, CachedSiblingLayout>({
@@ -451,13 +459,55 @@ const resolvedSiblingLayouts = new BoundedCache<string, CachedSiblingLayout>({
 	touchOnGet: true,
 });
 
-function isValidCachedLayout(cached: CachedSiblingLayout): boolean {
-	if (cached.anchorFile !== undefined && !existsSync(cached.anchorFile)) {
-		return false;
+function pathFingerprint(path: string | undefined): FileStatFingerprint | undefined {
+	if (path === undefined) {
+		return undefined;
 	}
+	try {
+		return statSync(path, { throwIfNoEntry: false });
+	} catch {
+		return undefined;
+	}
+}
+function unchangedPath(
+	path: string | undefined,
+	expected: FileStatFingerprint | undefined,
+): boolean {
+	if (path === undefined) {
+		return true;
+	}
+	const current = pathFingerprint(path);
+	return current !== undefined && (expected === undefined || matchesStat(expected, current));
+}
+function withLayoutFingerprints(
+	cached: CachedSiblingLayout,
+	sessionsRoot: string,
+): CachedSiblingLayout {
+	return {
+		...cached,
+		anchorInfo: pathFingerprint(cached.anchorFile),
+		projectInfo: pathFingerprint(cached.layout.projectDir),
+		localInfo: pathFingerprint(cached.layout.localDir),
+		sessionsRootInfo: pathFingerprint(sessionsRoot),
+	};
+}
+function validAnchorFile(cached: CachedSiblingLayout): boolean {
+	if (cached.anchorFile === undefined) {
+		return true;
+	}
+	const current = pathFingerprint(cached.anchorFile);
 	return (
-		(cached.layout.projectDir === undefined || existsSync(cached.layout.projectDir)) &&
-		(cached.layout.localDir === undefined || existsSync(cached.layout.localDir))
+		current !== undefined &&
+		cached.anchorInfo !== undefined &&
+		matchesStat(cached.anchorInfo, current)
+	);
+}
+function isValidCachedLayout(cached: CachedSiblingLayout, sessionsRoot: string): boolean {
+	return (
+		validAnchorFile(cached) &&
+		unchangedPath(cached.layout.projectDir, cached.projectInfo) &&
+		unchangedPath(cached.layout.localDir, cached.localInfo) &&
+		unchangedPath(sessionsRoot, cached.sessionsRootInfo)
 	);
 }
 
@@ -606,12 +656,7 @@ async function matchFallbackCwdLayout(
 	if (matchingFiles.length === 0) {
 		return undefined;
 	}
-	const sorted = (await newestFirst(matchingFiles)).sort((a, b) =>
-		b.info.mtimeMs !== a.info.mtimeMs
-			? b.info.mtimeMs - a.info.mtimeMs
-			: a.file.localeCompare(b.file),
-	);
-	const best = sorted[0];
+	const best = (await newestFirst(matchingFiles))[0];
 	if (best === undefined) {
 		return undefined;
 	}
@@ -677,14 +722,14 @@ async function discoverSiblingProjectLayout(
 	const cacheKey = `${pathComparisonKey(runCtx.sessionsRoot)}\0${runCtx.ownerId}\0${pathComparisonKey(cwd)}`;
 	const cached = resolvedSiblingLayouts.get(cacheKey);
 	if (cached !== undefined) {
-		if (isValidCachedLayout(cached)) {
+		if (isValidCachedLayout(cached, runCtx.sessionsRoot)) {
 			return cached.layout;
 		}
 		resolvedSiblingLayouts.delete(cacheKey);
 	}
 	const match = await findSiblingProjectLayout(cwd, runCtx, readHeader);
 	if (match !== undefined) {
-		resolvedSiblingLayouts.set(cacheKey, match);
+		resolvedSiblingLayouts.set(cacheKey, withLayoutFingerprints(match, runCtx.sessionsRoot));
 		return match.layout;
 	}
 	return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };
@@ -774,6 +819,7 @@ async function resolveRootAgentRunMainLayout(
 		localCwd: local.cwd,
 		sessionsRoot: rootRunCtx.sessionsRoot,
 		agentRunsDir: rootRunCtx.agentRunsDir,
+		currentRunOwnerId: rootRunCtx.ownerId,
 		ancestorFiles: [...local.ancestorFiles, ...discovered.ancestorFiles],
 	};
 }

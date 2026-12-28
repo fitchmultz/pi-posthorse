@@ -121,6 +121,19 @@ function retainedProjectedMessages(
 	return retained;
 }
 
+function retainedTailState(
+	ctx: { readonly sessionManager: Pick<SessionHost, "getBranch" | "buildSessionProjection"> },
+	stale: StaleReminderPredicate,
+	readProjection: () => readonly ProjectedEntry[] = () => sessionProjection(ctx.sessionManager),
+): { readonly retained: readonly MessageLike[]; readonly projection: readonly ProjectedEntry[] } {
+	const retainedIds = journalRetainedIds(sessionBranchMetadata(ctx.sessionManager));
+	if (retainedIds === undefined || retainedIds.size === 0) {
+		return { retained: [], projection: [] };
+	}
+	const projection = readProjection();
+	return { retained: retainedProjectedMessages(projection, retainedIds, stale), projection };
+}
+
 /** Find the retained journal tail using Pi's projected messages. */
 export function findRetainedTailEnd(
 	messages: readonly MessageLike[],
@@ -128,13 +141,7 @@ export function findRetainedTailEnd(
 	ctx: { readonly sessionManager: Pick<SessionHost, "getBranch" | "buildSessionProjection"> },
 	stale: StaleReminderPredicate,
 ): number | undefined {
-	const branch = sessionBranchMetadata(ctx.sessionManager);
-	const retainedIds = journalRetainedIds(branch);
-	if (retainedIds === undefined || retainedIds.size === 0) {
-		return undefined;
-	}
-	const projection = sessionProjection(ctx.sessionManager);
-	const retained = retainedProjectedMessages(projection, retainedIds, stale);
+	const { retained, projection } = retainedTailState(ctx, stale);
 	return retained.length === 0
 		? undefined
 		: retainedTailEnd(messages, summaryIndex, retained, () =>
@@ -189,17 +196,11 @@ export function createRetainedTailLookup(projectionCache?: ProjectionCache): Ret
 				staleKey,
 			};
 			if (cached === undefined || !matchesJournalTailCache(cached, key)) {
-				const branch = sessionBranchMetadata(ctx.sessionManager);
-				const retainedIds = journalRetainedIds(branch);
-				let retained: readonly MessageLike[] = [];
-				let projection: readonly ProjectedEntry[] = [];
-				if (retainedIds !== undefined && retainedIds.size > 0) {
-					projection =
-						projectionCache === undefined
-							? sessionProjection(ctx.sessionManager)
-							: projectionCache.read(ctx).entries;
-					retained = retainedProjectedMessages(projection, retainedIds, stale);
-				}
+				const { retained, projection } = retainedTailState(ctx, stale, () =>
+					projectionCache === undefined
+						? sessionProjection(ctx.sessionManager)
+						: projectionCache.read(ctx).entries,
+				);
 				cached = { ...key, retained, projection };
 			}
 			const active = cached;

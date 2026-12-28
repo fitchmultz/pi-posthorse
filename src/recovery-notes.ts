@@ -11,7 +11,7 @@ import {
 import { textOf, toolCalls } from "./message-text.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
 import { scopeDirectory, touchRecords } from "./note-scopes.ts";
-import { hasWindowsDrivePrefix, toPosixSlashes } from "./paths.ts";
+import { hasWindowsDrivePrefix, samePlatformText, toPosixSlashes } from "./paths.ts";
 import { noteTargetKey, type NoteTarget, type NoteTouch } from "./recovery-note-touches.ts";
 import type { RetainedSpan } from "./retained-tail.ts";
 import { displayOf } from "./ui/display.ts";
@@ -214,13 +214,10 @@ function applyTouch(
 	};
 }
 function sameArchivedNotePath(left: string, right: string): boolean {
-	const leftNorm = posix.normalize(toPosixSlashes(left));
-	const rightNorm = posix.normalize(toPosixSlashes(right));
-	return process.platform === "win32" ||
-		hasWindowsDrivePrefix(leftNorm) ||
-		hasWindowsDrivePrefix(rightNorm)
-		? leftNorm.toLowerCase() === rightNorm.toLowerCase()
-		: leftNorm === rightNorm;
+	return samePlatformText(
+		posix.normalize(toPosixSlashes(left)),
+		posix.normalize(toPosixSlashes(right)),
+	);
 }
 // Historical callers may have no directory evidence (undefined). An unavailable live
 // destination (null) explicitly rules out relative instructions.

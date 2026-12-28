@@ -1,19 +1,20 @@
-import { readdir, stat } from "node:fs/promises";
+import { isAscii } from "node:buffer";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { presentText, type EntryLike } from "./contracts.ts";
-import { ignoreMissingPath, isHiddenNoteName } from "./files.ts";
+import { matchesStat } from "./bounded-cache.ts";
+import { MAX_NOTE_BYTES, MAX_PAGE_CHARS, presentText, type EntryLike } from "./contracts.ts";
+import { ignoreMissingPath, isBinary, isHiddenNoteName } from "./files.ts";
+import { excerptAround } from "./message-text.ts";
+import { lowerCaseIndexOf } from "./text-boundaries.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import type { NoteFile } from "./note-inventory.ts";
-import {
-	fileDigest,
-	fileIdentity,
-	mapBatch,
-	readManifest,
-	sameIdentity,
-} from "./note-snapshots.ts";
+import { fileDigest, fileIdentity, mapBatch, readManifest } from "./note-snapshots.ts";
 import {
 	canonicalPath,
+	forksDirectory,
+	isCaseInsensitiveNotesRoot,
+	noteOwnershipKey,
 	noteRelative,
 	sameScope,
 	scopeDirectory,
@@ -49,7 +50,7 @@ async function projectScopes(
 	const scopes: ScopeInventory[] = [
 		{ scope: { root: session.binding.root, scope: "" }, manifest: undefined },
 	];
-	const directory = join(session.binding.root, ".forks");
+	const directory = forksDirectory(session.binding.root);
 	const entries =
 		(await readdir(directory, { withFileTypes: true }).catch(ignoreMissingPath)) ?? [];
 	const candidates = entries.filter(
@@ -81,7 +82,7 @@ async function projectScopes(
 function noteKey(address: NoteAddress): string {
 	return JSON.stringify([address.root, address.scope, address.path]);
 }
-function noteReadTarget(address: NoteAddress): string {
+export function noteReadTarget(address: NoteAddress): string {
 	return JSON.stringify({ scope: scopeDirectory(address), path: address.path });
 }
 const COPIES = "; identical copies: ";
@@ -126,6 +127,187 @@ export function noteLabel(note: DiscoveredNote, session: SessionNotes, labeled: 
 	const copies =
 		note.copies.length === 0 ? "" : COPIES + note.copies.map(noteReadTarget).join(", ");
 	return `${note.address.path} [${mode}; read ${noteReadTarget(note.address)}${copies}]`;
+}
+type NoteSearchHits = {
+	readonly rows: string[];
+	readonly notices: readonly string[];
+	readonly more: boolean;
+	readonly skipped: number;
+	readonly truncated: boolean;
+};
+// V8 can reject large escaped literals on the first RegExp.test call.
+const MAX_ASCII_REGEX_QUERY = 2048;
+/** Overlapping reads cut a full search of a 212,000-file notes tree from 39 s to 14 s. */
+const SEARCH_BATCH = 16;
+/** Search rescans up to the requested offset, so this also caps the matches one call keeps. */
+export const SEARCH_OFFSET_LIMIT = 1_000_000;
+/** Page ends stay below the offset limit so every continuation offset remains valid. */
+const SEARCH_TEXT_LIMIT = SEARCH_OFFSET_LIMIT - 1;
+function searchFilter(query: string) {
+	const ascii =
+		query.length <= MAX_ASCII_REGEX_QUERY && isAscii(Buffer.from(query))
+			? new RegExp(RegExp.escape(query), "i")
+			: undefined;
+	return { lower: query.toLowerCase(), ascii };
+}
+type LineAction = "continue" | "stop";
+/** One note's matching lines as `path:line: excerpt` rows. */
+function matchingLines(
+	name: () => string,
+	bytes: Buffer,
+	filter: ReturnType<typeof searchFilter>,
+	emit: (row: string) => LineAction,
+): LineAction {
+	if (isBinary(bytes)) {
+		return "continue";
+	}
+	const query = filter.lower;
+	let text: string;
+	if (filter.ascii !== undefined && isAscii(bytes)) {
+		text = bytes.toString("latin1");
+		if (!filter.ascii.test(text)) {
+			return "continue";
+		}
+	} else {
+		// Even ASCII queries can match Unicode (İ or K) after lowercasing.
+		text = bytes.toString("utf8");
+		if (!text.toLowerCase().includes(query)) {
+			return "continue";
+		}
+	}
+	let label: string | undefined;
+	let lineNumber = 0;
+	let start = 0;
+	for (;;) {
+		const newline = text.indexOf("\n", start);
+		const end = newline === -1 ? text.length : newline;
+		const line = text.slice(start, end);
+		lineNumber++;
+		const match = lowerCaseIndexOf(line, query);
+		if (match !== -1) {
+			label ??= name();
+			const trimmed = line.trim();
+			const leading = line.length - line.trimStart().length;
+			const excerptIndex = Math.min(trimmed.length, Math.max(0, match - leading));
+			if (
+				emit(`${label}:${lineNumber}: ${excerptAround(trimmed, excerptIndex, 50, 200)}`) ===
+				"stop"
+			) {
+				return "stop";
+			}
+		}
+		if (newline === -1) {
+			return "continue";
+		}
+		start = newline + 1;
+	}
+}
+type SearchState = {
+	readonly rows: string[];
+	length: number;
+	pageRows: number;
+	readonly offset: number;
+	readonly maxRows: number;
+	more: boolean;
+	truncated: boolean;
+};
+function collectNoteHits(
+	session: SessionNotes,
+	labeled: boolean,
+	note: DiscoveredNote,
+	bytes: Buffer,
+	filter: ReturnType<typeof searchFilter>,
+	state: SearchState,
+): "none" | "matches" | "stop" {
+	let hits = 0;
+	const action = matchingLines(
+		() => noteLabel(note, session, labeled),
+		bytes,
+		filter,
+		(row) => {
+			const nextLength = state.length + row.length + 1;
+			if (nextLength > SEARCH_TEXT_LIMIT) {
+				state.truncated = true;
+				state.more = true;
+				return "stop";
+			}
+			state.rows.push(row);
+			state.length = nextLength;
+			hits++;
+			if (state.length > state.offset) {
+				state.pageRows++;
+			}
+			if (state.pageRows > state.maxRows || state.length > state.offset + MAX_PAGE_CHARS) {
+				state.more = true;
+				return "stop";
+			}
+			return "continue";
+		},
+	);
+	if (action === "stop") {
+		return "stop";
+	}
+	return hits === 0 ? "none" : "matches";
+}
+// Keep no note content. Discovery replaces these keys on any file/lineage change.
+const lastMiss = new WeakMap<DiscoveredNote, string>();
+/** Keep one extra match to prove the page has a continuation. */
+export async function searchNoteInventory(
+	session: SessionNotes,
+	inventory: {
+		readonly files: readonly DiscoveredNote[];
+		readonly notices: readonly string[];
+		readonly labeled: boolean;
+	},
+	query: string,
+	options: { readonly offset: number; readonly maxRows: number },
+	signal: AbortSignal | undefined,
+): Promise<NoteSearchHits> {
+	const notes = inventory.files;
+	const filter = searchFilter(query);
+	const skipped = notes.filter((note) => note.size > MAX_NOTE_BYTES).length;
+	const state: SearchState = {
+		rows: [],
+		length: -1,
+		pageRows: 0,
+		offset: options.offset,
+		maxRows: options.maxRows,
+		more: false,
+		truncated: false,
+	};
+	search: for (let start = 0; start < notes.length; start += SEARCH_BATCH) {
+		// A batch of notes over 1 MiB reads nothing that would notice cancellation.
+		signal?.throwIfAborted();
+		// Batches keep note order, so a search stops within one batch of the page limit.
+		const batch = await Promise.all(
+			notes.slice(start, start + SEARCH_BATCH).map(async (note) => {
+				if (note.size > MAX_NOTE_BYTES || lastMiss.get(note) === filter.lower) {
+					return { note, bytes: undefined };
+				}
+				const bytes = await readFile(note.path, { signal }).catch(ignoreMissingPath);
+				return { note, bytes };
+			}),
+		);
+		for (const { note, bytes } of batch) {
+			signal?.throwIfAborted();
+			if (bytes === undefined) {
+				continue;
+			}
+			const outcome = collectNoteHits(session, inventory.labeled, note, bytes, filter, state);
+			if (outcome === "none") {
+				lastMiss.set(note, filter.lower);
+			} else if (outcome === "stop") {
+				break search;
+			}
+		}
+	}
+	return {
+		rows: state.rows,
+		notices: inventory.notices,
+		more: state.more,
+		skipped,
+		truncated: state.truncated,
+	};
 }
 async function readReference(
 	session: SessionNotes,
@@ -186,16 +368,18 @@ export class NoteDiscovery {
 		}
 	>();
 	#scopedFiles({ inventory: { scope, manifest }, files }: ScopedFiles): DiscoveredNote[] {
+		const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
+		const keyOf = (path: string) => noteOwnershipKey(path, caseInsensitive);
 		let seeds = manifest === undefined ? undefined : this.#seeds.get(manifest);
 		if (manifest !== undefined && seeds === undefined) {
-			seeds = new Map(manifest.seeds.map((seed) => [seed.path, seed]));
+			seeds = new Map(manifest.seeds.map((seed) => [keyOf(seed.path), seed]));
 			this.#seeds.set(manifest, seeds);
 		}
 		const directory = scopeDirectory(scope);
 		return files.map((file) => {
 			const prior = this.#records.get(file);
 			const path = prior?.address.path ?? relative(directory, file.path).replaceAll(sep, "/");
-			const seed = seeds?.get(path);
+			const seed = seeds?.get(keyOf(path));
 			// Adoption republishes the entire manifest, including unchanged seeds.
 			if (
 				prior !== undefined &&
@@ -228,7 +412,7 @@ export class NoteDiscovery {
 		if (cached?.revision === revision) {
 			return cached.digest;
 		}
-		if (revision === 0 && note.seed !== undefined && sameIdentity(note.seed.identity, note)) {
+		if (revision === 0 && note.seed !== undefined && matchesStat(note.seed.identity, note)) {
 			return note.seed.digest;
 		}
 		return;
@@ -246,7 +430,7 @@ export class NoteDiscovery {
 		}
 		try {
 			const digest = await fileDigest(note.path, signal);
-			if (!sameIdentity(note, await stat(note.path))) {
+			if (!matchesStat(note, await stat(note.path))) {
 				return;
 			}
 			this.#digests.set(note, { digest, revision });
@@ -402,12 +586,10 @@ export class NoteDiscovery {
 		const [scopes, references] = await Promise.all([
 			requestedScope === undefined
 				? projectScopes(session, notice)
-				: (async () => [
-						{
-							scope: await session.selectScope(requestedScope),
-							manifest: await readManifest(requestedScope, session.manifests),
-						},
-					])(),
+				: (async () => {
+						const selected = await session.selectScopeInventory(requestedScope);
+						return [{ scope: selected.scope, manifest: selected.manifest }];
+					})(),
 			this.#references(session, options, notice),
 		]);
 		const scoped = await mapBatch(scopes, async (inventory) => {

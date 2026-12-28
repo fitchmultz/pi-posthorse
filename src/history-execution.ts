@@ -4,8 +4,9 @@ import { requireValue, type PolicyContext, type WindowedEntry } from "./contract
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
 import { historyMatches, type HistorySource } from "./history-search.ts";
-import { journalImageReader, queryExecutionCwd, resolveAgentDir, type EventHost } from "./host.ts";
 import type { HistoryParams, HistorySnapshot } from "./history.ts";
+import type { SessionScope } from "./archive-types.ts";
+import { journalImageReader, queryExecutionCwd, resolveAgentDir, type EventHost } from "./host.ts";
 import type { TextResult } from "./ui/display.ts";
 import type { PageAccess } from "./paging.ts";
 import {
@@ -14,7 +15,6 @@ import {
 	sessionScan,
 	sessionWindowEntries,
 	type ScopedSessionFile,
-	type SessionScope,
 } from "./session-files.ts";
 import { destinationHistoryDir, encodedCwd, historyProjectCwd } from "./session-project-scope.ts";
 
@@ -75,7 +75,7 @@ async function* entryFiles(
 			...scope,
 			signal,
 			fileKey,
-			agentDir: source.agentDir?.(),
+			agentDir: source.agentDir(),
 			needles:
 				fileKey === undefined && /^[\w-]+$/.test(entryId)
 					? [`"id":"${entryId}"`]
@@ -137,6 +137,7 @@ function historySource(
 				: {
 						dir: destinationHistoryDir(launchScope, cwd),
 						cwd,
+						currentSessionId: launchScope.currentSessionId,
 						detachedCurrentFile: launchScope.currentFile,
 					};
 		},

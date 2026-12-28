@@ -12,6 +12,7 @@
 
 .reminder strong {
 	color: var(--semantic-color-text-primary);
+	font-weight: var(--semantic-font-weight-emphasis);
 }
 
 @media (width < 48rem) {
@@ -44,6 +45,7 @@
 
 .meta,
 .empty {
+	margin: 0;
 	font: var(--semantic-typography-ui-tertiary);
 	font-variant-numeric: tabular-nums;
 	color: var(--semantic-color-text-secondary);
@@ -81,14 +83,9 @@
 	white-space: pre-wrap;
 }
 
-.text code {
+.text :not(pre) > code {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
-}
-
-.text table {
-	inline-size: 100%;
-	table-layout: fixed;
 }
 
 @media (width < 48rem) {
@@ -98,9 +95,12 @@
 	}
 }
 
-.text :is(th, td) {
-	padding-inline: var(--semantic-dimension-space-padding-x-small);
+.text td {
 	font: var(--semantic-typography-ui-secondary);
+}
+
+.text table :is(th, td) {
+	overflow-wrap: break-word;
 }
 
 .text .task {
@@ -117,9 +117,15 @@
 	inline-size: 1em;
 	block-size: 1em;
 	border: var(--semantic-dimension-border-width-default) solid
-		var(--semantic-color-border-secondary);
+		var(--semantic-color-border-primary);
 	border-radius: var(--semantic-dimension-radius-small);
-	color: var(--semantic-color-text-secondary);
+	background: var(--semantic-color-background-checkbox);
+	color: var(--semantic-color-icon-checkbox-indicator);
+}
+
+.tick[aria-checked="true"] {
+	background: var(--semantic-color-background-checkbox-selected);
+	border-color: var(--semantic-color-background-checkbox-selected);
 }
 
 .tick svg {
@@ -158,7 +164,8 @@
 .open {
 	display: grid;
 	grid-template-columns: auto minmax(0, 1fr);
-	padding: 0;
+	padding: var(--semantic-dimension-space-padding-x-small)
+		var(--semantic-dimension-space-padding-small);
 }
 
 .open svg,
@@ -179,12 +186,18 @@
 	background: var(--semantic-color-background-fill-ghost-neutral-active);
 }
 
+.row[aria-current="true"] :is(.path, .title) {
+	font-weight: var(--semantic-font-weight-ui-selected);
+}
+
 .open:focus-visible,
 .row:focus-visible,
-.scroll:focus-visible {
-	outline: var(--semantic-dimension-border-width-focus-ring) solid
-		var(--semantic-color-focus-ring);
-	outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-ring));
+.scroll:focus-visible,
+.list:focus-visible,
+.empty:focus-visible {
+	outline: var(--semantic-dimension-border-width-focus-halo) solid
+		var(--semantic-color-focus-halo);
+	outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-halo));
 }
 
 .rows,
@@ -252,6 +265,8 @@
 .title {
 	gap: var(--semantic-dimension-space-gap-x-small);
 	flex: 1;
+	margin: 0;
+	font: inherit;
 }
 
 .empty,

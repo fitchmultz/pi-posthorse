@@ -300,8 +300,8 @@ export class ArchiveCache {
 			const previous = this.listingRow(path);
 			if (previous !== undefined) {
 				this.prune(sql, path, names(previous.dirs), listing.dirs);
-				sql.prune.run(path, files);
 			}
+			sql.prune.run(path, files);
 			sql.saveListing.run(
 				path,
 				info.dev,

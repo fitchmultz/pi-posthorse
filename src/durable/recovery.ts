@@ -1,3 +1,4 @@
+import type { Models } from "@earendil-works/pi-ai";
 import type {
 	CompactionHooks,
 	EntryRecord,
@@ -8,12 +9,27 @@ import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_AUTOMATIC_HANDOFF_CHARS,
 	MAX_RECOVERY_RECORD_CHARS,
+	automaticHandoffCap,
 	formatCount,
 	isRecord,
 	stripDurableSummaryEnvelope,
 } from "../core-contracts.ts";
-import type { NegotiatedPosthorseComposition, PosthorseHostKind } from "../peer-contract.ts";
-import { isProviderSummaryRequest, type ProviderSummaryRequest } from "./host.ts";
+import {
+	createDefaultPeerCapabilities,
+	type NegotiatedPosthorseComposition,
+	type PosthorseHostKind,
+	type PosthorsePeerCapabilitiesV1,
+} from "../peer-contract.ts";
+import {
+	durableToolStatus,
+	formatDurableToolReference,
+	isProviderSummaryRequest,
+	resolveAgentModel,
+	resolveDurableModels,
+	type DurableToolStatus,
+	type ProviderSummaryRequest,
+} from "./host.ts";
+import { compareNoteIndexEntries, formatBytes } from "./tool-support.ts";
 import type {
 	DurableMessage,
 	NoteIndexEntry,
@@ -32,12 +48,26 @@ export interface DurableRecoveryBuildInput {
 	readonly postCutEntries?: readonly EntryRecord[];
 	readonly notesIndex: Readonly<NotesIndexState> | undefined;
 	readonly notesToolName?: string;
+	readonly notesToolStatus?: DurableToolStatus;
 	readonly historyPointer: string;
 	readonly historyAvailable?: boolean;
 	readonly hostKind?: PosthorseHostKind;
 	readonly roamInputHelpers?: RoamInputHelpers | undefined;
 	readonly maxChars?: number;
 }
+
+type DurableBeforeCompactOptions = {
+	readonly peer?: PosthorsePeerCapabilitiesV1;
+	readonly models?: Models | (() => Models);
+};
+
+type RecoveryComposition = {
+	readonly contextWindow: number | undefined;
+	readonly notesAvailable: boolean;
+	readonly notesToolStatus: DurableToolStatus;
+	readonly historyPointer: string;
+	readonly historyAvailable: boolean;
+};
 
 function messageText(content: string | readonly unknown[]): string {
 	if (typeof content === "string") {
@@ -54,7 +84,11 @@ function messageText(content: string | readonly unknown[]): string {
 
 function isSyntheticWrapperText(text: string): boolean {
 	const trimmed = text.trimStart();
-	return trimmed.startsWith(AUTO_HANDOFF_PREFIX) || stripDurableSummaryEnvelope(trimmed).wrapped;
+	return (
+		trimmed === AUTO_HANDOFF_PREFIX ||
+		trimmed.startsWith(`${AUTO_HANDOFF_PREFIX}\n`) ||
+		stripDurableSummaryEnvelope(trimmed).wrapped
+	);
 }
 
 function syntheticMessageKey(timestamp: number, text: string): string {
@@ -175,7 +209,7 @@ function extractOwnerInputs(
 		if (rawText.length === 0) {
 			continue;
 		}
-		if (entries.length === 0 && isSyntheticWrapperText(rawText)) {
+		if (isSyntheticWrapperText(rawText)) {
 			continue;
 		}
 		const key = syntheticMessageKey(message.timestamp, rawText);
@@ -213,17 +247,16 @@ function sanitizeNotesIndex(value: unknown): Readonly<NotesIndexState> | undefin
 	return { entries: value.entries.filter(isNoteIndexEntry) };
 }
 
+function pluralCount(count: number, singular: string): string {
+	return `${formatCount(count)} ${singular}${count === 1 ? "" : "s"}`;
+}
+
 function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): readonly string[] {
 	const sanitized = sanitizeNotesIndex(notesIndex);
 	if (sanitized === undefined || sanitized.entries.length === 0) {
 		return [];
 	}
-	const sorted = sanitized.entries.toSorted((left, right) => {
-		if (right.updatedAt !== left.updatedAt) {
-			return right.updatedAt - left.updatedAt;
-		}
-		return left.path.localeCompare(right.path);
-	});
+	const sorted = sanitized.entries.toSorted(compareNoteIndexEntries);
 	const lines: string[] = [];
 	let usedChars = 0;
 	for (let index = 0; index < sorted.length; index++) {
@@ -231,9 +264,9 @@ function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): rea
 		if (entry === undefined) {
 			continue;
 		}
-		const line = `- ${entry.path} (v${entry.version}, ${formatCount(entry.bytes)} bytes)`;
+		const line = `- ${entry.path} (v${entry.version}, ${formatBytes(entry.bytes)})`;
 		const remainingCount = sorted.length - index;
-		const moreLine = `- (+${formatCount(remainingCount)} more note(s))`;
+		const moreLine = `- (+${pluralCount(remainingCount, "more note")})`;
 		const separator = lines.length > 0 ? 1 : 0;
 		const reserveMore = index + 1 < sorted.length ? 1 + moreLine.length : 0;
 		if (usedChars + separator + line.length + reserveMore > MAX_RECOVERY_RECORD_CHARS) {
@@ -243,15 +276,14 @@ function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): rea
 		usedChars += separator + line.length;
 	}
 	if (lines.length < sorted.length) {
-		lines.push(`- (+${formatCount(sorted.length - lines.length)} more note(s))`);
+		lines.push(`- (+${pluralCount(sorted.length - lines.length, "more note")})`);
 	}
 	return lines;
 }
 
 function omissionLineFor(count: number, historyAvailable: boolean): string {
-	return historyAvailable
-		? `(${formatCount(count)} earlier input(s) omitted; inspect history)`
-		: `(${formatCount(count)} earlier input(s) omitted)`;
+	const label = `${pluralCount(count, "earlier input")} omitted`;
+	return historyAvailable ? `(${label}; inspect history)` : `(${label})`;
 }
 
 function fitInputsWithinBudget(
@@ -289,6 +321,10 @@ function fitInputsWithinBudget(
 	return body.length <= maxChars ? body : body.slice(0, maxChars);
 }
 
+function notesPointer(name: string, status: DurableToolStatus | undefined): string {
+	return formatDurableToolReference(name, status, "list/read");
+}
+
 /**
  * Pure, deterministic, bounded recovery record builder for Durable compactions.
  * Never requests a provider summary and skips prior synthetic compaction/reset wrappers.
@@ -298,7 +334,7 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 	const notesLine =
 		input.notesToolName === undefined
 			? "- Task notes: unavailable in this composition"
-			: `- Task notes: use ${input.notesToolName} (list/read) to restore saved state`;
+			: `- Task notes: use ${notesPointer(input.notesToolName, input.notesToolStatus)} to restore saved state`;
 	const headerParts = [
 		AUTO_HANDOFF_PREFIX,
 		"",
@@ -323,10 +359,13 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 
 function historyPointerFor(
 	negotiated: NegotiatedPosthorseComposition,
-	activeTools: ReadonlySet<string>,
+	agent: Awaited<ReturnType<HookApi["agent"]>>,
 ): { readonly pointer: string; readonly available: boolean } {
 	if (negotiated.historyDelegateTools.length > 0) {
-		const available = negotiated.historyDelegateTools.filter((name) => activeTools.has(name));
+		const available = negotiated.historyDelegateTools.flatMap((name) => {
+			const status = durableToolStatus(agent, name);
+			return status === "unavailable" ? [] : [formatDurableToolReference(name, status)];
+		});
 		return available.length > 0
 			? {
 					pointer: `use ${available.join(" and ")} to inspect earlier entries`,
@@ -337,15 +376,23 @@ function historyPointerFor(
 					available: false,
 				};
 	}
-	return negotiated.registerHistoryTool && activeTools.has(negotiated.historyToolName)
-		? {
-				pointer: `use ${negotiated.historyToolName} (search/read) to inspect earlier entries`,
-				available: true,
-			}
-		: {
-				pointer: "no history tool is available in this conversation",
-				available: false,
-			};
+	if (!negotiated.registerHistoryTool) {
+		return {
+			pointer: "no history tool is available in this conversation",
+			available: false,
+		};
+	}
+	const status = durableToolStatus(agent, negotiated.historyToolName);
+	if (status === "unavailable") {
+		return {
+			pointer: "no history tool is available in this conversation",
+			available: false,
+		};
+	}
+	return {
+		pointer: `use ${formatDurableToolReference(negotiated.historyToolName, status, "search/read")} to inspect earlier entries`,
+		available: true,
+	};
 }
 
 function shouldInterceptCompaction(
@@ -359,6 +406,13 @@ function shouldInterceptCompaction(
 		return false;
 	}
 	return true;
+}
+
+function isAbortError(error: unknown, context: PosthorseContext): boolean {
+	return (
+		context.abortSignal?.aborted === true ||
+		(error instanceof Error && error.name === "AbortError")
+	);
 }
 
 async function loadNotesIndexSnapshot(
@@ -378,12 +432,18 @@ async function loadNotesIndexSnapshot(
 		if (sanitized !== undefined) {
 			return sanitized;
 		}
-	} catch {
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
 		// Ignore incompatible or unreadable historical notes index versions.
 	}
 	try {
 		return sanitizeNotesIndex(await api.snapshot(docs.index, api.conversationId, context));
-	} catch {
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
 		return undefined;
 	}
 }
@@ -392,7 +452,7 @@ async function loadPostCutEditEntries(
 	api: HookApi,
 	firstKept: Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"],
 	context: PosthorseContext,
-): Promise<readonly EntryRecord[]> {
+): Promise<{ readonly entries: readonly EntryRecord[]; readonly verified: boolean }> {
 	try {
 		const edits: EntryRecord[] = [];
 		let cursor: Parameters<HookApi["entries"]>[2];
@@ -413,10 +473,35 @@ async function loadPostCutEditEntries(
 			}
 			cursor = page.next;
 		}
-		return edits;
-	} catch {
-		return [];
+		return { entries: edits, verified: true };
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
+		return { entries: [], verified: false };
 	}
+}
+
+async function resolveRecoveryComposition(
+	api: HookApi,
+	negotiated: NegotiatedPosthorseComposition,
+	options: DurableBeforeCompactOptions | undefined,
+	context: PosthorseContext,
+): Promise<RecoveryComposition> {
+	const agent = await api.agent(context);
+	const models = resolveDurableModels(options?.models, api.models);
+	const model = resolveAgentModel(models, agent);
+	const peer = options?.peer ?? createDefaultPeerCapabilities(negotiated.hostKind);
+	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const notesToolStatus = durableToolStatus(agent, negotiated.notesToolName);
+	const history = historyPointerFor(negotiated, agent);
+	return {
+		contextWindow,
+		notesAvailable: notesToolStatus !== "unavailable",
+		notesToolStatus,
+		historyPointer: history.pointer,
+		historyAvailable: history.available,
+	};
 }
 
 async function resolveRecoverySummary(
@@ -426,40 +511,78 @@ async function resolveRecoverySummary(
 	negotiated: NegotiatedPosthorseComposition,
 	context: PosthorseContext,
 	roamInputHelpers: RoamInputHelpers | undefined,
+	composition: RecoveryComposition | undefined,
 ): Promise<string> {
 	const memoKey = `posthorse:rollover:${String(compaction.firstKept)}:${compaction.reason}`;
-	const existing = await api.memo<string>(memoKey, context);
-	if (typeof existing === "string") {
-		return existing;
+	const memo = await readRecoveryMemo(api, memoKey, context);
+	if (memo.ok && typeof memo.value === "string") {
+		return memo.value;
 	}
-	const resolvedAgent = await api.agent(context);
-	const offeredToolNames = new Set(resolvedAgent.tools.map((tool) => tool.name));
-	const activeTools = offeredToolNames.has("codemode")
-		? new Set([...offeredToolNames, ...resolvedAgent.callable.map((tool) => tool.name)])
-		: offeredToolNames;
-	const notesAvailable = activeTools.has(negotiated.notesToolName);
-	const [notesIndex, postCutEntries] = await Promise.all([
-		negotiated.registerNotesTool && notesAvailable
+	const [notesIndex, postCut] = await Promise.all([
+		composition?.notesAvailable === true && negotiated.registerNotesTool
 			? loadNotesIndexSnapshot(api, docs, compaction.firstKept, context)
 			: Promise.resolve(undefined),
 		loadPostCutEditEntries(api, compaction.firstKept, context),
 	]);
-	const historyInfo = historyPointerFor(negotiated, activeTools);
 	const candidate = buildDurableRecoveryRecord({
 		messages: compaction.messages,
 		entries: compaction.entries,
-		postCutEntries,
+		postCutEntries: postCut.entries,
 		notesIndex,
-		...(notesAvailable ? { notesToolName: negotiated.notesToolName } : {}),
-		historyPointer: historyInfo.pointer,
-		historyAvailable: historyInfo.available,
+		...(composition?.notesAvailable === true
+			? {
+					notesToolName: negotiated.notesToolName,
+					notesToolStatus: composition.notesToolStatus,
+				}
+			: {}),
+		...recoveryHistory(composition),
 		hostKind: negotiated.hostKind,
 		roamInputHelpers,
+		maxChars: automaticHandoffCap(composition?.contextWindow),
 	});
+	if (!postCut.verified || !memo.ok) {
+		// Unverified post-cut reads and unreadable memo stores must not persist a candidate.
+		return candidate;
+	}
+	return writeRecoveryMemo(api, memoKey, candidate, context);
+}
+
+function recoveryHistory(composition: RecoveryComposition | undefined): {
+	readonly historyPointer: string;
+	readonly historyAvailable: boolean;
+} {
+	return {
+		historyPointer:
+			composition?.historyPointer ?? "check the available tools for conversation history",
+		historyAvailable: composition?.historyAvailable ?? false,
+	};
+}
+
+async function readRecoveryMemo(
+	api: HookApi,
+	memoKey: string,
+	context: PosthorseContext,
+): Promise<{ readonly ok: true; readonly value: string | undefined } | { readonly ok: false }> {
+	try {
+		return { ok: true, value: await api.memo<string>(memoKey, context) };
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
+		return { ok: false };
+	}
+}
+
+async function writeRecoveryMemo(
+	api: HookApi,
+	memoKey: string,
+	candidate: string,
+	context: PosthorseContext,
+): Promise<string> {
 	try {
 		return await api.memo<string>(memoKey, candidate, context);
 	} catch (error) {
-		if (context.abortSignal?.aborted === true) {
+		if (isAbortError(error, context)) {
 			throw error;
 		}
 		// A failed memo write doesn't invalidate the notes, edits, or authors already read.
@@ -471,6 +594,8 @@ function inMemoryRecovery(
 	compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
 	hostKind: PosthorseHostKind,
 	roamInputHelpers: RoamInputHelpers | undefined,
+	negotiated: NegotiatedPosthorseComposition,
+	composition: RecoveryComposition | undefined,
 ): string {
 	const build = (helpers: RoamInputHelpers | undefined) =>
 		buildDurableRecoveryRecord({
@@ -478,10 +603,16 @@ function inMemoryRecovery(
 			entries: compaction.entries,
 			postCutEntries: [],
 			notesIndex: undefined,
+			...(composition?.notesAvailable === true
+				? {
+						notesToolName: negotiated.notesToolName,
+						notesToolStatus: composition.notesToolStatus,
+					}
+				: {}),
 			roamInputHelpers: helpers,
 			hostKind,
-			historyPointer: "check the available tools for conversation history",
-			historyAvailable: false,
+			...recoveryHistory(composition),
+			maxChars: automaticHandoffCap(composition?.contextWindow),
 		});
 	if (roamInputHelpers !== undefined) {
 		try {
@@ -513,6 +644,7 @@ export function createBeforeCompactHook(
 	docs: PosthorseDurableNoteDocs,
 	negotiated: NegotiatedPosthorseComposition,
 	roamInputHelpers?: RoamInputHelpers,
+	options?: DurableBeforeCompactOptions,
 ): HookRegistration {
 	return primitives.hook(primitives.CompactionTask, {
 		async beforeCompact(compaction, api, context) {
@@ -523,6 +655,16 @@ export function createBeforeCompactHook(
 				return;
 			}
 			context.abortSignal?.throwIfAborted();
+			let composition: RecoveryComposition | undefined;
+			try {
+				composition = await resolveRecoveryComposition(api, negotiated, options, context);
+			} catch (error) {
+				if (isAbortError(error, context)) {
+					throw error;
+				}
+				composition = undefined;
+			}
+			context.abortSignal?.throwIfAborted();
 			try {
 				const summary = await resolveRecoverySummary(
 					compaction,
@@ -531,11 +673,12 @@ export function createBeforeCompactHook(
 					negotiated,
 					context,
 					roamInputHelpers,
+					composition,
 				);
 				context.abortSignal?.throwIfAborted();
 				return { kind: "summary", summary };
 			} catch (error) {
-				if (context.abortSignal?.aborted === true) {
+				if (isAbortError(error, context)) {
 					throw error;
 				}
 				// Durable completes a decline without advancing the context head. A claimed
@@ -547,6 +690,8 @@ export function createBeforeCompactHook(
 						compaction,
 						roamInputHelpers === undefined ? negotiated.hostKind : "roam",
 						roamInputHelpers,
+						negotiated,
+						composition,
 					),
 				};
 			}

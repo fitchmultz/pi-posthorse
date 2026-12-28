@@ -74,3 +74,42 @@ await test("StatCache validates file metadata, preserves cached undefined, and e
 	// Changing size invalidates the cached entry.
 	assert.equal(cache.get("c", fakeStat({ ino: 3, size: 31 })), undefined);
 });
+
+await test("BoundedCache and StatCache enforce weighted capacity", () => {
+	const weighted = new BoundedCache<string, number>({
+		maxEntries: 10,
+		maxWeight: 5,
+		weight: (value) => value,
+		touchOnGet: true,
+	});
+	weighted.set("a", 2);
+	weighted.set("b", 3);
+	assert.equal(weighted.get("a"), 2);
+	weighted.set("c", 1);
+	assert.equal(weighted.get("b"), undefined, "weight eviction removes the LRU entry");
+	assert.equal(weighted.get("a"), 2);
+	assert.equal(weighted.get("c"), 1);
+	weighted.set("oversized", 6);
+	assert.equal(weighted.get("oversized"), undefined);
+	assert.equal(weighted.get("a"), 2);
+	assert.equal(weighted.get("c"), 1);
+	weighted.delete("a");
+	weighted.set("d", 4);
+	assert.equal(weighted.get("c"), 1);
+	assert.equal(weighted.get("d"), 4);
+	weighted.clear();
+	weighted.set("e", 5);
+	assert.equal(weighted.get("e"), 5);
+
+	const stats = new StatCache<number>({ maxEntries: 10, maxWeight: 5, weight: (value) => value });
+	const statA = fakeStat({ ino: 1 });
+	const statB = fakeStat({ ino: 2 });
+	const statC = fakeStat({ ino: 3 });
+	stats.set("a", statA, 2);
+	stats.set("b", statB, 3);
+	assert.deepEqual(stats.get("a", statA), { value: 2 });
+	stats.set("c", statC, 1);
+	assert.equal(stats.get("b", statB), undefined);
+	assert.deepEqual(stats.get("a", statA), { value: 2 });
+	assert.deepEqual(stats.get("c", statC), { value: 1 });
+});

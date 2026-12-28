@@ -70,6 +70,31 @@ await test("append reads only the final byte, including queued appends to an unt
 	assert.equal(readFileSync(path, "utf8"), `${body}\nA\nB\n`);
 });
 
+await test("a keyed append keeps its place ahead of a concurrent unkeyed append", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-append-order-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const append = { op: "append", path: "log.md" };
+	await Promise.all([
+		notes(cwd, { ...append, content: "one", idempotencyKey: "first" }),
+		notes(cwd, { ...append, content: "two" }),
+	]);
+	assert.equal(readFileSync(join(cwd, ".pi", "notes", append.path), "utf8"), "one\ntwo\n");
+});
+
+await test("a concurrent clear waits for the first write to a missing note", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-clear-order-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	const write = (content: string) => notes(cwd, { op: "write", path: "task.md", content });
+	const [, cleared] = await Promise.all([write("private"), write("")]);
+	const path = join(cwd, ".pi", "notes", "task.md");
+	assert.equal(toolText(cleared), `Wrote ${path}`);
+	assert.equal(readFileSync(path, "utf8"), "");
+});
+
 await test("folder pages and local writes reuse siblings, including their search misses", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-siblings-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -1217,6 +1242,27 @@ await test("long ASCII queries find matching lines without exceeding regex limit
 	const query = "a".repeat(50_000);
 	await notes(cwd, { op: "write", path: "long", content: `first\n${query.toUpperCase()}` });
 	assert.match(toolText(await notes(cwd, { op: "search", query })), /^long:2: A+/u);
+});
+
+await test("notes search reports truncation even past the last pageable match", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-search-limit-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	await notes(cwd, {
+		op: "write",
+		path: "log.md",
+		content: `hit ${"x".repeat(95)}\n`.repeat(10_000),
+	});
+	const search = (offset: number) => notes(cwd, { op: "search", query: "hit", offset });
+	const page = await search(999_800);
+	assert.ok(page.details?.kind === "notes-search" && page.details.page);
+	assert.equal(page.details.truncated, true);
+	assert.equal(page.details.page.end, page.details.page.total);
+	assert.match(toolText(page), /Search truncated at offset 1,000,000; refine the query/u);
+	const pastEnd = toolText(await search(page.details.page.end));
+	assert.match(pastEnd, /Search truncated at offset 1,000,000; refine the query/u);
+	assert.doesNotMatch(pastEnd, /no more entries/u);
 });
 
 await test("dense ASCII partial matches use native search for misses and hits", async (t) => {
@@ -2427,10 +2473,13 @@ await test("long notes page fully, empty writes clear, appends stay separated, a
 		await notes({
 			op: "write",
 			path: "search.md",
-			content: `${" ".repeat(100)}${"x".repeat(250)} needle-here ${"y".repeat(100)}\nsecond line`,
+			content: `${" ".repeat(100)}${"x".repeat(250)} needle-here ${"y".repeat(100)}\n   ${"İ".repeat(100)} needle-here ${"y".repeat(100)}`,
 		});
 		const hits = toolText(await notes({ op: "search", query: "NEEDLE-here" }));
-		assert.match(hits, /^search\.md:1: …x{49} needle-here y{100}$/);
+		assert.match(
+			hits,
+			/^search\.md:1: …x{49} needle-here y{100}\nsearch\.md:2: …İ{49} needle-here y{100}$/u,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -2467,6 +2516,50 @@ await test("appends from concurrent Pi processes never merge records", async () 
 		assert.ok(
 			records.every((line) => line === "A".repeat(300) || line === "B".repeat(300)),
 			"every record is intact",
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await test("keyed clear receipts replay without wiping later writes or directory collisions", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-notes-idempotency-")));
+	try {
+		const { tools, context: base } = await setup();
+		const context = { ...base, cwd: dir };
+		const notes = (params: Readonly<Record<string, unknown>>) =>
+			run(tools, "notes", params, context);
+		const root = join(dir, ".pi", "notes");
+		assert.equal(
+			toolText(await notes({ op: "write", path: "missing.md", content: "" })),
+			"No note at missing.md; nothing to clear.",
+		);
+		assert.equal(existsSync(join(root, "missing.md")), false);
+		const clear = { op: "write", path: "cleared.md", content: "", idempotencyKey: "clear-key" };
+		assert.equal(toolText(await notes(clear)), "No note at cleared.md; nothing to clear.");
+		await notes({ op: "write", path: "cleared.md", content: "later" });
+		assert.equal(toolText(await notes(clear)), "No note at cleared.md; nothing to clear.");
+		assert.equal(readFileSync(join(root, "cleared.md"), "utf8"), "later");
+		const write = {
+			op: "write",
+			path: "replayed.md",
+			content: "first",
+			idempotencyKey: "write-key",
+		};
+		const receipt = toolText(await notes(write));
+		const target = join(root, "replayed.md");
+		unlinkSync(target);
+		mkdirSync(target);
+		assert.equal(toolText(await notes(write)), receipt);
+		assert.equal(existsSync(join(target, "nested")), false);
+		assert.equal(
+			readdirSync(target).length,
+			0,
+			"replayed receipt does not write into a directory",
+		);
+		await assert.rejects(
+			notes({ op: "write", path: "replayed.md", content: "new" }),
+			/is a directory or other non-regular file/u,
 		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

@@ -8,11 +8,13 @@ import {
 	type ContextUsage,
 	type GuidanceToolAvailability,
 	type GuidanceTools,
+	type GuidanceUpdates,
 	type MessageLike,
 	type PolicyContext,
 	type PolicyReader,
 } from "./contracts.ts";
 import { tokenEstimates } from "./host.ts";
+import { guidanceUpdateMessage, wrapGuidanceSection } from "./guidance-placement.ts";
 import { journalMedia, textOf } from "./message-text.ts";
 
 export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
@@ -23,8 +25,12 @@ export const ALL_GUIDANCE_TOOLS: GuidanceTools = {
 	newContext: true,
 	getContextRemaining: true,
 };
-export type PolicySnapshotResolvers = {
-	readonly guidance?: ((ctx: ExtensionContext, host: PolicyContext) => string) | undefined;
+export type GuidanceEstimate = {
+	readonly current: string;
+	readonly locked?: GuidanceUpdates;
+};
+type PolicySnapshotResolvers = {
+	readonly guidance: (ctx: ExtensionContext, host: PolicyContext) => GuidanceEstimate;
 	readonly guidanceTools?: (() => GuidanceTools) | undefined;
 };
 export type Budget = {
@@ -47,15 +53,17 @@ export function policySnapshot(
 	ctx: ExtensionContext,
 	getPolicy: PolicyReader,
 	livePolicy?: CompactionPolicy,
-	resolvers?: ((ctx: ExtensionContext, host: PolicyContext) => string) | PolicySnapshotResolvers,
+	resolvers?: PolicySnapshotResolvers,
 ): PolicyContext {
-	const resolveGuidance = typeof resolvers === "function" ? resolvers : resolvers?.guidance;
-	const resolveGuidanceTools =
-		typeof resolvers === "function" ? undefined : resolvers?.guidanceTools;
+	const resolveGuidanceTools = resolvers?.guidanceTools;
 	let usageRead = false;
 	let usage: ContextUsage | undefined;
 	let settings: CompactionPolicy | undefined;
-	let guidance: string | undefined;
+	let guidance: GuidanceEstimate | undefined;
+	const estimate = () => {
+		guidance ??= resolvers?.guidance(ctx, host) ?? { current: buildGuidance(host) };
+		return guidance;
+	};
 	let tools: GuidanceTools | undefined;
 	const host: PolicyContext = {
 		estimationModel: ctx.model,
@@ -70,12 +78,10 @@ export function policySnapshot(
 			}
 			return usage;
 		},
-		getSystemPrompt: () => ctx.getSystemPrompt(),
-		getGuidance: () => {
-			guidance ??=
-				resolveGuidance !== undefined ? resolveGuidance(ctx, host) : buildGuidance(host);
-			return guidance;
-		},
+		getSystemPrompt: () =>
+			typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : "",
+		getGuidance: () => estimate().current,
+		getGuidanceUpdates: () => estimate().locked,
 		...(resolveGuidanceTools === undefined
 			? {}
 			: {
@@ -128,37 +134,76 @@ export function unsupportedMessage(
 		newContextRef === undefined
 			? ""
 			: ` ${newContextRef} remains available with a model-aware handoff limit.`;
-	return `Posthorse: unsupported configuration. The model's context window (${formatCount(budget.contextWindow)} tokens) minus Pi's compaction.reserveTokens (${formatCount(budget.reserveTokens)}) leaves ${formatCount(budget.usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. Automatic Posthorse rollover and checkpoint reminders are off for this model, so Pi's own compaction applies. Lower compaction.reserveTokens in Pi settings or use a larger-context model.${reset}`;
+	const usable = Math.max(0, budget.usable);
+	const remedy =
+		budget.contextWindow < MIN_USABLE_TOKENS
+			? `The model's context window is under ${formatCount(MIN_USABLE_TOKENS)} tokens, so lowering compaction.reserveTokens cannot make it usable. Use a larger-context model.`
+			: `Lower compaction.reserveTokens in Pi settings or use a larger-context model.`;
+	return `Posthorse: unsupported configuration. The model's context window (${formatCount(budget.contextWindow)} tokens) minus Pi's compaction.reserveTokens (${formatCount(budget.reserveTokens)}) leaves ${formatCount(usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. Automatic Posthorse rollover and checkpoint reminders are off for this model, so Pi's own compaction applies. ${remedy}${reset}`;
+}
+type GuidanceMode = "disabled" | "unsupported" | "unknown" | "enabled";
+function guidanceMode(ctx: PolicyContext, budget: Budget | undefined): GuidanceMode {
+	if (budget?.state === "disabled") {
+		return "disabled";
+	}
+	if (budget?.state === "unsupported") {
+		return "unsupported";
+	}
+	if (!ctx.getCompactionSettings().enabled) {
+		return "disabled";
+	}
+	return budget === undefined ? "unknown" : "enabled";
 }
 function automaticGuidance(
 	budget: Budget | undefined,
-	enabled: boolean,
+	mode: GuidanceMode,
 	tools: GuidanceTools,
 ): string {
 	const newContextRef = guidanceToolRef("new_context", tools.newContext);
-	if (!enabled) {
+	if (mode === "disabled") {
 		const reset = newContextRef === undefined ? "" : ` ${newContextRef} remains available.`;
-		return `Pi compaction is disabled in the available settings, so Posthorse sends no checkpoint reminder.${reset}`;
+		return `Pi compaction is disabled in the available settings, so automatic rollover and checkpoint reminders are off.${reset}`;
 	}
-	if (budget?.state === "unsupported") {
+	if (mode === "unsupported" && budget !== undefined) {
 		return unsupportedMessage(budget, tools.newContext);
+	}
+	const reset =
+		newContextRef === undefined ? "" : ` ${newContextRef} is an optional clean reset.`;
+	if (mode === "unknown") {
+		return `Automatic rollover and checkpoint reminders are unavailable until the active model's context capacity is known.${reset}`;
 	}
 	const line =
 		budget === undefined
 			? ""
 			: `The rollover line is ${formatCount(budget.rolloverAt)} tokens used. `;
-	const reset =
-		newContextRef === undefined ? "" : ` ${newContextRef} is an optional clean reset.`;
 	return `Pi rolls context over automatically, so the context window is not a deadline. Do not reduce scope, skip steps or verification, or write a final summary because rollover is near, and do not wait for the user to say "continue". Finish when the requested work and its verification are complete, or report a genuine blocker.
-${line}Rollover keeps a recent-message tail without summarizing. One task-note reminder may arrive at the end of a working turn near the line: update the note only if it is stale, or write one if the task has none, then continue with the next step in the same run.${reset}`;
+${line}Rollover keeps a recent-message tail and does not generate a progress summary; a supported host may add a one-line provider pointer. One task-note reminder may arrive at the end of a working turn near the line: update the note only if it is stale, or write one if the task has none, then continue with the next step in the same run.${reset}`;
+}
+function guidanceTail(mode: GuidanceMode): string {
+	let after: string;
+	switch (mode) {
+		case "enabled":
+			after = "After rollover, ";
+			break;
+		case "disabled":
+			after = "After a manual reset or compaction, ";
+			break;
+		case "unsupported":
+			after = "After Pi's own compaction or a manual reset, ";
+			break;
+		case "unknown":
+			after = "After a rollover, Pi's own compaction, or a manual reset, ";
+			break;
+	}
+	return `${after}restore relevant notes and todos, then verify live state before stateful or external work. History keeps prior turns; handoffs record inputs, not progress.
+Keep one concise note per task: goal, progress, decisions, and next steps. Preserve decisions and safety constraints, link evidence, and edit only changed sections. In that note or a linked tracker, distinguish what you assessed from what you delivered for each requested outcome, with proof or next steps. Honor corrections and holds without losing other items. Check delivery against the active scope before calling it done.`;
 }
 export function buildGuidance(
 	ctx: PolicyContext,
 	tools: GuidanceTools = ALL_GUIDANCE_TOOLS,
 ): string {
 	const budget = budgetFor(ctx);
-	const enabled =
-		budget === undefined ? ctx.getCompactionSettings().enabled : budget.state !== "disabled";
+	const mode = guidanceMode(ctx, budget);
 	const capacity =
 		budget === undefined
 			? "Configured context capacity is unknown."
@@ -169,12 +214,11 @@ export function buildGuidance(
 			? ""
 			: ` Before reporting a remaining-token count or changing your work plan because of context limits, call ${remainingRef}.`;
 	return `## Automatic context management (Posthorse)
-${automaticGuidance(budget, enabled, tools)}
+${automaticGuidance(budget, mode, tools)}
 ${capacity} Do not guess capacity or remaining space from response-token or reasoning limits.${checkRemaining} If usage is unknown, report it as unknown. No routine budget checks are needed.
-After rollover, restore relevant notes and todos, then verify live state before stateful or external work. History keeps prior turns; automatic handoffs record inputs, not progress.
-Keep one concise note per task: goal, progress, decisions, and next steps. Preserve decisions and safety constraints, link evidence, and edit only changed sections. In that note or a linked tracker, distinguish what you assessed from what you delivered for each requested outcome, with proof or next steps. Honor corrections and holds without losing other items. Check delivery against the active scope before calling it done.`;
+${guidanceTail(mode)}`;
 }
-export function guidanceFor(ctx: PolicyContext): string {
+function effectiveGuidance(ctx: PolicyContext): string {
 	return ctx.getGuidance !== undefined
 		? ctx.getGuidance()
 		: buildGuidance(ctx, ctx.getGuidanceTools?.() ?? ALL_GUIDANCE_TOOLS);
@@ -182,7 +226,7 @@ export function guidanceFor(ctx: PolicyContext): string {
 function guidanceTokenCount(guidance: string): number {
 	return estimateTokens({
 		role: "system",
-		content: `<posthorse>\n${guidance}\n</posthorse>`,
+		content: wrapGuidanceSection(guidance),
 		timestamp: 0,
 	});
 }
@@ -196,6 +240,30 @@ function systemTokens(ctx: PolicyContext): number {
 		timestamp: 0,
 	});
 }
+/** Pi's latest successful response includes the leading prompt and all earlier anchored updates. */
+function activeGuidanceTokens(ctx: PolicyContext): { total: number; pending: number } {
+	const locked = ctx.getGuidanceUpdates?.();
+	if (locked !== undefined) {
+		let total = guidanceTokenCount(locked.leading);
+		let pending = 0;
+		for (const [index, update] of locked.updates.entries()) {
+			const tokens = estimateTokens(guidanceUpdateMessage(update.text));
+			total += tokens;
+			if (index >= locked.measured) {
+				pending += tokens;
+			}
+		}
+		return { total, pending };
+	}
+	const total = guidanceTokens(ctx);
+	const match = ctx.getSystemPrompt().match(EMBEDDED_GUIDANCE_SECTION);
+	if (match === null) {
+		return { total, pending: total };
+	}
+	const section = match[0].startsWith("\n\n") ? match[0].slice(2) : match[0];
+	const persisted = estimateTokens({ role: "system", content: section, timestamp: 0 });
+	return { total, pending: Math.max(0, total - persisted) };
+}
 /** Pi reports null usage just after compaction. Count the projected tail and record even then. */
 export function fitsActiveWindow(
 	ctx: PolicyContext,
@@ -208,16 +276,15 @@ export function fitsActiveWindow(
 		return true;
 	}
 	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
-	const active = Math.max(
-		ctx.getContextUsage()?.tokens ?? 0,
-		systemTokens(ctx) + toolTokens + conversationTokens,
-	);
+	const guidance = activeGuidanceTokens(ctx);
+	const reportedActive = (ctx.getContextUsage()?.tokens ?? 0) + guidance.pending;
+	const staticActive = systemTokens(ctx) + toolTokens + conversationTokens + guidance.total;
+	const active = Math.max(reportedActive, staticActive);
 	const pending = estimateTokens({ role: "user", content: followUp, timestamp: 0 });
-	return active + guidanceTokens(ctx) + pending + PAGE_MARGIN_TOKENS < line;
+	return active + pending + PAGE_MARGIN_TOKENS < line;
 }
-/** ponytail: native estimates omit request-local guidance; reserve it until post-transform usage is exposed. */
-export function guidanceTokens(ctx: PolicyContext): number {
-	return guidanceTokenCount(guidanceFor(ctx));
+function guidanceTokens(ctx: PolicyContext): number {
+	return guidanceTokenCount(effectiveGuidance(ctx));
 }
 /**
  * Which guidance the reservation subtracts: the text rebuilt for the next request, or the host's
@@ -297,5 +364,5 @@ export function pageCapacity(ctx: PolicyContext, toolTokens: () => number): numb
 	}
 	const budget = budgetFor(ctx, usage.contextWindow);
 	const line = budget?.state === "enabled" ? budget.rolloverAt : usage.contextWindow;
-	return line - usage.tokens - guidanceTokens(ctx);
+	return line - usage.tokens - activeGuidanceTokens(ctx).pending;
 }

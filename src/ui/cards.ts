@@ -5,14 +5,18 @@ import {
 	displayOf,
 	displaySummary,
 	historySections,
-	pageSummary,
+	notePreview,
 	summaryOnly,
 	type HistorySection,
+	type NotePreview,
 	type PosthorseDisplay,
+	type SummaryLine,
 } from "./display.ts";
 import {
+	PREVIEW_ROWS,
 	argsOf,
 	argument,
+	caret,
 	clean,
 	hint,
 	leadingRows,
@@ -28,22 +32,42 @@ const titles: Readonly<Record<ToolName, string>> = {
 	get_context_remaining: "Context budget",
 	new_context: "New context",
 };
+const COMPACT_ROWS = 6;
 
 function callTarget(name: ToolName, args: Readonly<Record<string, unknown>>): string {
 	if (args.op === "search") {
 		return ` · “${argument(args.query, "query")}”`;
 	}
-	if (name === "notes" && (args.op !== "list" || args.path !== undefined)) {
+	if (name === "notes") {
+		if (
+			args.op === "list" &&
+			(args.path === undefined ||
+				(typeof args.path === "string" && args.path.trim().length === 0))
+		) {
+			return "";
+		}
 		return ` · ${argument(args.path, "path")}`;
 	}
 	return name === "history" && args.op === "read" ? ` · ${argument(args.id, "id")}` : "";
+}
+
+function notesScopeDetail(name: ToolName, args: Readonly<Record<string, unknown>>): string {
+	if (name !== "notes" || (args.op !== "read" && args.op !== "list" && args.op !== "search")) {
+		return "";
+	}
+	if (args.scope === undefined || args.scope === null) {
+		return "";
+	}
+	const scope =
+		typeof args.scope === "string" ? clean(args.scope).trim() : argument(args.scope, "scope");
+	return scope.length > 0 ? `Scope: ${scope}` : "";
 }
 
 function callDetails(name: ToolName, args: Readonly<Record<string, unknown>>): string {
 	const scope =
 		name === "history" && args.op === "search"
 			? `Scope: ${args.all === true ? "all project sessions" : "current branch"}`
-			: "";
+			: notesScopeDetail(name, args);
 	const labels: readonly (readonly [string, string])[] = [
 		["offset", "Offset"],
 		["imageOffset", "Image offset"],
@@ -110,7 +134,7 @@ function callComponent(
 	} else if (name === "new_context") {
 		action = " · request";
 	}
-	const marker = context.expanded ? "▾" : "▸";
+	const marker = caret(context.expanded);
 	const label = `${marker} ${titles[name]}${action}${callTarget(name, args)}`;
 	const heading = theme.fg("toolTitle", theme.bold(label));
 	const detailsText = callDetails(name, args);
@@ -136,8 +160,9 @@ interface ResultFacts {
 
 function submittedText(facts: ResultFacts): string {
 	const { name, args } = facts;
-	if (name === "new_context" && typeof args.handoff === "string") {
-		return `Handoff supplied:\n${args.handoff}`;
+	if (name === "new_context") {
+		const handoff = typeof args.handoff === "string" ? args.handoff.trim() : "";
+		return handoff.length > 0 ? `Handoff supplied:\n${handoff}` : "No handoff supplied";
 	}
 	if (
 		name === "notes" &&
@@ -147,25 +172,6 @@ function submittedText(facts: ResultFacts): string {
 		return `Submitted content:\n${args.content.length > 0 ? args.content : "(empty)"}`;
 	}
 	return "";
-}
-
-function resultSummary(
-	facts: ResultFacts,
-	sections: readonly HistorySection[] | undefined,
-): string {
-	if (facts.isError || facts.isPartial) {
-		return "";
-	}
-	const { display } = facts;
-	const summary = displaySummary(display, facts.args, sections !== undefined);
-	if (
-		(display?.kind === "notes-list" || display?.kind === "notes-search") &&
-		display.page !== undefined &&
-		(display.page.offset > 0 || display.page.end < display.page.total)
-	) {
-		return `${summary}\n${pageSummary(display.page, display.more)}`;
-	}
-	return summary;
 }
 
 function resultColor(facts: ResultFacts): OutputColor {
@@ -193,31 +199,18 @@ function resultBody(facts: ResultFacts): string {
 	return facts.name === "notes" && facts.args.op === "read" ? "Empty note" : "No text returned.";
 }
 
-function noteHeaderLength(facts: ResultFacts): number {
-	const { display } = facts;
-	if (facts.isError || display === undefined) {
-		return 0;
-	}
-	if (
-		display.kind === "note-read" ||
-		display.kind === "notes-list" ||
-		(display.kind === "notes-search" &&
-			(display.warningCount !== undefined || display.skipped !== undefined))
-	) {
-		return display.headerLength ?? 0;
-	}
-	return 0;
-}
-
-function previewBody(facts: ResultFacts, sections: readonly HistorySection[] | undefined): string {
+function previewBody(
+	facts: ResultFacts,
+	sections: readonly HistorySection[] | undefined,
+	trimmedNote: NotePreview | undefined,
+): string {
 	if (sections !== undefined) {
 		return sections.map(({ body }) => body).join("\n");
 	}
-	const body = resultBody(facts);
-	const headerLength = noteHeaderLength(facts);
-	if (headerLength > 0) {
-		return body.slice(headerLength);
+	if (trimmedNote !== undefined) {
+		return trimmedNote.body;
 	}
+	const body = resultBody(facts);
 	// Old results have no spans. Only the preview sheds the known history prefix.
 	return facts.name === "history" && !facts.isError
 		? body.replace(
@@ -276,7 +269,10 @@ function expandedView(
 	const full = fullBody(facts, sections, theme);
 	const attachment = textBlock(attachmentSummary(facts), theme, "muted");
 	const { display } = facts;
-	const footerLength = display?.kind === "history-search" ? (display.footerLength ?? 0) : 0;
+	const footerLength =
+		display?.kind === "history-search" || display?.kind === "history-read"
+			? (display.footerLength ?? 0)
+			: 0;
 	const footer = textBlock(
 		sections !== undefined && footerLength > 0 ? facts.raw.slice(-footerLength) : "",
 		theme,
@@ -295,6 +291,7 @@ function expandedView(
 function previewSource(
 	facts: ResultFacts,
 	sections: readonly HistorySection[] | undefined,
+	trimmedNote: NotePreview | undefined,
 	theme: Theme,
 ): (width: number) => readonly string[] {
 	if (summaryOnly(facts.display) && !facts.isError && !facts.isPartial) {
@@ -304,7 +301,45 @@ function previewSource(
 	if (searches !== undefined) {
 		return (width) => searches.map((line) => truncateToWidth(line, width));
 	}
-	return leadingRows(previewBody(facts, sections), theme, resultColor(facts), 3);
+	return leadingRows(
+		previewBody(facts, sections, trimmedNote),
+		theme,
+		resultColor(facts),
+		PREVIEW_ROWS,
+	);
+}
+
+function fitSummaryRows(
+	lines: readonly SummaryLine[],
+	theme: Theme,
+	color: OutputColor,
+	width: number,
+	limit: number,
+): { readonly rows: readonly string[]; readonly truncated: boolean } {
+	const entries = lines.map((line) => ({
+		priority: line.priority === true,
+		rows: textBlock(line.text, theme, color).render(width),
+	}));
+	const cap = Math.max(0, limit);
+	const total = entries.reduce((sum, entry) => sum + entry.rows.length, 0);
+	if (total <= cap) {
+		return { rows: entries.flatMap(({ rows }) => rows), truncated: false };
+	}
+	const selected = new Set<number>();
+	let used = 0;
+	for (const priority of [true, false]) {
+		for (const [index, entry] of entries.entries()) {
+			if (entry.priority === priority && used + entry.rows.length <= cap) {
+				selected.add(index);
+				used += entry.rows.length;
+			}
+		}
+	}
+	const rows =
+		selected.size > 0
+			? entries.flatMap((entry, index) => (selected.has(index) ? entry.rows : []))
+			: (entries[0]?.rows.slice(0, cap) ?? []);
+	return { rows, truncated: true };
 }
 
 function collapsedView(
@@ -312,28 +347,62 @@ function collapsedView(
 	sections: readonly HistorySection[] | undefined,
 	theme: Theme,
 ): RowView {
-	const summary = textBlock(resultSummary(facts, sections), theme, resultColor(facts));
-	const previews = previewSource(facts, sections, theme);
-	const attachment = attachmentSummary(facts);
+	const color = resultColor(facts);
+	const summary =
+		facts.isError || facts.isPartial
+			? { lines: [] }
+			: displaySummary(facts.display, {
+					toolName: facts.name,
+					args: facts.args,
+					validSections: sections !== undefined,
+					raw: facts.raw,
+					imageCount: facts.imageCount,
+					showImages: facts.showImages,
+				});
+	const trimmedNote =
+		!facts.isError && !facts.isPartial && facts.raw.trim().length > 0
+			? notePreview(facts.raw, facts.display)
+			: undefined;
+	const attachment = summary.coversAttachments === true ? "" : attachmentSummary(facts);
+	const previews = previewSource(facts, sections, trimmedNote, theme);
 	const details =
-		summaryOnly(facts.display) ||
+		(!facts.isError && !facts.isPartial && summaryOnly(facts.display)) ||
 		sections !== undefined ||
 		submittedText(facts).length > 0 ||
-		noteHeaderLength(facts) > 0;
+		trimmedNote?.trimmed === true;
+	const summaryBudget = COMPACT_ROWS - (attachment.length > 0 ? 1 : 0);
+	let cached:
+		| {
+				readonly width: number;
+				readonly summaryRows: readonly string[];
+				readonly attachmentRows: readonly string[];
+				readonly truncated: boolean;
+		  }
+		| undefined;
 	return (width) => {
-		const summaryRows = summary.render(width).slice(0, 5);
-		const rows = previews(width);
-		const shown = rows.slice(
+		if (cached?.width !== width) {
+			const fitted = fitSummaryRows(summary.lines, theme, color, width, summaryBudget);
+			cached = {
+				width,
+				summaryRows: fitted.rows,
+				truncated: fitted.truncated,
+				attachmentRows:
+					attachment.length > 0
+						? [truncateToWidth(theme.fg("muted", attachment), width)]
+						: [],
+			};
+		}
+		const remaining = Math.max(
 			0,
-			Math.max(0, Math.min(3, 5 - summaryRows.length - (attachment.length > 0 ? 1 : 0))),
+			COMPACT_ROWS - cached.summaryRows.length - cached.attachmentRows.length,
 		);
-		const attachments =
-			attachment.length > 0 ? [truncateToWidth(theme.fg("muted", attachment), width)] : [];
-		const hidden = details || rows.length > shown.length;
+		const rows = previews(width);
+		const shown = rows.slice(0, Math.min(PREVIEW_ROWS, remaining));
+		const hidden = details || cached.truncated || rows.length > shown.length;
 		return [
-			...summaryRows,
+			...cached.summaryRows,
 			...shown,
-			...attachments,
+			...cached.attachmentRows,
 			...(hidden ? [hint(theme, width, facts.expandHint)] : []),
 		];
 	};

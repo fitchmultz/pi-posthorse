@@ -5,17 +5,24 @@ import {
 	MAX_PAGE_CHARS,
 	MIN_PAGE_CHARS,
 	PAGE_MARGIN_TOKENS,
+	formatCount,
 	type PolicyContext,
 } from "./contracts.ts";
 import { codePointBoundary, excerpt, pageEnd } from "./message-text.ts";
-import { skippedNotesNotice, textResult, type TextResult } from "./ui/display.ts";
+import {
+	skippedNotesNotice,
+	textResult,
+	type PageRange,
+	type PosthorseDisplay,
+	type TextResult,
+} from "./ui/display.ts";
 
 /** What else the page carries: images share the budget, and the header comes out of the body. */
-export type PageRequest = {
+type PageRequest = {
 	readonly imageCount?: number;
 	readonly headerChars?: number;
 };
-export type NotesPage = {
+type NotesPage = {
 	readonly notices: readonly string[];
 	readonly maxRows: number;
 	readonly offset: number;
@@ -33,7 +40,13 @@ export type NotesPage = {
 				readonly rows: readonly string[];
 			};
 	  }
-	| { readonly kind: "notes-search"; readonly skipped: number; readonly rows: readonly string[] }
+	| {
+			readonly kind: "notes-search";
+			readonly skipped: number;
+			readonly rows: readonly string[];
+			readonly truncated?: boolean;
+			readonly offsetLimit?: number;
+	  }
 );
 export type PageAccess = {
 	/** Reconcile, build synchronously, and reserve before another page can be admitted. */
@@ -118,64 +131,137 @@ export class PageReservations {
 		throw new Error(message);
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {
-		const { notices, kind, more } = page;
-		const skipped = kind === "notes-search" && page.skipped > 0 ? page.skipped : undefined;
-		const prefix = kind === "notes-list" ? page.header : "";
-		const header =
-			prefix +
-			(skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`) +
-			discoveryHeader(notices);
-		return this.deliver(ctx, { headerChars: header.length }, (chars) => {
-			const { base, rows, text, total } = notesWindow(page, chars);
-			const local = codePointBoundary(text, page.offset - base);
-			const offset = base + local;
-			const footer = (end: number) =>
-				`\n[chars ${offset}-${end}${more === true ? "; more matches follow" : ` of ${total}`}; continue with offset ${end}]`;
-			if (offset > 0 && offset >= total) {
-				return textResult(
-					`Offset ${offset} is at or past the end (${total} chars); no more entries. Restart with offset 0.`,
-				);
-			}
-			const range = notesRange(rows, {
-				offset: local,
-				end: Math.min(text.length, local + chars),
-				maxRows: page.maxRows,
-			});
-			const end =
-				base +
-				pageEnd(
-					text,
-					local,
-					base + range.end < total
-						? Math.min(range.end, local + chars - footer(total).length)
-						: range.end,
-				);
-			return textResult(
-				header + text.slice(local, end - base) + (end < total ? footer(end) : ""),
-				[],
-				{
-					kind,
-					headerLength: header.length,
-					...(skipped === undefined ? {} : { skipped }),
-					...(notices.length > 0 ? { warningCount: notices.length } : {}),
-					count: range.starts.filter((start) => base + start < end).length,
-					page: { offset, end, total },
-					...(more === true ? { more } : {}),
-				},
-			);
-		});
+		const { header, skipped } = notesHeader(page);
+		return this.deliver(ctx, { headerChars: header.length }, (chars) =>
+			renderNotesPage(page, header, skipped, chars),
+		);
 	}
 }
-function notesWindow(page: NotesPage, chars: number) {
+function notesHeader(page: NotesPage): {
+	readonly header: string;
+	readonly skipped: number | undefined;
+} {
+	const skipped = page.kind === "notes-search" && page.skipped > 0 ? page.skipped : undefined;
+	const prefix = page.kind === "notes-list" ? page.header : "";
+	const notice = skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`;
+	return { header: prefix + notice + discoveryHeader(page.notices), skipped };
+}
+function notesDetails(
+	page: NotesPage,
+	headerLength: number,
+	skipped: number | undefined,
+	count: number,
+	range: PageRange,
+	more?: boolean,
+): PosthorseDisplay {
+	return {
+		kind: page.kind,
+		count,
+		headerLength,
+		page: range,
+		...(more === true ? { more: true } : {}),
+		...(page.kind === "notes-search" && page.truncated === true ? { truncated: true } : {}),
+		...(skipped === undefined ? {} : { skipped }),
+		...(page.notices.length > 0 ? { warningCount: page.notices.length } : {}),
+	};
+}
+function notesPastEnd(page: NotesPage, total: number): TextResult {
+	const notice = notesTruncatedNotice(page);
+	return textResult(
+		notice === ""
+			? `Offset ${page.offset} is at or past the end (${total} chars); no more entries. Restart with offset 0.`
+			: notice.trimStart(),
+	);
+}
+function notesTruncatedNotice(page: NotesPage): string {
+	if (page.kind !== "notes-search" || page.truncated !== true || page.offsetLimit === undefined) {
+		return "";
+	}
+	return `\n[Search truncated at offset ${formatCount(page.offsetLimit)}; refine the query to see more matches.]`;
+}
+function notesFooter(offset: number, end: number, total: number, more: boolean): string {
+	return `\n[chars ${offset}-${end}${more ? "; more matches follow" : ` of ${total}`}; continue with offset ${end}]`;
+}
+function notesBodyEnd(
+	text: string,
+	local: number,
+	chars: number,
+	edges: {
+		readonly base: number;
+		readonly rangeEnd: number;
+		readonly total: number;
+		readonly footerLength: number;
+		readonly noticeLength: number;
+	},
+): number {
+	let reserve = 0;
+	if (edges.base + edges.rangeEnd < edges.total) {
+		reserve = Math.max(edges.footerLength, edges.noticeLength);
+	} else if (edges.noticeLength > 0) {
+		reserve = edges.noticeLength;
+	}
+	const requested =
+		reserve > 0 ? Math.min(edges.rangeEnd, local + chars - reserve) : edges.rangeEnd;
+	return edges.base + pageEnd(text, local, requested);
+}
+function emptyNotesPage(page: NotesPage, header: string, skipped: number | undefined): TextResult {
+	if (page.offset > 0) {
+		return notesPastEnd(page, 0);
+	}
+	return textResult(
+		header + page.empty,
+		[],
+		notesDetails(page, header.length, skipped, 0, { offset: 0, end: 0, total: 0 }),
+	);
+}
+function renderNotesPage(
+	page: NotesPage,
+	header: string,
+	skipped: number | undefined,
+	chars: number,
+): TextResult {
 	const window =
 		page.kind === "notes-list" ? page.window(chars) : { rows: page.rows, start: 0, total: 0 };
-	const text = window.rows.length > 0 ? window.rows.join("\n") : page.empty;
-	return {
-		base: window.start,
-		rows: window.rows,
-		text,
-		total: window.total === 0 ? text.length : window.total,
-	};
+	const empty = page.kind === "notes-list" ? window.total === 0 : window.rows.length === 0;
+	if (empty) {
+		return emptyNotesPage(page, header, skipped);
+	}
+	if (page.kind === "notes-list" && window.rows.length === 0) {
+		return notesPastEnd(page, window.total);
+	}
+	const text = window.rows.join("\n");
+	const total = window.total === 0 ? text.length : window.total;
+	const base = window.start;
+	const local = codePointBoundary(text, page.offset - base);
+	const offset = base + local;
+	if (offset > 0 && offset >= total) {
+		return notesPastEnd(page, total);
+	}
+	const notice = notesTruncatedNotice(page);
+	const more = page.more === true;
+	const footer = (end: number) => notesFooter(offset, end, total, more);
+	const range = notesRange(window.rows, {
+		offset: local,
+		end: Math.min(text.length, local + chars),
+		maxRows: page.maxRows,
+	});
+	const end = notesBodyEnd(text, local, chars, {
+		base,
+		rangeEnd: range.end,
+		total,
+		footerLength: footer(total).length,
+		noticeLength: notice.length,
+	});
+	const continues = end < total;
+	const tail = continues ? footer(end) : notice;
+	const truncated = page.kind === "notes-search" && page.truncated === true;
+	const displayMore = more && (!truncated || continues);
+	const count = range.starts.filter((start) => base + start < end).length;
+	return textResult(
+		header + text.slice(local, end - base) + tail,
+		[],
+		notesDetails(page, header.length, skipped, count, { offset, end, total }, displayMore),
+	);
 }
 /** Warnings repeat outside the row offsets, so keep their cost bounded even near rollover. */
 function discoveryHeader(notices: readonly string[]): string {

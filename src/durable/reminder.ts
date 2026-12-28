@@ -56,5 +56,5 @@ export function hostSoftReminderConfigured(policy: { readonly softReminder?: unk
 
 export function hostSoftReminderKey(state: unknown): string | undefined {
 	const key: unknown = isRecord(state) ? Reflect.get(state, "softReminderKey") : undefined;
-	return typeof key === "string" && key.length > 0 ? key : undefined;
+	return typeof key === "string" ? key : undefined;
 }

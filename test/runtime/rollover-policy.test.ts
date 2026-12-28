@@ -4,7 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { requireValue, record, stringValue } from "../harness.ts";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { createPosthorse } from "../../index.ts";
+import {
+	POSTHORSE_SOFT_REMINDER_TEXT,
+	REMINDER_TYPE,
+	RESET_DEFERRED_TYPE,
+	isRecord,
+} from "../../src/contracts.ts";
+import { SUPPRESSED_REMINDER_TYPE } from "../../src/reminders.ts";
+import {
+	deepFreeze,
+	fixturePolicy,
+	loadFixture,
+	requireValue,
+	record,
+	stringValue,
+} from "../harness.ts";
 import { buildGuidance } from "../../src/budget.ts";
 import { wrapGuidanceSection } from "../../src/guidance-placement.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
@@ -100,7 +116,17 @@ await test("a minimum-budget automatic record keeps a complete history pointer w
 		);
 		assert.doesNotMatch(handoff, /OLD_EVIDENCE/);
 		if (index === 1) {
-			assert.match(handoff, /99 earlier record\(s\) not listed/);
+			const skipped = handoff
+				.split("\n")
+				.find((line) => line.startsWith("Earlier automatic records skipped"));
+			const match =
+				/^Earlier automatic records skipped \(not nested; use history read\): (.+); (\d+) earlier record\(s\) not listed\.$/u.exec(
+					skipped ?? "",
+				);
+			assert.ok(match !== null);
+			const listed = match[1]?.split(", ") ?? [];
+			assert.ok(listed.length > 1);
+			assert.equal(Number(match[2]), 100 - listed.length);
 		}
 	}
 });
@@ -945,6 +971,9 @@ await test("disabled Pi compaction disables automatic Posthorse behavior but not
 	assert.match(guidance, /Pi compaction is disabled/);
 	assert.match(guidance, /Automatic context management \(Posthorse\)/);
 	assert.match(guidance, /Configured context capacity: 100,000 tokens/);
+	assert.match(guidance, /automatic rollover and checkpoint reminders are off/i);
+	assert.match(guidance, /After a manual reset or compaction/);
+	assert.doesNotMatch(guidance, /After rollover,/);
 	assert.doesNotMatch(guidance, /rollover line is .* tokens used/);
 	turnEnd(handlers, context);
 	assert.equal(messages.length, 0);
@@ -1168,8 +1197,17 @@ await test("small-context configurations are unsupported; larger ones derive hon
 			);
 			assert.match(
 				guidance,
-				/Lower compaction.reserveTokens in Pi settings or use a larger-context model/,
+				contextWindow < 10_000
+					? /context window is under 10,000 tokens/
+					: /Lower compaction.reserveTokens in Pi settings or use a larger-context model/,
 			);
+			if (contextWindow < 10_000) {
+				assert.doesNotMatch(guidance, /Lower compaction\.reserveTokens/);
+			}
+			assert.match(guidance, /leaves 0 usable tokens/);
+			assert.doesNotMatch(guidance, /leaves -/);
+			assert.match(guidance, /After Pi's own compaction or a manual reset/);
+			assert.match(guidance, /Automatic Posthorse rollover and checkpoint reminders are off/);
 			assert.doesNotMatch(guidance, /% used/);
 			turnEnd(handlers, context);
 			assert.equal(messages.length, 0, `${contextWindow}: no reminder`);
@@ -1211,6 +1249,11 @@ await test("small-context configurations are unsupported; larger ones derive hon
 		const guidance = guidanceFor(handlers, large);
 		assert.match(guidance, /Configured context capacity: 400,000 tokens/);
 		assert.match(guidance, /rollover line is 336,001 tokens used/);
+		assert.match(
+			guidance,
+			/does not generate a progress summary; a supported host may add a one-line provider pointer/,
+		);
+		assert.match(guidance, /After rollover,/);
 		assert.match(guidance, /No routine budget checks are needed/);
 		// A 272K window with a 64K reserve has its line at 208,001 (76%).
 		const sol = usageContext(base, 272_000, 205_000, 64_000);
@@ -1225,6 +1268,12 @@ await test("small-context configurations are unsupported; larger ones derive hon
 		});
 		assert.match(unknownCapacity, /Configured context capacity is unknown/);
 		assert.doesNotMatch(unknownCapacity, /rollover line is .* tokens used/);
+		assert.match(
+			unknownCapacity,
+			/Automatic rollover and checkpoint reminders are unavailable until the active model's context capacity is known/,
+		);
+		assert.doesNotMatch(unknownCapacity, /Pi rolls context over automatically/);
+		assert.match(unknownCapacity, /After a rollover, Pi's own compaction, or a manual reset/);
 		assert.match(
 			toolText(await run(tools, "get_context_remaining", {}, sol)),
 			/^≈3,001 tokens until automatic rollover \(line at 208,001\); ≈67,000 tokens until the configured context limit/,
@@ -1256,7 +1305,7 @@ await test("small-context configurations are unsupported; larger ones derive hon
 	}
 });
 
-await test("settlement drops prepared tool costs and run-specific hidden tools", async () => {
+await test("prepared tool costs survive settlement until the active tool list changes", async () => {
 	const { handlers, tools, context: base } = await setup();
 	const context = usageContext(base, 32_768, 1000);
 	tools.set("codemode", requireValue(tools.get("history")));
@@ -1285,20 +1334,185 @@ await test("settlement drops prepared tool costs and run-specific hidden tools",
 	await handlers.get("session_shutdown")?.({ reason: "quit" }, context);
 	await assert.rejects(reset(), /limit 0/u);
 	await requireValue(handlers.get("agent_settled"))({}, context);
+	await assert.rejects(reset(), /limit 0/u);
+	await requireValue(handlers.get("session_tree"))({}, context);
+	await reset();
+	prepare("visible");
+	await assert.rejects(reset(), /limit 0/u);
+	tools.set("extra", requireValue(tools.get("notes")));
 	await reset();
 	prepare("hidden");
 	await assert.rejects(reset(), /limit 0/u);
 });
 
-await test("fresh payload budgets count the system prompt and cancel unsafe automatic recovery", async () => {
+await test("fresh payload budgets count the system prompt and cancel unsafe automatic recovery", async (t) => {
+	const errors: unknown[] = [];
+	t.mock.method(console, "error", (message: unknown) => errors.push(message));
 	const { handlers, tools, context: base } = await setup();
 	const context = {
 		...usageContext(base, 32_768, 1000),
 		getSystemPrompt: () => "s".repeat(60_000),
 	};
+	await assert.doesNotReject(run(tools, "new_context", {}, context));
 	await assert.rejects(
 		run(tools, "new_context", { handoff: "h".repeat(10_000) }, context),
 		/limit 0/,
 	);
 	assert.deepEqual(automaticResult(handlers, context, []), { cancel: true });
+	assert.ok(
+		errors.some(
+			(message) =>
+				typeof message === "string" &&
+				/automatic rollover cancelled/.test(message) &&
+				/reserveTokens/.test(message) &&
+				/tool/.test(message) &&
+				/system prompt/i.test(message),
+		),
+		"automatic rollover cancellation names reserveTokens, tools, and system prompt overhead",
+	);
+});
+
+await test("an aborted tool turn emits no checkpoint reminder", async () => {
+	const { handlers, messages, context } = await setup();
+	const host = usageContext(context, 100_000, 76_000);
+	const event = {
+		message: {
+			role: "assistant",
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "toolCall",
+					id: "id",
+					name: "get_context_remaining",
+					arguments: {},
+				},
+			],
+		},
+		toolResults: [],
+		entries: [],
+		continue: true,
+		outcome: "aborted",
+		context: { pendingMessages: [] },
+	};
+	requireValue(handlers.get("turn_end"))(event, host);
+	assert.equal(messages.length, 0, "aborted outcome skips the reminder");
+	const abortedHost = { ...host, signal: AbortSignal.abort() };
+	requireValue(handlers.get("turn_end"))({ ...event, outcome: "completed" }, abortedHost);
+	assert.equal(messages.length, 0, "aborted signal skips the reminder");
+	turnEnd(handlers, host);
+	assert.equal(messages.length, 1, "a completed working turn still gets its reminder");
+});
+
+await test("explicit reset deferral names capacity rather than queued messages when none are pending", async () => {
+	const { handlers, tools, context } = await setup();
+	const pendingFree = usageContext(context, 100_000, 1000);
+	await run(tools, "new_context", { handoff: "continue" }, pendingFree);
+	const constrained = {
+		...pendingFree,
+		getSystemPrompt: () => "s".repeat(400_000),
+	};
+	const result = record(
+		requireValue(handlers.get("turn_end"))(
+			{
+				message: { role: "assistant", stopReason: "toolUse" },
+				toolResults: [{ toolName: "new_context", toolCallId: "id" }],
+				entries: [],
+				continue: true,
+				outcome: "completed",
+				context: { pendingMessages: [] },
+			},
+			constrained,
+		),
+	);
+	const entries = result.entries;
+	assert.ok(Array.isArray(entries));
+	const deferred = record(entries.at(-1));
+	assert.equal(deferred.customType, RESET_DEFERRED_TYPE);
+	assert.match(stringValue(deferred.content), /too little fresh context capacity/);
+	assert.doesNotMatch(stringValue(deferred.content), /queued messages/);
+
+	await run(tools, "new_context", { handoff: "continue" }, pendingFree);
+	const queued = record(
+		requireValue(handlers.get("turn_end"))(
+			{
+				message: { role: "assistant", stopReason: "toolUse" },
+				toolResults: [{ toolName: "new_context", toolCallId: "id" }],
+				entries: [],
+				continue: true,
+				outcome: "completed",
+				context: { pendingMessages: [{ role: "user", content: "queued" }] },
+			},
+			constrained,
+		),
+	);
+	const queuedEntries = queued.entries;
+	assert.ok(Array.isArray(queuedEntries));
+	const queuedDeferred = record(queuedEntries.at(-1));
+	assert.equal(queuedDeferred.customType, RESET_DEFERRED_TYPE);
+	assert.match(stringValue(queuedDeferred.content), /queued messages leave too little room/);
+});
+
+await test("suppressed reminder persistence failures do not block stale reminder filtering", async () => {
+	const { extension, runtime } = await loadFixture(createPosthorse(fixturePolicy));
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	manager.appendMessage(fauxAssistantMessage("reply"));
+	const reminderId = manager.appendCustomMessageEntry(
+		REMINDER_TYPE,
+		POSTHORSE_SOFT_REMINDER_TEXT,
+		true,
+		{ windowId: "initial", contextWindow: 100_000, reserveTokens: 16_384 },
+	);
+	manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+	runtime.appendEntry = (type, data) => {
+		if (type === SUPPRESSED_REMINDER_TYPE) {
+			throw new Error("journal unavailable");
+		}
+		manager.appendCustomEntry(type, data);
+	};
+	runtime.getActiveTools = () => ["notes"];
+	runtime.getAllTools = () => [
+		{
+			name: "notes",
+			description: "notes",
+			parameters: {},
+			exposure: "direct",
+			sourceInfo: {
+				path: "fixture",
+				source: "fixture",
+				scope: "temporary",
+				origin: "top-level",
+			},
+		},
+	];
+	const notices: string[] = [];
+	const context = {
+		hasUI: true,
+		cwd: manager.getCwd(),
+		sessionManager: manager,
+		model: { id: "faux-1", provider: "faux", api: "faux", contextWindow: 100_000 },
+		getSystemPrompt: () => "System prompt",
+		getContextUsage: () => ({ tokens: 1_000, contextWindow: 100_000, percent: 1 }),
+		getCompactionSettings: () => ({ enabled: true, reserveTokens: 64_000 }),
+		ui: { notify: (message: string) => notices.push(message) },
+	};
+	const messages = deepFreeze([
+		{ role: "system", content: "policy", timestamp: 0 },
+		...manager.buildSessionProjection().messages,
+	]);
+	const handlers = requireValue(extension.handlers.get("context_with_system"));
+	assert.equal(handlers.length, 3);
+	const result = await requireValue(handlers[1])({ messages }, context);
+	const filtered = record(result).messages;
+	assert.ok(Array.isArray(filtered));
+	assert.equal(
+		filtered.some((message) => isRecord(message) && message.customType === REMINDER_TYPE),
+		false,
+		"the stale reminder is filtered even though the suppression write failed",
+	);
+	assert.ok(
+		notices.some((message) => /could not persist suppressed reminders/.test(message)),
+		"the failed write is reported without aborting the context hook",
+	);
+	assert.equal(manager.getEntry(reminderId)?.type, "custom_message");
 });

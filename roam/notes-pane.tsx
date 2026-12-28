@@ -1,34 +1,76 @@
+import { checkValue } from "@earendil-works/pi-roam/v1";
+import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
 	Markdown,
 	MarkdownEnginesProvider,
 	imageLinks,
 	type MarkdownComponents,
 } from "@earendil-works/elanor-markdown/react";
-import {
-	CopyButton,
-	Heading,
-	IconButton,
-	List,
-	Table,
-	Tooltip,
-} from "@earendil-works/elanor-react";
+import { CopyButton, Heading, IconButton, List, Table } from "@earendil-works/elanor-react";
 import {
 	ArrowBackIcon,
 	CheckIcon,
 	DescriptionIcon,
 	plugin,
+	type RouteShape,
 	useHeld,
 	useMessages,
-	useNarrowViewport,
 } from "@earendil-works/pi-roam/v1/web";
 import { type SidePartProps, useSessionSide } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type ReactElement, useId, useLayoutEffect, useRef } from "react";
+import { type ReactElement, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
 import { PosthorseNotes } from "./contract.ts";
 import { messages } from "./messages.ts";
 import styles from "./posthorse.module.css";
 
-type PaneProps = SidePartProps<string | undefined>;
-export const notesPane = plugin("posthorse").sidePart<string | undefined>("notes");
+type NotesView = {
+	readonly conversation?: ConversationKey;
+	readonly path?: string;
+};
+type NotesRoute = NotesView | undefined;
+type PaneProps = SidePartProps<NotesRoute>;
+export const notesPane = plugin("posthorse").sidePart<NotesRoute>("notes");
+
+const CONVERSATION_MARKER = ".posthorse-notes-";
+
+export function isConversationKey(value: unknown): value is ConversationKey {
+	return checkValue(ConversationKey, value) === undefined;
+}
+
+export const notesRoute: RouteShape<NotesRoute> = {
+	parse: (segments) => {
+		const [first, ...rest] = segments;
+		if (first === undefined) {
+			return { value: undefined, inner: [] };
+		}
+		if (first.startsWith(CONVERSATION_MARKER)) {
+			const conversation = first.slice(CONVERSATION_MARKER.length);
+			if (isConversationKey(conversation)) {
+				const names = rest.filter((part) => part.length > 0);
+				return {
+					value:
+						names.length === 0
+							? { conversation }
+							: { conversation, path: names.join("/") },
+					inner: [],
+				};
+			}
+		}
+		const names = segments.filter((part) => part.length > 0);
+		if (names.length === 0) {
+			return { value: undefined, inner: [] };
+		}
+		return { value: { path: names.join("/") }, inner: [] };
+	},
+	format: (view) => {
+		if (view === undefined) {
+			return [];
+		}
+		const path = view.path === undefined || view.path === "" ? [] : view.path.split("/");
+		return view.conversation === undefined
+			? path
+			: [`${CONVERSATION_MARKER}${view.conversation}`, ...path];
+	},
+};
 
 // Use the transcript's heading scale inside a step or a narrow reader.
 const levels = { 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 6 } as const;
@@ -61,17 +103,30 @@ const components: Partial<MarkdownComponents> = {
 			</List.Item>
 		);
 	},
-	tableCell: ({ head, align, children }) =>
+	tableCell: ({ head, align, colSpan, rowSpan, children }) =>
 		head ? (
-			<Table.HeaderCell scope="col" align={align ?? "start"}>
+			<Table.HeaderCell
+				scope="col"
+				align={align ?? "start"}
+				colSpan={colSpan}
+				rowSpan={rowSpan}
+			>
 				{children}
 			</Table.HeaderCell>
 		) : (
-			<Table.Cell align={align ?? "start"}>{children}</Table.Cell>
+			<Table.Cell align={align ?? "start"} colSpan={colSpan} rowSpan={rowSpan}>
+				{children}
+			</Table.Cell>
 		),
 };
 
-export function NoteText({ text, path }: { text: string; path?: string }): ReactElement {
+export function NoteText({
+	text,
+	path,
+}: {
+	text: string;
+	path?: string | undefined;
+}): ReactElement {
 	return (
 		<div className={styles.text} data-selectable="">
 			{path === undefined || /\.(?:md|markdown)$/iu.test(path) ? (
@@ -101,7 +156,15 @@ function Path({ path }: { path: string }) {
 }
 
 /** A historical call shows the text at the time, and links to the current note. */
-export function NotePath({ path, metadata }: { path: string; metadata?: string }): ReactElement {
+export function NotePath({
+	path,
+	conversation,
+	metadata,
+}: {
+	path: string;
+	conversation: ConversationKey | undefined;
+	metadata?: string;
+}): ReactElement {
 	const side = useSessionSide();
 	const { t } = useMessages(messages);
 	const metaId = useId();
@@ -124,7 +187,9 @@ export function NotePath({ path, metadata }: { path: string; metadata?: string }
 			className={styles.open}
 			aria-label={t("open", path)}
 			aria-describedby={metadata === undefined ? undefined : metaId}
-			onClick={() => side.open(notesPane, path)}
+			onClick={() =>
+				side.open(notesPane, conversation === undefined ? { path } : { conversation, path })
+			}
 		>
 			<DescriptionIcon />
 			{label}
@@ -132,86 +197,133 @@ export function NotePath({ path, metadata }: { path: string; metadata?: string }
 	);
 }
 
-function ActionTip({ label, children }: { label: string; children: ReactElement }) {
+function notesOwnFocus(
+	pane: HTMLElement | null,
+	active: Element | null,
+	focused: boolean,
+): boolean {
 	return (
-		<Tooltip.Root disabled={useNarrowViewport()}>
-			<Tooltip.Trigger render={children} />
-			<Tooltip.Portal>
-				<Tooltip.Positioner>
-					<Tooltip.Popup>{label}</Tooltip.Popup>
-				</Tooltip.Positioner>
-			</Tooltip.Portal>
-		</Tooltip.Root>
+		(pane !== null && active !== null && pane.contains(active)) ||
+		(focused && (active === null || active === document.body))
 	);
 }
 
-function emptyMessage(kind: string, empty: "missing" | "noNotes") {
-	if (kind === "ready") {
-		return empty;
+type HoldState =
+	| { readonly kind: "loading" }
+	| { readonly kind: "unavailable"; readonly why: string | undefined }
+	| { readonly kind: "failed"; readonly error: string }
+	| { readonly kind: "ready" };
+
+function HoldMessage({
+	hold,
+	empty,
+	closing,
+	scope,
+}: {
+	hold: HoldState;
+	empty: "missing" | "noNotes";
+	closing: boolean;
+	scope: "list" | "note";
+}) {
+	const { t } = useMessages(messages);
+	switch (hold.kind) {
+		case "loading":
+			return t("loading");
+		case "unavailable":
+			return hold.why === undefined ? t("unavailable") : t("unavailableWhy", hold.why);
+		case "failed":
+			return scope === "note" ? t("noteFailed", hold.error) : t("notesFailed", hold.error);
+		case "ready":
+			if (closing) {
+				return t("closing");
+			}
+			return t(empty === "noNotes" ? "noNotes" : "missing");
 	}
-	return kind === "loading" ? "loading" : "unavailable";
 }
 
-function Reader({ session, conversation, route, path }: PaneProps & { path: string }) {
+function Reader({
+	session,
+	conversation,
+	path,
+	external,
+	list,
+	onBack,
+}: {
+	session: PaneProps["session"];
+	conversation: PaneProps["conversation"];
+	path: string;
+	external: boolean;
+	list: RefObject<HTMLElement | null>;
+	onBack: () => void;
+}) {
 	const { t } = useMessages(messages);
-	const hold = useHeld(PosthorseNotes, { session, conversation, path }, ["note"]);
+	const hold = useHeld(PosthorseNotes, { session, conversation: conversation, path }, ["note"]);
 	const value = hold.kind === "ready" ? hold.held.data.note : null;
+	const closing = value !== null && "closing" in value;
 	const note = value !== null && "content" in value && value.exists ? value : undefined;
+	const titleId = useId();
 	const back = useRef<HTMLButtonElement>(null);
 	const scroll = useRef<HTMLDivElement>(null);
 	useLayoutEffect(() => {
+		// Focus follows navigation to a note, never a later live update of the same note.
 		const button = back.current;
+		const listShown = list.current !== null && list.current.getClientRects().length > 0;
 		if (button !== null && button.getClientRects().length > 0) {
 			button.focus();
-		} else {
+		} else if (external || !listShown) {
 			scroll.current?.focus();
 		}
-	}, []);
+	}, [path, conversation, external, list]);
 	return (
-		<section className={styles.reader} aria-label={path}>
+		<section className={styles.reader} aria-labelledby={titleId}>
 			<header className={styles.header}>
 				<IconButton
 					ref={back}
 					className={styles.back}
 					aria-label={t("back")}
-					onClick={() => route.go(undefined)}
+					onClick={onBack}
 				>
 					<ArrowBackIcon />
 				</IconButton>
-				<div className={styles.title} data-selectable="">
+				<h2 id={titleId} className={styles.title} dir="auto">
 					<Path path={path} />
 					{note && (
 						<span className={styles.meta}>
 							{t("revision", note.version, note.bytes)}
 						</span>
 					)}
-				</div>
+				</h2>
 				{note && (
-					<ActionTip label={t("copy")}>
-						<CopyButton
-							value={note.content}
-							aria-label={t("copy")}
-							copiedLabel={t("copied")}
-							render={(props) => (
-								<button
-									{...props}
-									aria-label={
-										"data-copy-state" in props &&
-										props["data-copy-state"] === "copied"
-											? t("copied")
-											: t("copy")
-									}
-								/>
-							)}
-						/>
-					</ActionTip>
+					<CopyButton
+						value={note.content}
+						aria-label={t("copy")}
+						copiedLabel={t("copied")}
+						errorLabel={t("copyFailed")}
+						render={(props) => {
+							const state =
+								"data-copy-state" in props ? props["data-copy-state"] : undefined;
+							let label = t("copy");
+							if (state === "copied") {
+								label = t("copied");
+							} else if (state === "error") {
+								label = t("copyFailed");
+							}
+							return <button {...props} aria-label={label} />;
+						}}
+					/>
 				)}
 			</header>
-			<div ref={scroll} className={styles.scroll} tabIndex={0}>
+			<div ref={scroll} className={styles.scroll} tabIndex={0} aria-labelledby={titleId}>
 				{note ? (
 					<NoteText text={note.content} path={path} />
 				) : (
-					<div className={styles.meta}>{t(emptyMessage(hold.kind, "missing"))}</div>
+					<div
+						className={styles.meta}
+						role={hold.kind === "failed" ? "alert" : "status"}
+						aria-live={hold.kind === "failed" ? undefined : "polite"}
+					>
+						<HoldMessage hold={hold} empty="missing" closing={closing} scope="note" />
+					</div>
 				)}
 			</div>
 		</section>
@@ -219,51 +331,116 @@ function Reader({ session, conversation, route, path }: PaneProps & { path: stri
 }
 
 export function NotesPane(props: PaneProps): ReactElement {
-	const { session, conversation, route } = props;
+	const { session, conversation: ownConversation, route } = props;
 	const { t } = useMessages(messages);
+	const view = route.value;
+	const selected = view?.path;
+	const conversation = view?.conversation ?? ownConversation;
 	const hold = useHeld(PosthorseNotes, { session, conversation, path: "" }, ["note"]);
-	const index = hold.kind === "ready" ? hold.held.data.note : null;
+	const value = hold.kind === "ready" ? hold.held.data.note : null;
+	const closing = value !== null && "closing" in value;
+	const index = value !== null && "entries" in value ? value : null;
+	const liveIndex = index !== null;
 	const entries =
-		index !== null && "entries" in index
+		index !== null
 			? index.entries.toSorted((a, b) =>
 					a.updatedAt === b.updatedAt
 						? a.path.localeCompare(b.path)
 						: b.updatedAt - a.updatedAt,
 				)
 			: [];
+	const pane = useRef<HTMLDivElement>(null);
 	const list = useRef<HTMLElement>(null);
-	const last = useRef<HTMLButtonElement | null>(null);
-	const selected = route.value;
-	const reading = useRef(false);
+	const empty = useRef<HTMLDivElement>(null);
+	const rows = useRef(new Map<string, HTMLButtonElement>());
+	const previousPath = useRef<string | undefined>(undefined);
+	const restoreFocus = useRef(false);
+	const paneFocused = useRef(false);
+	const selectedKey = selected === undefined ? undefined : `${conversation}/${selected}`;
 	const seen = useRef<string | undefined>(undefined);
+	const reading = useRef(false);
+	const [openedFromList, setOpenedFromList] = useState<string | null>(null);
 	const listed = entries.some((entry) => entry.path === selected);
 	useLayoutEffect(() => {
-		// Return only when a listed note disappears. A historical link may already
-		// be missing. Wait for the list change so focus can't return to a stale row.
-		if (hold.kind === "ready") {
-			if (selected !== undefined && seen.current === selected && !listed) {
-				route.replace(undefined);
+		// Return only when a listed note disappears from a live index. A historical link
+		// may already be missing, and closing replaces the index without deleting the note.
+		if (liveIndex) {
+			if (selectedKey !== undefined && seen.current === selectedKey && !listed) {
+				const active = document.activeElement;
+				restoreFocus.current = notesOwnFocus(pane.current, active, paneFocused.current);
+				route.replace(conversation === ownConversation ? undefined : { conversation });
 			}
-			seen.current = listed ? selected : undefined;
+			seen.current = listed ? selectedKey : undefined;
 		}
-	}, [hold.kind, selected, listed, route]);
+	}, [liveIndex, selectedKey, listed, route, conversation, ownConversation]);
 	useLayoutEffect(() => {
-		if (reading.current && selected === undefined) {
-			const target =
-				last.current?.isConnected === true
-					? last.current
-					: (list.current?.querySelector("button") ?? list.current);
-			target?.focus();
-			last.current = null;
+		if (selected !== undefined) {
+			previousPath.current = selected;
+		}
+	}, [selected]);
+	useLayoutEffect(() => {
+		if (openedFromList !== null && openedFromList !== selectedKey) {
+			setOpenedFromList(null);
+		}
+	}, [openedFromList, selectedKey]);
+	useLayoutEffect(() => {
+		const wasReading = reading.current;
+		if (wasReading && selected === undefined) {
+			const owned = notesOwnFocus(pane.current, document.activeElement, paneFocused.current);
+			if (restoreFocus.current || owned) {
+				const path = previousPath.current;
+				const row = path === undefined ? undefined : rows.current.get(path);
+				const target =
+					row?.isConnected === true
+						? row
+						: (empty.current ?? list.current?.querySelector("button") ?? list.current);
+				target?.focus();
+			}
+			restoreFocus.current = false;
 		}
 		reading.current = selected !== undefined;
 	}, [selected]);
+	const backToList = () => {
+		restoreFocus.current = true;
+		route.replace(conversation === ownConversation ? undefined : { conversation });
+	};
 	return (
-		<div className={styles.pane}>
+		<div
+			className={styles.pane}
+			ref={pane}
+			onFocusCapture={() => {
+				paneFocused.current = true;
+			}}
+			onBlurCapture={(event) => {
+				paneFocused.current =
+					event.relatedTarget instanceof Node &&
+					event.currentTarget.contains(event.relatedTarget);
+			}}
+			onKeyDown={(event) => {
+				if (selected === undefined || event.key !== "Escape" || event.defaultPrevented) {
+					return;
+				}
+				event.preventDefault();
+				backToList();
+			}}
+		>
 			<div className={styles.layout} data-reading={selected !== undefined}>
 				<nav ref={list} tabIndex={-1} className={styles.list} aria-label={t("notes")}>
 					{entries.length === 0 && (
-						<div className={styles.empty}>{t(emptyMessage(hold.kind, "noNotes"))}</div>
+						<div
+							ref={empty}
+							tabIndex={-1}
+							className={styles.empty}
+							role={hold.kind === "failed" ? "alert" : "status"}
+							aria-live={hold.kind === "failed" ? undefined : "polite"}
+						>
+							<HoldMessage
+								hold={hold}
+								empty="noNotes"
+								closing={closing}
+								scope="list"
+							/>
+						</div>
 					)}
 					{entries.map(({ path, version, bytes }) => (
 						<button
@@ -271,9 +448,16 @@ export function NotesPane(props: PaneProps): ReactElement {
 							type="button"
 							className={styles.row}
 							aria-current={path === selected}
-							onClick={(event) => {
-								last.current = event.currentTarget;
-								route.go(path);
+							ref={(element) => {
+								if (element === null) {
+									rows.current.delete(path);
+								} else {
+									rows.current.set(path, element);
+								}
+							}}
+							onClick={() => {
+								setOpenedFromList(`${conversation}/${path}`);
+								route.go({ conversation, path });
 							}}
 						>
 							<DescriptionIcon />
@@ -284,7 +468,17 @@ export function NotesPane(props: PaneProps): ReactElement {
 						</button>
 					))}
 				</nav>
-				{selected !== undefined && <Reader {...props} key={selected} path={selected} />}
+				{selected !== undefined && (
+					<Reader
+						session={session}
+						conversation={conversation}
+						key={`${conversation}/${selected}`}
+						path={selected}
+						external={openedFromList !== selectedKey}
+						list={list}
+						onBack={backToList}
+					/>
+				)}
 			</div>
 		</div>
 	);

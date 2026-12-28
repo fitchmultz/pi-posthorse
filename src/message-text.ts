@@ -3,6 +3,7 @@ import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import {
 	isRecord,
 	optionalString,
+	safeJsonStringify,
 	unknownArray,
 	type EntryLike,
 	type JournalImage,
@@ -12,6 +13,9 @@ import {
 	type ReplyBlock,
 	type ToolCallLike,
 } from "./contracts.ts";
+import { codePointBoundary } from "./text-boundaries.ts";
+
+export { codePointBoundary, pageEnd } from "./text-boundaries.ts";
 
 export const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -98,34 +102,33 @@ export function mediaSummary(media: readonly JournalMedia[]): string {
 	}).join(" ");
 }
 export function mediaRecoveryLine(media: readonly JournalMedia[], id: string): string {
-	const summary = mediaSummary(media);
-	if (summary === "") {
+	if (media.length === 0) {
 		return "";
 	}
-	return media.some((part) => part.type === "image")
-		? `${summary} — recover with history read id ${id}`
-		: `${summary} (summary only)`;
-}
-export function safeJsonStringify(value: unknown): string {
-	try {
-		const encoded: unknown = JSON.stringify(value);
-		return typeof encoded === "string" ? encoded : "undefined";
-	} catch {
-		return "[unserializable]";
+	const images = media.filter((part) => part.type === "image");
+	if (images.length === 0) {
+		return `${mediaSummary(media)} (summary only)`;
 	}
+	const recover = `${mediaSummary(images)} — recover with history read id ${id}`;
+	const other = media.filter((part) => part.type !== "image");
+	return other.length === 0 ? recover : `${recover}; ${mediaSummary(other)} (summary only)`;
 }
 export function toolIdentity(name?: string, namespace?: string): string {
 	return `${name ?? "tool"}${namespace === undefined ? "" : ` (namespace: ${safeJsonStringify(namespace)})`}`;
 }
 export function executionArgumentsText(call: ToolCallLike): string {
-	return call.executionArguments === undefined
-		? ""
-		: `\nExecution arguments: ${safeJsonStringify(call.executionArguments)}`;
+	const execution =
+		call.executionArguments === undefined
+			? ""
+			: `\nExecution arguments: ${safeJsonStringify(call.executionArguments)}`;
+	const error = call.argumentsError;
+	return `${execution}${error === undefined || error === "" ? "" : `\nArguments error: ${error}`}`;
 }
 function toolCallOf(part: unknown): ToolCallLike | undefined {
 	if (!isRecord(part) || part.type !== "toolCall") {
 		return undefined;
 	}
+	const argumentsError = optionalString(part.argumentsError);
 	return {
 		type: "toolCall",
 		id: optionalString(part.id),
@@ -133,6 +136,7 @@ function toolCallOf(part: unknown): ToolCallLike | undefined {
 		namespace: optionalString(part.namespace),
 		arguments: part.arguments,
 		executionArguments: part.executionArguments,
+		...(argumentsError === undefined ? {} : { argumentsError }),
 		async: part.async === true,
 	};
 }
@@ -257,12 +261,12 @@ export function assistantFailure(message: MessageLike): string {
 	return `[${message.stopReason ?? "error"}]${error === "" ? "" : ` ${error}`}`;
 }
 export const RECOVERY_TOOLS = ["history", "notes", "new_context"] as const;
-export function isRecoveryTool(name: unknown): boolean {
-	return RECOVERY_TOOLS.some((tool) => tool === name);
+export function isRecoveryTool(name: unknown, namespace?: unknown): boolean {
+	return namespace === undefined && RECOVERY_TOOLS.some((tool) => tool === name);
 }
 export function isRecoveryCall(part: unknown): boolean {
 	const block = toolCallOf(part);
-	return block !== undefined && isRecoveryTool(block.name);
+	return block !== undefined && isRecoveryTool(block.name, block.namespace);
 }
 /** Archive locators use ten base64url characters of SHA-256. */
 export function shortKey(text: string): string {
@@ -271,15 +275,6 @@ export function shortKey(text: string): string {
 /** Genuine subagent runs carry a provenance tag because their input came from a parent agent. */
 export function sourceTag(subagent: boolean): string {
 	return subagent ? " [subagent]" : "";
-}
-/** Move a UTF-16 cut back one unit only when it splits a surrogate pair. */
-export function codePointBoundary(text: string, offset: number): number {
-	return (text.codePointAt(offset - 1) ?? 0) > 0xffff ? offset - 1 : offset;
-}
-/** Offsets count UTF-16 units. A one-unit page still delivers a whole first code point. */
-export function pageEnd(text: string, start: number, requestedEnd: number): number {
-	const end = codePointBoundary(text, Math.min(text.length, requestedEnd));
-	return end === start && start < text.length ? start + 2 : end;
 }
 export function excerptAround(text: string, index: number, before: number, length: number): string {
 	const start = codePointBoundary(text, Math.max(0, index - before));

@@ -1,9 +1,8 @@
-import type { EntryLike, ToolCallLike } from "./contracts.ts";
+import { safeJsonStringify, type EntryLike, type ToolCallLike } from "./contracts.ts";
 import {
 	executionArgumentsText,
 	journalMedia,
 	mediaRecoveryLine,
-	safeJsonStringify,
 	textOf,
 	toolCalls,
 	toolIdentity,
@@ -98,8 +97,8 @@ function resultBlock(
 /** Async receipts may arrive after a response; completion does not establish receipt delivery. */
 export function recoverableToolResults(
 	entries: readonly RecoveryEntry[],
+	calls: ReadonlyMap<string, LinkedCall> = callsById(entries),
 ): RecoveryBatch | undefined {
-	const calls = callsById(entries);
 	const start = trailingStart(entries);
 	const results = entries.filter((entry, index) => {
 		const message = entry.message;
