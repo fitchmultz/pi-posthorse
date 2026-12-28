@@ -1,4 +1,4 @@
-import type { Message, Models } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
 import type {
 	Agent,
 	CompactionSettings,
@@ -12,7 +12,12 @@ import type {
 	ToolRegistration,
 	Tx,
 } from "@earendil-works/pi-durable";
-import { MAX_HANDOFF_CHARS, formatCount, isRecord } from "../core-contracts.ts";
+import {
+	MAX_HANDOFF_CHARS,
+	POSTHORSE_SOFT_REMINDER_TEXT,
+	formatCount,
+	isRecord,
+} from "../core-contracts.ts";
 import {
 	createDefaultPeerCapabilities,
 	negotiatePosthorseComposition,
@@ -20,8 +25,14 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
 import { createDurableHistoryTool } from "./history.ts";
+import { hostCompactionPolicy, storedProviderSummary } from "./host.ts";
 import { createDurableNoteDocs, createDurableNotesTool } from "./notes.ts";
 import { createBeforeCompactHook } from "./recovery.ts";
+import {
+	POSTHORSE_SOFT_REMINDER_KEY_PREFIX,
+	hostSoftReminderConfigured,
+	hostSoftReminderKey,
+} from "./reminder.ts";
 import type {
 	PosthorseContext,
 	PosthorseDurableNoteDocs,
@@ -103,19 +114,7 @@ function resolveModels(configured: Models | (() => Models) | undefined, fallback
 const CODEMODE_TOOL_NAME = "codemode";
 const TOOL_SEARCH_TOOL_NAME = "tool_search";
 
-type CompactionSettingsOption =
-	| CompactionSettings
-	| (() => CompactionSettings | undefined)
-	| undefined;
-
-function resolveCompactionSettings(
-	configured: CompactionSettingsOption,
-): CompactionSettings | undefined {
-	if (configured === undefined) {
-		return undefined;
-	}
-	return typeof configured === "function" ? configured() : configured;
-}
+type CompactionSettingsOption = PosthorseDurableOptions["compaction"];
 
 function firstDefined<T>(values: readonly (T | undefined)[]): T | undefined {
 	for (const value of values) {
@@ -176,11 +175,31 @@ function resolveCompactionReserve(
 }
 
 function resolveAgentCompaction(
+	holder: PromptInput<ToolRegistration> | ToolExecutionApi,
 	agent: Agent<ToolRegistration>,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
-	harness: CompactionSettings | undefined,
-): { readonly enabled: boolean; readonly reserveTokens: number | undefined } {
+	configured: CompactionSettingsOption,
+): {
+	readonly enabled: boolean;
+	readonly reserveTokens: number | undefined;
+	readonly providerSummary?: "prefix" | "window";
+	readonly softReminder?: unknown;
+} {
+	// A run-pinned policy already includes conversation and model overrides.
+	const policy = hostCompactionPolicy(holder) ?? hostCompactionPolicy(agent);
+	if (policy !== undefined) {
+		const enabled = negotiated.compactionMode !== "off" && policy.enabled;
+		return {
+			enabled,
+			reserveTokens: policy.reserveTokens,
+			softReminder: policy.softReminder,
+			...(enabled && policy.providerSummary !== "off"
+				? { providerSummary: policy.providerSummary }
+				: {}),
+		};
+	}
+	const harness = typeof configured === "function" ? configured() : configured;
 	const modelKey =
 		agent.model === undefined ? undefined : `${agent.model.provider}/${agent.model.modelId}`;
 	return {
@@ -191,28 +210,22 @@ function resolveAgentCompaction(
 
 type TokenEstimates = Pick<
 	PosthorseDurablePrimitives,
-	"calculateContextTokens" | "estimateMessageTokens"
+	| "calculateContextTokens"
+	| "estimateMessageTokens"
+	| "calculateReplayContextTokens"
+	| "estimateContentTokens"
 >;
 
-function entryUsage(
-	messages: readonly Message[],
-	canUseMeasurement: boolean,
-	primitives: TokenEstimates,
-): { readonly tokens: number; readonly measured: boolean } | undefined {
-	let tokens: number | undefined;
-	for (const message of messages.toReversed()) {
-		if (message.role === "assistant") {
-			if (["aborted", "error", "deferred"].includes(message.stopReason)) {
-				continue;
-			}
-			const measured = primitives.calculateContextTokens(message.usage);
-			if (canUseMeasurement && measured > 0) {
-				return { tokens: measured + (tokens ?? 0), measured: true };
-			}
-		}
-		tokens = (tokens ?? 0) + primitives.estimateMessageTokens(message);
-	}
-	return tokens === undefined ? undefined : { tokens, measured: false };
+function matchesModel(
+	message: Extract<Message, { role: "assistant" }>,
+	model: Model<Api>,
+): boolean {
+	const underlying: unknown = Reflect.get(model, "underlyingProvider");
+	return (
+		message.provider === (underlying ?? model.provider) &&
+		message.api === model.api &&
+		message.model === model.id
+	);
 }
 
 function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): void {
@@ -223,25 +236,91 @@ function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): vo
 	}
 }
 
+function usageEstimate(primitives: TokenEstimates, model?: Model<Api>) {
+	const replay = primitives.calculateReplayContextTokens;
+	const options = model === undefined ? undefined : { model };
+	const tail: Message[] = [];
+	let head: readonly Message[] = [];
+	let summary: ReturnType<typeof storedProviderSummary>;
+	let estimated: number | undefined;
+
+	function include(messages: readonly Message[], canMeasure: boolean): number | undefined {
+		for (const message of messages.toReversed()) {
+			if (message.role === "assistant") {
+				if (["aborted", "error", "deferred"].includes(message.stopReason)) {
+					continue;
+				}
+				if (
+					canMeasure &&
+					(replay === undefined || model === undefined || matchesModel(message, model))
+				) {
+					const measured = primitives.calculateContextTokens(message.usage);
+					if (measured > 0) {
+						return measuredUsage(measured, message);
+					}
+				}
+			}
+			if (replay === undefined) {
+				estimated = (estimated ?? 0) + primitives.estimateMessageTokens(message, model);
+			} else {
+				tail.push(message);
+			}
+		}
+		return undefined;
+	}
+
+	function measuredUsage(measured: number, message: Message): number {
+		if (replay === undefined) {
+			return measured + (estimated ?? 0);
+		}
+		// Provider usage includes visible output but not its replay signatures.
+		const content = primitives.estimateContentTokens?.(message, model);
+		if (content !== undefined) {
+			tail.push(message);
+		}
+		return measured + replay(tail.reverse(), options) - (content ?? 0);
+	}
+
+	return {
+		add(entry: EntryRecord, edit: ContextEdit | undefined, canMeasure: boolean) {
+			const messages = (edit === undefined ? entry.model : edit.messages) ?? [];
+			if (replay !== undefined && entry.head !== undefined) {
+				summary = storedProviderSummary(entry);
+				head = summary?.messages ?? messages;
+				return;
+			}
+			if (summary !== undefined && entry.id === summary.boundaryEntry) {
+				tail.push(summary.boundary);
+			}
+			return include(messages, canMeasure);
+		},
+		total() {
+			return replay !== undefined && head.length + tail.length > 0
+				? replay([...head, ...tail.reverse()], options)
+				: estimated;
+		},
+	};
+}
+
 /** Match Durable's compaction estimate: only usage measured after the latest head
  * includes its reset or summary. Older retained messages contribute estimates only. */
 export async function activeContextUsage(
 	tx: Tx,
 	conversationId: ConversationId,
 	primitives: TokenEstimates,
+	model?: Model<Api>,
 ): Promise<number | undefined> {
 	const edits = new Map<EntryId, ContextEdit>();
+	const usage = usageEstimate(primitives, model);
 	let firstKept: EntryId | undefined;
-	let estimated: number | undefined;
 	let cursor: Cursor | undefined;
 	do {
 		const page = await tx.scanEntries({ conversationId, order: "descending" }, 256, cursor);
 		for (const entry of page.items) {
 			if (firstKept !== undefined && entry.id < firstKept) {
-				return estimated;
+				return usage.total();
 			}
-			// Walking backwards, any pending edit changes this request or an earlier
-			// message it included. Only measurements before its target remain valid.
+			// Only measurements before a pending edit's target remain valid.
 			const unedited = edits.size === 0;
 			const edit = edits.get(entry.id);
 			edits.delete(entry.id);
@@ -252,23 +331,14 @@ export async function activeContextUsage(
 				}
 				firstKept = entry.head;
 			}
-			const messages = edit === undefined ? entry.model : edit.messages;
-			const usage = entryUsage(
-				messages ?? [],
-				firstKept === undefined && unedited,
-				primitives,
-			);
-			if (usage === undefined) {
-				continue;
-			}
-			estimated = (estimated ?? 0) + usage.tokens;
-			if (usage.measured) {
-				return estimated;
+			const measured = usage.add(entry, edit, firstKept === undefined && unedited);
+			if (measured !== undefined) {
+				return measured;
 			}
 		}
 		cursor = page.next;
 	} while (cursor !== undefined);
-	return estimated;
+	return usage.total();
 }
 
 function appendCapacityLines(
@@ -324,12 +394,7 @@ async function buildContextRemainingLines(
 		agent.model === undefined
 			? undefined
 			: models.getModel(agent.model.provider, agent.model.modelId);
-	const compaction = resolveAgentCompaction(
-		agent,
-		peer,
-		negotiated,
-		resolveCompactionSettings(compactionOption),
-	);
+	const compaction = resolveAgentCompaction(api, agent, peer, negotiated, compactionOption);
 	const lines: string[] = [];
 	const { UsageDoc: usageDoc, DEFAULT_COMPACTION_POLICY } = primitives;
 	const window = peer.contextBudget?.contextWindow ?? model?.contextWindow;
@@ -343,10 +408,13 @@ async function buildContextRemainingLines(
 		window === undefined
 			? undefined
 			: await api.commit(
-					(tx) => activeContextUsage(tx, api.conversationId, primitives),
+					(tx) => activeContextUsage(tx, api.conversationId, primitives, model),
 					context,
 				),
 	);
+	if (compaction.providerSummary !== undefined) {
+		lines.push(`Provider summary: ${compaction.providerSummary}`);
+	}
 	if (usageDoc !== undefined) {
 		const usage = await api.snapshot(usageDoc, api.conversationId, context);
 		const cumulative =
@@ -366,11 +434,7 @@ function createContextRemainingTool(
 	primitives: PosthorseDurablePrimitives,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
-	options: {
-		readonly direct: boolean;
-		readonly models?: Models | (() => Models);
-		readonly compaction?: CompactionSettings | (() => CompactionSettings | undefined);
-	},
+	options: Pick<PosthorseDurableOptions, "models" | "compaction"> & { readonly direct: boolean },
 ): PosthorseToolRegistration {
 	const base = primitives.defineTool({
 		name: "get_context_remaining",
@@ -497,8 +561,19 @@ async function loadSafeNotesIndex(
 	}
 }
 
+function rolloverGuidance(compaction: ReturnType<typeof resolveAgentCompaction>): string {
+	if (!compaction.enabled) {
+		return "Automatic context rollover is disabled for this conversation.";
+	}
+	if (compaction.providerSummary !== undefined) {
+		return `Automatic context rollover preserves a recent tail. Provider summary: ${compaction.providerSummary} on supported models.`;
+	}
+	return "Automatic context rollover preserves a recent tail without summarizing, so the context window is not a deadline.";
+}
+
 async function renderGuidanceSection(
 	input: PromptInput<ToolRegistration>,
+	primitives: PosthorseDurablePrimitives,
 	docs: PosthorseDurableNoteDocs,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
@@ -507,17 +582,26 @@ async function renderGuidanceSection(
 ): Promise<string | undefined> {
 	const lines: string[] = [];
 	const compaction = resolveAgentCompaction(
+		input,
 		input.agent,
 		peer,
 		negotiated,
-		resolveCompactionSettings(compactionOption),
+		compactionOption,
 	);
 	if (negotiated.compactionMode !== "off") {
-		lines.push(
-			compaction.enabled
-				? "Automatic context rollover preserves a recent tail without summarizing, so the context window is not a deadline."
-				: "Automatic context rollover is disabled for this conversation.",
-		);
+		lines.push(rolloverGuidance(compaction));
+		if (compaction.enabled && hostSoftReminderConfigured(compaction)) {
+			const state = await input.read.snapshot(
+				primitives.AgentDoc,
+				input.conversationId,
+				context,
+			);
+			lines.push(
+				hostSoftReminderKey(state)?.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX) === true
+					? POSTHORSE_SOFT_REMINDER_TEXT
+					: "One routine task-note update reminder may arrive near the rollover line.",
+			);
+		}
 	}
 	const notesStatus = toolStatus(input.agent, negotiated.notesToolName);
 	if (notesStatus !== "unavailable") {
@@ -591,7 +675,15 @@ export function createPosthorseDurableExtensionWithPrimitives(
 	}
 
 	const guidanceSection = primitives.section(negotiated.sectionKey, (input, context) =>
-		renderGuidanceSection(input, docs, peer, negotiated, options.compaction, context),
+		renderGuidanceSection(
+			input,
+			primitives,
+			docs,
+			peer,
+			negotiated,
+			options.compaction,
+			context,
+		),
 	);
 	const hooks =
 		negotiated.compactionMode === "off"

@@ -1,10 +1,11 @@
-import { defineFacet } from "@earendil-works/pi-roam/v1";
+import { defineFacet, type Registry } from "@earendil-works/pi-roam/v1";
 import {
 	conversationId,
 	drawnInput,
 	inputAuthor,
 	saidParts,
 } from "@earendil-works/pi-roam/v1/harness";
+import * as piRoamWorker from "@earendil-works/pi-roam/v1/worker";
 import {
 	AgentDoc,
 	CompactionEntry,
@@ -20,14 +21,17 @@ import {
 	hook,
 	section,
 } from "@earendil-works/pi-roam/v1/worker";
+import * as piRoamWorkerHarness from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	HarnessPlugins,
 	type OpenHarness,
 	SessionHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
+import { ESTIMATED_IMAGE_CHARS, isRecord } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
+import { hostTokenEstimators } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
+import { createPosthorseSoftReminder } from "../src/durable/reminder.ts";
 import type { PosthorseDurablePrimitives } from "../src/durable/types.ts";
 import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
 import { PosthorseNotes } from "./contract.ts";
@@ -83,10 +87,23 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 	return tokens(chars);
 };
 
+type ReminderSettings = {
+	compaction: { softReminder: ReturnType<typeof createPosthorseSoftReminder> };
+};
+
+function isHarnessSettings(value: unknown): value is Registry<ReminderSettings, unknown> {
+	return (
+		isRecord(value) &&
+		value.kind === "registry" &&
+		value.name === "pi.harness.settings" &&
+		typeof value.version === "number"
+	);
+}
+
 export default defineFacet((host, self) => {
 	const primitives = {
 		calculateContextTokens,
-		estimateMessageTokens,
+		...hostTokenEstimators(piRoamWorker, estimateMessageTokens),
 		defineExtension,
 		defineTool,
 		section,
@@ -106,6 +123,14 @@ export default defineFacet((host, self) => {
 		roamInputHelpers: { inputAuthor, drawnInput, saidParts },
 	});
 	self.contribute(HarnessPlugins, [extension]);
+	if (Reflect.get(DEFAULT_COMPACTION_POLICY, "providerSummary") !== undefined) {
+		const settings: unknown = Reflect.get(piRoamWorkerHarness, "HarnessSettings");
+		if (isHarnessSettings(settings)) {
+			self.contribute(settings, {
+				compaction: { softReminder: createPosthorseSoftReminder() },
+			});
+		}
+	}
 
 	const docs = createDurableNoteDocs(primitives);
 	host.serve(

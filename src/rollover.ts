@@ -9,6 +9,7 @@ import { activeBoundaryIndex } from "./boundary.ts";
 import { budgetFor, freshPayloadChars } from "./budget.ts";
 import {
 	BOUNDARY_TYPE,
+	POSTHORSE_SOFT_REMINDER_TEXT,
 	REMINDER_TYPE,
 	RESET_DEFERRED_TYPE,
 	RETAINED_TAIL_TYPE,
@@ -601,8 +602,7 @@ export function registerRollover(
 			pi.sendMessage(
 				{
 					customType: REMINDER_TYPE,
-					content:
-						"[posthorse] Routine task-note update. Update the task's current-state note if it is stale, or write one if the task has none, then continue with the next step in this run.",
+					content: POSTHORSE_SOFT_REMINDER_TEXT,
 					display: true,
 					details: reminder.fingerprint,
 				},

@@ -15,6 +15,7 @@ import {
 	optionalString,
 	presentText,
 } from "../core-contracts.ts";
+import { storedProviderSummary } from "./host.ts";
 import type {
 	PosthorseContext,
 	PosthorseDurablePrimitives,
@@ -129,6 +130,10 @@ function entryLabel(entry: EntryRecord): string {
 }
 
 function extractSearchableEntryText(entry: EntryRecord, historyToolName: string): string {
+	const summary = storedProviderSummary(entry);
+	if (summary !== undefined) {
+		return `Provider summary: ${summary.mode}`;
+	}
 	const lines: string[] = [];
 	for (const message of entry.model ?? []) {
 		if (message.role === "toolResult" && message.toolName === historyToolName) {

@@ -199,6 +199,7 @@ function budget(output: string) {
 		line: values.get("Rollover line"),
 		reserve: values.get("Reserve"),
 		disabled: output.includes("Automatic rollover: disabled"),
+		providerSummary: /^Provider summary: (prefix|window)$/mu.exec(output)?.[1],
 	};
 }
 
@@ -224,6 +225,7 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 		sessionTotal,
 		line,
 		reserve,
+		providerSummary,
 	} = budget(call.output);
 	const tokens = (value: number | undefined) =>
 		value === undefined ? t("unknown") : t("tokens", value);
@@ -270,6 +272,7 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 				{metric(t("capacity"), tokens(capacity))}
 				{sessionTotal !== undefined && metric(t("sessionTotal"), tokens(sessionTotal))}
 				{metric(t("automatic"), t(disabled ? "disabled" : "enabled"))}
+				{providerSummary !== undefined && metric(t("providerSummary"), providerSummary)}
 			</dl>
 		</div>
 	);

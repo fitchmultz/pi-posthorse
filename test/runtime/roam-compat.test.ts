@@ -12,6 +12,7 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { AUTO_HANDOFF_PREFIX } from "../../src/core-contracts.ts";
+import { POSTHORSE_REMINDER_ENTRY_KIND } from "../../src/durable/reminder.ts";
 import type { MessageData, Schema, Static } from "@earendil-works/pi-roam/v1";
 import type { ToolCall, ToolCardEntry } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { TestHarness, TestServer } from "@earendil-works/pi-roam/v1/testing";
@@ -199,7 +200,8 @@ async function buildRoamWeb(roam: Roam, dir: string) {
 await test("Chord builds the worker and web facets, and renders registered transcript cards and Notes", async (roam) => {
 	const { api } = roam;
 	const { defineFacet } = await import("@earendil-works/chord");
-	const { ToolCards, SessionParts } = await import("@earendil-works/pi-roam/v1/web/transcript");
+	const { EntryRenderers, ToolCards, SessionParts } =
+		await import("@earendil-works/pi-roam/v1/web/transcript");
 	const { HostProvider } = await import("@earendil-works/chord/react");
 	const { createElement } = await import("react");
 	const { renderToStaticMarkup } = await import("react-dom/server");
@@ -215,6 +217,14 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				{
 					name: "pi.transcript",
 					facet: defineFacet((registry) => {
+						registry.serve(EntryRenderers, {
+							compose: (table, context) =>
+								api.collectedByKey(
+									table,
+									(entry) => entry.kind,
+									(conflict) => context.report(conflict),
+								),
+						});
 						registry.serve(ToolCards, {
 							compose: (table, context) =>
 								api.collectedByKey<ToolCardEntry>(
@@ -258,6 +268,29 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		const id: unknown = "12345678-1234-4234-8234-123456789012";
 		assertRoamValue(roam, api.SessionId, id);
 		const session = id;
+		const conversation: unknown = "1";
+		assertRoamValue(roam, roam.harness.ConversationKey, conversation);
+		const renderer = (await host.registry(EntryRenderers, ctx)).value.get(
+			POSTHORSE_REMINDER_ENTRY_KIND,
+		);
+		assert.ok(renderer);
+		const reminder = renderToStaticMarkup(
+			createElement(
+				HostProvider,
+				{ host },
+				createElement(renderer.value.component, {
+					entry: {
+						kind: POSTHORSE_REMINDER_ENTRY_KIND,
+						data: { version: 1, tokens: 7200, contextWindow: 10000 },
+					},
+					committed: undefined,
+					conversation,
+					session,
+				}),
+			),
+		);
+		assert.match(reminder, /Checkpoint reminder.*72% used.*update task notes/su);
+		assert.doesNotMatch(reminder, /<style\b|\sstyle=/iu);
 		function check(
 			name: string,
 			args: Record<string, string | number>,
@@ -458,10 +491,11 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.match(disabled, /Session total.*45,678 tokens/su);
 		assert.match(disabled, /aria-valuetext="19%"/u);
 		const full = budget(
-			"Context capacity: 16,000 tokens\nActive context usage: 16,000 tokens\nRemaining tokens: 0 tokens\nRemaining until rollover: 0 tokens",
+			"Context capacity: 16,000 tokens\nActive context usage: 16,000 tokens\nRemaining tokens: 0 tokens\nRemaining until rollover: 0 tokens\nProvider summary: window",
 			"≈0 tokens to rollover · 100% used",
 		);
 		assert.match(full, /Remaining capacity.*0 tokens/su);
+		assert.match(full, /Provider summary.*window/su);
 		assert.doesNotMatch(full, /Session total/u);
 		assert.match(
 			check(

@@ -1,10 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { Models } from "@earendil-works/pi-ai";
-import type {
-	calculateContextTokens,
-	estimateMessageTokens,
-} from "@earendil-works/pi-ai/utils/estimate";
+import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
+import type { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type {
 	AgentDoc,
 	CompactionEntry,
@@ -28,6 +25,7 @@ import type {
 	section,
 } from "@earendil-works/pi-durable";
 import type { PosthorsePeerCapabilitiesV1 } from "../peer-contract.ts";
+import type { SoftReminderSettings } from "./reminder.ts";
 
 /** Durable tool registration extended with Roam's optional `direct` placement marker. */
 export type PosthorseToolRegistration<
@@ -44,7 +42,12 @@ export type PosthorseToolRegistration<
  */
 export interface PosthorseDurablePrimitives {
 	readonly calculateContextTokens: typeof calculateContextTokens;
-	readonly estimateMessageTokens: typeof estimateMessageTokens;
+	readonly estimateMessageTokens: (message: Message, model?: Model<Api>) => number;
+	readonly estimateContentTokens?: (message: Message, model?: Model<Api>) => number;
+	readonly calculateReplayContextTokens?: (
+		messages: readonly Message[],
+		options?: { readonly provider?: string; readonly model?: Model<Api> },
+	) => number;
 	readonly defineExtension: typeof defineExtension;
 	readonly defineTool: typeof defineTool;
 	readonly section: typeof section;
@@ -68,6 +71,8 @@ export interface RoamInputHelpers {
 	readonly saidParts: <P>(parts: readonly P[], entry: EntryRecord) => readonly P[];
 }
 
+type HostCompactionSettings = CompactionSettings & { readonly softReminder?: SoftReminderSettings };
+
 /** Configuration for constructing the Durable-native Posthorse extension. */
 export interface PosthorseDurableOptions {
 	readonly roamInputHelpers?: RoamInputHelpers;
@@ -75,7 +80,7 @@ export interface PosthorseDurableOptions {
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly maxNoteBytes?: number;
 	readonly models?: Models | (() => Models);
-	readonly compaction?: CompactionSettings | (() => CompactionSettings | undefined);
+	readonly compaction?: HostCompactionSettings | (() => HostCompactionSettings | undefined);
 }
 
 /** Durable document value for one indexed conversation note entry. */
