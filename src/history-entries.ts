@@ -10,6 +10,7 @@ import {
 } from "./contracts.ts";
 import { isWindow } from "./boundary.ts";
 import { nestedAnswer } from "./owner-answers.ts";
+import { lowerCaseIndexOf } from "./text-boundaries.ts";
 import {
 	assistantFailure,
 	contentText,
@@ -61,30 +62,6 @@ function entryLabel(entry: EntryLike, delegated: boolean): string {
 		? `[custom:${entry.customType ?? "unknown"}]`
 		: `[${entry.type ?? "unknown"}]`;
 }
-function messageTextParts(message: MessageLike): readonly string[] {
-	if (typeof message.content === "string") {
-		if (message.content !== "") {
-			return [message.content];
-		}
-	} else {
-		const parts = contentTextParts(message.content);
-		if (parts.length > 0) {
-			return parts;
-		}
-	}
-	if (message.role === "system" && isRecord(message.sections)) {
-		const sections: string[] = [];
-		for (const section of Object.values(message.sections)) {
-			if (typeof section === "string" && section !== "") {
-				sections.push(section);
-			}
-		}
-		if (sections.length > 0) {
-			return [sections.join("\n\n")];
-		}
-	}
-	return [];
-}
 function messageBodyParts(message: MessageLike): readonly string[] {
 	if (message.role === "bashExecution") {
 		return [
@@ -98,7 +75,7 @@ function messageBodyParts(message: MessageLike): readonly string[] {
 			? `Tool: ${toolIdentity(message.toolName, message.namespace)}${message.toolCallId === undefined ? "" : `\nCall ID: ${message.toolCallId}`}`
 			: "";
 	return [
-		...messageTextParts(message),
+		textOf(message),
 		assistantFailure(message),
 		mediaSummary(journalMedia(message.content)),
 		identity,
@@ -132,17 +109,9 @@ function entryBodyParts(entry: EntryLike): readonly string[] | undefined {
 				? undefined
 				: contentBodyParts(entry.replacement.content);
 		case undefined:
-			return undefined;
 		default:
 			return undefined;
 	}
-}
-export function flattenEntry(
-	entry: EntryLike,
-	label = entryLabel(entry, false),
-): string | undefined {
-	const parts = entryBodyParts(entry);
-	return parts === undefined ? undefined : `${label} ${parts.join("\n")}`;
 }
 function ownAssistantText(message: MessageLike): string[] {
 	const originals: string[] = [];
@@ -177,7 +146,7 @@ function echoPriority(entry: EntryLike): 0 | 1 {
 	}
 	return entry.type === "message" &&
 		entry.message?.role === "toolResult" &&
-		isRecoveryTool(entry.message.toolName)
+		isRecoveryTool(entry.message.toolName, entry.message.namespace)
 		? 1
 		: 0;
 }
@@ -208,8 +177,7 @@ function hitPriority(
 	}
 	return echoPriority(entry);
 }
-function historyExcerpt(text: string, query: string, label: string): string {
-	const index = text.toLowerCase().indexOf(query);
+function historyExcerpt(text: string, index: number, label: string): string {
 	// Don't start midway through the label. A later match keeps its full lookback.
 	if (index <= 100 + label.length) {
 		return excerptAround(text, index, index, 400);
@@ -220,22 +188,17 @@ function historyExcerpt(text: string, query: string, label: string): string {
 export function entrySkills(item: WindowedEntry): readonly SkillInvocation[] {
 	return item.userInput ? skillInvocations(contentText(entryContent(item.entry))) : [];
 }
-function skillTag(item: WindowedEntry, query: string): string {
+function skillTag(item: WindowedEntry, index: number): string {
 	const skills = entrySkills(item);
 	if (skills.length === 0) {
 		return "";
 	}
-	const prefix = item.label.length + 1;
-	// Search compares lowercase text, whose UTF-16 offsets can differ from read offsets.
-	const at = (offset: number) => item.text.slice(0, prefix + offset).toLowerCase().length;
-	const index = item.text.toLowerCase().indexOf(query);
-	const skill = skills.findLast(({ start }) => at(start) <= index);
-	if (skill === undefined || index >= at(skill.end)) {
+	const offset = index - item.label.length - 1;
+	const skill = skills.findLast(({ start }) => start <= offset);
+	if (skill === undefined || offset >= skill.end) {
 		return "";
 	}
-	return index >= at(skill.argsStart)
-		? " [match in skill arguments]"
-		: " [match in skill source]";
+	return offset >= skill.argsStart ? " [match in skill arguments]" : " [match in skill source]";
 }
 export function historyHit(
 	item: WindowedEntry,
@@ -244,20 +207,22 @@ export function historyHit(
 ): HistoryHit | undefined {
 	const { entry } = item;
 	const id = entry.id;
-	if (id === undefined || id === "" || !item.text.toLowerCase().includes(query)) {
+	const index = lowerCaseIndexOf(item.text, query);
+	if (id === undefined || id === "" || index < 0) {
 		return undefined;
 	}
 	const source = origin.source ?? "";
 	const original = originalMatch(item, query);
 	const text = original.text ?? item.text;
+	const match = original.text === undefined ? index : lowerCaseIndexOf(text, query);
 	const priority = hitPriority(entry, original);
 	const qualifiedId = source === "" ? id : `${id}@${shortKey(source)}`;
-	const tag = sourceTag(origin.subagent === true) + skillTag(item, query);
+	const tag = sourceTag(origin.subagent === true) + skillTag(item, index);
 	const header = `${entry.timestamp ?? ""}${tag} [window ${item.windowId}] [${qualifiedId}] `;
 	return {
 		id: qualifiedId,
 		priority,
-		text: `${header}${historyExcerpt(text, query, item.label)}`,
+		text: `${header}${historyExcerpt(text, match, item.label)}`,
 		continuationLabel: `${tag} ${item.label}`,
 		headerLength: header.length,
 	};
@@ -291,7 +256,6 @@ function entryContent(entry: EntryLike): unknown {
 		case "message":
 			return entry.message?.content;
 		case undefined:
-			return entry.content;
 		default:
 			return entry.content;
 	}

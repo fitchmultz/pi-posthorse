@@ -4220,7 +4220,7 @@ await test("note guards resolve relative paths against active change_dir executi
 					return;
 				}
 				assert.equal("sessionFile" in value, false);
-				assert.equal("cwd" in value, false);
+				assert.equal(value.cwd, startupCwd);
 				if (!childSessionManagers.has(value.sessionManager)) {
 					return;
 				}

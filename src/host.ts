@@ -343,7 +343,8 @@ export function queryExecutionCwd(
 	if (events === undefined) {
 		return { active: false, resolve: () => ctx.cwd };
 	}
-	const request: { sessionManager: unknown; result?: unknown } = {
+	const request: { readonly cwd: string; readonly sessionManager: unknown; result?: unknown } = {
+		cwd: ctx.cwd,
 		sessionManager: ctx.sessionManager,
 	};
 	events.emit(RESOLVE_EXECUTION_CWD, request);

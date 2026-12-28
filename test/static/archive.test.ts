@@ -236,6 +236,9 @@ await test("history distinguishes parent tasks from inherited chat on each journ
 	assert.doesNotMatch(invisible, /marker (?:edited|continued|resumed|inherited)/u);
 	const live = await historyAt(dir, manager.getBranch());
 	manager.branch(task);
+	// Custom records put ancestry after their payload. Both must carry the branch role.
+	manager.appendCustomEntry("state", { id: "nested", parentId: null });
+	manager.appendCustomMessageEntry("status", "x".repeat(1_200_000), true);
 	const sibling = input("marker sibling");
 	const file = join(dir, "synthetic.jsonl");
 	writeFileSync(

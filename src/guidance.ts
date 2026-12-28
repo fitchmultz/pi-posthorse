@@ -6,6 +6,7 @@ import {
 	ALL_GUIDANCE_TOOLS,
 	budgetGuidanceKey,
 	buildGuidance,
+	type GuidanceEstimate,
 	type GuidanceToolAvailability,
 	type GuidanceTools,
 } from "./budget.ts";
@@ -41,8 +42,6 @@ import {
 	type ToolRegistry,
 } from "./host.ts";
 
-export type { GuidancePlan, GuidanceUpdate } from "./guidance-placement.ts";
-
 export const WINDOW_GUIDANCE_TYPE = "posthorse-window-guidance";
 const FORCED_START_TYPE = "posthorse-forced-start";
 const guidanceToolAvailabilitySchema = Type.Union([Type.Boolean(), Type.Literal("deferred")]);
@@ -61,7 +60,8 @@ type GuidanceTimeline = {
 	readonly tools: GuidanceTools | undefined;
 	readonly leadingText: string | undefined;
 	readonly activeText: string | undefined;
-	readonly sawAssistant: boolean;
+	/** Undefined until the first completed assistant reply locks the leading prompt. */
+	readonly measuredUpdates: number | undefined;
 	readonly hasMessageSinceLastUpdate: boolean;
 	readonly updates: readonly GuidanceUpdate[];
 };
@@ -78,9 +78,9 @@ type GuidanceEpoch = GuidanceTimeline & {
 };
 export type WindowGuidance = {
 	/** Only the session manager is read; the same context the epoch cache accepts. */
-	readonly resolve: (ctx: SessionContext, host: PolicyContext) => string;
-	readonly preview: (ctx: SessionContext, host: PolicyContext) => string;
-	readonly deliver: (ctx: SessionContext, host: PolicyContext) => string;
+	readonly resolve: (ctx: SessionContext, host: PolicyContext) => GuidanceEstimate;
+	/** Side-effect-free leading text for the current epoch and budget. */
+	readonly leading: (ctx: SessionContext, host: PolicyContext) => string;
 	readonly plan: (ctx: SessionContext, host: PolicyContext) => GuidancePlan;
 	readonly reset: () => void;
 };
@@ -151,7 +151,7 @@ function applyGuidanceRecord(
 	const byBudget = new Map(state.byBudget);
 	byBudget.set(record.budgetKey, record.text);
 	const tools = state.tools ?? record.tools;
-	if (state.leadingText === undefined || !state.sawAssistant) {
+	if (state.leadingText === undefined || state.measuredUpdates === undefined) {
 		return {
 			...state,
 			byBudget,
@@ -173,17 +173,19 @@ function applyGuidanceRecord(
 	};
 }
 function stepNonGuidanceEntry(state: GuidanceTimeline, entry: EntryLike): GuidanceTimeline {
-	const sawAssistant =
-		state.sawAssistant || (state.leadingText !== undefined && isCompletedAssistantEntry(entry));
+	const measuredUpdates =
+		state.leadingText !== undefined && isCompletedAssistantEntry(entry)
+			? state.updates.length
+			: state.measuredUpdates;
 	const hasMessageSinceLastUpdate =
 		state.hasMessageSinceLastUpdate || isMessageProducingEntry(entry);
 	if (
-		sawAssistant === state.sawAssistant &&
+		measuredUpdates === state.measuredUpdates &&
 		hasMessageSinceLastUpdate === state.hasMessageSinceLastUpdate
 	) {
 		return state;
 	}
-	return { ...state, sawAssistant, hasMessageSinceLastUpdate };
+	return { ...state, measuredUpdates, hasMessageSinceLastUpdate };
 }
 function emptyTimeline(): GuidanceTimeline {
 	return {
@@ -191,7 +193,7 @@ function emptyTimeline(): GuidanceTimeline {
 		tools: undefined,
 		leadingText: undefined,
 		activeText: undefined,
-		sawAssistant: false,
+		measuredUpdates: undefined,
 		hasMessageSinceLastUpdate: false,
 		updates: [],
 	};
@@ -387,31 +389,41 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			updates: epoch.updates,
 		};
 	};
+	const sideEffectFreeEpoch = (ctx: SessionContext): GuidanceEpoch => {
+		const manager = ctx.sessionManager;
+		return scanGuidanceEpoch(
+			manager,
+			sessionIdentity(manager),
+			undefined,
+			memoryByManager.get(manager),
+		);
+	};
 	return {
 		resolve(ctx, host) {
 			const epoch = epochs.read(ctx);
 			const key = budgetGuidanceKey(host);
-			return (
+			const current =
 				epoch.byBudget.get(key) ??
-				buildGuidance(host, epoch.tools ?? cachedTools ?? ALL_GUIDANCE_TOOLS)
-			);
+				buildGuidance(host, epoch.tools ?? cachedTools ?? ALL_GUIDANCE_TOOLS);
+			if (epoch.measuredUpdates === undefined || epoch.leadingText === undefined) {
+				return { current };
+			}
+			const updates =
+				epoch.activeText === current
+					? epoch.updates
+					: nextUpdates(epoch, undefined, current);
+			return {
+				current,
+				locked: { leading: epoch.leadingText, updates, measured: epoch.measuredUpdates },
+			};
 		},
-		preview(ctx, host) {
-			const manager = ctx.sessionManager;
-			const epoch = scanGuidanceEpoch(
-				manager,
-				sessionIdentity(manager),
-				undefined,
-				memoryByManager.get(manager),
-			);
+		leading(ctx, host) {
+			const epoch = sideEffectFreeEpoch(ctx);
 			const key = budgetGuidanceKey(host);
-			return (
+			const desired =
 				epoch.byBudget.get(key) ??
-				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi))
-			);
-		},
-		deliver(ctx, host) {
-			return plan(ctx, host).current;
+				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi));
+			return epoch.measuredUpdates === undefined ? desired : (epoch.leadingText ?? desired);
 		},
 		plan,
 		reset() {
@@ -494,11 +506,8 @@ function runStartGuidanceBody(
 ): string | undefined {
 	const messages = projectedSessionMessages(ctx, projection);
 	const existing = latestPosthorseSection(messages);
-	if (typeof existing === "string") {
-		return unwrapGuidanceSection(existing);
-	}
 	if (replayOnly) {
-		return undefined;
+		return typeof existing === "string" ? unwrapGuidanceSection(existing) : undefined;
 	}
 	if (
 		existing === null &&
@@ -507,7 +516,7 @@ function runStartGuidanceBody(
 	) {
 		return undefined;
 	}
-	return windowGuidance.preview(ctx, policy(ctx));
+	return windowGuidance.leading(ctx, policy(ctx));
 }
 function isPreviewContext(value: unknown): value is Readonly<ExtensionContext> {
 	return (

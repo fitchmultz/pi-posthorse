@@ -7,11 +7,18 @@ import {
 	type ProjectedEntry,
 } from "./contracts.ts";
 import { chainsAncestry, contextStartBefore } from "./boundary.ts";
-import { contextEdits, delegationPatch } from "./history-entries.ts";
+import { type contextEdits, delegationPatch } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
+import { pageEnd } from "./message-text.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import { isChildReport, trackChildReport, type ChildReport } from "./recovery-reports.ts";
-import { formatRecord, recoveryRecord, type RecoveryRecord } from "./recovery-records.ts";
+import {
+	formatRecord,
+	previewCost,
+	recordHeader,
+	recoveryRecord,
+	type RecoveryRecord,
+} from "./recovery-records.ts";
 
 /** One input's room as a share of the whole record: 4,000 of the 20,000 characters a record may have. */
 const RECORD_SHARE = 5;
@@ -47,14 +54,18 @@ type BranchLookup = {
 function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
-	options: { readonly sessionId?: string | undefined; readonly retained: ReadonlySet<string> },
+	options: {
+		readonly sessionId?: string | undefined;
+		readonly retained: ReadonlySet<string>;
+		readonly edits: ReturnType<typeof contextEdits>;
+	},
 ): Omit<BranchLookup, "answers"> {
 	const omittedIds = new Set(
 		projected
 			.filter(({ messages }) => messages.length === 0)
 			.map(({ sourceEntry }) => sourceEntry.id),
 	);
-	const edits = contextEdits(entries);
+	const { edits } = options;
 	const reports = new Map<string, ChildReport>();
 	const scope = { sessionId: options.sessionId, retained: options.retained, edits, omittedIds };
 	const delegated = new Set<string>();
@@ -227,9 +238,7 @@ function anchors(records: readonly RecoveryRecord[]): {
 } {
 	// Origin changes the label, not the number of anchors competing for the recovery budget.
 	const firstRequest =
-		records.find(isRequest) ??
-		records.find((record) => record.supersededBy === undefined) ??
-		records[0];
+		records.find(isRequest) ?? records.find((record) => record.supersededBy === undefined);
 	const latestDirective = records.findLast((record) => record.kind !== "coordination");
 	const latestOverall = records.findLast((record) => record.supersededBy === undefined);
 	const selected = new Set([firstRequest, latestDirective, latestOverall]);
@@ -392,7 +401,7 @@ function newestThatFit(
 		const record = carriedRecord(directive, context);
 		context.seen.add(directive.id);
 		records.unshift(record);
-		used += formatRecord(record, Number.MAX_SAFE_INTEGER).length;
+		used += recordHeader(record).length + 1 + record.text.length;
 	}
 	return { records, used };
 }
@@ -507,7 +516,7 @@ function recoveryAncestry(
 		checkpoint: chainsAncestry(reached) ? undefined : reached,
 		carried,
 		earlierPriority,
-		skipped: skipped.map((boundary) => boundary.id?.slice(0, 120) ?? "unknown"),
+		skipped: skipped.map((boundary) => boundary.id ?? "unknown"),
 	};
 }
 /** Each promoted block pays for its own separator. Never promote a header without text. */
@@ -523,7 +532,7 @@ function promote(candidates: Iterable<RecoveryRecord>, room: number) {
 			continue;
 		}
 		const text = formatRecord(record, room - used - 2);
-		if (text.length <= formatRecord(record, 0).length + 1) {
+		if (text.length <= recordHeader(record).length + 1) {
 			break;
 		}
 		priority.set(record.id, text);
@@ -546,6 +555,14 @@ function branchOrder(entries: readonly EntryLike[], lookup: BranchLookup) {
 	};
 	return (a: RecoveryRecord, b: RecoveryRecord) => position(a) - position(b);
 }
+export type SelectedInputs = {
+	readonly selected: readonly RecoveryRecord[];
+	readonly priority: ReadonlyMap<string, string>;
+	readonly reserved: ReadonlyMap<RecoveryRecord, number>;
+	readonly used: number;
+	readonly others: readonly RecoveryRecord[];
+	readonly links: readonly string[];
+};
 /**
  * Entries use native branch order. First/latest task anchors depend on that order, not timestamps.
  * Returns the inputs quoted in full (oldest first), those only listed, and where ancestry ended.
@@ -558,20 +575,16 @@ export function recoveryInputs(
 		readonly ownerQuestionRegistered: boolean;
 		readonly retained: ReadonlySet<string>;
 		readonly maxChars: number;
+		readonly edits: ReturnType<typeof contextEdits>;
 	},
 ): {
 	readonly reports: ReadonlyMap<string, ChildReport>;
-	readonly fixed: readonly RecoveryRecord[];
+	readonly directiveCost: number;
+	readonly directiveReserve: number;
 	readonly checkpoint: EntryLike | undefined;
 	readonly skipped: readonly string[];
 	readonly chainStart: number;
-	readonly select: (available: number) => {
-		readonly selected: readonly RecoveryRecord[];
-		readonly priority: ReadonlyMap<string, string>;
-		readonly used: number;
-		readonly others: readonly RecoveryRecord[];
-		readonly links: readonly string[];
-	};
+	readonly select: (available: number, optionalLimit?: number) => SelectedInputs;
 } {
 	const { ownerQuestionRegistered, retained, maxChars } = options;
 	const branch = createBranchLookup(entries, projected, options);
@@ -586,7 +599,11 @@ export function recoveryInputs(
 			: new Map(),
 	};
 	const currentSlice = entries.slice(currentStart);
-	const superseded = supersededCoordinationMap(entries, projected, { retained });
+	const superseded = supersededCoordinationMap(entries, projected, {
+		retained,
+		currentWindow: currentSlice,
+		edits: branch.edits,
+	});
 	const discarded = inputRecords(
 		projectedSlice(currentSlice, lookup, retained),
 		lookup,
@@ -606,8 +623,9 @@ export function recoveryInputs(
 		retained,
 		maxChars,
 	});
-	const { fixed: anchorsOnly, others } = anchors(discarded);
-	const fixed = [...carried, ...anchorsOnly];
+	const { fixed, others } = anchors(discarded);
+	const directives = fixed.filter((record) => record.kind !== "coordination");
+	const directiveCost = directives.reduce((cost, record) => cost + previewCost(record), 0);
 	function* candidates(): Generator<RecoveryRecord> {
 		for (const record of others.toReversed()) {
 			if (isPriority(record, lookup)) {
@@ -616,21 +634,53 @@ export function recoveryInputs(
 		}
 		yield* earlierPriority();
 	}
-	// The renderer knows how much room remains after mandatory headers and notes.
-	function select(available: number) {
-		const { priority, records, used } = promote(
+	// Keep current instructions and corrections ahead of coordination and older windows.
+	function select(available: number, optionalLimit = available) {
+		let used = 0;
+		const reserved = new Map<RecoveryRecord, number>();
+		for (const record of directives.toReversed()) {
+			const cost = Math.min(previewCost(record), available - used);
+			if (cost < 2 + recordHeader(record).length + 1 + pageEnd(record.text, 0, 1)) {
+				break;
+			}
+			reserved.set(record, cost - 2);
+			used += cost;
+		}
+		const promoted = promote(
 			candidates(),
-			Math.min(recordAllowance(maxChars), available),
+			Math.min(recordAllowance(maxChars), optionalLimit - directiveCost),
 		);
-		const selected = [...fixed, ...records].sort(branchOrder(entries, lookup));
+		used += promoted.used;
+		if (optionalLimit >= directiveCost) {
+			const coordination = fixed.filter((record) => record.kind === "coordination");
+			for (const record of [...coordination, ...carried.toReversed()]) {
+				const cost = previewCost(record);
+				if (used + cost <= optionalLimit) {
+					reserved.set(record, cost - 2);
+					used += cost;
+				}
+			}
+		}
+		const selected = [...reserved.keys(), ...promoted.records];
+		selected.sort(branchOrder(entries, lookup));
 		const links = replyLinks(entries, lookup, [...selected, ...kept], { retained, chainStart });
+		const included = new Set(selected);
 		return {
 			selected,
-			priority,
+			priority: promoted.priority,
+			reserved,
 			used,
 			links,
-			others: others.filter((record) => !priority.has(record.id)),
+			others: discarded.filter((record) => !included.has(record)),
 		};
 	}
-	return { fixed, checkpoint, skipped, chainStart, select, reports: branch.reports };
+	return {
+		directiveCost,
+		directiveReserve: directiveCost + recordAllowance(maxChars),
+		checkpoint,
+		skipped,
+		chainStart,
+		select,
+		reports: branch.reports,
+	};
 }

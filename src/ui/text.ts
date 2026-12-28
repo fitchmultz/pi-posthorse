@@ -3,7 +3,19 @@ import { Text, stripTerminalSequences, truncateToWidth } from "@earendil-works/p
 import { isRecord } from "../contracts.ts";
 import { graphemes } from "../message-text.ts";
 
-export type OutputColor = "toolOutput" | "muted" | "dim" | "error" | "warning";
+export type OutputColor =
+	| "toolOutput"
+	| "muted"
+	| "dim"
+	| "error"
+	| "warning"
+	| "customMessageText";
+
+export const PREVIEW_ROWS = 3;
+
+export function caret(expanded: boolean): "▸" | "▾" {
+	return expanded ? "▾" : "▸";
+}
 
 export function clean(value: string): string {
 	// Tool previews must not execute terminal controls or Unicode interlinear annotations.

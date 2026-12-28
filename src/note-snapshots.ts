@@ -23,7 +23,7 @@ import { pipeline } from "node:stream/promises";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import type { StatCache } from "./bounded-cache.ts";
+import { matchesStat, type StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
 import { ignoreMissingPath, publicationTemporaryPath, publishFile } from "./files.ts";
 import {
@@ -47,15 +47,6 @@ export function fileIdentity(info: NoteIdentity): NoteIdentity {
 		ino: info.ino,
 		dev: info.dev,
 	};
-}
-export function sameIdentity(left: NoteIdentity, right: NoteIdentity): boolean {
-	return (
-		left.size === right.size &&
-		left.mtimeMs === right.mtimeMs &&
-		left.ctimeMs === right.ctimeMs &&
-		left.ino === right.ino &&
-		left.dev === right.dev
-	);
 }
 export async function fileDigest(path: string, signal?: AbortSignal): Promise<string> {
 	signal?.throwIfAborted();
@@ -135,7 +126,7 @@ async function copyNote(note: SnapshotNote, destination: string): Promise<CopyRe
 	await copyFile(source, destination, constants.COPYFILE_EXCL);
 	try {
 		const after = await stat(source);
-		if (!sameIdentity(before, after)) {
+		if (!matchesStat(before, after)) {
 			throw new Error(
 				`Source note changed during snapshot: ${source}. Retry initialization.`,
 			);
@@ -270,12 +261,22 @@ async function publisherStart(deadline: number): Promise<string> {
 	return start;
 }
 type ClaimAttempt = { readonly start: string; readonly deadline: number };
+function parseProcStartTime(statLine: string): string {
+	const close = statLine.lastIndexOf(")");
+	if (close === -1) {
+		return "";
+	}
+	const fields = statLine
+		.slice(close + 1)
+		.trimStart()
+		.split(/\s+/u);
+	return fields[19] ?? "";
+}
 async function processStart(pid: number, deadline: number): Promise<string> {
 	try {
 		if (process.platform === "linux" || process.platform === "android") {
-			// /proc/<pid>/stat field 22, after the parenthesized command (which can contain spaces).
 			const statLine = await readFile(`/proc/${pid}/stat`, "utf8");
-			return statLine.slice(statLine.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+			return parseProcStartTime(statLine);
 		}
 		// Check at spawn time: execFile treats a zero timeout as unlimited.
 		const now = performance.now();
@@ -432,7 +433,11 @@ async function tryMutationClaim(claim: string, attempt: ClaimAttempt): Promise<s
 
 // A suspended owner keeps its claim, but cannot hold our local mutation queue forever.
 const CLAIM_WAIT_MS = 1_000;
-async function claimPublication(claim: string, path?: string): Promise<string | undefined> {
+async function claimPublication(
+	claim: string,
+	path?: string,
+	target?: string,
+): Promise<string | undefined> {
 	const deadline = performance.now() + CLAIM_WAIT_MS;
 	let delay = 10;
 	for (;;) {
@@ -455,13 +460,19 @@ async function claimPublication(claim: string, path?: string): Promise<string | 
 			if (await isUnmarkedClaim(claim)) {
 				throw Object.assign(
 					new Error(
-						`Publication claim ${claim} has no owner metadata and cannot be verified stale. Confirm no other Pi process is using it, then remove that directory and retry.`,
+						target === undefined
+							? `Publication claim ${claim} has no owner metadata and cannot be verified stale. Confirm no other Pi process is using it, then remove that directory and retry.`
+							: `Cannot continue updating note ${target}: publication claim ${claim} has no owner metadata and cannot be verified stale. Wait for any other Pi process updating this note to finish and retry; if none is running, remove that directory and retry.`,
 					),
 					{ code: "EBUSY" },
 				);
 			}
 			throw Object.assign(
-				new Error(`Timed out waiting for publication at ${path ?? claim}.`),
+				new Error(
+					target === undefined
+						? `Timed out waiting for publication at ${path ?? claim}.`
+						: `Timed out waiting for another Pi process updating note ${target}. Wait for it to finish and retry (publication claim ${claim}).`,
+				),
 				{
 					code: "EBUSY",
 				},
@@ -520,8 +531,9 @@ export async function withPublicationClaim(
 	claim: string,
 	publish: () => Promise<void>,
 	createOnly?: string,
+	target?: string,
 ): Promise<boolean> {
-	const marker = await claimPublication(claim, createOnly);
+	const marker = await claimPublication(claim, createOnly, target);
 	if (marker === undefined) {
 		return false;
 	}

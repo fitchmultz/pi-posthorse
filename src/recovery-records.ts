@@ -17,7 +17,7 @@ import {
 } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
-export const INPUT_PREVIEW_CHARS = 120;
+const INPUT_PREVIEW_CHARS = 120;
 export type RecoveryRecord = {
 	readonly id: string;
 	readonly timestamp: string;
@@ -132,7 +132,7 @@ export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryR
 	if (source === undefined) {
 		return undefined;
 	}
-	const id = entry.id?.slice(0, 120) ?? "unknown";
+	const id = entry.id ?? "unknown";
 	const coordinationSupersession =
 		source.kind === "coordination" ? origin.supersededBy : undefined;
 	return {
@@ -146,8 +146,12 @@ export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryR
 			: { supersededBy: coordinationSupersession }),
 	};
 }
-function recordHeader(record: RecoveryRecord): string {
+export function recordHeader(record: RecoveryRecord): string {
 	return `[${record.label} | ${record.timestamp} | entry ${record.id}]`;
+}
+/** Charge the separator, complete header, newline, and a usable excerpt before admitting a record. */
+export function previewCost(record: RecoveryRecord): number {
+	return 2 + recordHeader(record).length + 1 + Math.min(INPUT_PREVIEW_CHARS, record.text.length);
 }
 const QUOTE_LABEL = "Quoted context only:";
 /** The per-block limit at which the blocks fit the budget together; short blocks leave room to long ones. */
@@ -188,7 +192,7 @@ export function formatRecord(record: RecoveryRecord, limit: number): string {
 	return boundedBlock(
 		recordHeader(record),
 		record.text,
-		Math.min(limit, record.maxChars ?? limit),
+		Math.min(limit, record.maxChars ?? MAX_RECOVERY_RECORD_CHARS),
 	);
 }
 export function formatQuote(record: RecoveryRecord, input: string, limit: number): string {

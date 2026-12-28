@@ -14,8 +14,6 @@ import type {
 	CompactionEntry,
 	CompactionSettings,
 	CompactionTask,
-	ConversationDocFamilyToken,
-	ConversationDocToken,
 	DEFAULT_COMPACTION_POLICY,
 	EntryRecord,
 	Extension,
@@ -85,6 +83,8 @@ export interface PosthorseDurablePrimitives {
 	readonly DEFAULT_COMPACTION_POLICY?: typeof DEFAULT_COMPACTION_POLICY;
 	readonly supportsAutoProviderSummary?: boolean;
 	readonly UsageDoc?: typeof UsageDoc;
+	/** Model support probe supplied by hosts that can place provider summary blocks. */
+	readonly providerSummaryScope?: (model: Model<Api>) => "prefix" | "window" | undefined;
 	readonly ResetEntry?: typeof ResetEntry;
 	readonly CompactionEntry?: typeof CompactionEntry;
 }
@@ -140,7 +140,9 @@ export type NoteReceiptState = {
 	applied: boolean;
 	op: "none" | "write" | "append";
 	path: string;
-	content: string;
+	contentDigest?: string;
+	/** Legacy raw content from pre-digest receipts; read-only compatibility. */
+	content?: string;
 	version: number;
 	receiptText: string;
 };
@@ -155,4 +157,3 @@ export interface PosthorseDurableNoteDocs {
 /** Structural read/write context aliases used by internal helpers. */
 export type PosthorseContext = Context;
 export type PosthorseExtension = Extension<PosthorseToolRegistration>;
-export type { ConversationDocFamilyToken, ConversationDocToken };

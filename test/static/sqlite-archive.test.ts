@@ -555,6 +555,14 @@ await test("a persisted listing is visible on the same cache and later pruning r
 	const fileInfo = statSync(journalPath);
 	assert.equal(archive.header(journalPath, fileInfo), undefined);
 	const scan = sessionScan(undefined, archive);
+	// A direct header lookup can precede the first directory listing.
+	const orphan = join(dir, "orphan.jsonl");
+	writeFileSync(orphan, JSON.stringify({ type: "session", version: 3, id: "orphan", cwd: root }));
+	const orphanInfo = statSync(orphan);
+	assert.equal((await scan.readHeader(orphan))?.id, "orphan");
+	await archive.persist();
+	assert.equal(archive.header(orphan, orphanInfo)?.value?.id, "orphan");
+	unlinkSync(orphan);
 	assert.deepEqual(await scan.readHeader(journalPath), {
 		id: "a",
 		cwd: root,
@@ -562,6 +570,7 @@ await test("a persisted listing is visible on the same cache and later pruning r
 	});
 	await sessionListing(dir, archive);
 	await archive.persist();
+	assert.equal(archive.header(orphan, orphanInfo), undefined);
 	const listedInfo = statSync(dir);
 	assert.deepEqual(archive.listing(dir, listedInfo), {
 		dirs: [],

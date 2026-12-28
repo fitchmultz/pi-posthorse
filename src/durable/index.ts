@@ -18,7 +18,8 @@ import {
 	section,
 } from "@earendil-works/pi-durable";
 import { createPosthorseDurableExtensionWithPrimitives } from "./core.ts";
-import { hostTokenEstimators, supportsAutoProviderSummary } from "./host.ts";
+import { hostContextPrimitives } from "./host.ts";
+import { hostProviderSummaryScope } from "../provider-summary.ts";
 import type {
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
@@ -27,18 +28,18 @@ import type {
 
 const DURABLE_PRIMITIVES: PosthorseDurablePrimitives = {
 	calculateContextTokens,
-	...hostTokenEstimators(piDurable, estimateMessageTokens),
+	...hostContextPrimitives(piDurable, estimateMessageTokens),
 	defineExtension,
 	defineTool,
 	section,
 	hook,
 	CompactionTask,
 	DEFAULT_COMPACTION_POLICY,
-	supportsAutoProviderSummary: supportsAutoProviderSummary(piDurable),
 	defineDoc,
 	defineDocFamily,
 	AgentDoc,
 	UsageDoc,
+	providerSummaryScope: (model) => hostProviderSummaryScope(model),
 	ResetEntry,
 	CompactionEntry,
 };

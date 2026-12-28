@@ -59,6 +59,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       candidate-artifact: npm-candidate-${{ needs.plan.outputs.source }}

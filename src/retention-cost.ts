@@ -96,9 +96,13 @@ function chargeSpan(weights: number[], span: Span, next: Assistant, end: number)
 	}
 	const target = media >= start ? media : last;
 	const measured = media >= start ? modalityGrowth(previous, next) : 0;
-	const growth = promptTokens(next) - (previous === undefined ? 0 : promptTokens(previous));
-	const cost = weights.slice(start, end).reduce((sum, value) => sum + value, 0);
-	const uplift = measured > 0 ? measured - span.mediaTokens : growth - cost;
+	let uplift = measured > 0 ? measured - span.mediaTokens : 0;
+	if (measured <= 0 && previous !== undefined) {
+		uplift =
+			promptTokens(next) -
+			promptTokens(previous) -
+			weights.slice(start, end).reduce((sum, value) => sum + value, 0);
+	}
 	weights.splice(target, 1, (weights[target] ?? 0) + Math.max(0, uplift));
 }
 function hasMedia(message: AgentMessage): boolean {
@@ -191,13 +195,7 @@ function staticTokens(
 	model: PolicyContext["estimationModel"],
 	estimate: typeof tokenEstimates.content,
 ): number {
-	return entry.sourceEntry.type === "compaction"
-		? 0
-		: entry.messages.reduce(
-				(sum, message) =>
-					message.role === "system" ? sum : sum + estimate(message, model),
-				0,
-			);
+	return entry.messages.reduce((sum, message) => sum + estimate(message, model), 0);
 }
 /** Subtract only attachment tokens when the provider reports a modality breakdown. */
 function staticMediaTokens(
@@ -245,9 +243,7 @@ export function retentionCosts(
 		);
 	}
 	return entries.map((entry, index) => {
-		const cost = entry.messages.some((message) => message.role !== "system")
-			? (content[index] ?? 0)
-			: 0;
+		const cost = content[index] ?? 0;
 		const replay =
 			staticContent !== undefined && media[index] !== true && !entryHasOpaqueSignatures(entry)
 				? (staticContent[index] ?? 0)

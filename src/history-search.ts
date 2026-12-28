@@ -1,12 +1,14 @@
-import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, type HistoryParams } from "./history.ts";
 import { dirname, resolve } from "node:path";
-import { resolveAgentDir } from "./host.ts";
+import type { SessionScope } from "./archive-types.ts";
+import type { HistoryParams } from "./history.ts";
 import { headerReader, projectRunContext, resolveProjectLayout } from "./session-project-scope.ts";
 import { openArchive } from "./sqlite-archive.ts";
 import type { ArchiveOffsets } from "./archive-filter.ts";
 import { searchIndexed } from "./archive-index.ts";
 import type { LineMatcher } from "./session-lines.ts";
 import {
+	HISTORY_SEARCH_DEFAULT_LIMIT,
+	HISTORY_SEARCH_MAX_LIMIT,
 	isReminderType,
 	presentText,
 	requireValue,
@@ -31,12 +33,11 @@ import {
 	prefilterNeedles,
 	scopedSessionFiles,
 	sessionWindowEntries,
-	type SessionScope,
 } from "./session-files.ts";
 
 export type HistorySource = {
 	readonly launchScope: SessionScope;
-	readonly agentDir?: () => string;
+	readonly agentDir: () => string;
 	readonly projectScope: () => SessionScope;
 	/** Pi's parent-before-child branch order, not message timestamp order. */
 	readonly branch: () => readonly EntryLike[];
@@ -57,57 +58,90 @@ function entryMessage(entry: EntryLike) {
 		case "context_edit":
 			return { content: entry.replacement?.content };
 		case undefined:
-			return { content: entry.content, summary: entry.summary };
 		default:
 			return { content: entry.content, summary: entry.summary };
 	}
 }
+type VisibilityTarget = {
+	readonly source: EntryLike;
+	readonly mediaId: string;
+	text: ProjectedEntry["messages"] | string | undefined;
+};
 function visibilityIndex(projection: readonly ProjectedEntry[]) {
 	const edits = contextEdits(projection.map(({ sourceEntry }) => sourceEntry));
-	const visible = new Map<
-		string,
-		{ readonly mediaId: string; text: ProjectedEntry["messages"] | string }
-	>();
+	const visible = new Map<string, VisibilityTarget>();
 	for (const { sourceEntry, messages } of projection) {
 		const id = presentText(sourceEntry.id);
-		if (id !== undefined && messages.length > 0) {
-			visible.set(id, { mediaId: edits.get(id)?.id ?? id, text: messages });
+		// Pi projects an edit's text under its target, but forks copy every edit's own ID.
+		if (id !== undefined && (messages.length > 0 || sourceEntry.type === "context_edit")) {
+			visible.set(id, {
+				source: sourceEntry,
+				mediaId: edits.get(id)?.id ?? id,
+				text: messages.length > 0 ? messages : undefined,
+			});
 		}
 	}
 	return visible;
 }
+function matchesVisibleContent(entry: EntryLike, target: VisibilityTarget | undefined): boolean {
+	if (target?.text === undefined) {
+		return false;
+	}
+	const candidate = entryMessage(entry);
+	// Equal MIME summaries are not proof of equal bytes. Pi's last edit owns the visible media.
+	if (entry.id !== target.mediaId && journalMedia(candidate.content).length > 0) {
+		return false;
+	}
+	if (typeof target.text !== "string") {
+		target.text = target.text.map(seenText).join("\n");
+	}
+	return target.text.includes(seenText(candidate));
+}
 function contextVisibility(project: HistorySource["projection"]) {
 	let index: ReturnType<typeof visibilityIndex> | undefined;
+	const skipped = new Set<string>();
 	const visible = () => {
 		index ??= visibilityIndex(project());
 		return index;
 	};
-	const inContext = (entry: EntryLike) => {
-		if (entry.type === "custom_message" && isReminderType(entry.customType)) {
+	const skip = (entry: EntryLike, peer = false) => {
+		if (entry.id === undefined || !contextEligible(entry)) {
 			return false;
+		}
+		const current = visible();
+		if (peer) {
+			const source = current.get(entry.id)?.source;
+			if (
+				source === undefined ||
+				source.type !== entry.type ||
+				source.timestamp !== entry.timestamp
+			) {
+				return false;
+			}
 		}
 		const id = (entry.type === "context_edit" ? entry.targetId : entry.id) ?? "";
-		const target = visible().get(id);
-		if (target === undefined) {
+		if (!matchesVisibleContent(entry, current.get(id))) {
 			return false;
 		}
-		const candidate = entryMessage(entry);
-		// Equal MIME summaries are not proof of equal bytes. Pi's last edit owns the visible media.
-		if (entry.id !== target.mediaId && journalMedia(candidate.content).length > 0) {
-			return false;
-		}
-		if (typeof target.text !== "string") {
-			target.text = target.text.map(seenText).join("\n");
-		}
-		return target.text.includes(seenText(candidate));
+		skipped.add(entry.id);
+		return true;
 	};
-	return { inContext, visible };
+	return { skip, visible, skipped };
+}
+function contextEligible(entry: EntryLike): boolean {
+	if (
+		entry.type === "message" &&
+		entry.message?.role === "bashExecution" &&
+		entry.message.excludeFromContext === true
+	) {
+		return false;
+	}
+	return !(entry.type === "custom_message" && isReminderType(entry.customType));
 }
 type Visibility = ReturnType<typeof contextVisibility>;
 type SearchProgress = {
-	readonly limit: number;
 	readonly add: (hit: HistoryHit) => void;
-	readonly seeking: (priority: 0 | 1) => boolean;
+	readonly anchor: () => HistoryCursor | undefined;
 	readonly enough: () => boolean;
 	readonly remaining: () => "all" | "echoes" | "done";
 	readonly fileFeed: () => FileFeed;
@@ -137,6 +171,9 @@ class SearchAccumulator {
 	}
 	get cursor(): HistoryCursor | undefined {
 		return this.progress.cursor;
+	}
+	anchor(): HistoryCursor | undefined {
+		return this.progress.kind === "seeking" ? this.progress.cursor : undefined;
 	}
 	add(hit: HistoryHit): void {
 		const progress = this.progress;
@@ -220,33 +257,41 @@ async function scanArchive(
 		readonly signal?: AbortSignal | undefined;
 		readonly wanted?: LineMatcher | undefined;
 		readonly candidates?: ArchiveOffsets | undefined;
-		readonly active?: Visibility | undefined;
+		readonly active: Visibility;
+		readonly peer: boolean;
 	},
 	accumulator: SearchProgress,
-): Promise<number> {
-	let skipped = 0;
+): Promise<void> {
 	const match = (item: WindowedEntry) => {
 		const hit = historyHit(item, options.query, options);
-		if (hit !== undefined && options.active?.inContext(item.entry) === true) {
-			skipped++;
-			return;
-		}
-		return hit;
+		return hit !== undefined && !options.active.skip(item.entry, options.peer)
+			? hit
+			: undefined;
 	};
+	const suffix = options.source === "" ? "" : `@${shortKey(options.source)}`;
 	if (
 		options.candidates !== undefined &&
 		(await searchIndexed(file, options.candidates, options.signal, {
-			needed(id) {
+			needed(id, echo) {
 				const remaining = accumulator.remaining();
-				const visible = options.active?.visible();
-				if (visible === undefined || visible.size === 0) {
-					return remaining;
-				}
-				// The active journal still owes an exact skipped count, including earlier edits.
-				if (id === undefined || visible.has(id)) {
+				const visible = options.active.visible();
+				if (visible.size > 0 && (id === undefined || visible.has(id))) {
+					// Count visible matches even outside the page, including earlier edits.
 					return "all";
 				}
-				return remaining === "done" ? "skip" : remaining;
+				if (remaining === "done") {
+					return visible.size === 0 ? "done" : "skip";
+				}
+				const anchor = accumulator.anchor();
+				if (
+					anchor?.[1] === 0 &&
+					id !== undefined &&
+					!echo &&
+					`${id}${suffix}` !== anchor[0]
+				) {
+					return "skip";
+				}
+				return remaining;
 			},
 			match(item) {
 				const hit = match(item);
@@ -256,7 +301,7 @@ async function scanArchive(
 			},
 		}))
 	) {
-		return skipped;
+		return;
 	}
 	const collector = accumulator.fileFeed();
 	for await (const item of sessionWindowEntries(
@@ -275,7 +320,6 @@ async function scanArchive(
 			accumulator.add(hit);
 		}
 	}
-	return skipped;
 }
 function archiveCurrent(scope: SessionScope) {
 	return scope.detachedCurrentFile ?? scope.currentFile;
@@ -314,21 +358,20 @@ async function archivedMatches(
 		readonly active: Visibility;
 	},
 	accumulator: SearchProgress,
-): Promise<number> {
+): Promise<void> {
 	const needles = prefilterNeedles(search.query);
 	const wanted = needles === undefined ? undefined : needleLines(needles);
 	const scope = source.projectScope();
 	const currentFile = archiveCurrent(scope);
 	const current = presentText(currentFile);
-	let skipped = 0;
-	const agentDir = source.agentDir?.() ?? resolveAgentDir();
+	const agentDir = source.agentDir();
 	const { archive, scan, layout } = await searchScan(agentDir, scope, search.signal);
 	try {
 		// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
 		if (current === undefined || (await scan.readHeader(current)) === undefined) {
-			skipped = branchMatches(source, search.query, search.active.inContext, accumulator);
+			branchMatches(source, search.query, search.active, accumulator);
 			if (accumulator.enough()) {
-				return skipped;
+				return;
 			}
 		}
 		for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles(
@@ -341,8 +384,7 @@ async function archivedMatches(
 			scan,
 			layout,
 		)) {
-			const inCurrent = current !== undefined && samePath(file, current);
-			skipped += await scanArchive(
+			await scanArchive(
 				file,
 				{
 					source: entrySource,
@@ -351,7 +393,8 @@ async function archivedMatches(
 					signal: search.signal,
 					wanted,
 					candidates,
-					active: inCurrent ? search.active : undefined,
+					active: search.active,
+					peer: current === undefined || !samePath(file, current),
 				},
 				accumulator,
 			);
@@ -359,7 +402,6 @@ async function archivedMatches(
 				break;
 			}
 		}
-		return skipped;
 	} finally {
 		archive.close();
 	}
@@ -367,18 +409,13 @@ async function archivedMatches(
 function branchMatches(
 	source: HistorySource,
 	query: string,
-	inContext: (entry: EntryLike) => boolean,
+	active: Visibility,
 	accumulator: SearchProgress,
-): number {
-	let skipped = 0;
+): void {
 	const include = entryQueryPrefilter(query);
 	for (const item of reverseWindowEntries(source.branch(), include)) {
 		const hit = historyHit(item, query);
-		if (hit === undefined) {
-			continue;
-		}
-		if (inContext(item.entry)) {
-			skipped++;
+		if (hit === undefined || active.skip(item.entry)) {
 			continue;
 		}
 		accumulator.add(hit);
@@ -386,7 +423,6 @@ function branchMatches(
 			break;
 		}
 	}
-	return skipped;
 }
 export async function historyMatches(
 	source: HistorySource,
@@ -394,9 +430,11 @@ export async function historyMatches(
 	signal: AbortSignal | undefined,
 	fail: (message: string) => never,
 ): Promise<HistoryMatches> {
-	const limit = params.limit ?? DEFAULT_SEARCH_LIMIT;
-	if (limit > MAX_SEARCH_LIMIT) {
-		fail(`History search limit must be between 1 and ${MAX_SEARCH_LIMIT} results per page.`);
+	const limit = params.limit ?? HISTORY_SEARCH_DEFAULT_LIMIT;
+	if (limit > HISTORY_SEARCH_MAX_LIMIT) {
+		fail(
+			`History search limit must be between 1 and ${HISTORY_SEARCH_MAX_LIMIT} results per page.`,
+		);
 	}
 	const query = requireValue(params.query, "query", params.op).toLowerCase();
 	const key = shortKey(JSON.stringify([query, params.all === true]));
@@ -410,9 +448,10 @@ export async function historyMatches(
 	// Archive scans await I/O; keep their visibility snapshot at invocation time.
 	const projected = params.all === true ? source.projection() : undefined;
 	const active = contextVisibility(() => projected ?? source.projection());
-	const skipped =
-		params.all === true
-			? await archivedMatches(source, { query, signal, active }, accumulator)
-			: branchMatches(source, query, active.inContext, accumulator);
-	return { hits: accumulator.results(), skipped, cursor, key, limit };
+	if (params.all === true) {
+		await archivedMatches(source, { query, signal, active }, accumulator);
+	} else {
+		branchMatches(source, query, active, accumulator);
+	}
+	return { hits: accumulator.results(), skipped: active.skipped.size, cursor, key, limit };
 }

@@ -108,22 +108,70 @@ function singleJobSupersederId(
 		: undefined;
 }
 
-function recordAgentRunsArgs(
+function agentRunKeys(
+	details: unknown,
+	fallback: string | undefined,
+	knownRuns: ReadonlySet<string>,
+): string[] {
+	if (isRecord(details)) {
+		const ids = [presentText(details.id), presentText(details.predecessor)].filter(
+			(id) => id !== undefined,
+		);
+		if (ids.length > 0) {
+			return ids;
+		}
+	}
+	if (fallback === undefined) {
+		return [];
+	}
+	if (knownRuns.has(fallback)) {
+		return [fallback];
+	}
+	// agent_runs accepts unique prefixes with at least eight hex digits, keeping UUID separators.
+	if (!/^[0-9a-f][0-9a-f-]*$/iu.test(fallback) || fallback.replaceAll("-", "").length < 8) {
+		return [];
+	}
+	const prefix = fallback.toLowerCase();
+	const matches = [...knownRuns].filter((known) => known.toLowerCase().startsWith(prefix));
+	return matches.length === 1 ? matches : [];
+}
+function recordAgentRunsOutcome(
 	item: ActiveEntry,
 	args: Readonly<Record<string, unknown>> | undefined,
+	details: unknown,
+	knownRuns: ReadonlySet<string>,
 	index: SupersederIndex,
 ): void {
-	const runId = presentText(args?.id);
 	const action = optionalString(args?.action);
-	if (runId === undefined || action === undefined) {
+	if (action === undefined || !ESCALATION_ACTIONS.has(action)) {
 		return;
 	}
-	if (ESCALATION_ACTIONS.has(action)) {
-		index.escalationLatest.set(runId, item);
+	for (const id of agentRunKeys(details, presentText(args?.id), knownRuns)) {
+		index.escalationLatest.set(id, item);
+		if (
+			action === "continue" ||
+			(action === "review" && args?.verdict === "changes_requested")
+		) {
+			index.completionLatest.set(id, item);
+		}
 	}
-	if (action === "continue" || (action === "review" && args?.verdict === "changes_requested")) {
-		index.completionLatest.set(runId, item);
+}
+function knownAgentRunIds(active: readonly ActiveEntry[]): ReadonlySet<string> {
+	const ids = new Set<string>();
+	for (const { entry } of active) {
+		if (
+			entry.type !== "custom_message" ||
+			(entry.customType !== "agent-escalation" && entry.customType !== "agent-completion") ||
+			!isRecord(entry.details)
+		) {
+			continue;
+		}
+		const id = presentText(entry.details.id);
+		if (id !== undefined) {
+			ids.add(id);
+		}
 	}
+	return ids;
 }
 
 function nestedJobSupersederId(args: Readonly<Record<string, unknown>>): string | undefined {
@@ -144,32 +192,18 @@ function hasNestedFailure(raw: Readonly<Record<string, unknown>>): boolean {
 	);
 }
 
-function eligibleNestedCall(
-	raw: unknown,
-): { readonly name: string; readonly arguments: Readonly<Record<string, unknown>> } | undefined {
-	if (
-		!isRecord(raw) ||
-		hasNestedFailure(raw) ||
-		typeof raw.name !== "string" ||
-		!isRecord(raw.arguments)
-	) {
-		return undefined;
-	}
-	return { name: raw.name, arguments: raw.arguments };
-}
-
 function recordNestedSuperseders(
 	item: ActiveEntry,
 	index: SupersederIndex,
 	calls: readonly unknown[] | undefined,
+	knownRuns: ReadonlySet<string>,
 ): void {
-	for (const raw of calls ?? []) {
-		const call = eligibleNestedCall(raw);
-		if (call === undefined) {
+	for (const call of calls ?? []) {
+		if (!isRecord(call) || hasNestedFailure(call) || !isRecord(call.arguments)) {
 			continue;
 		}
 		if (call.name === "agent_runs") {
-			recordAgentRunsArgs(item, call.arguments, index);
+			recordAgentRunsOutcome(item, call.arguments, call.details, knownRuns, index);
 		} else if (call.name === "background_command") {
 			const jobId = nestedJobSupersederId(call.arguments);
 			if (jobId !== undefined) {
@@ -253,6 +287,7 @@ function recordToolResultSuperseder(
 	item: ActiveEntry,
 	catalog: CallCatalog,
 	index: SupersederIndex,
+	knownRuns: ReadonlySet<string>,
 ): void {
 	const toolName = item.entry.message?.toolName;
 	if (toolName === "background_command") {
@@ -261,9 +296,20 @@ function recordToolResultSuperseder(
 			index.jobLatest.set(jobId, item);
 		}
 	} else if (toolName === "agent_runs") {
-		recordAgentRunsArgs(item, callArgs(item.entry, catalog.active), index);
+		recordAgentRunsOutcome(
+			item,
+			callArgs(item.entry, catalog.active),
+			item.entry.message?.details,
+			knownRuns,
+			index,
+		);
 	}
-	recordNestedSuperseders(item, index, nestedToolCalls(item.entry.message?.nestedCalls));
+	recordNestedSuperseders(
+		item,
+		index,
+		nestedToolCalls(item.entry.message?.nestedCalls),
+		knownRuns,
+	);
 }
 
 function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): SupersederIndex {
@@ -273,12 +319,13 @@ function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): Supe
 		escalationLatest: new Map(),
 		completionLatest: new Map(),
 	};
+	const knownRuns = knownAgentRunIds(active);
 	for (const item of active) {
 		if (item.entry.type === "custom_message") {
 			recordCustomSuperseder(item, index);
-			recordNestedSuperseders(item, index, backgroundCodemodeCalls(item.entry));
+			recordNestedSuperseders(item, index, backgroundCodemodeCalls(item.entry), knownRuns);
 		} else if (isPlainToolResultEntry(item.entry, catalog.disallowed)) {
-			recordToolResultSuperseder(item, catalog, index);
+			recordToolResultSuperseder(item, catalog, index, knownRuns);
 		}
 	}
 	return index;
@@ -345,9 +392,10 @@ export function supersededCoordinationMap(
 	options: {
 		readonly retained: ReadonlySet<string>;
 		readonly currentWindow?: readonly EntryLike[] | undefined;
+		readonly edits?: ReadonlyMap<string, EntryLike> | undefined;
 	},
 ): ReadonlyMap<string, Supersession> {
-	const edits = contextEdits(entries);
+	const edits = options.edits ?? contextEdits(entries);
 	const excluded = new Set([
 		...projected
 			.filter(({ messages }) => messages.length === 0)

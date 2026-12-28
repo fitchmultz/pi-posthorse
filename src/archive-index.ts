@@ -5,8 +5,7 @@ import type { EntryLike, WindowedEntry } from "./contracts.ts";
 import { ignoreMissingPath } from "./files.ts";
 import { toWindowedEntry, windowProjection, type HistoryState } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
-import { entryHead } from "./session-files.ts";
-import { parseSessionLine, rangeText } from "./session-lines.ts";
+import { entryHead, parseSessionLine, rangeText } from "./session-lines.ts";
 
 const BLOCK = 1024 * 1024;
 const HEAD = 512;
@@ -14,18 +13,44 @@ const MAX_ID_CHARS = 1024 * 1024;
 type Range = { readonly start: number; readonly end: number };
 type Row = Range & {
 	readonly state: HistoryState;
-	readonly message: boolean;
 	/** Edits may target a visible entry not named in their prefix. */
 	readonly visibleId: string | undefined;
+	/** Messages spanning blocks can only be checked after reading the whole line. */
+	readonly echo: boolean | "check";
 };
-type Index = ReadonlyMap<number, Row>;
-const indexes = new StatCache<Index | undefined>(8);
+type Index = {
+	readonly rows: ReadonlyMap<number, Row>;
+	readonly idChars: number;
+};
+// Keep the row and ID budgets of eight full indexes, shared across smaller journals.
+const indexes = new StatCache<Index | undefined>({
+	maxEntries: 512,
+	maxWeight: 8 * MAX_INDEX_ROWS,
+	weight: (index) =>
+		index === undefined
+			? 1
+			: Math.max(index.rows.size, (index.idChars / MAX_ID_CHARS) * MAX_INDEX_ROWS),
+});
 
 // Once originals fill their lookahead, only a recovery call or result can make another
 // message relevant. Escaped names stay eligible. Classify exact priority in historyHit.
-const recoveryNames = RECOVERY_TOOLS.map((tool) => JSON.stringify(tool));
-function mayEcho(line: string): boolean {
-	return line.includes("\\u") || recoveryNames.some((name) => line.includes(name));
+const recoveryMarkers = [...RECOVERY_TOOLS.map((tool) => JSON.stringify(tool)), "\\u"];
+function mayEcho(line: string | Buffer): boolean {
+	return recoveryMarkers.some((marker) => line.includes(marker));
+}
+function echoEligible(entry: EntryLike, bytes: Buffer | undefined): Row["echo"] {
+	if (entry.type !== "message") {
+		return (
+			entry.type === "compaction" ||
+			entry.type === "branch_summary" ||
+			entry.type === "custom_message"
+		);
+	}
+	const role = entry.message?.role;
+	if (role !== "assistant" && role !== "toolResult") {
+		return false;
+	}
+	return bytes === undefined ? "check" : mayEcho(bytes);
 }
 
 /** Lines crossing the block edge may have only part of their prefix in either block. */
@@ -35,20 +60,25 @@ async function splitEntry(handle: FileHandle, range: Range, signal?: AbortSignal
 		{ start: range.start, end: Math.min(range.start + HEAD, range.end) },
 		signal,
 	);
-	return entryHead(prefix) ?? parseSessionLine(await rangeText(handle, range, signal));
+	return (
+		entryHead(prefix) ??
+		parseSessionLine(
+			range.end - range.start <= HEAD ? prefix : await rangeText(handle, range, signal),
+		)
+	);
 }
 function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 	const project = windowProjection();
 	const rows = new Map<number, Row>();
 	let ids = 0;
 	let start = 0;
-	const add = (entry: EntryLike, range: Range) => {
+	const add = (entry: EntryLike, range: Range, bytes: Buffer | undefined) => {
 		ids += entry.id?.length ?? 0;
 		rows.set(range.start, {
 			...range,
 			state: project(entry),
-			message: entry.type === "message",
 			visibleId: entry.type === "context_edit" ? undefined : entry.id,
+			echo: echoEligible(entry, bytes),
 		});
 		return ids <= MAX_ID_CHARS && rows.size <= MAX_INDEX_ROWS;
 	};
@@ -67,7 +97,7 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 					? await splitEntry(handle, range, signal)
 					: (entryHead(bytes.toString("utf8", 0, HEAD)) ??
 						parseSessionLine(bytes.toString("utf8")));
-			if (entry !== undefined && !add(entry, range)) {
+			if (entry !== undefined && !add(entry, range, bytes)) {
 				return false;
 			}
 			cursor = end + 1;
@@ -75,7 +105,7 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 		}
 		return true;
 	};
-	return { rows, append };
+	return { append, finish: () => ({ rows, idChars: ids }) };
 }
 
 /** One byte pass for ancestry, shared by all queries. Only unusual heads, system patches and compactions
@@ -86,7 +116,7 @@ async function buildIndex(
 	signal?: AbortSignal,
 ): Promise<Index | undefined> {
 	const buffer = Buffer.alloc(Math.min(size, BLOCK));
-	const { rows, append } = indexBuilder(handle, signal);
+	const { append, finish } = indexBuilder(handle, signal);
 	for (let position = 0; position < size;) {
 		signal?.throwIfAborted();
 		const { bytesRead } = await handle.read(
@@ -103,7 +133,7 @@ async function buildIndex(
 		}
 		position += bytesRead;
 	}
-	return rows;
+	return finish();
 }
 
 /** Read nearby hits together while walking backwards. Distant matches never read the gap. */
@@ -129,7 +159,7 @@ function rowReader(handle: FileHandle, size: number, signal?: AbortSignal) {
 }
 
 type Visit = {
-	readonly needed: (id: string | undefined) => "all" | "echoes" | "done" | "skip";
+	readonly needed: (id: string | undefined, echo: boolean) => "all" | "echoes" | "done" | "skip";
 	readonly match: (item: WindowedEntry) => void;
 };
 function windowedLine(line: string, row: Row) {
@@ -137,25 +167,25 @@ function windowedLine(line: string, row: Row) {
 	return entry === undefined ? undefined : toWindowedEntry(entry, row.state);
 }
 async function newestMatches(
-	rows: Index,
+	index: Index,
 	starts: readonly number[],
 	read: ReturnType<typeof rowReader>,
 	visit: Visit,
 ) {
 	for (let i = starts.length - 1; i >= 0; i--) {
-		const row = rows.get(starts[i] ?? -1);
+		const row = index.rows.get(starts[i] ?? -1);
 		if (row === undefined) {
 			continue;
 		}
-		const needed = visit.needed(row.visibleId);
+		const needed = visit.needed(row.visibleId, row.echo !== false);
 		if (needed === "done") {
 			break;
 		}
-		if (needed === "skip") {
+		if (needed === "skip" || (needed === "echoes" && row.echo === false)) {
 			continue;
 		}
 		const line = await read(row);
-		if (needed === "echoes" && row.message && !mayEcho(line)) {
+		if (needed === "echoes" && row.echo === "check" && !mayEcho(line)) {
 			continue;
 		}
 		const item = windowedLine(line, row);
@@ -183,15 +213,15 @@ export async function searchIndexed(
 			return false;
 		}
 		const cached = indexes.get(file, info);
-		const rows =
+		const index =
 			cached === undefined ? await buildIndex(handle, info.size, signal) : cached.value;
 		if (cached === undefined) {
-			indexes.set(file, info, rows);
+			indexes.set(file, info, index);
 		}
-		if (rows === undefined) {
+		if (index === undefined) {
 			return false;
 		}
-		await newestMatches(rows, starts, rowReader(handle, info.size, signal), visit);
+		await newestMatches(index, starts, rowReader(handle, info.size, signal), visit);
 		return true;
 	} finally {
 		await handle.close();

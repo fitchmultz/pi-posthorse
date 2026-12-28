@@ -1,15 +1,27 @@
+import type { ToolExecutionApi, ToolExecutionResult } from "@earendil-works/pi-durable";
 import {
-	DEFAULT_SEARCH_LIMIT,
 	MAX_NOTE_BYTES,
 	MAX_PAGE_CHARS,
-	MAX_SEARCH_LIMIT,
+	NOTE_LIST_DEFAULT_LIMIT,
+	NOTE_RECEIPT,
+	DEFAULT_SEARCH_LIMIT as NOTE_SEARCH_DEFAULT_LIMIT,
+	MAX_SEARCH_LIMIT as NOTE_SEARCH_MAX_LIMIT,
 	formatCount,
 	isRecord,
 	optionalString,
 	presentText,
 	validateRelativeNotePath,
 } from "../core-contracts.ts";
-import type { ToolExecutionApi, ToolExecutionResult } from "@earendil-works/pi-durable";
+import { codePointBoundary, lowerCaseIndexOf, pageEnd } from "../text-boundaries.ts";
+import {
+	ToolValidationError,
+	buildSnippet,
+	compareNoteIndexEntries,
+	formatBytes,
+	parseNonNegativeInt,
+	parsePositiveInt,
+	textResult,
+} from "./tool-support.ts";
 import type {
 	NoteBodyState,
 	NoteIndexEntry,
@@ -21,17 +33,8 @@ import type {
 	PosthorseToolRegistration,
 } from "./types.ts";
 
-export const DEFAULT_MAX_NOTE_BYTES = MAX_NOTE_BYTES;
-const SNIPPET_RADIUS_CHARS = 80;
-const MAX_SNIPPET_CHARS = 240;
+const DEFAULT_MAX_NOTE_BYTES = MAX_NOTE_BYTES;
 const encoder = new TextEncoder();
-
-class NoteValidationError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "NoteValidationError";
-	}
-}
 
 type NotesOp = "list" | "read" | "search" | "write" | "append";
 
@@ -51,42 +54,18 @@ function sortedIndexedNotes(
 	if (index === undefined) {
 		return [];
 	}
-	return index.entries.toSorted((left, right) => {
-		if (right.updatedAt !== left.updatedAt) {
-			return right.updatedAt - left.updatedAt;
-		}
-		return left.path.localeCompare(right.path);
-	});
+	return index.entries.toSorted(compareNoteIndexEntries);
 }
 
 function utf8ByteLength(text: string): number {
 	return encoder.encode(text).byteLength;
 }
 
-function textResult(text: string, isError = false): ToolExecutionResult {
-	return isError
-		? { output: [{ type: "text", text }], isError: true }
-		: { output: [{ type: "text", text }] };
-}
-
-function parseNonNegativeInt(value: unknown, name: string, fallback: number): number {
-	if (value === undefined) {
-		return fallback;
-	}
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-		throw new NoteValidationError(`"${name}" must be a non-negative integer.`);
-	}
-	return value;
-}
-
-function parsePositiveInt(value: unknown, name: string, fallback: number, max: number): number {
-	if (value === undefined) {
-		return fallback;
-	}
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-		throw new NoteValidationError(`"${name}" must be a positive integer.`);
-	}
-	return Math.min(value, max);
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", bytes);
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
+		"",
+	);
 }
 
 function isNotesOp(value: unknown): value is NotesOp {
@@ -99,22 +78,31 @@ function isNotesOp(value: unknown): value is NotesOp {
 	);
 }
 
+function notesPageLimit(op: NotesOp): { readonly defaultLimit: number; readonly maxLimit: number } {
+	if (op === "read") {
+		return { defaultLimit: MAX_PAGE_CHARS, maxLimit: MAX_PAGE_CHARS };
+	}
+	if (op === "list") {
+		return { defaultLimit: NOTE_LIST_DEFAULT_LIMIT, maxLimit: NOTE_LIST_DEFAULT_LIMIT };
+	}
+	return { defaultLimit: NOTE_SEARCH_DEFAULT_LIMIT, maxLimit: NOTE_SEARCH_MAX_LIMIT };
+}
+
 function parseNotesArgs(raw: unknown): ParsedNotesArgs {
 	if (!isRecord(raw)) {
-		throw new NoteValidationError("Arguments must be an object.");
+		throw new ToolValidationError("Arguments must be an object.");
 	}
 	if (!isNotesOp(raw.op)) {
-		throw new NoteValidationError('"op" must be one of list, read, search, write, or append.');
+		throw new ToolValidationError('"op" must be one of list, read, search, write, or append.');
 	}
 	const op = raw.op;
-	const defaultLimit = op === "read" ? MAX_PAGE_CHARS : DEFAULT_SEARCH_LIMIT;
-	const maxLimit = op === "read" ? MAX_PAGE_CHARS : MAX_SEARCH_LIMIT;
+	const { defaultLimit, maxLimit } = notesPageLimit(op);
 	const path = optionalString(raw.path);
 	const content = optionalString(raw.content);
 	const query = optionalString(raw.query);
 	const idempotencyKey = presentText(raw.idempotencyKey);
 	if (idempotencyKey !== undefined && idempotencyKey.includes("\0")) {
-		throw new NoteValidationError('"idempotencyKey" cannot contain NUL characters.');
+		throw new ToolValidationError('"idempotencyKey" cannot contain NUL characters.');
 	}
 	return {
 		op,
@@ -129,13 +117,13 @@ function parseNotesArgs(raw: unknown): ParsedNotesArgs {
 
 function requireValidPath(rawPath: string | undefined, op: NotesOp): string {
 	if (rawPath === undefined) {
-		throw new NoteValidationError(
+		throw new ToolValidationError(
 			`"${op}" requires a relative "path" (for example: "task.md").`,
 		);
 	}
 	const checked = validateRelativeNotePath(rawPath);
 	if (!checked.ok) {
-		throw new NoteValidationError(checked.error);
+		throw new ToolValidationError(checked.error);
 	}
 	return checked.path;
 }
@@ -166,19 +154,26 @@ function removeNoteEntry(index: NotesIndexState, path: string): boolean {
 	return true;
 }
 
-function makeReceiptKey(args: ParsedNotesArgs, api: ToolExecutionApi): string {
-	return args.idempotencyKey !== undefined
-		? `key:${args.idempotencyKey}`
-		: `task:${String(api.taskId)}`;
-}
+type ReceiptFields = {
+	readonly op: "none" | "write" | "append";
+	readonly path: string;
+	readonly contentDigest?: string | undefined;
+	readonly content?: string | undefined;
+	readonly receiptText: string;
+};
 
 function replayReceiptResult(
-	prior: Readonly<NoteReceiptState>,
+	prior: ReceiptFields,
 	op: "write" | "append",
 	path: string,
 	content: string,
+	contentDigest: string,
 ): ToolExecutionResult {
-	if (prior.op === op && prior.path === path && prior.content === content) {
+	const sameContent =
+		prior.contentDigest !== undefined
+			? prior.contentDigest === contentDigest
+			: prior.content === content;
+	if (prior.op === op && prior.path === path && sameContent) {
 		return textResult(prior.receiptText);
 	}
 	return textResult(
@@ -187,21 +182,15 @@ function replayReceiptResult(
 	);
 }
 
+function makeReceiptKey(args: ParsedNotesArgs, api: ToolExecutionApi): string {
+	return args.idempotencyKey !== undefined
+		? `key:${args.idempotencyKey}`
+		: `task:${String(api.taskId)}`;
+}
+
 function appendContent(existing: string, added: string): string {
 	const separator = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
 	return `${existing}${separator}${added.replace(/\n?$/u, "\n")}`;
-}
-
-function buildSnippet(content: string, matchIndex: number, queryLength: number): string {
-	const start = Math.max(0, matchIndex - SNIPPET_RADIUS_CHARS);
-	const end = Math.min(
-		content.length,
-		matchIndex + queryLength + SNIPPET_RADIUS_CHARS,
-		start + MAX_SNIPPET_CHARS,
-	);
-	const prefix = start > 0 ? "..." : "";
-	const suffix = end < content.length ? "..." : "";
-	return `${prefix}${content.slice(start, end).replaceAll("\n", " ")}${suffix}`;
 }
 
 /** Create conversation-scoped, rewindable, `asOf`-forkable Durable note docs. */
@@ -238,7 +227,7 @@ export function createDurableNoteDocs(
 			applied: false,
 			op: "none",
 			path: "",
-			content: "",
+			contentDigest: "",
 			version: 0,
 			receiptText: "",
 		}),
@@ -269,7 +258,7 @@ async function handleList(
 		);
 	}
 	const lines = page.map(
-		(entry) => `- ${entry.path} (v${entry.version}, ${formatCount(entry.bytes)} bytes)`,
+		(entry) => `- ${entry.path} (v${entry.version}, ${formatBytes(entry.bytes)})`,
 	);
 	const nextOffset = args.offset + page.length;
 	if (nextOffset < matching.length) {
@@ -292,18 +281,18 @@ async function handleRead(
 		return textResult(`Note not found: ${path}`, true);
 	}
 	const content = body.content;
-	if (args.offset >= content.length && content.length > 0) {
+	const offset = codePointBoundary(content, args.offset);
+	if (offset > 0 && offset >= content.length) {
 		return textResult(
-			`Offset ${formatCount(args.offset)} is past end of ${path} (${formatCount(content.length)} chars).`,
-			true,
+			`Offset ${formatCount(args.offset)} is past the end of ${path} (${formatCount(content.length)} chars). Restart with offset 0.`,
 		);
 	}
-	const end = Math.min(content.length, args.offset + args.limit);
-	const slice = content.slice(args.offset, end);
-	const header = `File: ${path} (v${body.version}, ${formatCount(body.bytes)} bytes)\n`;
+	const end = pageEnd(content, offset, offset + args.limit);
+	const slice = content.slice(offset, end);
+	const header = `${NOTE_RECEIPT.file}${path} (v${body.version}, ${formatBytes(body.bytes)})\n`;
 	const footer =
 		end < content.length
-			? `\n[Showing chars ${formatCount(args.offset)}-${formatCount(end)} of ${formatCount(content.length)}. Pass offset=${end} to continue.]`
+			? `\n[Showing chars ${formatCount(offset)}-${formatCount(end)} of ${formatCount(content.length)}. Pass offset=${end} to continue.]`
 			: "";
 	return textResult(`${header}${slice}${footer}`);
 }
@@ -316,7 +305,7 @@ async function handleSearch(
 ): Promise<ToolExecutionResult> {
 	const query = presentText(args.query);
 	if (query === undefined) {
-		throw new NoteValidationError('"search" requires a non-empty "query".');
+		throw new ToolValidationError('"search" requires a non-empty "query".');
 	}
 	const needle = query.toLowerCase();
 	const existingIndex = await api.snapshot(docs.index, api.conversationId, context);
@@ -332,7 +321,7 @@ async function handleSearch(
 			if (!body.exists) {
 				continue;
 			}
-			const matchIndex = body.content.toLowerCase().indexOf(needle);
+			const matchIndex = lowerCaseIndexOf(body.content, needle);
 			if (matchIndex < 0) {
 				continue;
 			}
@@ -374,28 +363,30 @@ async function handleWrite(
 ): Promise<ToolExecutionResult> {
 	const path = requireValidPath(args.path, "write");
 	if (args.content === undefined) {
-		throw new NoteValidationError(
-			'"write" requires "content" (empty string deletes the note).',
+		throw new ToolValidationError(
+			'"write" requires "content" (an empty string deletes the note).',
 		);
 	}
 	const content = args.content;
+	const encoded = encoder.encode(content);
 	const receiptKey = makeReceiptKey(args, api);
 	const prior = await api.snapshot(docs.receipt, api.conversationId, receiptKey, context);
 	if (prior?.applied === true) {
-		return replayReceiptResult(prior, "write", path, content);
+		return replayReceiptResult(prior, "write", path, content, await sha256Hex(encoded));
 	}
-	const bytes = utf8ByteLength(content);
+	const bytes = encoded.byteLength;
 	if (bytes > maxNoteBytes) {
 		return textResult(
 			`Note ${path} exceeds ${formatCount(maxNoteBytes)} UTF-8 bytes (${formatCount(bytes)} bytes).`,
 			true,
 		);
 	}
+	const contentDigest = await sha256Hex(encoded);
 	const now = api.now();
 	return api.commit(async (tx) => {
 		const receipt = await tx.doc(docs.receipt, api.conversationId, receiptKey, receiptKey);
 		if (receipt.applied) {
-			return replayReceiptResult(receipt, "write", path, content);
+			return replayReceiptResult(receipt, "write", path, content, contentDigest);
 		}
 		const index = await tx.doc(docs.index, api.conversationId);
 		let nextVersion = 0;
@@ -422,12 +413,12 @@ async function handleWrite(
 			body.updatedAt = now;
 			body.version = nextVersion;
 			upsertNoteEntry(index, { path, updatedAt: now, bytes, version: nextVersion });
-			text = `Wrote ${path} (v${nextVersion}, ${formatCount(bytes)} bytes)`;
+			text = `Wrote ${path} (v${nextVersion}, ${formatBytes(bytes)})`;
 		}
 		receipt.applied = true;
 		receipt.op = "write";
 		receipt.path = path;
-		receipt.content = content;
+		receipt.contentDigest = contentDigest;
 		receipt.version = nextVersion;
 		receipt.receiptText = text;
 		return textResult(text);
@@ -443,26 +434,28 @@ async function handleAppend(
 ): Promise<ToolExecutionResult> {
 	const path = requireValidPath(args.path, "append");
 	if (args.content === undefined || args.content.length === 0) {
-		throw new NoteValidationError('"append" requires non-empty "content".');
+		throw new ToolValidationError('"append" requires non-empty "content".');
 	}
 	const added = args.content;
+	const encoded = encoder.encode(added);
 	const receiptKey = makeReceiptKey(args, api);
 	const prior = await api.snapshot(docs.receipt, api.conversationId, receiptKey, context);
 	if (prior?.applied === true) {
-		return replayReceiptResult(prior, "append", path, added);
+		return replayReceiptResult(prior, "append", path, added, await sha256Hex(encoded));
 	}
-	const addedBytes = utf8ByteLength(added);
+	const addedBytes = encoded.byteLength;
 	if (addedBytes > maxNoteBytes) {
 		return textResult(
 			`Append to ${path} exceeds ${formatCount(maxNoteBytes)} UTF-8 bytes (${formatCount(addedBytes)} bytes).`,
 			true,
 		);
 	}
+	const contentDigest = await sha256Hex(encoded);
 	const now = api.now();
 	return api.commit(async (tx) => {
 		const receipt = await tx.doc(docs.receipt, api.conversationId, receiptKey, receiptKey);
 		if (receipt.applied) {
-			return replayReceiptResult(receipt, "append", path, added);
+			return replayReceiptResult(receipt, "append", path, added, contentDigest);
 		}
 		const index = await tx.doc(docs.index, api.conversationId);
 		const body = await tx.doc(docs.body, api.conversationId, path, path);
@@ -470,7 +463,7 @@ async function handleAppend(
 		const nextContent = appendContent(existing, added);
 		const bytes = utf8ByteLength(nextContent);
 		if (bytes > maxNoteBytes) {
-			throw new NoteValidationError(
+			throw new ToolValidationError(
 				`Note ${path} would exceed ${formatCount(maxNoteBytes)} UTF-8 bytes (${formatCount(bytes)} bytes).`,
 			);
 		}
@@ -481,11 +474,11 @@ async function handleAppend(
 		body.updatedAt = now;
 		body.version = nextVersion;
 		upsertNoteEntry(index, { path, updatedAt: now, bytes, version: nextVersion });
-		const text = `Appended to ${path} (v${nextVersion}, ${formatCount(bytes)} bytes)`;
+		const text = `Appended to ${path} (v${nextVersion}, ${formatBytes(bytes)})`;
 		receipt.applied = true;
 		receipt.op = "append";
 		receipt.path = path;
-		receipt.content = added;
+		receipt.contentDigest = contentDigest;
 		receipt.version = nextVersion;
 		receipt.receiptText = text;
 		return textResult(text);
@@ -509,7 +502,8 @@ const NOTES_PARAMETERS = {
 		},
 		content: {
 			type: "string",
-			description: "Full note content for write (empty deletes) or text to add for append.",
+			description:
+				"Full note content for write (an empty string deletes the note), or text to add for append.",
 		},
 		query: {
 			type: "string",
@@ -518,12 +512,13 @@ const NOTES_PARAMETERS = {
 		offset: {
 			type: "integer",
 			minimum: 0,
-			description: "Entry offset (list/search) or UTF-16 character offset (read).",
+			description:
+				"Entry offset for list/search (default 0) or UTF-16 character offset for read (default 0).",
 		},
 		limit: {
 			type: "integer",
 			minimum: 1,
-			description: "Maximum entries (list/search) or UTF-16 characters (read).",
+			description: `Maximum entries for list (default ${NOTE_LIST_DEFAULT_LIMIT}, max ${NOTE_LIST_DEFAULT_LIMIT}) or search (default ${NOTE_SEARCH_DEFAULT_LIMIT}, max ${NOTE_SEARCH_MAX_LIMIT}), or maximum UTF-16 characters for read (default ${formatCount(MAX_PAGE_CHARS)}, max ${formatCount(MAX_PAGE_CHARS)}). Larger values are clamped.`,
 		},
 		idempotencyKey: {
 			type: "string",
@@ -541,35 +536,52 @@ export function createDurableNotesTool(
 	options: { readonly direct: boolean; readonly maxNoteBytes?: number },
 ): PosthorseToolRegistration {
 	const maxNoteBytes = options.maxNoteBytes ?? DEFAULT_MAX_NOTE_BYTES;
-	const base = primitives.defineTool({
+	const base = primitives.defineTool<typeof NOTES_PARAMETERS, { conversation: string }>({
 		name: toolName,
 		description:
 			"Durable conversation-scoped task notes; forks inherit isolated as-of copies. " +
-			"Ops: list (newest first), read, search (case-insensitive), write (replace; empty deletes), " +
+			"Ops: list (newest first), read, search (case-insensitive), write (replace; empty string deletes), " +
 			"append (exact-once per explicit idempotencyKey or execution task identity).",
 		parameters: NOTES_PARAMETERS,
 		replay: "safe",
+		subject({ op, path, query }: Pick<ParsedNotesArgs, "op" | "path" | "query">, outcome) {
+			const target = { op, ...outcome?.details };
+			const subject = {
+				...target,
+				...(path === undefined ? {} : { path }),
+				...(query === undefined ? {} : { query }),
+			};
+			// Durable drops the whole subject above 1,024 JSON characters. Never link a partial path.
+			return JSON.stringify(subject).length <= 1_024 ? subject : target;
+		},
 		async execute(rawArgs, api, context) {
+			let result: ToolExecutionResult;
 			try {
 				const args = parseNotesArgs(rawArgs);
 				switch (args.op) {
 					case "list":
-						return await handleList(docs, args, api, context);
+						result = await handleList(docs, args, api, context);
+						break;
 					case "read":
-						return await handleRead(docs, args, api, context);
+						result = await handleRead(docs, args, api, context);
+						break;
 					case "search":
-						return await handleSearch(docs, args, api, context);
+						result = await handleSearch(docs, args, api, context);
+						break;
 					case "write":
-						return await handleWrite(docs, args, api, context, maxNoteBytes);
+						result = await handleWrite(docs, args, api, context, maxNoteBytes);
+						break;
 					case "append":
-						return await handleAppend(docs, args, api, context, maxNoteBytes);
+						result = await handleAppend(docs, args, api, context, maxNoteBytes);
+						break;
 				}
 			} catch (error) {
-				if (error instanceof NoteValidationError) {
-					return textResult(error.message, true);
+				if (!(error instanceof ToolValidationError)) {
+					throw error;
 				}
-				throw error;
+				result = textResult(error.message, true);
 			}
+			return { ...result, details: { conversation: String(api.conversationId) } };
 		},
 	});
 	return options.direct ? { ...base, direct: true } : base;

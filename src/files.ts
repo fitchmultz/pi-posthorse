@@ -34,9 +34,9 @@ import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cach
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { availableAgentDir, requireAgentDir } from "./host.ts";
+import { CONFIG_DIR_NAME } from "./note-scopes.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";
 
-const { CONFIG_DIR_NAME } = sdk;
 const resolveGitPackagePath: unknown = Reflect.get(sdk, "resolveGitPackagePath");
 
 /** A discovered entry or one of its parent directories can disappear before use. */
@@ -363,7 +363,7 @@ function gitRoot(dir: string, marker: string): string {
 		: target;
 	return basename(common) === ".git" ? dirname(common) : common;
 }
-export function gitWorktreeRoot(cwd: string): string | undefined {
+function lexicalGitWorktreeRoot(cwd: string): string | undefined {
 	for (let dir = cwd; ; dir = dirname(dir)) {
 		if (existsSync(join(dir, ".git"))) {
 			return dir;
@@ -373,12 +373,33 @@ export function gitWorktreeRoot(cwd: string): string | undefined {
 		}
 	}
 }
+export function gitWorktreeRoot(cwd: string): string | undefined {
+	const lexical = lexicalGitWorktreeRoot(cwd);
+	if (lexical !== undefined) {
+		return lexical;
+	}
+	let resolved: string;
+	try {
+		resolved = realpathSync(cwd);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			return undefined;
+		}
+		throw error instanceof Error ? error : new Error(String(error));
+	}
+	return samePath(resolved, cwd) ? undefined : lexicalGitWorktreeRoot(resolved);
+}
 /** Conventional repos share the primary checkout; separate Git directories own their shared root. */
 function notesRoot(root: string): string {
 	try {
 		return gitRoot(root, join(root, ".git"));
-	} catch {
-		return root;
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			return root;
+		}
+		throw error instanceof Error ? error : new Error(String(error));
 	} // Orphaned worktrees retain local notes.
 }
 function isPackageResolver(value: unknown): value is (path: string) => string {

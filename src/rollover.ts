@@ -16,6 +16,7 @@ import {
 	isRecord,
 	posthorseDetails,
 	presentText,
+	safeJsonStringify,
 	type MessageLike,
 	type PolicyContext,
 	type ProjectedEntry,
@@ -32,7 +33,6 @@ import {
 	recoveryEvidenceCollector,
 	sessionBranchMetadata,
 } from "./host.ts";
-import { safeJsonStringify } from "./message-text.ts";
 import {
 	capacityError,
 	registerContextCommands,
@@ -68,6 +68,10 @@ import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-ta
 
 function explicitReset(event: TurnEndEvent, summary: string, limit: () => number): BoundaryResult {
 	if (summary.length > limit()) {
+		const content =
+			event.context.pendingMessages.length > 0
+				? "Posthorse reset deferred: queued messages leave too little room for the requested handoff. The current context is unchanged; process those messages, then retry with a shorter handoff."
+				: "Posthorse reset deferred: too little fresh context capacity for the requested handoff. The current context is unchanged; save fuller state in notes and retry with a shorter handoff or lower compaction.reserveTokens.";
 		return {
 			entries: [
 				...event.entries,
@@ -75,8 +79,7 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 					type: "custom_message",
 					customType: RESET_DEFERRED_TYPE,
 					display: true,
-					content:
-						"Posthorse reset deferred: queued messages leave too little room for the requested handoff. The current context is unchanged; process those messages, then request a shorter handoff.",
+					content,
 				},
 			],
 		};
@@ -221,7 +224,11 @@ function registerReminderFilter(
 				? event.messages.filter((message, index) => !removable(message, index))
 				: event.messages;
 		if (newlySuppressedIds.length > 0) {
-			persistSuppressedReminders(pi, newlySuppressedIds);
+			try {
+				persistSuppressedReminders(pi, newlySuppressedIds);
+			} catch (error) {
+				reportPersistenceFailure(ctx, error);
+			}
 		}
 		const summaryIndex = filtered.findIndex((message) => message.role !== "system");
 		const summary = filtered[summaryIndex];
@@ -289,6 +296,15 @@ function reportAutomaticFailure(ctx: ExtensionContext, error: unknown): void {
 	const message = `Posthorse automatic rollover cancelled: ${detail}`;
 	if (ctx.hasUI) {
 		ctx.ui.notify(message, "error");
+	} else {
+		console.error(message);
+	}
+}
+function reportPersistenceFailure(ctx: ExtensionContext, error: unknown): void {
+	const detail = error instanceof Error ? error.message : safeJsonStringify(error);
+	const message = `Posthorse could not persist suppressed reminders: ${detail}`;
+	if (ctx.hasUI) {
+		ctx.ui.notify(message, "warning");
 	} else {
 		console.error(message);
 	}
@@ -464,7 +480,7 @@ function prepareRollover(
 		throw new Error(
 			event.reason === "manual"
 				? capacityError("rollover", capacity.pendingMessages.length > 0)
-				: "Too little fresh context capacity for a rollover recovery record.",
+				: "Too little fresh context capacity for a rollover recovery record. Lower compaction.reserveTokens, reduce active tool declarations, or shorten the system prompt, then retry.",
 		);
 	}
 	if (compactionCancelled(event, ctx)) {
@@ -579,9 +595,8 @@ export function registerRollover(
 		if (isToolOnlyHost(ctx)) {
 			return;
 		}
-		const { reset, terminates } = resetRequests.settle(event.toolResults, {
-			aborted: event.outcome === "aborted" || ctx.signal?.aborted === true,
-		});
+		const aborted = event.outcome === "aborted" || ctx.signal?.aborted === true;
+		const { reset, terminates } = resetRequests.settle(event.toolResults, { aborted });
 		const host = policy(ctx);
 		if (keepsContext(event, reset)) {
 			return;
@@ -592,6 +607,9 @@ export function registerRollover(
 					pendingMessages: event.context.pendingMessages,
 				}),
 			);
+		}
+		if (aborted) {
+			return;
 		}
 		const fallback = thresholdFallback(pi, event, ctx, { ...capacity, host });
 		if (fallback.kind === "draft") {

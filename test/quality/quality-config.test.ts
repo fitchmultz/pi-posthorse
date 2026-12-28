@@ -25,7 +25,10 @@ function configurationFixture() {
 	const files = {
 		[CI]: {
 			jobs: {
-				resolve: shared("resolve-hosts.yml"),
+				resolve: {
+					...shared("resolve-hosts.yml"),
+					with: { "automation-ref": "${{ inputs.automation-ref }}" },
+				},
 				qualify: {
 					steps: [
 						{

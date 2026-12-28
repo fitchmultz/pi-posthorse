@@ -31,7 +31,11 @@ export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHAR
 /** The extra result from --max-count distinguishes a complete list from overflow. */
 export const MAX_INDEX_ROWS = 65_536;
 const misses = new StatCache<boolean>(4096);
-const matches = new StatCache<readonly number[]>(32);
+const matches = new StatCache<readonly number[]>({
+	maxEntries: 128,
+	maxWeight: 32 * MAX_INDEX_ROWS,
+	weight: (starts) => starts.length,
+});
 export type ArchiveOffsets = {
 	readonly starts: readonly number[];
 	readonly info: FileStatFingerprint;

@@ -7,40 +7,82 @@ import type {
 	ToolCall,
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import { NOTE_RECEIPT } from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
-import { NotePath, NoteText } from "./notes-pane.tsx";
+import { NotePath, NoteText, isConversationKey } from "./notes-pane.tsx";
 import styles from "./posthorse.module.css";
 
 function argument(call: CardCall, name: string): string | undefined {
+	const kept = call.subject?.[name];
+	if (typeof kept === "string") {
+		return kept;
+	}
 	const value = call.args.kind === "object" ? call.args.value[name] : undefined;
 	return typeof value === "string" ? value : undefined;
 }
 
+function noteConversation({ details, subject }: ToolCall) {
+	if (
+		typeof details === "object" &&
+		details !== null &&
+		"conversation" in details &&
+		isConversationKey(details.conversation)
+	) {
+		return details.conversation;
+	}
+	return isConversationKey(subject?.conversation) ? subject.conversation : undefined;
+}
+
+function noteOp(call: CardCall): string | undefined {
+	const op = argument(call, "op");
+	if (op !== undefined) {
+		return op;
+	}
+	return call.args.kind === "object" ? "list" : undefined;
+}
+
 function noteLabel(call: CardCall, running: boolean): Label {
-	switch (argument(call, "op") ?? "list") {
+	const op = noteOp(call);
+	if (op === undefined) {
+		return { kind: "tool", verb: messages.message(running ? "usingNotes" : "usedNotes") };
+	}
+	const object = argument(call, op === "search" ? "query" : "path");
+	const label = (kind: Label["kind"], verb: Label["verb"]): Label =>
+		object === undefined ? { kind, verb } : { kind, verb, object };
+	switch (op) {
 		case "read":
-			return { kind: "read", verb: messages.message(running ? "reading" : "read") };
+			return label("read", messages.message(running ? "reading" : "read"));
 		case "search":
-			return { kind: "search", verb: messages.message(running ? "searching" : "searched") };
+			return label("search", messages.message(running ? "searching" : "searched"));
 		case "append":
-			return { kind: "edit", verb: messages.message(running ? "appending" : "appended") };
+			return label("edit", messages.message(running ? "appending" : "appended"));
 		case "write":
-			return {
-				kind: "edit",
-				verb:
-					argument(call, "content") === ""
-						? messages.message(running ? "clearing" : "cleared")
-						: messages.message(running ? "saving" : "saved"),
-			};
+			return label(
+				"edit",
+				argument(call, "content") === ""
+					? messages.message(running ? "clearing" : "cleared")
+					: messages.message(running ? "saving" : "saved"),
+			);
 		default:
-			return { kind: "read", verb: messages.message(running ? "listing" : "listed") };
+			return label("read", messages.message(running ? "listing" : "listed"));
 	}
 }
 
 function PlainOutput({ call }: { call: ToolCall }) {
-	return call.output === "" ? null : (
-		<div className={styles.plain} data-selectable="">
-			{call.output}
+	const output =
+		call.output === ""
+			? call.diagnostics
+					.filter((each) => each.severity === "error")
+					.map((each) => each.message)
+					.join("\n")
+			: call.output;
+	if (output === "") {
+		return null;
+	}
+	const failed = call.status === "error" || call.status === "interrupted";
+	return (
+		<div className={styles.plain} data-selectable="" role={failed ? "alert" : undefined}>
+			{output}
 		</div>
 	);
 }
@@ -51,7 +93,7 @@ function count(value: string): number {
 
 /** The Durable tool returns a versioned receipt or file header and the same suffix on list rows. */
 function revision(line: string) {
-	const [, path, version, bytes] = /^(.*) \(v(\d+), ([\d,]+) bytes\)$/u.exec(line) ?? [];
+	const [, path, version, bytes] = /^(.*) \(v(\d+), ([\d,]+) bytes?\)$/u.exec(line) ?? [];
 	return path === undefined || version === undefined || bytes === undefined
 		? undefined
 		: { path, version: Number(version), bytes: count(bytes) };
@@ -59,6 +101,7 @@ function revision(line: string) {
 
 function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	const { t } = useMessages(messages);
+	const conversation = noteConversation(call);
 	const lines = call.output.split("\n");
 	const rows = lines.map((line) => {
 		if (!line.startsWith("- ")) {
@@ -71,7 +114,7 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 			}
 			return (
 				<li key={path}>
-					<NotePath path={path} />
+					<NotePath path={path} conversation={conversation} />
 					<div className={styles.excerpt}>{excerpt}</div>
 				</li>
 			);
@@ -82,7 +125,11 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 		}
 		return (
 			<li key={row.path}>
-				<NotePath path={row.path} metadata={t("revision", row.version, row.bytes)} />
+				<NotePath
+					path={row.path}
+					conversation={conversation}
+					metadata={t("revision", row.version, row.bytes)}
+				/>
 			</li>
 		);
 	});
@@ -130,28 +177,106 @@ function ReadPage({ output, path, offset }: { output: string; path: string; offs
 	);
 }
 
-function NoteToolDetail({ call }: { call: ToolCall }) {
+type OpKey = "opAppend" | "opList" | "opRead" | "opSearch" | "opWrite";
+
+function opWord(op: string | undefined): OpKey | null {
+	switch (op) {
+		case "list":
+			return "opList";
+		case "read":
+			return "opRead";
+		case "search":
+			return "opSearch";
+		case "write":
+			return "opWrite";
+		case "append":
+			return "opAppend";
+		case undefined:
+			return null;
+		default:
+			return null;
+	}
+}
+
+function ScriptNoteInputs({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
-	if (call.status !== "done") {
-		return <PlainOutput call={call} />;
-	}
-	const op = argument(call, "op");
-	if (op === "search" || op === "list") {
-		return <NoteRows call={call} search={op === "search"} />;
-	}
+	const op = opWord(noteOp(call));
 	const path = argument(call, "path");
-	if (path === undefined) {
+	const query = argument(call, "query");
+	const content =
+		call.args.kind === "object" && typeof call.args.value.content === "string"
+			? call.args.value.content
+			: undefined;
+	return (
+		<>
+			{op !== null && <div className={styles.meta}>{t(op)}</div>}
+			{query !== undefined && <div className={styles.meta}>{t("queryInput", query)}</div>}
+			{path !== undefined && (
+				<div className={styles.receipt}>
+					<NotePath path={path} conversation={noteConversation(call)} />
+				</div>
+			)}
+			{content !== undefined && content !== "" && <NoteText text={content} path={path} />}
+		</>
+	);
+}
+
+function CutNoteDetail({ call }: { call: ToolCall }) {
+	const { t } = useMessages(messages);
+	return (
+		<div className={styles.detail} data-selectable="">
+			<ScriptNoteInputs call={call} />
+			<p className={styles.meta} role="status">
+				{t("cutArguments")}
+			</p>
+			{call.status === "done" && call.output === "" && (
+				<p className={styles.meta} role="status">
+					{t("resultNotKept")}
+				</p>
+			)}
+			{(call.output !== "" || call.status !== "done") && <PlainOutput call={call} />}
+		</div>
+	);
+}
+
+function EmptyNoteDetail({ call }: { call: ToolCall }) {
+	const { t } = useMessages(messages);
+	return (
+		<div className={styles.detail} data-selectable="">
+			<ScriptNoteInputs call={call} />
+			<p className={styles.meta} role="status">
+				{t("resultNotKept")}
+			</p>
+		</div>
+	);
+}
+
+function SavedNoteDetail({ call, op }: { call: ToolCall; op: string | undefined }) {
+	const { t } = useMessages(messages);
+	const path = argument(call, "path");
+	if (path === undefined || (op === "read" && !call.output.startsWith(NOTE_RECEIPT.file))) {
 		return <PlainOutput call={call} />;
 	}
 	const header = revision(call.output.split("\n", 1)[0] ?? "");
 	const text = argument(call, "content");
 	const cleared = op === "write" && text === "";
-	const saved = op === "append" ? "appendReceipt" : "saveReceipt";
-	const action = op === "read" ? undefined : t(cleared ? "clearReceipt" : saved);
+	const saved: "appendReceipt" | "saveReceipt" =
+		op === "append" ? "appendReceipt" : "saveReceipt";
+	let action: string | undefined;
+	if (op !== "read") {
+		const actionKey: "appendReceipt" | "clearReceipt" | "saveReceipt" = cleared
+			? "clearReceipt"
+			: saved;
+		action = t(actionKey);
+	}
 	return (
 		<div className={styles.detail} data-selectable="">
 			<div className={styles.receipt}>
-				{cleared ? <span className={styles.path}>{path}</span> : <NotePath path={path} />}
+				{cleared ? (
+					<span className={styles.path}>{path}</span>
+				) : (
+					<NotePath path={path} conversation={noteConversation(call)} />
+				)}
 				<span className={styles.meta}>
 					{[action, header && t("revision", header.version, header.bytes)]
 						.filter(Boolean)
@@ -167,13 +292,35 @@ function NoteToolDetail({ call }: { call: ToolCall }) {
 	);
 }
 
+function NoteToolDetail({ call }: { call: ToolCall }) {
+	if (call.args.kind === "cut") {
+		return <CutNoteDetail call={call} />;
+	}
+	if (call.status !== "done") {
+		return <PlainOutput call={call} />;
+	}
+	if (call.output === "") {
+		return <EmptyNoteDetail call={call} />;
+	}
+	const op = noteOp(call);
+	if (op === "search" || op === "list") {
+		return <NoteRows call={call} search={op === "search"} />;
+	}
+	return <SavedNoteDetail call={call} op={op} />;
+}
+
 export const notesCard: ToolCard = {
 	describe: (call) => noteLabel(call, false),
 	running: (call) => noteLabel(call, true),
-	description: (call) => argument(call, argument(call, "op") === "search" ? "query" : "path"),
 	summary: (n, place) => ({ message: messages.message("uses", n, place), count: n }),
 	input: () => null,
 	detail: NoteToolDetail,
+	// Roam only reuses `detail` for whole arguments. A script's subject survives a cut.
+	callDetail: ({ call }) => (
+		<NoteToolDetail
+			call={{ ...call, output: call.error ?? call.output ?? "", images: [], diagnostics: [] }}
+		/>
+	),
 };
 
 function budget(output: string) {
@@ -186,6 +333,7 @@ function budget(output: string) {
 	}
 	const used = values.get("Active context usage");
 	const capacity = values.get("Context capacity");
+	const automatic = /^Automatic rollover: (\w+)/mu.exec(output)?.[1];
 	return {
 		used,
 		capacity,
@@ -195,29 +343,62 @@ function budget(output: string) {
 				: undefined,
 		remaining: values.get("Remaining until rollover"),
 		remainingCapacity: values.get("Remaining tokens"),
-		sessionTotal: values.get("Cumulative session tokens (not active occupancy)"),
+		sessionTotal:
+			values.get("Cumulative session tokens (not active context)") ??
+			values.get("Cumulative session tokens (not active occupancy)"),
 		line: values.get("Rollover line"),
 		reserve: values.get("Reserve"),
-		disabled: output.includes("Automatic rollover: disabled"),
+		automatic: automatic === "disabled" || automatic === "unknown" ? automatic : "enabled",
 		providerSummary: /^Provider summary: (auto|prefix|window)$/mu.exec(output)?.[1],
-	};
+	} as const;
 }
 
-function meterTone(share: number) {
+function meterTone(
+	used: number | undefined,
+	share: number,
+	line: number | undefined,
+	disabled: boolean,
+): "neutral" | "warning" | "negative" {
+	if (!disabled && used !== undefined && line !== undefined && line > 0) {
+		const ratio = used / line;
+		if (ratio < 0.8) {
+			return "neutral";
+		}
+		return ratio < 1 ? "warning" : "negative";
+	}
 	if (share < 0.8) {
 		return "neutral";
 	}
 	return share < 0.95 ? "warning" : "negative";
 }
 
+function providerSummaryLabel(mode: string, prefix: string, window: string): string {
+	if (mode === "prefix") {
+		return prefix;
+	}
+	if (mode === "window") {
+		return window;
+	}
+	return mode;
+}
+
 function BudgetToolDetail({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
-	if (call.status !== "done" || call.output === "") {
+	if (call.status !== "done") {
 		return <PlainOutput call={call} />;
+	}
+	if (call.output === "") {
+		return (
+			<div className={styles.detail} data-selectable="">
+				<p className={styles.meta} role="status">
+					{t("resultNotKept")}
+				</p>
+			</div>
+		);
 	}
 	const {
 		share,
-		disabled,
+		automatic,
 		used,
 		capacity,
 		remaining,
@@ -227,6 +408,7 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 		reserve,
 		providerSummary,
 	} = budget(call.output);
+	const disabled = automatic === "disabled";
 	const tokens = (value: number | undefined) =>
 		value === undefined ? t("unknown") : t("tokens", value);
 	const metric = (label: string, value: string) => (
@@ -241,7 +423,7 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 				<Meter.Root
 					aria-label={t("used")}
 					value={Math.min(share, 1) * 100}
-					semantic={meterTone(share)}
+					semantic={meterTone(used, share, line, disabled)}
 					render={(props) => (
 						<div {...props}>
 							{/* Supply the track directly: Base UI adds an inline-styled spacer by default. */}
@@ -271,8 +453,16 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 					metric(t("remainingCapacity"), tokens(remainingCapacity))}
 				{metric(t("capacity"), tokens(capacity))}
 				{sessionTotal !== undefined && metric(t("sessionTotal"), tokens(sessionTotal))}
-				{metric(t("automatic"), t(disabled ? "disabled" : "enabled"))}
-				{providerSummary !== undefined && metric(t("providerSummary"), providerSummary)}
+				{metric(t("automatic"), t(automatic))}
+				{providerSummary !== undefined &&
+					metric(
+						t("providerSummary"),
+						providerSummaryLabel(
+							providerSummary,
+							t("providerSummaryPrefix"),
+							t("providerSummaryWindow"),
+						),
+					)}
 			</dl>
 		</div>
 	);
@@ -283,8 +473,8 @@ export const budgetCard: ToolCard = {
 	describe: () => ({ kind: "agent", verb: messages.message("checked") }),
 	running: () => ({ kind: "agent", verb: messages.message("checking") }),
 	description(call) {
-		const { share, remaining, remainingCapacity, disabled } = budget(call.output);
-		if (disabled) {
+		const { share, remaining, remainingCapacity, automatic } = budget(call.output);
+		if (automatic === "disabled") {
 			return messages.message("off", remainingCapacity ?? null);
 		}
 		if (remaining !== undefined) {
@@ -294,33 +484,4 @@ export const budgetCard: ToolCard = {
 	},
 	input: () => null,
 	detail: BudgetToolDetail,
-};
-
-export const newContextCard: ToolCard = {
-	summary: (n, place) => ({ message: messages.message("starts", n, place), count: n }),
-	describe: () => ({ kind: "agent", verb: messages.message("started") }),
-	running: () => ({ kind: "agent", verb: messages.message("starting") }),
-	input: () => null,
-	detail: ({ call }) => {
-		const handoff = argument(call, "handoff");
-		return handoff !== undefined && call.status !== "error" ? (
-			<NoteText text={handoff} />
-		) : (
-			<PlainOutput call={call} />
-		);
-	},
-};
-
-export const historyCard: ToolCard = {
-	summary: (n, place) => ({ message: messages.message("history", n, place), count: n }),
-	describe: (call) =>
-		argument(call, "op") === "search"
-			? { kind: "search", verb: messages.message("searchedHistory") }
-			: { kind: "read", verb: messages.message("readHistory") },
-	running: (call) =>
-		argument(call, "op") === "search"
-			? { kind: "search", verb: messages.message("searchingHistory") }
-			: { kind: "read", verb: messages.message("readingHistory") },
-	description: (call) => argument(call, "query"),
-	input: () => null,
 };

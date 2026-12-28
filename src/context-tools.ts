@@ -1,6 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { toolCards, type PosthorseDisplay } from "../ui.ts";
 import {
 	budgetFor,
 	freshPayloadChars,
@@ -11,7 +10,8 @@ import {
 import { activeGuidanceTools } from "./guidance.ts";
 import { isToolOnlyHost } from "./host.ts";
 import { EMPTY_HANDOFF, MAX_HANDOFF_CHARS, formatCount, type PolicyContext } from "./contracts.ts";
-import { textResult, type TextResult } from "./ui/display.ts";
+import { toolCards } from "./ui/cards.ts";
+import { textResult, type PosthorseDisplay, type TextResult } from "./ui/display.ts";
 
 function rolloverStatus(budget: Budget | undefined): "disabled" | "enabled" | "unsupported" {
 	return budget?.state ?? "disabled";
@@ -66,7 +66,7 @@ export function registerContextTools(
 		label: "New Context",
 		...toolCards("new_context"),
 		description:
-			"Optionally request a deliberate clean context reset once the current foreground tools succeed; retains no prior messages, unlike automatic rollover. Not required after a notes reminder. Background work continues. Earlier conversation stays recoverable through history. Put continuation state in handoff, or save fuller state in notes first.",
+			"Optionally request a deliberate clean context reset once the current foreground tools succeed; retains no prior messages, unlike a rollover that keeps recent messages. Background work continues. Earlier conversation stays recoverable through history. Put continuation state in handoff, or save fuller state in notes first. Do not reset only because a reminder arrived.",
 		promptSnippet: "optionally request a clean context reset with an optional handoff",
 		parameters: Type.Object(
 			{
@@ -106,7 +106,7 @@ export function registerContextTools(
 		label: "Context Remaining",
 		...toolCards("get_context_remaining"),
 		description:
-			"Estimate tokens left before Pi's automatic rollover and the configured context limit. Check before reporting remaining space or changing your work plan because of context limits. A notes-only reminder may arrive before rollover on a working turn; continue afterward and let rollover happen automatically. No routine checks are needed.",
+			"Estimate tokens left before the configured context limit and, when automatic rollover is enabled, Pi's automatic rollover line. Check before reporting remaining space or changing your work plan because of context limits. A notes reminder may arrive on a working turn when reminders are enabled; continue afterward, and let automatic rollover happen when it applies. No routine checks are needed.",
 		promptSnippet:
 			"verify remaining context before reporting a token count or changing plans because of context limits",
 		parameters: Type.Object({}, { additionalProperties: false }),

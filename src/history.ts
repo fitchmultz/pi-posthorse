@@ -4,16 +4,21 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	type SessionEntry,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { Type, type Static, type TSchema } from "typebox";
+import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { toolCards } from "../ui.ts";
-import { isRecord, type Immutable, type PolicyContext, type ProjectedEntry } from "./contracts.ts";
+import {
+	HISTORY_SEARCH_DEFAULT_LIMIT,
+	HISTORY_SEARCH_MAX_LIMIT,
+	prepareHistoryArguments,
+	type Immutable,
+	type PolicyContext,
+	type ProjectedEntry,
+} from "./contracts.ts";
 import { sessionBranchMetadata } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
-
-export const DEFAULT_SEARCH_LIMIT = 10;
-export const MAX_SEARCH_LIMIT = 50;
+import { toolCards } from "./ui/cards.ts";
 
 const historyParameters = Type.Object(
 	{
@@ -34,7 +39,7 @@ const historyParameters = Type.Object(
 		),
 		limit: Type.Optional(
 			Type.Integer({
-				description: `Search only: maximum results per page (1–${MAX_SEARCH_LIMIT}, default ${DEFAULT_SEARCH_LIMIT}). Omit for read; use its returned offset and imageOffset, if shown.`,
+				description: `Search only: maximum results per page (1–${HISTORY_SEARCH_MAX_LIMIT}, default ${HISTORY_SEARCH_DEFAULT_LIMIT}). Omit for read; use its returned offset and imageOffset, if shown.`,
 				minimum: 1,
 			}),
 		),
@@ -61,18 +66,6 @@ const historyParameters = Type.Object(
 	{ additionalProperties: false },
 );
 export type HistoryParams = Immutable<Static<typeof historyParameters>>;
-function prepareHistoryArguments(args: unknown): unknown {
-	if (!isRecord(args) || !Object.hasOwn(args, "operation") || args.operation === undefined) {
-		return args;
-	}
-	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== args.operation) {
-		return args;
-	}
-	const { operation, ...rest } = args;
-	return { ...rest, op: operation };
-}
-const historyToolParameters: TSchema = historyParameters;
-
 export type HistorySnapshot = {
 	readonly branch: readonly SessionEntry[];
 	readonly projection: () => readonly ProjectedEntry[];
@@ -108,7 +101,7 @@ export function registerHistory(
 	pages: PageAccess,
 	sdk?: unknown,
 ): void {
-	pi.registerTool({
+	const historyTool: ToolDefinition = {
 		name: "history",
 		label: "History",
 		...toolCards("history", prepareHistoryArguments),
@@ -118,7 +111,7 @@ export function registerHistory(
 		promptGuidelines: [
 			"Use history search first, then history read with the entry id exactly as printed",
 		],
-		parameters: historyToolParameters,
+		parameters: historyParameters,
 		prepareArguments: prepareHistoryArguments,
 		async execute(...[, rawParams, signal, , ctx]) {
 			if (!Check(historyParameters, rawParams)) {
@@ -139,5 +132,6 @@ export function registerHistory(
 				sdk,
 			});
 		},
-	});
+	};
+	pi.registerTool(historyTool);
 }
