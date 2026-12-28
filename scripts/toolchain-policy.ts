@@ -34,9 +34,9 @@ function verifyToolchain(root: string): void {
 		);
 	}
 	const nodeMajor = process.versions.node.split(".")[0];
-	if (nodeMajor !== "24" && nodeMajor !== "26") {
+	if (nodeMajor !== "26") {
 		throw new Error(
-			`Toolchain policy: repository verification requires Node 24 or 26, got ${process.versions.node}. Runtime support in package.json engines is unchanged.`,
+			`Toolchain policy: repository verification requires Node 26, got ${process.versions.node}.`,
 		);
 	}
 	console.log(

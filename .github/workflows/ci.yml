@@ -62,7 +62,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          node-version: "26"
           check-latest: true
           cache: npm
       - name: Install native and npm dependencies
@@ -130,7 +130,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: node
         with:
-          node-version: "24"
+          node-version: "26"
           check-latest: true
           cache: npm
           cache-dependency-path: |
@@ -267,7 +267,7 @@ jobs:
           OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
           AUTOMATION_REF: ${{ needs.resolve.outputs.automation-ref }}
-          LANES: '[{"os":"ubuntu-26.04","host":"static","node":"24"},{"os":"macos-latest","host":"locked","node":"24"},{"os":"ubuntu-26.04","host":"official","node":"24"},{"os":"ubuntu-26.04","host":"floor","node":"24"},{"os":"ubuntu-26.04","host":"fork","node":"24"}]'
+          LANES: '[{"os":"ubuntu-26.04","host":"static","node":"26"},{"os":"macos-latest","host":"locked","node":"26"},{"os":"ubuntu-26.04","host":"official","node":"26"},{"os":"ubuntu-26.04","host":"floor","node":"26"},{"os":"ubuntu-26.04","host":"fork","node":"26"}]'
         run: |
           jq -n '{testedSha:env.GITHUB_SHA, testedTree:env.TREE, prHead:env.PR_HEAD, prBase:env.PR_BASE,
             officialVersion:env.OFFICIAL_VERSION, forkRef:env.FORK_REF, automationRef:env.AUTOMATION_REF,

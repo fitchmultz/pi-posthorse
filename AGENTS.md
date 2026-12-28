@@ -28,7 +28,7 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 
 - Docs: `npm run format:check`. Host checks: `npm run check:compat` (typecheck and tests).
 - Run `npm run check:assets` with Ruff, ty, ShellCheck, and actionlint on `PATH` for the comparison harness, release script, and workflows. Use `ruff format --no-cache ARTIFACTS/controlled-comparison/harness` to format Python. Run `npm run quality:probes` after changing verification policy.
-- Run `npm ci --ignore-scripts` and invoke `npm run verify` with Node 24 or 26 and the exact npm version declared in `package.json#packageManager` (`scripts/toolchain-policy.ts` rejects mismatched invoking npm binaries):
+- Run `npm ci --ignore-scripts` and invoke `npm run verify` with Node 26 and the exact npm version declared in `package.json#packageManager` (`scripts/toolchain-policy.ts` rejects mismatched invoking npm binaries):
   ```bash
   BASH_ENV=/dev/null npm exec --yes --package="$(node -p 'require("./package.json").packageManager')" -- npm run verify
   ```

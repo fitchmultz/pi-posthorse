@@ -22,7 +22,7 @@ export async function build(esbuild) {
 		bundle: true,
 		format: "esm",
 		platform: "node",
-		target: "node24",
+		target: "node26",
 		splitting: true,
 		packages: "external",
 	});
