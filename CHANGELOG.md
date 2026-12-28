@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.112 - 2026-12-28
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: adopt baseline 1.5, Oxlint and Oxfmt 6.2, and Python 1.4 (#328) ([3d252e1](https://github.com/fitchmultz/pi-posthorse/commit/3d252e1da3e656a2a948bcdd543a8de22c360aee))
+
+### What's Changed
+
+- chore: migrate to FitchHub standards v1.5 / v6.2 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/328
+- feat: add Pi Durable extension, Pi Roam plugin, and tool-host isolation by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/329
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.111...v0.10.112
+
 ## 0.10.111 - 2026-12-27
 
 <!-- npm-release:unreleased:start -->
