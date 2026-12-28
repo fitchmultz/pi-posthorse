@@ -61,8 +61,8 @@ function utf8ByteLength(text: string): number {
 	return encoder.encode(text).byteLength;
 }
 
-async function sha256Hex(text: string): Promise<string> {
-	const digest = await crypto.subtle.digest("SHA-256", encoder.encode(text));
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", bytes);
 	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
 		"",
 	);
@@ -368,19 +368,20 @@ async function handleWrite(
 		);
 	}
 	const content = args.content;
-	const contentDigest = await sha256Hex(content);
+	const encoded = encoder.encode(content);
 	const receiptKey = makeReceiptKey(args, api);
 	const prior = await api.snapshot(docs.receipt, api.conversationId, receiptKey, context);
 	if (prior?.applied === true) {
-		return replayReceiptResult(prior, "write", path, content, contentDigest);
+		return replayReceiptResult(prior, "write", path, content, await sha256Hex(encoded));
 	}
-	const bytes = utf8ByteLength(content);
+	const bytes = encoded.byteLength;
 	if (bytes > maxNoteBytes) {
 		return textResult(
 			`Note ${path} exceeds ${formatCount(maxNoteBytes)} UTF-8 bytes (${formatCount(bytes)} bytes).`,
 			true,
 		);
 	}
+	const contentDigest = await sha256Hex(encoded);
 	const now = api.now();
 	return api.commit(async (tx) => {
 		const receipt = await tx.doc(docs.receipt, api.conversationId, receiptKey, receiptKey);
@@ -436,19 +437,20 @@ async function handleAppend(
 		throw new ToolValidationError('"append" requires non-empty "content".');
 	}
 	const added = args.content;
-	const contentDigest = await sha256Hex(added);
+	const encoded = encoder.encode(added);
 	const receiptKey = makeReceiptKey(args, api);
 	const prior = await api.snapshot(docs.receipt, api.conversationId, receiptKey, context);
 	if (prior?.applied === true) {
-		return replayReceiptResult(prior, "append", path, added, contentDigest);
+		return replayReceiptResult(prior, "append", path, added, await sha256Hex(encoded));
 	}
-	const addedBytes = utf8ByteLength(added);
+	const addedBytes = encoded.byteLength;
 	if (addedBytes > maxNoteBytes) {
 		return textResult(
 			`Append to ${path} exceeds ${formatCount(maxNoteBytes)} UTF-8 bytes (${formatCount(addedBytes)} bytes).`,
 			true,
 		);
 	}
+	const contentDigest = await sha256Hex(encoded);
 	const now = api.now();
 	return api.commit(async (tx) => {
 		const receipt = await tx.doc(docs.receipt, api.conversationId, receiptKey, receiptKey);
