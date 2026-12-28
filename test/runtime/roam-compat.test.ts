@@ -499,6 +499,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		);
 		assert.match(full, /Remaining capacity.*0 tokens/su);
 		assert.match(full, /Provider summary.*window/su);
+		assert.match(budget("Provider summary: auto"), /Provider summary.*<dd>auto<\/dd>/su);
 		assert.doesNotMatch(full, /Session total/u);
 		assert.match(
 			check(
@@ -569,7 +570,12 @@ await test("posthorse.json updates Roam's compaction settings and budget without
 		);
 		await harness.harness(ctx);
 		const settings = await harness.host.registry(HarnessSettings, ctx);
-		const actual = settings.value.compaction;
+		const initial = await roam.api.until(
+			settings,
+			(value) => value.compaction?.reserveTokens === 64_000,
+			ctx,
+		);
+		const actual = initial.compaction;
 		assert.equal(actual?.reserveTokens, 64_000);
 		assert.equal(actual.keepRecentTokens, 30_000);
 		assert.equal(actual.backgroundTokens, 0);
