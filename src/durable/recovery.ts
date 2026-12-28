@@ -455,24 +455,42 @@ async function resolveRecoverySummary(
 		hostKind: negotiated.hostKind,
 		roamInputHelpers,
 	});
-	return api.memo<string>(memoKey, candidate, context);
+	try {
+		return await api.memo<string>(memoKey, candidate, context);
+	} catch (error) {
+		if (context.abortSignal?.aborted === true) {
+			throw error;
+		}
+		// A failed memo write doesn't invalidate the notes, edits, or authors already read.
+		return candidate;
+	}
 }
 
 function inMemoryRecovery(
 	compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
 	hostKind: PosthorseHostKind,
+	roamInputHelpers: RoamInputHelpers | undefined,
 ): string {
-	try {
-		return buildDurableRecoveryRecord({
+	const build = (helpers: RoamInputHelpers | undefined) =>
+		buildDurableRecoveryRecord({
 			messages: compaction.messages,
 			entries: compaction.entries,
 			postCutEntries: [],
 			notesIndex: undefined,
-			roamInputHelpers: undefined,
+			roamInputHelpers: helpers,
 			hostKind,
 			historyPointer: "check the available tools for conversation history",
 			historyAvailable: false,
 		});
+	if (roamInputHelpers !== undefined) {
+		try {
+			return build(roamInputHelpers);
+		} catch {
+			// A broken author helper must not turn an unverified envelope into owner text.
+		}
+	}
+	try {
+		return build(undefined);
 	} catch {
 		return AUTO_HANDOFF_PREFIX;
 	}
@@ -514,6 +532,7 @@ export function createBeforeCompactHook(
 					summary: inMemoryRecovery(
 						compaction,
 						roamInputHelpers === undefined ? negotiated.hostKind : "roam",
+						roamInputHelpers,
 					),
 				};
 			}

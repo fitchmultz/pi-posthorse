@@ -1241,7 +1241,11 @@ await test("overflow recovers from storage failures without a model summary and 
 		AgentDoc,
 	};
 	const docs = createDurableNoteDocs(primitives);
-	const hookReg = createBeforeCompactHook(primitives, docs, negotiated);
+	const hookReg = createBeforeCompactHook(primitives, docs, negotiated, {
+		inputAuthor: (entry) => (entry.kind === "pi.user" ? { kind: "person" } : undefined),
+		drawnInput: () => undefined,
+		saidParts: (parts) => parts,
+	});
 	function hasBeforeCompact(
 		handlers: object,
 	): handlers is Pick<CompactionHooks, "beforeCompact"> {
@@ -1252,11 +1256,12 @@ await test("overflow recovers from storage failures without a model summary and 
 	}
 	const capturedBeforeCompact = hookReg.handlers.beforeCompact;
 
-	for (const failure of ["memo", "entries"] as const) {
-		await t.test(failure, async () => {
+	for (const failure of ["memo", "entries", "memo persistence"] as const) {
+		await t.test(failure, async (probeTest) => {
 			let attempts = 0;
 			const probe = defineExtension({
 				name: "recovery-probe",
+				tools: makeExtension().tools ?? [],
 				hooks: [
 					hook(CompactionTask, {
 						async beforeCompact(compaction, api, context) {
@@ -1282,6 +1287,14 @@ await test("overflow recovers from storage failures without a model summary and 
 								attempts++;
 								return Promise.reject(new Error(`${failure} offline`));
 							};
+							if (failure === "memo persistence") {
+								// Let the lookup and all recovery reads succeed. Reject only the
+								// second memo call, after the candidate has been assembled.
+								probeTest.mock
+									.method(api, "memo")
+									.mock.mockImplementationOnce(fail, 1);
+								return capturedBeforeCompact(compaction, api, context);
+							}
 							const failingApi = {
 								...api,
 								agent: api.agent.bind(api),
@@ -1306,6 +1319,15 @@ await test("overflow recovers from storage failures without a model summary and 
 					{ model: { provider: "faux", modelId: "faux-1" } },
 					BACKGROUND_CONTEXT,
 				);
+				await root.commit(async (tx) => {
+					const index = await tx.doc(docs.index, root.id);
+					index.entries.push({
+						path: "saved-plan.md",
+						updatedAt: 1,
+						bytes: 42,
+						version: 3,
+					});
+				}, BACKGROUND_CONTEXT);
 				faux.setResponses([
 					fauxAssistantMessage("seed before overflow"),
 					fauxAssistantMessage("", {
@@ -1337,6 +1359,9 @@ await test("overflow recovers from storage failures without a model summary and 
 				const { body } = stripDurableSummaryEnvelope(block.text);
 				assert.ok(body.startsWith(AUTO_HANDOFF_PREFIX));
 				assert.ok(body.includes("Owner goal before overflow"));
+				if (failure === "memo persistence") {
+					assert.match(body, /saved-plan\.md \(v3, 42 bytes\)/u);
+				}
 				assert.ok(body.length <= MAX_AUTOMATIC_HANDOFF_CHARS);
 				assert.equal(faux.state.callCount, 3);
 			} finally {

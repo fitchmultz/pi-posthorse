@@ -260,7 +260,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		const session = id;
 		function check(
 			name: string,
-			args: Record<string, string>,
+			args: Record<string, string | number>,
 			output: string,
 			kind: string,
 			running: string,
@@ -348,6 +348,16 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			),
 			/v3 · 13 bytes.*Plan.*Partial read: characters 0–4 of 13\.<\/footer>/su,
 		);
+		const tail = check(
+			"notes",
+			{ op: "read", path, offset: 9 },
+			"File: task.md (v3, 13 bytes)\nDone",
+			"read",
+			"Reading task note",
+			"Read task note",
+			path,
+		);
+		assert.match(tail, /Done.*Partial read: characters 10–13\.<\/footer>/su);
 		assert.match(
 			check(
 				"notes",
@@ -440,6 +450,19 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			),
 			/role="meter"/u,
 		);
+		const disabled = budget(
+			"Context capacity: 16,000 tokens\nActive context usage: 3,000 tokens\nRemaining tokens: 13,000\nAutomatic rollover: disabled\nCumulative session tokens (not active occupancy): 45,678",
+			"13,000 tokens remaining · Automatic rollover disabled",
+		);
+		assert.match(disabled, /Remaining capacity.*13,000 tokens/su);
+		assert.match(disabled, /Session total.*45,678 tokens/su);
+		assert.match(disabled, /aria-valuetext="19%"/u);
+		const full = budget(
+			"Context capacity: 16,000 tokens\nActive context usage: 16,000 tokens\nRemaining tokens: 0 tokens\nRemaining until rollover: 0 tokens",
+			"≈0 tokens to rollover · 100% used",
+		);
+		assert.match(full, /Remaining capacity.*0 tokens/su);
+		assert.doesNotMatch(full, /Session total/u);
 		assert.match(
 			check(
 				"new_context",

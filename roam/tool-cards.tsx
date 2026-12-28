@@ -101,7 +101,12 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	);
 }
 
-function ReadPage({ output, path }: { output: string; path: string }) {
+function readOffset(call: CardCall): number {
+	const offset = call.args.kind === "object" ? call.args.value.offset : undefined;
+	return typeof offset === "number" ? offset : 0;
+}
+
+function ReadPage({ output, path, offset }: { output: string; path: string; offset: number }) {
 	const { t } = useMessages(messages);
 	const page = output.slice(output.indexOf("\n") + 1);
 	const footer =
@@ -109,12 +114,16 @@ function ReadPage({ output, path }: { output: string; path: string }) {
 			page,
 		);
 	const [, start, end, total] = footer ?? [];
+	let caption: string | undefined;
+	if (start !== undefined && end !== undefined && total !== undefined) {
+		caption = t("partial", start, end, total);
+	} else if (offset > 0 && page.length > 0) {
+		caption = t("tail", offset + 1, offset + page.length);
+	}
 	return (
 		<>
 			<NoteText text={page.slice(0, footer?.index)} path={path} />
-			{start !== undefined && end !== undefined && total !== undefined && (
-				<footer className={styles.meta}>{t("partial", start, end, total)}</footer>
-			)}
+			{caption !== undefined && <footer className={styles.meta}>{caption}</footer>}
 		</>
 	);
 }
@@ -148,7 +157,7 @@ function NoteToolDetail({ call }: { call: ToolCall }) {
 				</span>
 			</div>
 			{op === "read" ? (
-				<ReadPage output={call.output} path={path} />
+				<ReadPage output={call.output} path={path} offset={readOffset(call)} />
 			) : (
 				text !== undefined && !cleared && <NoteText text={text} path={path} />
 			)}
@@ -168,7 +177,7 @@ export const notesCard: ToolCard = {
 function budget(output: string) {
 	const values = new Map<string, number>();
 	for (const line of output.split("\n")) {
-		const [, label, value] = /^([^:]+): ([\d,]+) tokens$/u.exec(line) ?? [];
+		const [, label, value] = /^([^:]+): ([\d,]+)(?: tokens)?$/u.exec(line) ?? [];
 		if (label !== undefined && value !== undefined) {
 			values.set(label, count(value));
 		}
@@ -183,6 +192,8 @@ function budget(output: string) {
 				? used / capacity
 				: undefined,
 		remaining: values.get("Remaining until rollover"),
+		remainingCapacity: values.get("Remaining tokens"),
+		sessionTotal: values.get("Cumulative session tokens (not active occupancy)"),
 		line: values.get("Rollover line"),
 		reserve: values.get("Reserve"),
 		disabled: output.includes("Automatic rollover: disabled"),
@@ -201,7 +212,17 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 	if (call.status !== "done" || call.output === "") {
 		return <PlainOutput call={call} />;
 	}
-	const { share, disabled, used, capacity, remaining, line, reserve } = budget(call.output);
+	const {
+		share,
+		disabled,
+		used,
+		capacity,
+		remaining,
+		remainingCapacity,
+		sessionTotal,
+		line,
+		reserve,
+	} = budget(call.output);
 	const tokens = (value: number | undefined) =>
 		value === undefined ? t("unknown") : t("tokens", value);
 	const metric = (label: string, value: string) => (
@@ -238,11 +259,14 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 				/>
 			)}
 			<dl className={styles.metrics}>
-				{metric(t("remaining"), disabled ? t("disabled") : tokens(remaining))}
-				{metric(t("line"), disabled ? t("disabled") : tokens(line))}
+				{!disabled && metric(t("remaining"), tokens(remaining))}
+				{!disabled && metric(t("line"), tokens(line))}
 				{metric(t("used"), tokens(used))}
-				{metric(t("reserve"), disabled ? t("disabled") : tokens(reserve))}
+				{!disabled && metric(t("reserve"), tokens(reserve))}
+				{remainingCapacity !== undefined &&
+					metric(t("remainingCapacity"), tokens(remainingCapacity))}
 				{metric(t("capacity"), tokens(capacity))}
+				{sessionTotal !== undefined && metric(t("sessionTotal"), tokens(sessionTotal))}
 				{metric(t("automatic"), t(disabled ? "disabled" : "enabled"))}
 			</dl>
 		</div>
@@ -254,9 +278,9 @@ export const budgetCard: ToolCard = {
 	describe: () => ({ kind: "agent", verb: messages.message("checked") }),
 	running: () => ({ kind: "agent", verb: messages.message("checking") }),
 	description(call) {
-		const { share, remaining, disabled } = budget(call.output);
+		const { share, remaining, remainingCapacity, disabled } = budget(call.output);
 		if (disabled) {
-			return messages.message("off");
+			return messages.message("off", remainingCapacity ?? null);
 		}
 		if (remaining !== undefined) {
 			return messages.message("headline", remaining, share ?? null);

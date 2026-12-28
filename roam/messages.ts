@@ -9,6 +9,8 @@ export const messages = posthorse.messages({
 		more: "More results available",
 		partial: (start: string, end: string, total: string) =>
 			`Partial read: characters ${start}–${end} of ${total}.`,
+		tail: (start: number, end: number) =>
+			`Partial read: characters ${formatNumber(start)}–${formatNumber(end)}.`,
 		loading: "Loading notes…",
 		unavailable: "Notes aren’t available",
 		missing: "This note is no longer available",
@@ -44,11 +46,16 @@ export const messages = posthorse.messages({
 		used: "Used",
 		reserve: "Reserve",
 		capacity: "Model capacity",
+		remainingCapacity: "Remaining capacity",
+		sessionTotal: "Session total",
 		automatic: "Automatic rollover",
 		enabled: "Enabled",
 		disabled: "Disabled",
 		unknown: "Unknown",
-		off: "Automatic rollover disabled",
+		off: (remaining: number | null) =>
+			remaining === null
+				? "Automatic rollover disabled"
+				: `${formatNumber(remaining)} ${remaining === 1 ? "token" : "tokens"} remaining · Automatic rollover disabled`,
 		usage: (share: number) => `${formatNumber(share, { style: "percent" })} used`,
 		headline: (tokens: number, share: number | null) =>
 			`≈${formatNumber(tokens)} ${tokens === 1 ? "token" : "tokens"} to rollover${share === null ? "" : ` · ${formatNumber(share, { style: "percent" })} used`}`,
