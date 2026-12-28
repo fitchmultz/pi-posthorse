@@ -4,6 +4,8 @@ import { posthorse } from "./plugin.ts";
 export const messages = posthorse.messages({
 	en: {
 		notes: "Notes",
+		checkpoint: "Checkpoint reminder",
+		checkpointDetail: "The agent was reminded to update task notes if needed and keep working.",
 		noNotes: "No task notes yet",
 		noMatches: "No matching notes",
 		more: "More results available",
@@ -49,6 +51,7 @@ export const messages = posthorse.messages({
 		remainingCapacity: "Remaining capacity",
 		sessionTotal: "Session total",
 		automatic: "Automatic rollover",
+		providerSummary: "Provider summary",
 		enabled: "Enabled",
 		disabled: "Disabled",
 		unknown: "Unknown",

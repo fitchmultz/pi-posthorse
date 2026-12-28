@@ -1,10 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { Models } from "@earendil-works/pi-ai";
-import type {
-	calculateContextTokens,
-	estimateMessageTokens,
-} from "@earendil-works/pi-ai/utils/estimate";
+import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
+import type { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type {
 	AgentDoc,
 	CompactionEntry,
@@ -44,7 +41,12 @@ export type PosthorseToolRegistration<
  */
 export interface PosthorseDurablePrimitives {
 	readonly calculateContextTokens: typeof calculateContextTokens;
-	readonly estimateMessageTokens: typeof estimateMessageTokens;
+	readonly estimateMessageTokens: (message: Message, model?: Model<Api>) => number;
+	readonly estimateContentTokens?: (message: Message, model?: Model<Api>) => number;
+	readonly calculateReplayContextTokens?: (
+		messages: readonly Message[],
+		options?: { readonly provider?: string; readonly model?: Model<Api> },
+	) => number;
 	readonly defineExtension: typeof defineExtension;
 	readonly defineTool: typeof defineTool;
 	readonly section: typeof section;
@@ -75,6 +77,11 @@ export interface PosthorseDurableOptions {
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly maxNoteBytes?: number;
 	readonly models?: Models | (() => Models);
+	/**
+	 * Fallback compaction settings for hosts that do not expose a resolved policy
+	 * (such as Official Pi 1.12.0). Standalone Durable hosts install
+	 * `createPosthorseSoftReminder()` on the host's own compaction settings.
+	 */
 	readonly compaction?: CompactionSettings | (() => CompactionSettings | undefined);
 }
 

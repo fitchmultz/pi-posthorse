@@ -2,6 +2,7 @@ import {
 	calculateContextTokens,
 	estimateMessageTokens,
 } from "@earendil-works/pi-ai/utils/estimate";
+import * as piDurable from "@earendil-works/pi-durable";
 import {
 	AgentDoc,
 	CompactionEntry,
@@ -17,6 +18,7 @@ import {
 	section,
 } from "@earendil-works/pi-durable";
 import { createPosthorseDurableExtensionWithPrimitives } from "./core.ts";
+import { hostTokenEstimators } from "./host.ts";
 import type {
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
@@ -25,7 +27,7 @@ import type {
 
 const DURABLE_PRIMITIVES: PosthorseDurablePrimitives = {
 	calculateContextTokens,
-	estimateMessageTokens,
+	...hostTokenEstimators(piDurable, estimateMessageTokens),
 	defineExtension,
 	defineTool,
 	section,
@@ -48,6 +50,12 @@ export function createPosthorseDurableExtension(
 }
 
 export { createPosthorseDurableExtensionWithPrimitives };
+export { POSTHORSE_SOFT_REMINDER_TEXT } from "../core-contracts.ts";
+export {
+	createPosthorseSoftReminder,
+	DEFAULT_SOFT_REMINDER_THRESHOLD,
+	POSTHORSE_REMINDER_ENTRY_KIND,
+} from "./reminder.ts";
 export { buildDurableRecoveryRecord, type DurableRecoveryBuildInput } from "./recovery.ts";
 export { classifyUniversalBoundary, type UniversalBoundaryRecord } from "../boundary-adapter.ts";
 export {

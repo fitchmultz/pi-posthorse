@@ -164,6 +164,8 @@ export const MIN_PAGE_CHARS = 1_000;
 export const PAGE_MARGIN_TOKENS = 1_000;
 export const ESTIMATED_IMAGE_CHARS = 4_800;
 export const REMINDER_TYPE = "posthorse-reminder";
+export const POSTHORSE_SOFT_REMINDER_TEXT =
+	"[posthorse] Routine task-note update. Update the task's current-state note if it is stale, or write one if the task has none, then continue with the next step in this run.";
 /** The session's model may answer an owner question; only the plain tool registration is owner provenance. */
 export const OWNER_QUESTION_TOOL = "ask_question";
 export const NESTED_QUESTION_TYPE = "fitch-kit-nested-question";

@@ -14,6 +14,7 @@ import {
 	stripDurableSummaryEnvelope,
 } from "../core-contracts.ts";
 import type { NegotiatedPosthorseComposition, PosthorseHostKind } from "../peer-contract.ts";
+import { isProviderSummaryRequest, type ProviderSummaryRequest } from "./host.ts";
 import type {
 	NoteIndexEntry,
 	NotesIndexState,
@@ -496,6 +497,16 @@ function inMemoryRecovery(
 	}
 }
 
+/** Only a concrete native request, not a configured preference, delegates this cut. */
+export function hostProviderSummaryRequest(
+	compaction: unknown,
+): ProviderSummaryRequest | undefined {
+	const request: unknown = isRecord(compaction)
+		? Reflect.get(compaction, "providerSummary")
+		: undefined;
+	return isProviderSummaryRequest(request) ? request : undefined;
+}
+
 /** Register a memoized, zero-model-call `CompactionTask.beforeCompact` hook. */
 export function createBeforeCompactHook(
 	primitives: PosthorseDurablePrimitives,
@@ -505,7 +516,10 @@ export function createBeforeCompactHook(
 ): HookRegistration {
 	return primitives.hook(primitives.CompactionTask, {
 		async beforeCompact(compaction, api, context) {
-			if (!shouldInterceptCompaction(compaction.reason, negotiated)) {
+			if (
+				!shouldInterceptCompaction(compaction.reason, negotiated) ||
+				hostProviderSummaryRequest(compaction) !== undefined
+			) {
 				return;
 			}
 			context.abortSignal?.throwIfAborted();

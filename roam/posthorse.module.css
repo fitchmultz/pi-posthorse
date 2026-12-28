@@ -1,3 +1,25 @@
+.reminder {
+	display: grid;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding: var(--semantic-dimension-space-padding-medium);
+	border: var(--semantic-dimension-border-width-default) solid
+		var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-small);
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	overflow-wrap: anywhere;
+}
+
+.reminder strong {
+	color: var(--semantic-color-text-primary);
+}
+
+@media (width < 48rem) {
+	.reminder {
+		padding: var(--semantic-dimension-space-padding-small);
+	}
+}
+
 .detail,
 .pane {
 	container-type: inline-size;

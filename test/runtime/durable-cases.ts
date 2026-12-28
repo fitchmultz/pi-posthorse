@@ -13,6 +13,7 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	type Message,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
@@ -54,6 +55,10 @@ import {
 	buildDurableRecoveryRecord,
 	createDefaultPeerCapabilities,
 	createPosthorseDurableExtension,
+	createPosthorseSoftReminder,
+	DEFAULT_SOFT_REMINDER_THRESHOLD,
+	POSTHORSE_REMINDER_ENTRY_KIND,
+	POSTHORSE_SOFT_REMINDER_TEXT,
 	type NoteBodyState,
 	type NotesIndexState,
 	type PosthorseDurableOptions,
@@ -61,7 +66,12 @@ import {
 } from "../../src/durable/index.ts";
 import { createDurableNoteDocs } from "../../src/durable/notes.ts";
 import { activeContextUsage } from "../../src/durable/core.ts";
-import { createBeforeCompactHook } from "../../src/durable/recovery.ts";
+import {
+	hostCompactionPolicy,
+	hostTokenEstimators,
+	storedProviderSummary,
+} from "../../src/durable/host.ts";
+import { createBeforeCompactHook, hostProviderSummaryRequest } from "../../src/durable/recovery.ts";
 import { negotiatePosthorseComposition } from "../../src/peer-contract.ts";
 
 function makeModels(contextWindow = 4_000) {
@@ -152,6 +162,224 @@ function toolResultError(
 function makeExtension(options: PosthorseDurableOptions = {}) {
 	return createPosthorseDurableExtension(options);
 }
+
+const WINDOW_POLICY = {
+	enabled: true,
+	reserveTokens: 2_000,
+	keepRecentTokens: 200,
+	backgroundTokens: 0,
+	pruneSearchTools: true,
+	providerSummary: "window",
+} as const;
+
+await test("run policy drives the prompt and budget, and a passive reminder reaches the next request", async () => {
+	for (const threshold of [0, -1, 1, Number.NaN, Number.POSITIVE_INFINITY]) {
+		assert.throws(() => createPosthorseSoftReminder({ threshold }), RangeError);
+	}
+	const softReminder = createPosthorseSoftReminder();
+	assert.equal(softReminder.threshold, DEFAULT_SOFT_REMINDER_THRESHOLD);
+	assert.equal(createPosthorseSoftReminder({ threshold: 0.7 }).threshold, 0.7);
+	const policy = { ...WINDOW_POLICY, softReminder };
+	const disabled = { ...policy, enabled: false };
+	assert.equal(hostCompactionPolicy({ policy: { ...policy, reserveTokens: "0" } }), undefined);
+	const extension = makeExtension({ compaction: { enabled: false, reserveTokens: 1_000 } });
+	const guidance = extension.sections?.[0];
+	const budget = extension.tools?.find((tool) => tool.name === "get_context_remaining");
+	assert.ok(guidance && budget);
+	const sections: string[] = [];
+	const probe = defineExtension({
+		name: "posthorse",
+		sections: [
+			section("posthorse", async (input, context) => {
+				const inactive = { ...input, policy: disabled };
+				const disabledText = await guidance.render(inactive, context);
+				assert.match(disabledText ?? "", /rollover is disabled/u);
+				assert.doesNotMatch(disabledText ?? "", /Provider summary:/u);
+				const pinned = { ...input, agent: { ...input.agent, policy: disabled }, policy };
+				const text = await guidance.render(pinned, context);
+				assert.ok(text !== undefined);
+				sections.push(text);
+				return text;
+			}),
+		],
+		tools: [
+			defineTool({
+				...budget,
+				async execute(args, api, context) {
+					const inactive = { ...api, policy: disabled };
+					const result = await budget.execute(args, inactive, context);
+					const text = JSON.stringify(result.output);
+					assert.match(text, /Automatic rollover: disabled/u);
+					assert.doesNotMatch(text, /Provider summary:/u);
+					const reminder = softReminder.hook({
+						conversationId: api.conversationId,
+						taskId: api.taskId,
+						tokens: 12_700,
+						threshold: 12_600,
+						contextWindow: 16_000,
+					});
+					assert.equal(reminder.key, "posthorse-reminder:12600:16000");
+					assert.deepEqual(reminder.entry, {
+						kind: POSTHORSE_REMINDER_ENTRY_KIND,
+						data: {
+							version: 1,
+							text: POSTHORSE_SOFT_REMINDER_TEXT,
+							tokens: 12_700,
+							threshold: 12_600,
+							contextWindow: 16_000,
+						},
+					});
+					await api.commit(async (tx) => {
+						Object.assign(await tx.doc(AgentDoc, api.conversationId), {
+							softReminderKey: reminder.key,
+						});
+					}, context);
+					const pinned = { ...api, policy };
+					return budget.execute(args, pinned, context);
+				},
+			}),
+		],
+	});
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [probe], models, { enabled: false });
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		await root.commit(async (tx) => {
+			const state = await tx.doc(AgentDoc, root.id);
+			Object.assign(state, { softReminderKey: "other-plugin:12600:16000" });
+		}, BACKGROUND_CONTEXT);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("get_context_remaining", {})], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("checked"),
+		]);
+		const turn = await root.submit({ type: "input", content: "budget" }, BACKGROUND_CONTEXT);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const text = toolResultText(await allEntries(root), "get_context_remaining");
+		assert.match(text, /Rollover line: 14,000 tokens/u);
+		assert.match(text, /Provider summary: window/u);
+		assert.match(
+			sections[0] ?? "",
+			/Provider summary: window.*\nOne routine task-note update/u,
+		);
+		assert.equal(sections[0]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), false);
+		assert.equal(sections[1]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), true);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("a native provider request delegates the cut, while a policy preference alone does not", async () => {
+	const base = createDefaultPeerCapabilities("durable");
+	const extension = makeExtension({
+		peer: { ...base, compaction: { ...base.compaction, mode: "all" } },
+	});
+	const handlers = extension.hooks?.[0]?.handlers;
+	assert.ok(handlers && hasBeforeCompact(handlers));
+	assert.equal(
+		hostProviderSummaryRequest({ providerSummary: { provider: "unknown", mode: "prefix" } }),
+		undefined,
+	);
+	const probe = defineExtension({
+		name: "native-request",
+		hooks: [
+			hook(CompactionTask, {
+				async beforeCompact(compaction, api, context) {
+					for (const providerSummary of [
+						{ provider: "anthropic", mode: "prefix" },
+						{ provider: "openai-responses", mode: "window" },
+					] as const) {
+						const native = { ...compaction, providerSummary };
+						assert.equal(await handlers.beforeCompact(native, api, context), undefined);
+					}
+					const unsupported = { ...compaction, policy: WINDOW_POLICY };
+					return handlers.beforeCompact(unsupported, api, context);
+				},
+			}),
+		],
+	});
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [probe], models, {
+		enabled: false,
+		keepRecentTokens: 40,
+	});
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		for (const content of ["original goal ".repeat(100), "continue ".repeat(80)]) {
+			const turn = await root.submit({ type: "input", content }, BACKGROUND_CONTEXT);
+			await turn.wait(BACKGROUND_CONTEXT);
+		}
+		await harness.waitForTask(
+			await root.compact(undefined, BACKGROUND_CONTEXT),
+			BACKGROUND_CONTEXT,
+		);
+		const placed = (await allEntries(root)).find((entry) => CompactionEntry.is(entry));
+		assert.ok(placed && JSON.stringify(placed.model).includes(AUTO_HANDOFF_PREFIX));
+		assert.equal(faux.state.callCount, 2);
+		const { model: _text, ...marker } = placed;
+		const payload = {
+			provider: "openai",
+			api: "openai-responses",
+			model: "faux-1",
+			scope: "window",
+			outputTokens: 42,
+			block: { type: "compaction", encrypted_content: "opaque" },
+		};
+		const checkpoint = {
+			type: "providerSummary",
+			provider: "openai-responses",
+			mode: "window",
+			boundaryEntry: placed.id,
+			payload,
+			leadingDeclarations: [],
+		};
+		const summary = storedProviderSummary({
+			...marker,
+			data: { providerSummary: [checkpoint] },
+		});
+		assert.ok(summary);
+		for (const invalid of [
+			{ scope: "prefix" },
+			{ block: { type: "compaction", encrypted_content: "" } },
+			{ timestamp: "now" },
+			{ cacheIdentity: 42 },
+			{ outputTokens: "42" },
+		]) {
+			const malformed = { ...checkpoint, payload: { ...payload, ...invalid } };
+			assert.equal(
+				storedProviderSummary({ ...marker, data: { providerSummary: [malformed] } }),
+				undefined,
+			);
+		}
+		assert.deepEqual(summary.messages, [
+			{
+				role: "system",
+				content: "",
+				timestamp: 0,
+				providerSummary: payload,
+			},
+		]);
+		assert.equal(summary.boundaryEntry, placed.id);
+		assert.deepEqual(summary.boundary, {
+			role: "system",
+			content: "",
+			timestamp: 0,
+			providerSummaryBoundary: true,
+		});
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
 
 await test("blocking threshold and overflow rollovers use zero LLM summary calls, while manual compact summarizes natively", async () => {
 	const { faux, models } = makeModels(1_000);
@@ -304,41 +532,40 @@ await test("background compaction uses Posthorse recovery and no-cut history com
 			BACKGROUND_CONTEXT,
 		);
 		await bgSub2.wait(BACKGROUND_CONTEXT);
-		// Wait for all background compaction tasks to finish and place their write submissions.
-		for (let attempt = 0; attempt < 20; attempt++) {
-			const inspection = await harness.inspect(BACKGROUND_CONTEXT);
-			const bgTasks = inspection.tasks.filter(
-				(task) => task.record.kind === CompactionTask.definition.name,
-			);
-			for (const task of bgTasks) {
-				await harness.waitForTask(task.record.id, BACKGROUND_CONTEXT);
-			}
-			await harness.waitForIdle(BACKGROUND_CONTEXT);
-			const candidateEntries = await allEntries(root);
-			if (
-				candidateEntries.some(
-					(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
-				)
-			) {
-				break;
-			}
-			await new Promise<void>((resolve) => {
-				setTimeout(resolve, 25);
-			});
-		}
-		const entries = await allEntries(root);
-		const bgCompaction = entries.find(
-			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		// A generation may place the queued write, so its byTaskId need not be the
+		// compaction task. Follow the compaction's submission to the placed entry.
+		const tasks = await root.commit(
+			(tx) =>
+				tx.scanTasks(
+					{
+						conversationId: root.id,
+						kind: CompactionTask.definition.name,
+						background: true,
+					},
+					1,
+				),
+			BACKGROUND_CONTEXT,
 		);
-		assert.ok(bgCompaction !== undefined, "expected background threshold compaction entry");
-		assert.ok(JSON.stringify(bgCompaction.model).includes(AUTO_HANDOFF_PREFIX));
-		assert.ok(bgCompaction.byTaskId !== undefined, "expected compaction task attribution");
-		const backgroundTask = await harness.getTask(bgCompaction.byTaskId, BACKGROUND_CONTEXT);
-		assert.ok(backgroundTask !== undefined, "expected background threshold CompactionTask");
+		const task = tasks.items[0];
+		assert.ok(task, "expected background threshold CompactionTask");
+		const backgroundTask = await harness.waitForTask(task.id, BACKGROUND_CONTEXT);
 		assert.equal(backgroundTask.kind, CompactionTask.definition.name);
 		assert.equal(backgroundTask.owner, undefined);
 		assert.equal(backgroundTask.background, true);
-		assert.equal(backgroundTask.state.status, "terminal");
+		assert.equal(backgroundTask.state.outcome.status, "completed");
+		const write = await root.commit(
+			(tx) => tx.submissionByRequest(root.id, `compaction:${backgroundTask.id}`),
+			BACKGROUND_CONTEXT,
+		);
+		assert.ok(write);
+		const submission = await harness.submission(write.id, BACKGROUND_CONTEXT);
+		assert.ok(submission);
+		const placed = await submission.wait(BACKGROUND_CONTEXT);
+		assert.equal(placed.status, "done");
+		const bgCompaction = (await allEntries(root)).find((entry) => entry.id === placed.entry);
+		assert.ok(CompactionEntry.is(bgCompaction));
+		assert.equal(bgCompaction.data.reason, "threshold");
+		assert.ok(JSON.stringify(bgCompaction.model).includes(AUTO_HANDOFF_PREFIX));
 		assert.equal(faux.state.callCount, beforeBgCalls + 2);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
@@ -1138,6 +1365,24 @@ await test("live Harness editContext omit removes the omitted user input from pl
 		await omitSub.wait(BACKGROUND_CONTEXT);
 		const afterOmit = await usage();
 		assert.ok(beforeOmit !== undefined && afterOmit !== undefined && afterOmit < beforeOmit);
+		const replayed: Message[] = [];
+		const host = {
+			estimateMessageTokens,
+			estimateContentTokens: estimateMessageTokens,
+			calculateContextTokens(messages: readonly Message[]) {
+				replayed.push(...messages);
+				return messages.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
+			},
+		};
+		const estimators = hostTokenEstimators(host, () => assert.fail("unexpected fallback"));
+		assert.equal(estimators.estimateMessageTokens, host.estimateMessageTokens);
+		assert.equal(estimators.estimateContentTokens, host.estimateContentTokens);
+		const replayUsage = await root.commit(
+			(tx) => activeContextUsage(tx, root.id, { calculateContextTokens, ...estimators }),
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(replayUsage, afterOmit);
+		assert.deepEqual(replayed, (await root.context(BACKGROUND_CONTEXT)).messages);
 
 		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
 		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
@@ -1226,6 +1471,10 @@ await test("a notes snapshot version mismatch still places a threshold recovery 
 	}
 });
 
+function hasBeforeCompact(handlers: object): handlers is Pick<CompactionHooks, "beforeCompact"> {
+	return "beforeCompact" in handlers && typeof handlers.beforeCompact === "function";
+}
+
 await test("overflow recovers from storage failures without a model summary and respects cancellation", async (t) => {
 	const negotiated = negotiatePosthorseComposition(createDefaultPeerCapabilities("durable"));
 	const primitives = {
@@ -1246,11 +1495,6 @@ await test("overflow recovers from storage failures without a model summary and 
 		drawnInput: () => undefined,
 		saidParts: (parts) => parts,
 	});
-	function hasBeforeCompact(
-		handlers: object,
-	): handlers is Pick<CompactionHooks, "beforeCompact"> {
-		return "beforeCompact" in handlers && typeof handlers.beforeCompact === "function";
-	}
 	if (!hasBeforeCompact(hookReg.handlers)) {
 		throw new Error("expected beforeCompact handler");
 	}
