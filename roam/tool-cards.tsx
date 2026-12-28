@@ -408,9 +408,11 @@ function providerSummaryLabel(
 	return window;
 }
 
-function BudgetMeter({ output }: { output: string }) {
+type ParsedBudget = ReturnType<typeof budget>;
+
+function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 	const { t } = useMessages(messages);
-	const { share, progress, automatic, used, line } = budget(output);
+	const { share, progress, automatic, used, line } = parsed;
 	if (share === undefined) {
 		return null;
 	}
@@ -443,7 +445,7 @@ function BudgetMeter({ output }: { output: string }) {
 	);
 }
 
-function BudgetMetrics({ output }: { output: string }) {
+function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
 	const { t } = useMessages(messages);
 	const {
 		automatic,
@@ -456,7 +458,7 @@ function BudgetMetrics({ output }: { output: string }) {
 		effectiveBudget,
 		reserve,
 		providerSummary,
-	} = budget(output);
+	} = parsed;
 	const disabled = automatic === "disabled";
 	const tokens = (value: number | undefined) =>
 		value === undefined ? t("unknown") : t("tokens", value);
@@ -510,10 +512,11 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 			</div>
 		);
 	}
+	const parsed = budget(call.output);
 	return (
 		<div className={styles.detail} data-selectable="">
-			<BudgetMeter output={call.output} />
-			<BudgetMetrics output={call.output} />
+			<BudgetMeter parsed={parsed} />
+			<BudgetMetrics parsed={parsed} />
 		</div>
 	);
 }
