@@ -147,6 +147,31 @@ export const MAX_AUTOMATIC_HANDOFF_CHARS = 40_000;
 export const MAX_RECOVERY_RECORD_CHARS = 4_000;
 export const MAX_NOTE_BYTES = 1024 * 1024;
 export const MAX_PAGE_CHARS = 40_000;
+export type BudgetState = "disabled" | "unsupported" | "enabled";
+export const MIN_USABLE_TOKENS = Math.ceil(MAX_HANDOFF_CHARS / 4) * 2;
+
+export function budgetState(enabled: boolean, usable: number): BudgetState {
+	if (!enabled) {
+		return "disabled";
+	}
+	return usable >= MIN_USABLE_TOKENS ? "enabled" : "unsupported";
+}
+
+/**
+ * The fresh-context line shared by native Pi and Durable hosts: one token above usable
+ * capacity when automatic rollover is supported, otherwise the full context window.
+ */
+export function freshRolloverLine(
+	enabled: boolean,
+	contextWindow: number,
+	reserveTokens: number | undefined,
+): number {
+	if (!enabled || reserveTokens === undefined) {
+		return contextWindow;
+	}
+	const usable = contextWindow - reserveTokens;
+	return budgetState(enabled, usable) === "enabled" ? usable + 1 : contextWindow;
+}
 
 /**
  * Automatic recovery records stay at 20,000 chars on small-to-medium contexts (<= 200k) and

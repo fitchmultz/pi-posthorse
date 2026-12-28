@@ -2,8 +2,12 @@ import { estimateTokens, type ExtensionContext } from "@earendil-works/pi-coding
 import {
 	MAX_HANDOFF_CHARS,
 	MAX_PAGE_CHARS,
+	MIN_USABLE_TOKENS,
 	PAGE_MARGIN_TOKENS,
+	budgetState,
+	freshRolloverLine,
 	formatCount,
+	type BudgetState,
 	type CompactionPolicy,
 	type ContextUsage,
 	type GuidanceToolAvailability,
@@ -18,8 +22,8 @@ import { guidanceUpdateMessage, wrapGuidanceSection } from "./guidance-placement
 import { journalMedia, textOf } from "./message-text.ts";
 
 export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
+export type { BudgetState } from "./contracts.ts";
 
-const MIN_USABLE_TOKENS = Math.ceil(MAX_HANDOFF_CHARS / 4) * 2;
 const EMBEDDED_GUIDANCE_SECTION = /(?:\n\n)?<posthorse>\n[\s\S]*?\n<\/posthorse>/u;
 export const ALL_GUIDANCE_TOOLS: GuidanceTools = {
 	newContext: true,
@@ -41,13 +45,6 @@ export type Budget = {
 	readonly usable: number;
 	readonly rolloverAt: number;
 };
-export type BudgetState = "disabled" | "unsupported" | "enabled";
-function budgetState(enabled: boolean, usable: number): BudgetState {
-	if (!enabled) {
-		return "disabled";
-	}
-	return usable >= MIN_USABLE_TOKENS ? "enabled" : "unsupported";
-}
 /** A synchronous evaluation owns one snapshot; never carry it across an await. */
 export function policySnapshot(
 	ctx: ExtensionContext,
@@ -275,7 +272,11 @@ export function fitsActiveWindow(
 	if (budget === undefined) {
 		return true;
 	}
-	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
+	const line = freshRolloverLine(
+		budget.state === "enabled",
+		budget.contextWindow,
+		budget.reserveTokens,
+	);
 	const guidance = activeGuidanceTokens(ctx);
 	const reportedActive = (ctx.getContextUsage()?.tokens ?? 0) + guidance.pending;
 	const staticActive = systemTokens(ctx) + toolTokens + conversationTokens + guidance.total;
@@ -332,7 +333,11 @@ export function freshWindowTokens(
 	if (budget === undefined) {
 		return { operational: Infinity, hard: Infinity };
 	}
-	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
+	const line = freshRolloverLine(
+		budget.state === "enabled",
+		budget.contextWindow,
+		budget.reserveTokens,
+	);
 	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
 	const promptTokens = systemTokens(ctx) + reservedGuidance;
 	const overhead = pendingMessages.reduce(

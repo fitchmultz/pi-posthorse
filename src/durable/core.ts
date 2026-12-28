@@ -16,6 +16,7 @@ import {
 	MAX_HANDOFF_CHARS,
 	PAGE_MARGIN_TOKENS,
 	POSTHORSE_SOFT_REMINDER_TEXT,
+	freshRolloverLine,
 	formatCount,
 	isRecord,
 } from "../core-contracts.ts";
@@ -131,11 +132,12 @@ function resetHandoffLimit(
 	if (budget.contextWindow === undefined) {
 		return MAX_HANDOFF_CHARS;
 	}
-	// The first token that triggers rollover is not usable handoff space.
-	const usable = budget.rolloverLine === undefined ? undefined : budget.rolloverLine - 1;
-	const capacity =
-		usable !== undefined && usable > PAGE_MARGIN_TOKENS ? usable : budget.contextWindow;
-	const operational = capacity - PAGE_MARGIN_TOKENS;
+	const line = freshRolloverLine(
+		budget.state === "enabled",
+		budget.contextWindow,
+		budget.reserveTokens,
+	);
+	const operational = line - PAGE_MARGIN_TOKENS;
 	return Math.min(MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
 }
 
