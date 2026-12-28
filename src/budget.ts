@@ -273,9 +273,8 @@ export function fitsActiveWindow(
 		return true;
 	}
 	const line = freshRolloverLine(
-		budget.state === "enabled",
 		budget.contextWindow,
-		budget.reserveTokens,
+		budget.state === "enabled" ? budget.rolloverAt : undefined,
 	);
 	const guidance = activeGuidanceTokens(ctx);
 	const reportedActive = (ctx.getContextUsage()?.tokens ?? 0) + guidance.pending;
@@ -334,9 +333,8 @@ export function freshWindowTokens(
 		return { operational: Infinity, hard: Infinity };
 	}
 	const line = freshRolloverLine(
-		budget.state === "enabled",
 		budget.contextWindow,
-		budget.reserveTokens,
+		budget.state === "enabled" ? budget.rolloverAt : undefined,
 	);
 	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
 	const promptTokens = systemTokens(ctx) + reservedGuidance;

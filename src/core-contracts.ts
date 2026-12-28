@@ -158,19 +158,13 @@ export function budgetState(enabled: boolean, usable: number): BudgetState {
 }
 
 /**
- * The fresh-context line shared by native Pi and Durable hosts: one token above usable
- * capacity when automatic rollover is supported, otherwise the full context window.
+ * Select the fresh-context line from an already-computed rollover line: use it when the
+ * usable budget is supported, otherwise fall back to the full context window.
  */
-export function freshRolloverLine(
-	enabled: boolean,
-	contextWindow: number,
-	reserveTokens: number | undefined,
-): number {
-	if (!enabled || reserveTokens === undefined) {
-		return contextWindow;
-	}
-	const usable = contextWindow - reserveTokens;
-	return budgetState(enabled, usable) === "enabled" ? usable + 1 : contextWindow;
+export function freshRolloverLine(contextWindow: number, rolloverLine: number | undefined): number {
+	return rolloverLine !== undefined && rolloverLine - 1 >= MIN_USABLE_TOKENS
+		? rolloverLine
+		: contextWindow;
 }
 
 /**

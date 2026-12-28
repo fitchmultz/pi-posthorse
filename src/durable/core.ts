@@ -132,11 +132,7 @@ function resetHandoffLimit(
 	if (budget.contextWindow === undefined) {
 		return MAX_HANDOFF_CHARS;
 	}
-	const line = freshRolloverLine(
-		budget.state === "enabled",
-		budget.contextWindow,
-		budget.reserveTokens,
-	);
+	const line = freshRolloverLine(budget.contextWindow, budget.rolloverLine);
 	const operational = line - PAGE_MARGIN_TOKENS;
 	return Math.min(MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
 }
