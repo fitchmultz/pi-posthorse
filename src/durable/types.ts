@@ -81,6 +81,7 @@ export interface PosthorseDurablePrimitives {
 	readonly defineDocFamily: typeof defineDocFamily;
 	readonly AgentDoc: typeof AgentDoc;
 	readonly DEFAULT_COMPACTION_POLICY?: typeof DEFAULT_COMPACTION_POLICY;
+	readonly supportsAutoProviderSummary?: boolean;
 	readonly UsageDoc?: typeof UsageDoc;
 	/** Model support probe supplied by hosts that can place provider summary blocks. */
 	readonly providerSummaryScope?: (model: Model<Api>) => "prefix" | "window" | undefined;

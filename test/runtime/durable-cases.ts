@@ -67,8 +67,10 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../../src/durable/index.ts";
 import { createDurableNoteDocs } from "../../src/durable/notes.ts";
+import { hostSoftReminderConfigured } from "../../src/durable/reminder.ts";
 import { activeContextUsage } from "../../src/durable/core.ts";
 import {
+	effectiveProviderSummary,
 	hostCompactionPolicy,
 	hostContextPrimitives,
 	storedProviderSummary,
@@ -195,6 +197,24 @@ const WINDOW_POLICY = {
 	providerSummary: "window",
 } as const;
 
+await test("a reminder band keeps a legacy threshold and works on band-only hosts", () => {
+	const band = { maxTokens: 32_000, fraction: 0.1 };
+	const reminder = createPosthorseSoftReminder({ band });
+	assert.deepEqual(reminder.band, band);
+	assert.equal(reminder.threshold, 0.9);
+	assert.equal(hostSoftReminderConfigured({ softReminder: { band, hook: reminder.hook } }), true);
+	assert.equal(hostSoftReminderConfigured({ softReminder: { band } }), false);
+	for (const invalid of [
+		{ ...band, maxTokens: 0 },
+		{ ...band, maxTokens: 1.5 },
+		{ ...band, fraction: 0 },
+		{ ...band, fraction: 1.01 },
+		{ ...band, fraction: Number.NaN },
+	]) {
+		assert.throws(() => createPosthorseSoftReminder({ band: invalid }), RangeError);
+	}
+});
+
 await test("run policy drives the prompt and budget, and a passive reminder reaches the next request", async () => {
 	for (const threshold of [0, -1, 1, Number.NaN, Number.POSITIVE_INFINITY]) {
 		assert.throws(() => createPosthorseSoftReminder({ threshold }), RangeError);
@@ -203,9 +223,17 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 	assert.equal(softReminder.threshold, DEFAULT_SOFT_REMINDER_THRESHOLD);
 	assert.equal(createPosthorseSoftReminder({ threshold: 0.7 }).threshold, 0.7);
 	const policy = { ...WINDOW_POLICY, softReminder };
+	const automatic = { ...policy, providerSummary: "auto" };
+	assert.equal(hostCompactionPolicy({ policy: automatic })?.providerSummary, "off");
+	assert.equal(hostCompactionPolicy({ policy: automatic }, true), automatic);
 	const disabled = { ...policy, enabled: false };
 	assert.equal(hostCompactionPolicy({ policy: { ...policy, reserveTokens: "0" } }), undefined);
 	const { faux, models } = makeModels(16_000);
+	assert.equal(
+		effectiveProviderSummary("auto", faux.getModel(), () => "window"),
+		"auto",
+	);
+	assert.equal(effectiveProviderSummary("auto", faux.getModel(), undefined), undefined);
 	const extension = makeSummarySupportedExtension({
 		compaction: { enabled: false, reserveTokens: 1_000 },
 		models,
@@ -224,10 +252,24 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 		name: "posthorse",
 		sections: [
 			section("posthorse", async (input, context) => {
-				const inactive = { ...input, policy: disabled };
+				const model = models.getModel("faux", "faux-1");
+				assert.ok(model);
+				const configured = {
+					...input,
+					model: { ...model, contextWindow: 464_000 },
+					policy: { ...policy, reserveTokens: 64_000 },
+				};
+				const numeric = (await guidance.render(configured, context)) ?? "";
+				assert.match(
+					numeric,
+					/Configured context capacity: 464,000 tokens \(not remaining space\)\./u,
+				);
+				assert.match(numeric, /The rollover line is 400,001 tokens used\./u);
+				const inactive = { ...configured, policy: disabled };
 				const disabledText = await guidance.render(inactive, context);
 				assert.match(disabledText ?? "", /rollover is disabled/u);
-				assert.doesNotMatch(disabledText ?? "", /Provider summary:/u);
+				assert.match(disabledText ?? "", /Configured context capacity: 464,000 tokens/u);
+				assert.doesNotMatch(disabledText ?? "", /Provider summary:|The rollover line is/u);
 				assert.doesNotMatch(disabledText ?? "", /rollover is near|After rollover/u);
 				const toolText = await toolOnly.render(input, context);
 				assert.match(toolText ?? "", /Task notes:/u);
@@ -301,12 +343,10 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 		const turn = await root.submit({ type: "input", content: "budget" }, BACKGROUND_CONTEXT);
 		await turn.wait(BACKGROUND_CONTEXT);
 		const text = toolResultText(await allEntries(root), "get_context_remaining");
-		assert.match(text, /Rollover line: 14,000 tokens/u);
+		assert.match(text, /Rollover line: 14,001 tokens/u);
 		assert.match(text, /Provider summary: window/u);
-		assert.match(
-			sections[0] ?? "",
-			/Provider summary: window.*\nOne routine task-note update/u,
-		);
+		assert.match(sections[0] ?? "", /Provider summary: window/u);
+		assert.match(sections[0] ?? "", /One routine task-note update/u);
 		assert.equal(sections[0]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), false);
 		assert.equal(sections[1]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), true);
 		assert.match(sections[0], /rollover is near.*\nAfter rollover, restore/u);
@@ -1267,6 +1307,34 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 	}
 });
 
+await test("new_context still accepts a handoff when the usable budget equals the page margin", async () => {
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				compaction: { reserveTokens: 15_000, backgroundTokens: 0 },
+			},
+			BACKGROUND_CONTEXT,
+		);
+		const handoff = "Continue with the next step";
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("new_context", { handoff })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("continued"),
+		]);
+		const turn = await root.submit({ type: "input", content: "reset" }, BACKGROUND_CONTEXT);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const entries = await allEntries(root);
+		assert.equal(entries.find((entry) => ResetEntry.is(entry))?.model?.[0]?.content, handoff);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
 await test("new_context rejects nested calls, applies the last handoff despite sibling errors, and preserves history", async () => {
 	const { faux, models } = makeModels(16_000);
 	const nestedCaller = defineExtension({
@@ -2185,12 +2253,12 @@ await test("get_context_remaining and prompt guidance honor compaction.modelOver
 		);
 		assert.ok(
 			overrideText.includes(
-				`Remaining until rollover: ${(13_000 - used).toLocaleString("en-US")} tokens`,
+				`Remaining until rollover: ${(13_001 - used).toLocaleString("en-US")} tokens`,
 			),
 			overrideText,
 		);
 		assert.ok(overrideText.includes("Context capacity: 16,000 tokens"), overrideText);
-		assert.ok(overrideText.includes("Rollover line: 13,000 tokens"), overrideText);
+		assert.ok(overrideText.includes("Rollover line: 13,001 tokens"), overrideText);
 		assert.ok(overrideText.includes("Reserve: 3,000 tokens"), overrideText);
 		assert.equal(overrideText.includes("Automatic rollover: disabled"), false, overrideText);
 		assert.equal(
@@ -2308,7 +2376,7 @@ await test("get_context_remaining and prompt guidance follow Durable harness-wid
 	}
 
 	// Case 2: Harness modelOverrides (3,000) beats conversation general reserveTokens (1,000)
-	// on a 16,000-token model -> Rollover line: 13,000 tokens.
+	// on a 16,000-token model -> Rollover line: 13,001 tokens.
 	const overrideCompaction: CompactionSettings = {
 		enabled: true,
 		reserveTokens: 4_000,
@@ -2351,7 +2419,7 @@ await test("get_context_remaining and prompt guidance follow Durable harness-wid
 			"h-override",
 		);
 		assert.ok(remainingText.includes("Context capacity: 16,000 tokens"), remainingText);
-		assert.ok(remainingText.includes("Rollover line: 13,000 tokens"), remainingText);
+		assert.ok(remainingText.includes("Rollover line: 13,001 tokens"), remainingText);
 		assert.ok(remainingText.includes("Reserve: 3,000 tokens"), remainingText);
 		assert.equal(remainingText.includes("Automatic rollover: disabled"), false, remainingText);
 	} finally {
@@ -2603,7 +2671,7 @@ await test("default Durable extension options resolve the host default compactio
 		await turn.wait(BACKGROUND_CONTEXT);
 		const text = toolResultText(await allEntries(root), "get_context_remaining");
 		assert.ok(text.includes("Reserve: 16,384 tokens"), text);
-		assert.ok(text.includes("Rollover line: 13,616 tokens"), text);
+		assert.ok(text.includes("Rollover line: 13,617 tokens"), text);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}

@@ -89,7 +89,14 @@ function resolveCompaction(
 	configured: CompactionSettingsOption | undefined,
 ): DurableCompactionResolution {
 	return withDefaultCompactionReserve(
-		resolveAgentCompaction(holder, agent, peer, negotiated, configured),
+		resolveAgentCompaction(
+			holder,
+			agent,
+			peer,
+			negotiated,
+			configured,
+			primitives.supportsAutoProviderSummary,
+		),
 		primitives.DEFAULT_COMPACTION_POLICY?.reserveTokens,
 	);
 }
@@ -124,13 +131,11 @@ function resetHandoffLimit(
 	if (budget.contextWindow === undefined) {
 		return MAX_HANDOFF_CHARS;
 	}
-	const line =
-		budget.state === "enabled" &&
-		budget.rolloverLine !== undefined &&
-		budget.rolloverLine > PAGE_MARGIN_TOKENS
-			? budget.rolloverLine
-			: budget.contextWindow;
-	const operational = line - PAGE_MARGIN_TOKENS;
+	// The first token that triggers rollover is not usable handoff space.
+	const usable = budget.rolloverLine === undefined ? undefined : budget.rolloverLine - 1;
+	const capacity =
+		usable !== undefined && usable > PAGE_MARGIN_TOKENS ? usable : budget.contextWindow;
+	const operational = capacity - PAGE_MARGIN_TOKENS;
 	return Math.min(MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
 }
 
@@ -550,7 +555,7 @@ async function loadSafeNotesIndex(
 
 function rolloverGuidance(
 	budget: DurableBudget,
-	providerSummary: "prefix" | "window" | undefined,
+	providerSummary: DurableCompactionResolution["providerSummary"],
 ): string {
 	if (budget.state === "disabled") {
 		return "Automatic context rollover is disabled for this conversation.";
@@ -616,6 +621,28 @@ async function notesGuidanceLine(
 	return formatNotesLine(negotiated.notesToolName, notesStatus, noteCount);
 }
 
+function appendBudgetGuidance(lines: string[], budget: DurableBudget): void {
+	if (budget.contextWindow !== undefined) {
+		lines.push(
+			`Configured context capacity: ${formatCount(budget.contextWindow)} tokens (not remaining space).`,
+		);
+	}
+	if (budget.rolloverLine !== undefined) {
+		lines.push(`The rollover line is ${formatCount(budget.rolloverLine)} tokens used.`);
+	}
+}
+
+function promptModel(
+	input: PromptInput<ToolRegistration> & { readonly model?: Model<Api> },
+	configured: PosthorseDurableOptions["models"],
+): Model<Api> | undefined {
+	if (input.model !== undefined) {
+		return input.model;
+	}
+	const models = configuredDurableModels(configured);
+	return models === undefined ? undefined : resolveAgentModel(models, input.agent);
+}
+
 async function renderGuidanceSection(
 	input: PromptInput<ToolRegistration>,
 	primitives: PosthorseDurablePrimitives,
@@ -634,8 +661,7 @@ async function renderGuidanceSection(
 		negotiated,
 		options.compaction,
 	);
-	const models = configuredDurableModels(options.models);
-	const model = models === undefined ? undefined : resolveAgentModel(models, agent);
+	const model = promptModel(input, options.models);
 	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
 	const budget = durableBudget(compaction, contextWindow);
 	const providerSummary = effectiveProviderSummary(
@@ -647,6 +673,7 @@ async function renderGuidanceSection(
 	const notesStatus = durableToolStatus(agent, negotiated.notesToolName);
 	if (negotiated.compactionMode !== "off") {
 		lines.push(rolloverGuidance(budget, providerSummary));
+		appendBudgetGuidance(lines, budget);
 		const reminder = await softReminderSentence(
 			input,
 			primitives,

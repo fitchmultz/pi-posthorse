@@ -42,7 +42,7 @@ export function forEstimate(message: DurableMessage): Message {
 type ResolvedPolicy = {
 	readonly enabled: boolean;
 	readonly reserveTokens: number;
-	readonly providerSummary: "off" | "prefix" | "window";
+	readonly providerSummary: "off" | "auto" | "prefix" | "window";
 	readonly softReminder?: unknown;
 };
 
@@ -53,17 +53,30 @@ function isPolicy(value: unknown): value is ResolvedPolicy {
 		typeof value.reserveTokens === "number" &&
 		Number.isFinite(value.reserveTokens) &&
 		(value.providerSummary === "off" ||
+			value.providerSummary === "auto" ||
 			value.providerSummary === "prefix" ||
 			value.providerSummary === "window")
 	);
 }
 
-export function hostCompactionPolicy(holder: unknown): ResolvedPolicy | undefined {
+export function supportsAutoProviderSummary(host: object): boolean {
+	return Reflect.get(host, "SUPPORTS_AUTO_PROVIDER_SUMMARY") === true;
+}
+
+export function hostCompactionPolicy(
+	holder: unknown,
+	supportsAuto = false,
+): ResolvedPolicy | undefined {
 	if (!isRecord(holder)) {
 		return undefined;
 	}
 	const policy: unknown = Reflect.get(holder, "policy");
-	return isPolicy(policy) ? policy : undefined;
+	if (!isPolicy(policy)) {
+		return;
+	}
+	return policy.providerSummary === "auto" && !supportsAuto
+		? { ...policy, providerSummary: "off" }
+		: policy;
 }
 
 type CompactionSettingsOption = CompactionSettings | (() => CompactionSettings | undefined);
@@ -129,7 +142,7 @@ function resolveCompactionReserve(
 export type DurableCompactionResolution = {
 	readonly enabled: boolean;
 	readonly reserveTokens: number | undefined;
-	readonly providerSummary?: "prefix" | "window";
+	readonly providerSummary?: "auto" | "prefix" | "window";
 	readonly softReminder?: unknown;
 };
 
@@ -164,9 +177,11 @@ export function resolveAgentCompaction(
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
 	configured: CompactionSettingsOption | undefined,
+	supportsAuto: boolean | undefined,
 ): DurableCompactionResolution {
 	// A run-pinned policy already includes conversation and model overrides.
-	const policy = hostCompactionPolicy(holder) ?? hostCompactionPolicy(agent);
+	const policy =
+		hostCompactionPolicy(holder, supportsAuto) ?? hostCompactionPolicy(agent, supportsAuto);
 	if (policy !== undefined) {
 		const enabled = negotiated.compactionMode !== "off" && policy.enabled;
 		return {
@@ -188,14 +203,17 @@ export function resolveAgentCompaction(
 }
 
 export function effectiveProviderSummary(
-	requested: "prefix" | "window" | undefined,
+	requested: DurableCompactionResolution["providerSummary"],
 	model: Model<Api> | undefined,
 	scope: PosthorseDurablePrimitives["providerSummaryScope"],
-): "prefix" | "window" | undefined {
+): DurableCompactionResolution["providerSummary"] {
 	if (requested === undefined || model === undefined || scope === undefined) {
 		return undefined;
 	}
-	return scope(model) === requested ? requested : undefined;
+	const supported = scope(model);
+	return supported !== undefined && (requested === "auto" || requested === supported)
+		? requested
+		: undefined;
 }
 
 export function withDefaultCompactionReserve(
@@ -253,7 +271,7 @@ export function durableBudget(
 		contextWindow: window,
 		reserveTokens: reserve,
 		state: "enabled",
-		rolloverLine: Math.max(0, window - reserve),
+		rolloverLine: Math.max(0, window - reserve) + 1,
 	};
 }
 
@@ -335,12 +353,14 @@ export function hostContextPrimitives(
 	| "estimateContentTokens"
 	| "calculateReplayContextTokens"
 	| "providerSummaryScope"
+	| "supportsAutoProviderSummary"
 > {
 	const message: unknown = Reflect.get(host, "estimateMessageTokens");
 	const content: unknown = Reflect.get(host, "estimateContentTokens");
 	const replay: unknown = Reflect.get(host, "calculateContextTokens");
 	const scope: unknown = Reflect.get(host, "getProviderSummaryScope");
 	return {
+		supportsAutoProviderSummary: supportsAutoProviderSummary(host),
 		estimateMessageTokens: isMessageEstimator(message) ? message : fallback,
 		...(isMessageEstimator(content) ? { estimateContentTokens: content } : {}),
 		...(isReplayEstimator(replay) ? { calculateReplayContextTokens: replay } : {}),

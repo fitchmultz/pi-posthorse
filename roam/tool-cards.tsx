@@ -349,7 +349,7 @@ function budget(output: string) {
 		line: values.get("Rollover line"),
 		reserve: values.get("Reserve"),
 		automatic: automatic === "disabled" || automatic === "unknown" ? automatic : "enabled",
-		providerSummary: /^Provider summary: (prefix|window)$/mu.exec(output)?.[1],
+		providerSummary: /^Provider summary: (auto|prefix|window)$/mu.exec(output)?.[1],
 	} as const;
 }
 
