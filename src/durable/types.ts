@@ -25,7 +25,6 @@ import type {
 	section,
 } from "@earendil-works/pi-durable";
 import type { PosthorsePeerCapabilitiesV1 } from "../peer-contract.ts";
-import type { SoftReminderSettings } from "./reminder.ts";
 
 /** Durable tool registration extended with Roam's optional `direct` placement marker. */
 export type PosthorseToolRegistration<
@@ -71,8 +70,6 @@ export interface RoamInputHelpers {
 	readonly saidParts: <P>(parts: readonly P[], entry: EntryRecord) => readonly P[];
 }
 
-type HostCompactionSettings = CompactionSettings & { readonly softReminder?: SoftReminderSettings };
-
 /** Configuration for constructing the Durable-native Posthorse extension. */
 export interface PosthorseDurableOptions {
 	readonly roamInputHelpers?: RoamInputHelpers;
@@ -80,7 +77,12 @@ export interface PosthorseDurableOptions {
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly maxNoteBytes?: number;
 	readonly models?: Models | (() => Models);
-	readonly compaction?: HostCompactionSettings | (() => HostCompactionSettings | undefined);
+	/**
+	 * Fallback compaction settings for hosts that do not expose a resolved policy
+	 * (such as Official Pi 1.12.0). Standalone Durable hosts install
+	 * `createPosthorseSoftReminder()` on the host's own compaction settings.
+	 */
+	readonly compaction?: CompactionSettings | (() => CompactionSettings | undefined);
 }
 
 /** Durable document value for one indexed conversation note entry. */
