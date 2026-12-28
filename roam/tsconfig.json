@@ -1,0 +1,8 @@
+{
+	"extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
+	"compilerOptions": {
+		"noUncheckedIndexedAccess": true,
+		"exactOptionalPropertyTypes": true
+	},
+	"include": ["*.ts", "*.tsx"]
+}

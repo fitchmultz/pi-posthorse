@@ -2,6 +2,7 @@
 	"name": "posthorse",
 	"version": "1.0.0",
 	"title": "Posthorse",
-	"description": "Deterministic context rollover, durable task notes, and cross-boundary recovery for Pi Roam.",
+	"icon": "description",
+	"description": "Keep task notes, check context usage, and pick up where you left off after rollover.",
 	"default": "on"
 }

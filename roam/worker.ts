@@ -1,5 +1,10 @@
 import { defineFacet } from "@earendil-works/pi-roam/v1";
-import { drawnInput, inputAuthor, saidParts } from "@earendil-works/pi-roam/v1/harness";
+import {
+	conversationId,
+	drawnInput,
+	inputAuthor,
+	saidParts,
+} from "@earendil-works/pi-roam/v1/harness";
 import {
 	AgentDoc,
 	CompactionEntry,
@@ -7,6 +12,7 @@ import {
 	DEFAULT_COMPACTION_POLICY,
 	ResetEntry,
 	UsageDoc,
+	admitBySessionAccess,
 	defineDoc,
 	defineDocFamily,
 	defineExtension,
@@ -14,11 +20,17 @@ import {
 	hook,
 	section,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	HarnessPlugins,
+	type OpenHarness,
+	SessionHarness,
+} from "@earendil-works/pi-roam/v1/worker/harness";
 import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
+import { createDurableNoteDocs } from "../src/durable/notes.ts";
 import type { PosthorseDurablePrimitives } from "../src/durable/types.ts";
 import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
+import { PosthorseNotes } from "./contract.ts";
 
 // Roam workers cannot import pi-ai. Match Roam's plugins/transcript/conversation-figures.ts
 // on the original model messages (before transcript rendering elides mention expansions).
@@ -71,29 +83,78 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 	return tokens(chars);
 };
 
-export default defineFacet((_host, self) => {
-	const extension = createPosthorseDurableExtensionWithPrimitives(
-		{
-			calculateContextTokens,
-			estimateMessageTokens,
-			defineExtension,
-			defineTool,
-			section,
-			hook,
-			CompactionTask,
-			DEFAULT_COMPACTION_POLICY,
-			defineDoc,
-			defineDocFamily,
-			AgentDoc,
-			UsageDoc,
-			ResetEntry,
-			CompactionEntry,
-		},
-		{
-			extensionName: "posthorse",
-			peer: createDefaultPeerCapabilities("roam"),
-			roamInputHelpers: { inputAuthor, drawnInput, saidParts },
-		},
-	);
+export default defineFacet((host, self) => {
+	const primitives = {
+		calculateContextTokens,
+		estimateMessageTokens,
+		defineExtension,
+		defineTool,
+		section,
+		hook,
+		CompactionTask,
+		DEFAULT_COMPACTION_POLICY,
+		defineDoc,
+		defineDocFamily,
+		AgentDoc,
+		UsageDoc,
+		ResetEntry,
+		CompactionEntry,
+	};
+	const extension = createPosthorseDurableExtensionWithPrimitives(primitives, {
+		extensionName: "posthorse",
+		peer: createDefaultPeerCapabilities("roam"),
+		roamInputHelpers: { inputAuthor, drawnInput, saidParts },
+	});
 	self.contribute(HarnessPlugins, [extension]);
+
+	const docs = createDurableNoteDocs(primitives);
+	host.serve(
+		PosthorseNotes,
+		({ conversation, path }, _principal, _admitted, object) => {
+			const harness = object.registry(SessionHarness);
+			object.retryOn(harness);
+			const id = conversationId(conversation);
+			const kind = (path === "" ? docs.index : docs.body).definition.kind;
+			const note = object.follow(harness, async (open: OpenHarness, observer, ctx) => {
+				if (open.closing) {
+					return { value: null, detach: () => undefined };
+				}
+				const { durable } = open;
+				// Subscribe before reading, including when the note doesn't exist yet. Chord queues
+				// replacements during attachment, so a concurrent first write cannot be missed.
+				const subscription = durable.observeCommits({
+					advance({ changes }, context) {
+						for (const change of changes) {
+							if (
+								change.type !== "document" ||
+								change.conversationId !== id ||
+								change.record.kind !== kind ||
+								(change.record.key ?? "") !== path
+							) {
+								continue;
+							}
+							const value = change.kind === "retire" ? null : change.value;
+							observer.advance(
+								{ kind: "value", value, ops: [["r", value]], retired: false },
+								context,
+							);
+						}
+					},
+					end: (end) => observer.end(open.closing ? { kind: "ended" } : end),
+				});
+				try {
+					const value =
+						path === ""
+							? await durable.snapshot(docs.index, id, ctx)
+							: await durable.snapshot(docs.body, id, path, ctx);
+					return { value: value ?? null, detach: () => subscription.detach() };
+				} catch (error) {
+					subscription.detach();
+					throw error;
+				}
+			});
+			return { note: () => note };
+		},
+		{ admit: admitBySessionAccess(PosthorseNotes) },
+	);
 });

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import {
 	calculateContextTokens,
 	estimateMessageTokens,
@@ -44,6 +44,7 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
 	AUTO_HANDOFF_PREFIX,
+	MAX_AUTOMATIC_HANDOFF_CHARS,
 	MAX_NOTE_BYTES,
 	DURABLE_SUMMARY_PREFIX,
 	DURABLE_SUMMARY_SUFFIX,
@@ -1159,7 +1160,7 @@ await test("live Harness editContext omit removes the omitted user input from pl
 	}
 });
 
-await test("incompatible PosthorseNotesIndexDoc version and unrecoverable beforeCompact errors never invoke Durable's native LLM summarizer", async () => {
+await test("a notes snapshot version mismatch still places a threshold recovery record without a model summary", async () => {
 	const { faux, models } = makeModels(1_000);
 	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
 		enabled: true,
@@ -1223,8 +1224,9 @@ await test("incompatible PosthorseNotesIndexDoc version and unrecoverable before
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
+});
 
-	// Unrecoverable error inside beforeCompact must return { kind: "decline" }, never undefined.
+await test("overflow recovers from storage failures without a model summary and respects cancellation", async (t) => {
 	const negotiated = negotiatePosthorseComposition(createDefaultPeerCapabilities("durable"));
 	const primitives = {
 		calculateContextTokens,
@@ -1239,7 +1241,11 @@ await test("incompatible PosthorseNotesIndexDoc version and unrecoverable before
 		AgentDoc,
 	};
 	const docs = createDurableNoteDocs(primitives);
-	const hookReg = createBeforeCompactHook(primitives, docs, negotiated);
+	const hookReg = createBeforeCompactHook(primitives, docs, negotiated, {
+		inputAuthor: (entry) => (entry.kind === "pi.user" ? { kind: "person" } : undefined),
+		drawnInput: () => undefined,
+		saidParts: (parts) => parts,
+	});
 	function hasBeforeCompact(
 		handlers: object,
 	): handlers is Pick<CompactionHooks, "beforeCompact"> {
@@ -1250,60 +1256,118 @@ await test("incompatible PosthorseNotesIndexDoc version and unrecoverable before
 	}
 	const capturedBeforeCompact = hookReg.handlers.beforeCompact;
 
-	let declineDecision: Awaited<ReturnType<CompactionHooks["beforeCompact"]>> | undefined;
-	const declineProbe = defineExtension({
-		name: "decline-probe",
-		hooks: [
-			hook(CompactionTask, {
-				async beforeCompact(compaction, api, context) {
-					const failingApi = {
-						...api,
-						memo: () => Promise.reject(new Error("memo store offline")),
-					};
-					declineDecision = await capturedBeforeCompact(compaction, failingApi, context);
-					return declineDecision;
-				},
-			}),
-		],
-	});
-	const declineModels = makeModels(1_000);
-	const declineHarness = await makeHarness(
-		new MemoryStorage(),
-		[declineProbe],
-		declineModels.models,
-		{ enabled: true, reserveTokens: 200, keepRecentTokens: 120, backgroundTokens: 0 },
-	);
-	try {
-		const root = await declineHarness.root(BACKGROUND_CONTEXT);
-		await root.configure(
-			{ model: { provider: "faux", modelId: "faux-1" } },
-			BACKGROUND_CONTEXT,
-		);
-		declineModels.faux.setResponses([
-			fauxAssistantMessage("ack one"),
-			fauxAssistantMessage("ack two"),
-			fauxAssistantMessage("ack three"),
-		]);
-		const d1 = await root.submit(
-			{ type: "input", content: `Decline seed one. ${"gamma ".repeat(320)}` },
-			BACKGROUND_CONTEXT,
-		);
-		await d1.wait(BACKGROUND_CONTEXT);
-		const d2 = await root.submit(
-			{ type: "input", content: `Decline seed two. ${"delta ".repeat(320)}` },
-			BACKGROUND_CONTEXT,
-		);
-		await d2.wait(BACKGROUND_CONTEXT);
-		const d3 = await root.submit(
-			{ type: "input", content: "trigger decline" },
-			BACKGROUND_CONTEXT,
-		);
-		await d3.wait(BACKGROUND_CONTEXT);
-		assert.deepEqual(declineDecision, { kind: "decline" });
-		// Zero native LLM summarizer calls even on unrecoverable beforeCompact error!
-		assert.equal(declineModels.faux.state.callCount, 3);
-	} finally {
-		await declineHarness.close(BACKGROUND_CONTEXT);
+	for (const failure of ["memo", "entries", "memo persistence"] as const) {
+		await t.test(failure, async (probeTest) => {
+			let attempts = 0;
+			const probe = defineExtension({
+				name: "recovery-probe",
+				tools: makeExtension().tools ?? [],
+				hooks: [
+					hook(CompactionTask, {
+						async beforeCompact(compaction, api, context) {
+							const controller = new AbortController();
+							const stopped = new Error("compaction cancelled");
+							const interrupted = {
+								...api,
+								memo: () => {
+									controller.abort(stopped);
+									return Promise.reject(stopped);
+								},
+							};
+							await assert.rejects(
+								async () =>
+									capturedBeforeCompact(
+										compaction,
+										interrupted,
+										withAbortSignal(controller.signal, context),
+									),
+								stopped,
+							);
+							const fail = () => {
+								attempts++;
+								return Promise.reject(new Error(`${failure} offline`));
+							};
+							if (failure === "memo persistence") {
+								// Let the lookup and all recovery reads succeed. Reject only the
+								// second memo call, after the candidate has been assembled.
+								probeTest.mock
+									.method(api, "memo")
+									.mock.mockImplementationOnce(fail, 1);
+								return capturedBeforeCompact(compaction, api, context);
+							}
+							const failingApi = {
+								...api,
+								agent: api.agent.bind(api),
+								memo: failure === "memo" ? fail : api.memo.bind(api),
+								entries: fail,
+							};
+							return capturedBeforeCompact(compaction, failingApi, context);
+						},
+					}),
+				],
+			});
+			const { faux, models } = makeModels(16_000);
+			const harness = await makeHarness(new MemoryStorage(), [probe], models, {
+				enabled: true,
+				reserveTokens: 200,
+				keepRecentTokens: 80,
+				backgroundTokens: 0,
+			});
+			try {
+				const root = await harness.root(BACKGROUND_CONTEXT);
+				await root.configure(
+					{ model: { provider: "faux", modelId: "faux-1" } },
+					BACKGROUND_CONTEXT,
+				);
+				await root.commit(async (tx) => {
+					const index = await tx.doc(docs.index, root.id);
+					index.entries.push({
+						path: "saved-plan.md",
+						updatedAt: 1,
+						bytes: 42,
+						version: 3,
+					});
+				}, BACKGROUND_CONTEXT);
+				faux.setResponses([
+					fauxAssistantMessage("seed before overflow"),
+					fauxAssistantMessage("", {
+						stopReason: "error",
+						errorMessage: "prompt is too long: 20000 tokens > 16000 maximum",
+					}),
+					fauxAssistantMessage("recovered from overflow"),
+				]);
+				for (const content of [
+					"Owner goal before overflow",
+					"Continue after overflow. ".repeat(24),
+				]) {
+					const submission = await root.submit(
+						{ type: "input", content },
+						BACKGROUND_CONTEXT,
+					);
+					const result = await submission.wait(BACKGROUND_CONTEXT);
+					assert.equal(result.status, "done", JSON.stringify(result));
+				}
+				assert.equal(attempts, 1);
+				const records = (await allEntries(root)).filter(
+					(entry) => CompactionEntry.is(entry) && entry.data.reason === "overflow",
+				);
+				assert.equal(records.length, 1);
+				const message = records[0]?.model?.[0];
+				assert.ok(message?.role === "user" && typeof message.content !== "string");
+				const block = message.content[0];
+				assert.ok(block?.type === "text");
+				const { body } = stripDurableSummaryEnvelope(block.text);
+				assert.ok(body.startsWith(AUTO_HANDOFF_PREFIX));
+				assert.ok(body.includes("Owner goal before overflow"));
+				if (failure === "memo persistence") {
+					assert.match(body, /saved-plan\.md \(v3, 42 bytes\)/u);
+				}
+				assert.ok(body.length <= MAX_AUTOMATIC_HANDOFF_CHARS);
+				assert.equal(faux.state.callCount, 3);
+			} finally {
+				await harness.close(BACKGROUND_CONTEXT);
+			}
+		});
 	}
 });
 

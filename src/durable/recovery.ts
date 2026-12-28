@@ -455,7 +455,45 @@ async function resolveRecoverySummary(
 		hostKind: negotiated.hostKind,
 		roamInputHelpers,
 	});
-	return api.memo<string>(memoKey, candidate, context);
+	try {
+		return await api.memo<string>(memoKey, candidate, context);
+	} catch (error) {
+		if (context.abortSignal?.aborted === true) {
+			throw error;
+		}
+		// A failed memo write doesn't invalidate the notes, edits, or authors already read.
+		return candidate;
+	}
+}
+
+function inMemoryRecovery(
+	compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
+	hostKind: PosthorseHostKind,
+	roamInputHelpers: RoamInputHelpers | undefined,
+): string {
+	const build = (helpers: RoamInputHelpers | undefined) =>
+		buildDurableRecoveryRecord({
+			messages: compaction.messages,
+			entries: compaction.entries,
+			postCutEntries: [],
+			notesIndex: undefined,
+			roamInputHelpers: helpers,
+			hostKind,
+			historyPointer: "check the available tools for conversation history",
+			historyAvailable: false,
+		});
+	if (roamInputHelpers !== undefined) {
+		try {
+			return build(roamInputHelpers);
+		} catch {
+			// A broken author helper must not turn an unverified envelope into owner text.
+		}
+	}
+	try {
+		return build(undefined);
+	} catch {
+		return AUTO_HANDOFF_PREFIX;
+	}
 }
 
 /** Register a memoized, zero-model-call `CompactionTask.beforeCompact` hook. */
@@ -470,6 +508,7 @@ export function createBeforeCompactHook(
 			if (!shouldInterceptCompaction(compaction.reason, negotiated)) {
 				return;
 			}
+			context.abortSignal?.throwIfAborted();
 			try {
 				const summary = await resolveRecoverySummary(
 					compaction,
@@ -479,11 +518,23 @@ export function createBeforeCompactHook(
 					context,
 					roamInputHelpers,
 				);
+				context.abortSignal?.throwIfAborted();
 				return { kind: "summary", summary };
-			} catch {
-				// Never return undefined on a claimed compaction: Durable treats undefined as
-				// permission to invoke its native LLM summarizer.
-				return { kind: "decline" };
+			} catch (error) {
+				if (context.abortSignal?.aborted === true) {
+					throw error;
+				}
+				// Durable completes a decline without advancing the context head. A claimed
+				// rollover must place a record even when the memo store is unavailable.
+				return {
+					kind: "summary",
+					// Without Roam's author helpers, omit unverified sender envelopes.
+					summary: inMemoryRecovery(
+						compaction,
+						roamInputHelpers === undefined ? negotiated.hostKind : "roam",
+						roamInputHelpers,
+					),
+				};
 			}
 		},
 	});

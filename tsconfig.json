@@ -1,7 +1,8 @@
 {
+	"extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
 	"compilerOptions": {
 		"target": "es2025",
-		"lib": ["ES2025", "ESNext.Disposable"],
+		"lib": ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"],
 		"module": "nodenext",
 		"types": ["node"],
 		"strict": true,
@@ -27,6 +28,7 @@
 		"index.ts",
 		"ui.ts",
 		"roam/**/*.ts",
+		"roam/**/*.tsx",
 		"src/**/*.ts",
 		"test/**/*.ts",
 		"test/**/*.mjs",
