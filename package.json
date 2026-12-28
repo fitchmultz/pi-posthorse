@@ -69,6 +69,7 @@
 		"lint:fix:oxlint": "oxlint --fix ."
 	},
 	"devDependencies": {
+		"@earendil-works/elanor-markdown": "0.3.1",
 		"@earendil-works/pi-ai": "1.12.0",
 		"@earendil-works/pi-coding-agent": "1.12.0",
 		"@earendil-works/pi-durable": "1.12.0",

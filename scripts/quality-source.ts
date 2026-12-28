@@ -75,12 +75,17 @@ function parsedComments(file: string, source: SourceFile): readonly SourceCommen
 
 function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy {
 	const absolute = resolve(root, file);
-	const project = snapshot.getDefaultProjectForFile(absolute);
+	const canonical = snapshot.getConfiguredProject(resolve(root, "tsconfig.json"));
+	// Editors prefer a nearer project (e.g. roam/tsconfig.json). Check membership
+	// and resolve imports in the program actually run by the root compiler gate.
+	const project =
+		canonical?.program.getSourceFile(absolute) === undefined
+			? snapshot.getDefaultProjectForFile(absolute)
+			: canonical;
 	const source = project?.program.getSourceFile(absolute);
 	if (source === undefined || project === undefined) {
 		throw new Error(`Compiler could not assign maintained source ${file}`);
 	}
-	const canonical = snapshot.getConfiguredProject(resolve(root, "tsconfig.json"));
 	const comments = parsedComments(file, source);
 	const imports = source.imports.flatMap(
 		(node) =>

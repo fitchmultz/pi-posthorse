@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import {
 	createModels,
@@ -12,7 +12,8 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { AUTO_HANDOFF_PREFIX } from "../../src/core-contracts.ts";
-import type { Schema, Static } from "@earendil-works/pi-roam/v1";
+import type { MessageData, Schema, Static } from "@earendil-works/pi-roam/v1";
+import type { ToolCall, ToolCardEntry } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { TestHarness, TestServer } from "@earendil-works/pi-roam/v1/testing";
 import { peerSkipReason, versionAtLeast } from "../pi-loader.ts";
 
@@ -108,7 +109,10 @@ async function loadRoam() {
 
 type Roam = Awaited<ReturnType<typeof loadRoam>>;
 
-async function test(name: string, run: (roam: Roam) => Promise<void>): Promise<void> {
+async function test(
+	name: string,
+	run: (roam: Roam, t: TestContext) => Promise<void>,
+): Promise<void> {
 	await nodeTest(name, async (t) => {
 		if (!versionAtLeast(process.versions.node, 26, 15, 1)) {
 			t.skip(`pi-roam requires Node >= 26.15.1 (running ${process.versions.node}).`);
@@ -118,7 +122,7 @@ async function test(name: string, run: (roam: Roam) => Promise<void>): Promise<v
 			t.skip(peerSkipReason);
 			return;
 		}
-		await run(await loadRoam());
+		await run(await loadRoam(), t);
 	});
 }
 
@@ -151,6 +155,370 @@ await test("pi-roam plugin check succeeds for repo root and clean checkout witho
 	}
 });
 
+async function buildRoamWeb(roam: Roam, dir: string) {
+	const { buildFacet, discoverPlugins, evaluateFacet, HostExports } =
+		await import("@earendil-works/chord/plugins");
+	// Use the installed app's actual build configuration, not a test-owned allowlist.
+	// Only this host test reads it. The plugin imports public v1 entry points exclusively.
+	const { KINDS } = await import("../../node_modules/@earendil-works/pi-roam/dist/src/app.js");
+	const { PLUGIN_API, PLUGIN_HOSTS } =
+		await import("../../node_modules/@earendil-works/pi-roam/dist/src/install.js");
+	const ctx = BACKGROUND_CONTEXT;
+	const { plugins, problems } = await discoverPlugins([dir], { kinds: Object.keys(KINDS) }, ctx);
+	assert.deepEqual(problems, []);
+	const [plugin] = plugins;
+	assert.ok(plugin);
+	const hostPackages = {
+		"@earendil-works/pi-roam/v1": roam.api,
+		"@earendil-works/pi-roam/v1/web": await import("@earendil-works/pi-roam/v1/web"),
+		"@earendil-works/elanor-react": await import("@earendil-works/elanor-react"),
+		"@earendil-works/elanor-markdown/react":
+			await import("@earendil-works/elanor-markdown/react"),
+		react: await import("react"),
+		"react/jsx-runtime": await import("react/jsx-runtime"),
+	};
+	const options = {
+		plugins,
+		hostExports: new HostExports(PLUGIN_HOSTS),
+		api: PLUGIN_API,
+	};
+	const worker = await buildFacet(plugin, "worker", { ...options, ...KINDS.worker }, ctx);
+	assert.equal(
+		worker.kind,
+		"script",
+		worker.kind === "failed" ? worker.errors.join("\n") : undefined,
+	);
+	const web = await buildFacet(plugin, "web", { ...options, ...KINDS.web }, ctx);
+	assert.equal(web.kind, "script", web.kind === "failed" ? web.errors.join("\n") : undefined);
+	assert.ok(web.css);
+	assert.match(web.css.text, /@container/u);
+	assert.match(web.css.text, /--semantic-color-text-secondary/u);
+	return evaluateFacet(web, { hostPackages, plugin });
+}
+
+await test("Chord builds the worker and web facets, and renders registered transcript cards and Notes", async (roam) => {
+	const { api } = roam;
+	const { defineFacet } = await import("@earendil-works/chord");
+	const { ToolCards, SessionParts } = await import("@earendil-works/pi-roam/v1/web/transcript");
+	const { HostProvider } = await import("@earendil-works/chord/react");
+	const { createElement } = await import("react");
+	const { renderToStaticMarkup } = await import("react-dom/server");
+	const ctx = BACKGROUND_CONTEXT;
+	const dir = await mkdtemp(join(tmpdir(), "posthorse-roam-web-"));
+	const errors: unknown[] = [];
+	const host = api.createHost({ onError: (error) => errors.push(error) });
+	try {
+		await stagePluginCopy(join(dir, "posthorse"));
+		const report = await host.load(
+			[
+				{ name: "translations", facet: api.translationsFacet() },
+				{
+					name: "pi.transcript",
+					facet: defineFacet((registry) => {
+						registry.serve(ToolCards, {
+							compose: (table, context) =>
+								api.collectedByKey<ToolCardEntry>(
+									table,
+									(entry) => entry.tool,
+									(conflict) => context.report(conflict),
+								),
+						});
+						registry.serve(SessionParts, {
+							compose: (table) => table.flatMap((item) => item.value),
+						});
+					}),
+				},
+				{ name: "posthorse", facet: await buildRoamWeb(roam, dir) },
+			],
+			ctx,
+		);
+		assert.deepEqual(report.failed, []);
+		const cards = (await host.registry(ToolCards, ctx)).value;
+		const [pane] = (await host.registry(SessionParts, ctx)).value;
+		const language = api.createLanguage(
+			"en",
+			(await host.registry(api.Translations, ctx)).value,
+			(error) => errors.push(error),
+		);
+		function render(message: MessageData | string | undefined) {
+			return message === undefined || typeof message === "string"
+				? message
+				: api.renderMessage(message, language);
+		}
+		assert.ok(pane?.slot === "side");
+		assert.equal(pane.keepMounted, true);
+		assert.equal(render(pane.title), "Notes");
+		assert.deepEqual(pane.pieceOf("design/ideas.md"), ["design", "ideas.md"]);
+		assert.deepEqual([...cards.keys()].toSorted(), [
+			"get_context_remaining",
+			"history",
+			"new_context",
+			"notes",
+		]);
+		const id: unknown = "12345678-1234-4234-8234-123456789012";
+		assertRoamValue(roam, api.SessionId, id);
+		const session = id;
+		function check(
+			name: string,
+			args: Record<string, string>,
+			output: string,
+			kind: string,
+			running: string,
+			done: string,
+			description?: string,
+		) {
+			const card = cards.get(name)?.value.card;
+			assert.ok(card);
+			const call: ToolCall = {
+				session,
+				name,
+				args: { kind: "object", value: args },
+				status: "done",
+				toolCall: "t",
+				output,
+				images: [],
+				diagnostics: [],
+			};
+			assert.equal(card.running?.(call).kind, kind);
+			assert.equal(render(card.running(call).verb), running);
+			assert.equal(card.describe?.(call).kind, kind);
+			assert.equal(render(card.describe(call).verb), done);
+			assert.equal(render(card.description?.(call)), description);
+			assert.equal(card.input?.(call), null);
+			if (card.detail === undefined) {
+				return "";
+			}
+			const markup = renderToStaticMarkup(
+				createElement(HostProvider, { host }, createElement(card.detail, { call })),
+			);
+			assert.doesNotMatch(markup, /<style\b|\sstyle=/iu);
+			return markup;
+		}
+		const path = "task.md";
+		assert.match(
+			check(
+				"notes",
+				{
+					op: "write",
+					path,
+					content:
+						"**Plan**\n\n- [x] Done\n\n| A long column with a measured width |\n| --- |\n| A |\n\n```ts\nconst answer = 42;\n```",
+				},
+				"Wrote task.md (v2, 8 bytes)",
+				"edit",
+				"Saving task note",
+				"Saved task note",
+				path,
+			),
+			/Saved · v2 · 8 bytes.*<strong[^>]*>Plan/su,
+		);
+		assert.match(
+			check(
+				"notes",
+				{ op: "write", path, content: "" },
+				"Deleted task.md",
+				"edit",
+				"Clearing task note",
+				"Cleared task note",
+				path,
+			),
+			/Cleared/u,
+		);
+		assert.match(
+			check(
+				"notes",
+				{ op: "append", path, content: "Done" },
+				"Appended to task.md (v3, 13 bytes)",
+				"edit",
+				"Appending to task note",
+				"Appended to task note",
+				path,
+			),
+			/Appended · v3 · 13 bytes.*Done/su,
+		);
+		assert.match(
+			check(
+				"notes",
+				{ op: "read", path },
+				"File: task.md (v3, 13 bytes)\nPlan\n[Showing chars 0-4 of 13. Pass offset=4 to continue.]",
+				"read",
+				"Reading task note",
+				"Read task note",
+				path,
+			),
+			/v3 · 13 bytes.*Plan.*Partial read: characters 0–4 of 13\.<\/footer>/su,
+		);
+		assert.match(
+			check(
+				"notes",
+				{ op: "list" },
+				"- task.md (v3, 13 bytes)",
+				"read",
+				"Listing task notes",
+				"Listed task notes",
+			),
+			/task\.md.*v3 · 13 bytes/su,
+		);
+		assert.match(
+			check(
+				"notes",
+				{ op: "search", query: "plan" },
+				"- task.md (v3): My plan",
+				"search",
+				"Searching task notes",
+				"Searched task notes",
+				"plan",
+			),
+			/task\.md.*My plan/su,
+		);
+		for (const output of ["No notes under design.", "No notes at offset 3 (2 total)."]) {
+			const html = check(
+				"notes",
+				{ op: "list", path: "design" },
+				output,
+				"read",
+				"Listing task notes",
+				"Listed task notes",
+				"design",
+			);
+			assert.ok(html.includes(output), html);
+		}
+		const noMore = "No matches at offset 4 (2 total).";
+		const hits = check(
+			"notes",
+			{ op: "search", query: "plan" },
+			noMore,
+			"search",
+			"Searching task notes",
+			"Searched task notes",
+			"plan",
+		);
+		assert.ok(hits.includes(noMore), hits);
+		const notes = cards.get("notes")?.value.card;
+		assert.equal(render(notes?.summary?.(1, "first").message), "Used task notes");
+		assert.equal(render(notes?.summary?.(2, "later").message), "used task notes 2 times");
+		for (const [name, expected] of [
+			["get_context_remaining", "checked context budget"],
+			["new_context", "started fresh context"],
+			["history", "checked conversation history"],
+		] as const) {
+			assert.equal(
+				render(cards.get(name)?.value.card.summary?.(1, "later").message),
+				expected,
+			);
+		}
+		function budget(output: string, description?: string) {
+			return check(
+				"get_context_remaining",
+				{},
+				output,
+				"agent",
+				"Checking context budget",
+				"Checked context budget",
+				description,
+			);
+		}
+		for (const [percent, tone] of [
+			[28, "neutral"],
+			[80, "warning"],
+			[95, "negative"],
+		] as const) {
+			const html = budget(
+				`Context capacity: 200,000 tokens\nActive context usage: ${percent * 2000} tokens\nRollover line: 190,000 tokens\nRemaining until rollover: 120,000 tokens\nReserve: 10,000 tokens`,
+				`≈120,000 tokens to rollover · ${percent}% used`,
+			);
+			assert.ok(html.includes(`data-semantic="${tone}"`), html);
+			assert.match(
+				html,
+				/Remaining to rollover.*120,000 tokens.*Model capacity.*200,000 tokens/su,
+			);
+		}
+		assert.doesNotMatch(
+			budget(
+				"Active context usage: unknown\nAutomatic rollover: disabled",
+				"Automatic rollover disabled",
+			),
+			/role="meter"/u,
+		);
+		assert.match(
+			check(
+				"new_context",
+				{ handoff: "Continue here" },
+				"",
+				"agent",
+				"Starting fresh context",
+				"Started fresh context",
+			),
+			/Continue here/u,
+		);
+		check(
+			"history",
+			{ op: "read" },
+			"",
+			"read",
+			"Reading conversation history",
+			"Read conversation history",
+		);
+		check(
+			"history",
+			{ op: "search", query: "choice" },
+			"",
+			"search",
+			"Searching conversation history",
+			"Searched conversation history",
+			"choice",
+		);
+		assert.deepEqual(errors, []);
+	} finally {
+		await host.close(ctx);
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+await test("opening Notes during worker shutdown does not subscribe to a closing Durable session", async (roam, t) => {
+	const { testServer, testHarness, TEST_MODEL_PROVIDER, builtInPlugin } = roam.testing;
+	const { PosthorseNotes } = await import("../../roam/contract.ts");
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-closing-"));
+	const plugin = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	let server: TestServer | undefined;
+	let harness: TestHarness | undefined;
+	try {
+		await stagePluginCopy(plugin);
+		server = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, ctx);
+		harness = await testHarness(
+			server,
+			{ plugins: [plugin, builtInPlugin("providers"), builtInPlugin("mentions")] },
+			ctx,
+		);
+		const open = await harness.harness(ctx);
+		const root = await open.durable.root(ctx);
+		const subscription = t.mock.method(open.durable, "observeCommits");
+		const closing = t.mock.getter(open, "closing", () => true);
+		const list = await harness.host.get(
+			PosthorseNotes,
+			{
+				session: harness.session,
+				conversation: roam.harness.conversationKey(root.id),
+				path: "",
+			},
+			ctx,
+		);
+		try {
+			assert.equal(list.note?.value, null);
+			assert.equal(subscription.mock.callCount(), 0);
+			assert.deepEqual(harness.errors, []);
+		} finally {
+			list.release();
+			closing.mock.restore();
+			subscription.mock.restore();
+		}
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
 await test("roam plugin loads cleanly, serves docs, isolates forks, preserves notes across restart, and runs zero-LLM rollover", async (roam) => {
 	const { builtInPlugin, TEST_MODEL_PROVIDER, testHarness, testServer } = roam.testing;
 	const { CompactionEntry } = roam.durable;
@@ -175,6 +543,15 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		const open = await harness.harness(ctx);
 		const root = await open.durable.root(ctx);
 		const agent = await root.agent(ctx);
+		const { PosthorseNotes } = await import("../../roam/contract.ts");
+		const origin = {
+			session: harness.session,
+			conversation: roam.harness.conversationKey(root.id),
+		};
+		const list = await harness.host.get(PosthorseNotes, { ...origin, path: "" }, ctx);
+		const active = await harness.host.get(PosthorseNotes, { ...origin, path: "roam.md" }, ctx);
+		assert.ok(list.note && active.note);
+		assert.deepEqual([list.note.value, active.note.value], [null, null]);
 		const toolNames = agent.tools.map((tool) => tool.name);
 		const callableNames = agent.callable.map((tool) => tool.name);
 
@@ -235,6 +612,19 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		const notesWrite = results.find((item) => item.tool === "notes");
 		assert.ok(notesWrite !== undefined);
 		assert.equal(notesWrite.isError, false);
+		await roam.api.until(
+			list.note,
+			(value) =>
+				value !== null &&
+				"entries" in value &&
+				value.entries.some((entry) => entry.path === "roam.md"),
+			ctx,
+		);
+		const original = await roam.api.until(
+			active.note,
+			(value) => value !== null && "content" in value && value.content === "roam-state-v1",
+			ctx,
+		);
 		const remaining = results.find((item) => item.tool === "get_context_remaining");
 		assert.ok(remaining !== undefined);
 		assert.equal(remaining.isError, false);
@@ -259,6 +649,12 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		const forkAt = rootEntries[0]?.id;
 		assert.ok(forkAt !== undefined);
 		const fork = await root.fork(forkAt, { ownership: { kind: "ownerless" } }, ctx);
+		const child = await harness.host.get(
+			PosthorseNotes,
+			{ ...origin, conversation: roam.harness.conversationKey(fork.id), path: "roam.md" },
+			ctx,
+		);
+		assert.ok(child.note);
 		harness.respond([
 			fauxAssistantMessage(
 				[
@@ -274,6 +670,15 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		]);
 		const forkSub = await fork.submit({ type: "input", content: "update fork note" }, ctx);
 		await forkSub.wait(ctx);
+		await roam.api.until(
+			child.note,
+			(value) => value !== null && "content" in value && value.content === "fork-only",
+			ctx,
+		);
+		assert.deepEqual(active.note.value, original);
+		child.release();
+		active.release();
+		list.release();
 
 		// Restart worker and verify root and fork notes persisted isolated from each other.
 		await harness.restart(ctx);

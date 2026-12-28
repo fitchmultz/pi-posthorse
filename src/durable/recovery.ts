@@ -458,6 +458,26 @@ async function resolveRecoverySummary(
 	return api.memo<string>(memoKey, candidate, context);
 }
 
+function inMemoryRecovery(
+	compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
+	hostKind: PosthorseHostKind,
+): string {
+	try {
+		return buildDurableRecoveryRecord({
+			messages: compaction.messages,
+			entries: compaction.entries,
+			postCutEntries: [],
+			notesIndex: undefined,
+			roamInputHelpers: undefined,
+			hostKind,
+			historyPointer: "check the available tools for conversation history",
+			historyAvailable: false,
+		});
+	} catch {
+		return AUTO_HANDOFF_PREFIX;
+	}
+}
+
 /** Register a memoized, zero-model-call `CompactionTask.beforeCompact` hook. */
 export function createBeforeCompactHook(
 	primitives: PosthorseDurablePrimitives,
@@ -470,6 +490,7 @@ export function createBeforeCompactHook(
 			if (!shouldInterceptCompaction(compaction.reason, negotiated)) {
 				return;
 			}
+			context.abortSignal?.throwIfAborted();
 			try {
 				const summary = await resolveRecoverySummary(
 					compaction,
@@ -479,11 +500,22 @@ export function createBeforeCompactHook(
 					context,
 					roamInputHelpers,
 				);
+				context.abortSignal?.throwIfAborted();
 				return { kind: "summary", summary };
-			} catch {
-				// Never return undefined on a claimed compaction: Durable treats undefined as
-				// permission to invoke its native LLM summarizer.
-				return { kind: "decline" };
+			} catch (error) {
+				if (context.abortSignal?.aborted === true) {
+					throw error;
+				}
+				// Durable completes a decline without advancing the context head. A claimed
+				// rollover must place a record even when the memo store is unavailable.
+				return {
+					kind: "summary",
+					// Without Roam's author helpers, omit unverified sender envelopes.
+					summary: inMemoryRecovery(
+						compaction,
+						roamInputHelpers === undefined ? negotiated.hostKind : "roam",
+					),
+				};
 			}
 		},
 	});

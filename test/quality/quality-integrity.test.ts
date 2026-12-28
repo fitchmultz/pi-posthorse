@@ -188,6 +188,7 @@ await test("omitted sources and unrun leaf projects cannot borrow a successful r
 			"entry.ts": "export const value = 1;\n",
 			"omitted.ts": "export const value = 1;\n",
 			"leaf/checked.ts": "export const value = 1;\n",
+			"leaf/shared.ts": "export const value = 1;\n",
 			"leaf/tsconfig.json": JSON.stringify({
 				extends: "../tsconfig.json",
 				include: ["*.ts"],
@@ -195,7 +196,13 @@ await test("omitted sources and unrun leaf projects cannot borrow a successful r
 		},
 	});
 	try {
-		changeConfiguration(project.root, "tsconfig.json", ["include"], ["entry.ts"]);
+		changeConfiguration(
+			project.root,
+			"tsconfig.json",
+			["include"],
+			["entry.ts", "leaf/shared.ts"],
+		);
+		assert.deepEqual(sourcePolicies(project.root, ["leaf/shared.ts"])[0]?.compilerProblems, []);
 		assert.deepEqual(
 			sourcePolicies(project.root, ["entry.ts", "omitted.ts", "leaf/checked.ts"]).map(
 				(source) => source.compilerProblems,

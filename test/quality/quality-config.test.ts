@@ -90,6 +90,12 @@ function configurationFixture() {
 await test("configuration policy accepts coherent @main refs and a future support-floor update through its real CLI", async () => {
 	const project = configurationFixture();
 	try {
+		change(
+			project.root,
+			"package.json",
+			["devDependencies", "@earendil-works/elanor-markdown"],
+			"0.3.1",
+		);
 		assert.deepEqual(checkConfiguration(project.root), []);
 		for (const name of ["pi-ai", "pi-coding-agent", "pi-tui"]) {
 			change(

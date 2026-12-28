@@ -2,12 +2,15 @@
 	"name": "pi-posthorse-roam-plugin",
 	"version": "1.0.0",
 	"private": true,
-	"description": "Deterministic context rollover, durable task notes, and cross-boundary recovery for Pi Roam.",
+	"description": "Keep task notes, check context usage, and pick up where you left off after rollover.",
 	"keywords": [
 		"pi-roam-plugin"
 	],
 	"license": "MIT",
 	"type": "module",
+	"exports": {
+		"./contract.ts": "./contract.ts"
+	},
 	"devDependencies": {
 		"@earendil-works/pi-roam": "1.12.0"
 	},

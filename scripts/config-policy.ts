@@ -153,7 +153,8 @@ function piDevCohortProblems(manifest: Configuration, version: string): string[]
 	const devDeps = field(manifest, "devDependencies");
 	const problems: string[] = [];
 	for (const name of piPackageNames(devDeps)) {
-		if (name === PI_CODING_AGENT) {
+		// Elanor's UI packages ship independently of the Pi release train.
+		if (name === PI_CODING_AGENT || name.startsWith("@earendil-works/elanor-")) {
 			continue;
 		}
 		problems.push(
