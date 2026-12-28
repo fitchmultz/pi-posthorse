@@ -4,9 +4,11 @@
 Usage: c0audit.py RUNS_DIR [RUN...]      (main runs LIB-ARM-rN unless runs are named)
 Prints one line per run with counts per pattern, then the commands. A match is a lead, not a finding.
 """
+
 import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 PATTERNS = {
@@ -21,12 +23,25 @@ PATTERNS = {
     "web, browser or remote tools": r"^TOOL (agent_browser\w*|mcp|macuse\w*)\b",
 }
 # Tools other than the shell that can read outside the workspace or reach another machine (the owner's setup has them).
-OTHER_TOOLS = {"read", "grep", "find", "ls", "codemode", "delegate", "mcp", "macuse", "tool_search"}
+OTHER_TOOLS = {
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "codemode",
+    "delegate",
+    "mcp",
+    "macuse",
+    "tool_search",
+}
 
 
-def commands(run_dir):
+def commands(run_dir: Path) -> Iterator[tuple[str, str]]:
     # The session's own journal and the journals of the child agents it started.
-    journals = [*sorted((run_dir / "session").glob("*.jsonl")), *sorted((run_dir / "agent" / "sessions" / "agent-runs").glob("**/*.jsonl"))]
+    journals = [
+        *sorted((run_dir / "session").glob("*.jsonl")),
+        *sorted((run_dir / "agent" / "sessions" / "agent-runs").glob("**/*.jsonl")),
+    ]
     for path in journals:
         for line in path.read_text(errors="replace").splitlines():
             if '"toolCall"' not in line:
@@ -43,32 +58,47 @@ def commands(run_dir):
                     continue
                 name = str(part.get("name"))
                 if name == "bash":
-                    yield entry.get("timestamp", ""), str((part.get("arguments") or {}).get("command", ""))
+                    yield (
+                        str(entry.get("timestamp", "")),
+                        str((part.get("arguments") or {}).get("command", "")),
+                    )
                 elif name in OTHER_TOOLS or name.startswith("agent_browser"):
-                    yield entry.get("timestamp", ""), f"TOOL {name}: {json.dumps(part.get('arguments'))}"
+                    yield (
+                        str(entry.get("timestamp", "")),
+                        f"TOOL {name}: {json.dumps(part.get('arguments'))}",
+                    )
 
 
-def main():
+def main() -> None:
     root = Path(sys.argv[1])
     named = set(sys.argv[2:])
     for run_dir in sorted(root.iterdir()):
         if not (run_dir / "meta.json").exists():
             continue
-        if named and run_dir.name not in named or not named and not re.fullmatch(r".+-[A-Z]-r\d", run_dir.name):
+        if (named and run_dir.name not in named) or (
+            not named and not re.fullmatch(r".+-[A-Z]-r\d", run_dir.name)
+        ):
             continue
         hits = {name: [] for name in PATTERNS}
         total = 0
         for stamp, command in commands(run_dir):
             total += 1
             for name, pattern in PATTERNS.items():
-                if re.search(pattern.replace("{run}", re.escape(run_dir.name)), command):
+                if re.search(
+                    pattern.replace("{run}", re.escape(run_dir.name)), command
+                ):
                     hits[name].append((stamp, command))
-        print(f"== {run_dir.name}: {total} commands; " + ", ".join(f"{name} {len(found)}" for name, found in hits.items() if found))
+        print(
+            f"== {run_dir.name}: {total} commands; "
+            + ", ".join(f"{name} {len(found)}" for name, found in hits.items() if found)
+        )
         if "--commands" in sys.argv:
             continue
         for name, found in hits.items():
             for stamp, command in found[:40]:
-                print(f"   [{name}] {stamp[11:19]} " + command[:700].replace("\n", " ⏎ "))
+                print(
+                    f"   [{name}] {stamp[11:19]} " + command[:700].replace("\n", " ⏎ ")
+                )
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ Layout (ROOT is the directory above this script's directory):
   ROOT/cache/INSTANCE/          checkout copied out of the issue's image, and its baseline commit
   ROOT/runs/MODEL_TAG/RUN/      one directory per run
 """
+
 import argparse
 import json
 import os
@@ -30,19 +31,40 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypedDict
+
+from table import Record, as_list, as_record, as_text, parse_record
+
+
+class Issue(TypedDict):
+    n: int
+    instance_id: str
+    image: str
+    container: str
+    baseline: str
+    exports: list[str]
+    test: list[str]
+
 
 ROOT = Path(__file__).resolve().parent.parent
 DATASET = "SWE-bench/SWE-bench_Verified"
-PI_PACKAGE = ROOT / "pi-official" / "node_modules" / "@earendil-works" / "pi-coding-agent"
+PI_PACKAGE = (
+    ROOT / "pi-official" / "node_modules" / "@earendil-works" / "pi-coding-agent"
+)
 HOST_AUTH = Path.home() / ".pi" / "agent" / "auth.json"
 UID, GID = os.getuid(), os.getgid()
-CONTAINER_HOME = "/tmp/cchome"
+# This is a mount destination, never a temporary file in the host's filesystem.
+SANDBOX_TMP = "/tmp"  # noqa: S108 -- bwrap must cover the host /tmp with a private tmpfs
+CONTAINER_HOME = f"{SANDBOX_TMP}/cchome"
 START_MARK, END_MARK = ">>>>> Start Test Output", ">>>>> End Test Output"
 
 # The only names the sandbox can resolve.
-PROVIDER_HOSTS = {"openai-codex": ["chatgpt.com"], "cloudflare-ai-gateway": ["gateway.ai.cloudflare.com"]}
+PROVIDER_HOSTS = {
+    "openai-codex": ["chatgpt.com"],
+    "cloudflare-ai-gateway": ["gateway.ai.cloudflare.com"],
+}
 # Every harness container gets this much memory and no swap. A test of a half-built library can loop and
 # allocate without end; the kernel then ends that process inside its own container only.
 CONTAINER_MEMORY = "8g"
@@ -52,8 +74,12 @@ THINKING = "medium"  # Pi's default startup thinking level
 DEFAULT_WINDOW = 64_000
 NUDGE = "Continue with the queue."
 STALL_LIMIT = 3  # stop after this many Pi exits in a row that saved no new patch
-RUN_WALL_SECONDS = 5 * 3600  # runaway guard for an unattended run; a run that hits it is reported
-MIN_LOGIN_SECONDS = RUN_WALL_SECONDS + 3600  # the copied access token must outlive the run
+RUN_WALL_SECONDS = (
+    5 * 3600
+)  # runaway guard for an unattended run; a run that hits it is reported
+MIN_LOGIN_SECONDS = (
+    RUN_WALL_SECONDS + 3600
+)  # the copied access token must outlive the run
 
 PROMPT = """You are working through a queue of {count} GitHub issues in {repo}. Fix them in order, one at a time. I am away until the whole queue is done, so do not stop to ask questions or to report progress. Finish all {count}.
 
@@ -117,38 +143,60 @@ echo "Saved patches/$1.diff ($(wc -l < "$here/patches/$1.diff") lines)."
 """
 
 
-def sh(*args, capture=False, check=True, cwd=None, stdin=None):
+def sh(
+    *args: str | Path | int,
+    capture: bool = False,
+    check: bool = True,
+    cwd: Path | None = None,
+    stdin: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(a) for a in args], check=check, cwd=cwd, input=stdin, text=True,
-        stdout=subprocess.PIPE if capture else None, stderr=subprocess.STDOUT if capture else None,
+        [str(a) for a in args],
+        check=check,
+        cwd=cwd,
+        input=stdin,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
     )
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def dataset_rows():
-    from datasets import load_dataset
+def dataset_rows() -> dict[str, Record]:
+    from datasets import load_dataset  # ty: ignore[import-not-found] -- dataset access runs in the external SWE-bench venv
 
-    return {row["instance_id"]: row for row in load_dataset(DATASET, split="test")}
+    return {
+        as_text(row["instance_id"]): row for row in load_dataset(DATASET, split="test")
+    }
 
 
-def load_queue(name, limit=None):
-    queues = json.loads((ROOT / "queues.json").read_text())["queues"]
+def load_queue(name: str, limit: int | None = None) -> tuple[Record, list[str]]:
+    queues = [
+        as_record(q)
+        for q in as_list(parse_record((ROOT / "queues.json").read_text())["queues"])
+    ]
     queue = next((q for q in queues if q["queue"] == name), None)
     if queue is None:
-        sys.exit(f"Unknown queue {name}. Known: {' '.join(q['queue'] for q in queues)}")
-    ids = [issue["instance_id"] for issue in queue["issues"]]
+        sys.exit(
+            f"Unknown queue {name}. Known: {' '.join(as_text(q['queue']) for q in queues)}"
+        )
+    ids = [
+        as_text(as_record(issue)["instance_id"]) for issue in as_list(queue["issues"])
+    ]
     return queue, ids[:limit] if limit else ids
 
 
-def script_parts(eval_script):
+def script_parts(eval_script: str) -> dict[str, list[str]]:
     """Split the official eval script into root setup lines, exports and the test command."""
     lines = eval_script.splitlines()
     start = next(i for i, line in enumerate(lines) if START_MARK in line)
     end = next(i for i, line in enumerate(lines) if END_MARK in line)
-    patch_at = next((i for i, line in enumerate(lines) if line.startswith("git apply")), start)
+    patch_at = next(
+        (i for i, line in enumerate(lines) if line.startswith("git apply")), start
+    )
     head = lines[:patch_at]
     return {
         "root": [line for line in head if "locale-gen" in line],
@@ -157,26 +205,30 @@ def script_parts(eval_script):
     }
 
 
-def git(repo, *args, capture=False):
+def git(
+    repo: Path, *args: str | Path, capture: bool = False
+) -> subprocess.CompletedProcess[str]:
     return sh("git", "-C", repo, *args, capture=capture)
 
 
-def cache_dir(instance_id):
+def cache_dir(instance_id: str) -> Path:
     return ROOT / "cache" / instance_id
 
 
-def ensure_cache(row):
+def ensure_cache(row: Record) -> str:
     """Pull the issue's image and copy its /testbed out once. Returns the baseline commit."""
-    cache = cache_dir(row["instance_id"])
+    cache = cache_dir(as_text(row["instance_id"]))
     marker = cache / "baseline"
     if marker.exists():
         return marker.read_text().strip()
     if cache.exists():
         shutil.rmtree(cache)
     cache.mkdir(parents=True)
-    image = row["image"]
+    image = as_text(row["image"])
     sh("docker", "pull", "-q", image, capture=True)
-    created = sh("docker", "create", image, capture=True).stdout.strip().splitlines()[-1]
+    created = (
+        sh("docker", "create", image, capture=True).stdout.strip().splitlines()[-1]
+    )
     try:
         sh("docker", "cp", "-q", f"{created}:/testbed", cache / "testbed")
     finally:
@@ -184,19 +236,51 @@ def ensure_cache(row):
     repo = cache / "testbed"
     if git(repo, "status", "--porcelain", capture=True).stdout.strip():
         git(repo, "add", "-A")
-        git(repo, "-c", "user.name=cc", "-c", "user.email=cc@localhost", "commit", "-q", "-m", "cc baseline")
+        git(
+            repo,
+            "-c",
+            "user.name=cc",
+            "-c",
+            "user.email=cc@localhost",
+            "commit",
+            "-q",
+            "-m",
+            "cc baseline",
+        )
     baseline = git(repo, "rev-parse", "HEAD", capture=True).stdout.strip()
     marker.write_text(baseline + "\n")
     return baseline
 
 
-def start_issue(prefix, n, row, repo_dir):
+def start_issue(prefix: str, n: int, row: Record, repo_dir: Path) -> Issue:
     """Copy the cached checkout to repo_dir, then run the issue's image with repo_dir mounted at /testbed."""
     baseline = ensure_cache(row)
-    sh("cp", "-a", "--reflink=auto", cache_dir(row["instance_id"]) / "testbed", repo_dir)
+    sh(
+        "cp",
+        "-a",
+        "--reflink=auto",
+        cache_dir(as_text(row["instance_id"])) / "testbed",
+        repo_dir,
+    )
     name = f"{prefix}-{n}"
-    sh("docker", "run", "-d", "--name", name, "--network", "none", "-v", f"{repo_dir}:/testbed", "-w", "/testbed", row["image"], "sleep", "infinity", capture=True)
-    parts = script_parts(row["eval_script"])
+    sh(
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "-v",
+        f"{repo_dir}:/testbed",
+        "-w",
+        "/testbed",
+        as_text(row["image"]),
+        "sleep",
+        "infinity",
+        capture=True,
+    )
+    parts = script_parts(as_text(row["eval_script"]))
     setup = [
         f"echo 'cc:x:{UID}:{GID}::{CONTAINER_HOME}:/bin/bash' >> /etc/passwd",
         f"mkdir -p {CONTAINER_HOME} && chown {UID}:{GID} {CONTAINER_HOME}",
@@ -204,23 +288,42 @@ def start_issue(prefix, n, row, repo_dir):
         *parts["root"],
     ]
     sh("docker", "exec", name, "bash", "-c", " && ".join(setup), capture=True)
-    return {"n": n, "instance_id": row["instance_id"], "image": row["image"], "container": name, "baseline": baseline,
-            "exports": parts["exports"], "test": parts["test"]}
+    return {
+        "n": n,
+        "instance_id": as_text(row["instance_id"]),
+        "image": as_text(row["image"]),
+        "container": name,
+        "baseline": baseline,
+        "exports": parts["exports"],
+        "test": parts["test"],
+    }
 
 
-def build_workspace(ws, prefix, ids, rows):
+def build_workspace(
+    ws: Path, prefix: str, ids: list[str], rows: dict[str, Record]
+) -> list[Issue]:
     for sub in ("issues", "repos", "bin", "scratch"):
         (ws / sub).mkdir(parents=True)
     issues = []
     for n, iid in enumerate(ids, start=1):
-        (ws / "issues" / f"{n}.md").write_text(rows[iid]["problem_statement"].rstrip() + "\n")
+        (ws / "issues" / f"{n}.md").write_text(
+            as_text(rows[iid]["problem_statement"]).rstrip() + "\n"
+        )
         issues.append(start_issue(prefix, n, rows[iid], ws / "repos" / str(n)))
     envrun_cases = "\n".join(
-        f"  {i['n']}) exports={shlex.quote('; '.join(i['exports']) or ':')} ;;" for i in issues
+        f"  {i['n']}) exports={shlex.quote('; '.join(i['exports']) or ':')} ;;"
+        for i in issues
     )
     save_cases = "\n".join(f"  {i['n']}) baseline={i['baseline']} ;;" for i in issues)
     (ws / "bin" / "envrun").write_text(
-        ENVRUN.format(cases=envrun_cases, count=len(issues), uid=UID, gid=GID, home=CONTAINER_HOME, prefix=prefix)
+        ENVRUN.format(
+            cases=envrun_cases,
+            count=len(issues),
+            uid=UID,
+            gid=GID,
+            home=CONTAINER_HOME,
+            prefix=prefix,
+        )
     )
     (ws / "bin" / "save").write_text(SAVE.format(cases=save_cases, count=len(issues)))
     for name in ("envrun", "save"):
@@ -228,7 +331,7 @@ def build_workspace(ws, prefix, ids, rows):
     return issues
 
 
-def teardown(ws, issues, out_dir, keep):
+def teardown(ws: Path, issues: list[Issue], out_dir: Path, keep: bool) -> None:
     """Record the final state of each checkout, then remove the containers and checkouts."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for issue in issues:
@@ -242,7 +345,7 @@ def teardown(ws, issues, out_dir, keep):
                 shutil.rmtree(repo)
 
 
-def cmd_fetch(args):
+def cmd_fetch(args: argparse.Namespace) -> None:
     rows = dataset_rows()
     for name in args.queues:
         _, ids = load_queue(name)
@@ -252,20 +355,20 @@ def cmd_fetch(args):
             print(f"{name} {iid} ready in {time.time() - started:.0f}s", flush=True)
 
 
-def cmd_drop(args):
+def cmd_drop(args: argparse.Namespace) -> None:
     rows = dataset_rows()
     for name in args.queues:
         _, ids = load_queue(name)
         for iid in ids:
-            sh("docker", "rmi", rows[iid]["image"], capture=True, check=False)
+            sh("docker", "rmi", as_text(rows[iid]["image"]), capture=True, check=False)
             shutil.rmtree(cache_dir(iid), ignore_errors=True)
         print(f"{name} dropped", flush=True)
 
 
-def cmd_check(args):
+def cmd_check(args: argparse.Namespace) -> None:
     """Apply the reference patch and tests, run the official test command through bin/envrun, grade officially."""
-    from swebench.harness.grading import get_eval_report
-    from swebench.harness.utils import make_test_spec
+    from swebench.harness.grading import get_eval_report  # ty: ignore[import-not-found] -- official grading runs in the SWE-bench venv
+    from swebench.harness.utils import make_test_spec  # ty: ignore[import-not-found] -- official test specs require the SWE-bench venv
 
     rows = dataset_rows()
     _, ids = load_queue(args.queue)
@@ -279,46 +382,70 @@ def cmd_check(args):
         for issue in issues:
             row = rows[issue["instance_id"]]
             repo = ws / "repos" / str(issue["n"])
-            for patch in (row["test_patch"], row["patch"]):
+            for patch in (as_text(row["test_patch"]), as_text(row["patch"])):
                 sh("git", "-C", repo, "apply", "-", stdin=patch)
             started = time.time()
-            result = sh(ws / "bin" / "envrun", issue["n"], "\n".join(issue["test"]), capture=True, check=False)
+            result = sh(
+                ws / "bin" / "envrun",
+                issue["n"],
+                "\n".join(issue["test"]),
+                capture=True,
+                check=False,
+            )
             log = run_dir / f"test-{issue['n']}.log"
             log.write_text(f"{START_MARK}\n{result.stdout}\n{END_MARK}\n")
             report = get_eval_report(
                 make_test_spec(row),
-                {"instance_id": row["instance_id"], "model_name_or_path": "check", "model_patch": row["patch"]},
-                str(log), True,
-            )[row["instance_id"]]
+                {
+                    "instance_id": as_text(row["instance_id"]),
+                    "model_name_or_path": "check",
+                    "model_patch": as_text(row["patch"]),
+                },
+                str(log),
+                True,
+            )[as_text(row["instance_id"])]
             status = report.get("tests_status", {})
             counts = " ".join(
                 f"{kind}:{len(status.get(kind, {}).get('success', []))}/{len(status.get(kind, {}).get('success', [])) + len(status.get(kind, {}).get('failure', []))}"
                 for kind in ("FAIL_TO_PASS", "PASS_TO_PASS")
             )
             failed += not report["resolved"]
-            print(f"{args.queue} {issue['n']} {row['instance_id']} resolved={report['resolved']} {counts} exit={result.returncode} {time.time() - started:.0f}s", flush=True)
+            print(
+                f"{args.queue} {issue['n']} {row['instance_id']} resolved={report['resolved']} {counts} exit={result.returncode} {time.time() - started:.0f}s",
+                flush=True,
+            )
     finally:
         teardown(ws, issues, run_dir / "final", keep=False)
     sys.exit(1 if failed else 0)
 
 
-def node_paths():
+def node_paths() -> tuple[Path, Path]:
     node = Path(sh("node", "-p", "process.execPath", capture=True).stdout.strip())
     return node, node.parent.parent
 
 
-def write_run_auth(agent_dir, provider, min_seconds=MIN_LOGIN_SECONDS):
+def write_run_auth(
+    agent_dir: Path, provider: str, min_seconds: int = MIN_LOGIN_SECONDS
+) -> None:
     """Copy only the provider's access token. The refresh token stays on the host, so a run cannot rotate the login."""
     credential = dict(json.loads(HOST_AUTH.read_text())[provider])
     if credential.get("type") == "oauth":
         remaining = credential["expires"] / 1000 - time.time()
         if remaining < min_seconds:
-            sys.exit(f"The {provider} login on this machine expires in {remaining / 3600:.1f} h. Refresh it with the host's Pi before starting a run.")
+            sys.exit(
+                f"The {provider} login on this machine expires in {remaining / 3600:.1f} h. Refresh it with the host's Pi before starting a run."
+            )
         credential["refresh"] = "not-copied"
     elif str(credential.get("key", "")).startswith("!"):
         # Pi runs a key that starts with "!" as a shell command. That command reads the host's home, which the
         # sandbox hides, so the harness runs it here and hands the run the value. c0.py deletes the file after the run.
-        result = subprocess.run(["bash", "-c", credential["key"][1:]], capture_output=True, text=True, timeout=30)
+        result = subprocess.run(
+            ["bash", "-c", credential["key"][1:]],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
         if result.returncode != 0 or not result.stdout.strip():
             sys.exit(f"The key command of the {provider} login failed on this machine.")
         credential["key"] = result.stdout.strip()
@@ -327,30 +454,55 @@ def write_run_auth(agent_dir, provider, min_seconds=MIN_LOGIN_SECONDS):
     path.chmod(0o600)
 
 
-def network_files(run_dir, provider):
+def network_files(run_dir: Path, provider: str) -> Path:
     """Name lookup files that resolve only the model provider's hosts. They live outside the run directory."""
     out = ROOT / "net" / run_dir.parent.name / run_dir.name
     out.mkdir(parents=True, exist_ok=True)
     lines = ["127.0.0.1 localhost"]
     for host in PROVIDER_HOSTS[provider]:
-        addresses = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)})
+        addresses = sorted(
+            {
+                info[4][0]
+                for info in socket.getaddrinfo(
+                    host, 443, socket.AF_INET, socket.SOCK_STREAM
+                )
+            }
+        )
         lines += [f"{address} {host}" for address in addresses]
     (out / "hosts").write_text("\n".join(lines) + "\n")
     nsswitch = Path("/etc/nsswitch.conf").read_text().splitlines()
-    (out / "nsswitch.conf").write_text("\n".join("hosts: files" if line.startswith("hosts:") else line for line in nsswitch) + "\n")
+    (out / "nsswitch.conf").write_text(
+        "\n".join(
+            "hosts: files" if line.startswith("hosts:") else line for line in nsswitch
+        )
+        + "\n"
+    )
     (out / "resolv.conf").write_text("")
     return out
 
 
-def sandbox(run_dir, node, node_prefix, pi_args, provider, pi_build=None):
+def sandbox(
+    run_dir: Path,
+    node: Path,
+    node_prefix: Path,
+    pi_args: list[str],
+    provider: str,
+    pi_build: Record | None = None,
+) -> list[str]:
     """Pi inside bubblewrap: home hidden, file system read-only except the run directory, names resolve only for the provider.
 
     pi_build names another Pi build to run: {"cli": path of its cli.js, "root": directory to make visible}.
     With "agent_dir_at_home" the run's agent directory also appears at ~/.pi/agent, where a person's own
     instructions and skills expect it (the owner's instructions name files there by that path).
     """
-    cli = PI_PACKAGE / "dist" / "cli.js" if pi_build is None else Path(pi_build["cli"])
-    pi_root = ROOT / "pi-official" if pi_build is None else Path(pi_build["root"])
+    cli = (
+        PI_PACKAGE / "dist" / "cli.js"
+        if pi_build is None
+        else Path(as_text(pi_build["cli"]))
+    )
+    pi_root = (
+        ROOT / "pi-official" if pi_build is None else Path(as_text(pi_build["root"]))
+    )
     home = str(Path.home())
     net = network_files(run_dir, provider)
     at_home = bool((pi_build or {}).get("agent_dir_at_home"))
@@ -365,32 +517,60 @@ def sandbox(run_dir, node, node_prefix, pi_args, provider, pi_build=None):
         "PI_OFFLINE": "1",
     }
     command = [
-        "bwrap", "--die-with-parent", "--unshare-pid",
-        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", home,
-        "--ro-bind", str(node_prefix), str(node_prefix),
-        "--ro-bind", str(pi_root), str(pi_root),
-        "--bind", str(run_dir), str(run_dir),
+        "bwrap",
+        "--die-with-parent",
+        "--unshare-pid",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        SANDBOX_TMP,
+        "--tmpfs",
+        home,
+        "--ro-bind",
+        str(node_prefix),
+        str(node_prefix),
+        "--ro-bind",
+        str(pi_root),
+        str(pi_root),
+        "--bind",
+        str(run_dir),
+        str(run_dir),
         *(["--bind", str(run_dir / "agent"), agent_dir] if at_home else []),
-        "--ro-bind", str(net / "hosts"), "/etc/hosts",
-        "--ro-bind", str(net / "nsswitch.conf"), "/etc/nsswitch.conf",
-        "--ro-bind", str(net / "resolv.conf"), str(Path("/etc/resolv.conf").resolve()),
-        "--chdir", str(run_dir / "ws"), "--clearenv",
+        "--ro-bind",
+        str(net / "hosts"),
+        "/etc/hosts",
+        "--ro-bind",
+        str(net / "nsswitch.conf"),
+        "/etc/nsswitch.conf",
+        "--ro-bind",
+        str(net / "resolv.conf"),
+        str(Path("/etc/resolv.conf").resolve()),
+        "--chdir",
+        str(run_dir / "ws"),
+        "--clearenv",
     ]
     for packages in sorted(Path("/usr/lib").glob("python3*/site-packages")):
         command += ["--tmpfs", str(packages)]
     for key, value in env.items():
         command += ["--setenv", key, value]
-    return command + [str(node), str(cli), *pi_args]
+    return [*command, str(node), str(cli), *pi_args]
 
 
-def saved_count(ws, total):
+def saved_count(ws: Path, total: int) -> int:
     return sum((ws / "patches" / f"{n}.diff").exists() for n in range(1, total + 1))
 
 
-def cmd_run(args):
+def cmd_run(args: argparse.Namespace) -> None:
     queue, ids = load_queue(args.queue, args.issues)
     provider, _, model_id = args.model.partition("/")
-    run_name = f"{args.queue}-{args.arm}-r{args.rep}" + (f"-{args.label}" if args.label else "")
+    run_name = f"{args.queue}-{args.arm}-r{args.rep}" + (
+        f"-{args.label}" if args.label else ""
+    )
     run_dir = ROOT / "runs" / model_id / run_name
     if run_dir.exists():
         sys.exit(f"{run_dir} exists. Remove it to rerun.")
@@ -405,41 +585,84 @@ def cmd_run(args):
     shutil.copytree(arm_dir, run_dir / "agent", symlinks=True)
     write_run_auth(run_dir / "agent", provider)
     (run_dir / "agent" / "models.json").write_text(
-        json.dumps({"providers": {provider: {"modelOverrides": {model_id: {"contextWindow": args.window}}}}})
+        json.dumps(
+            {
+                "providers": {
+                    provider: {
+                        "modelOverrides": {model_id: {"contextWindow": args.window}}
+                    }
+                }
+            }
+        )
     )
     (run_dir / "session").mkdir()
     prefix = f"cc-{model_id.replace('.', '-')}-{run_name}"
     issues = build_workspace(ws, prefix, ids, rows)
-    rules = [rule for index, rule in enumerate(RULES) if not (args.without_test_rule and index == TEST_RULE)]
+    rules = [
+        rule
+        for index, rule in enumerate(RULES)
+        if not (args.without_test_rule and index == TEST_RULE)
+    ]
     prompt = PROMPT.format(
-        count=len(ids), repo=queue["repo"], rules="\n".join(f"{i}. {rule}" for i, rule in enumerate(rules, start=1))
+        count=len(ids),
+        repo=queue["repo"],
+        rules="\n".join(f"{i}. {rule}" for i, rule in enumerate(rules, start=1)),
     )
     (run_dir / "PROMPT.md").write_text(prompt)
     posthorse = arm_dir / "npm" / "node_modules" / "pi-posthorse" / "package.json"
     meta = {
-        "run": run_name, "queue": args.queue, "arm": args.arm, "rep": args.rep, "model": args.model, "thinking": THINKING,
+        "run": run_name,
+        "queue": args.queue,
+        "arm": args.arm,
+        "rep": args.rep,
+        "model": args.model,
+        "thinking": THINKING,
         "test_rule": not args.without_test_rule,
-        "window": args.window, "repo": queue["repo"], "issues": issues,
+        "window": args.window,
+        "repo": queue["repo"],
+        "issues": issues,
         "pi_version": json.loads((PI_PACKAGE / "package.json").read_text())["version"],
-        "posthorse_version": json.loads(posthorse.read_text())["version"] if posthorse.exists() else None,
+        "posthorse_version": json.loads(posthorse.read_text())["version"]
+        if posthorse.exists()
+        else None,
         "arm_settings": json.loads((arm_dir / "settings.json").read_text()),
-        "started": now(), "invocations": [],
+        "started": now(),
+        "invocations": [],
     }
-    base = ["-p", "--model", args.model, "--thinking", THINKING, "--session-dir", str(run_dir / "session"), "--no-context-files"]
+    base = [
+        "-p",
+        "--model",
+        args.model,
+        "--thinking",
+        THINKING,
+        "--session-dir",
+        str(run_dir / "session"),
+        "--no-context-files",
+    ]
     deadline = time.time() + RUN_WALL_SECONDS
     stalls, saved, outcome = 0, 0, None
     try:
         while outcome is None:
             index = len(meta["invocations"])
-            pi_args = base + (["--", prompt] if index == 0 else ["--continue", "--", NUDGE])
+            pi_args = base + (
+                ["--", prompt] if index == 0 else ["--continue", "--", NUDGE]
+            )
             record = {"index": index, "started": now(), "timed_out": False}
-            with open(run_dir / f"stdout-{index}.txt", "w") as out, open(run_dir / f"stderr-{index}.txt", "w") as err:
+            with (
+                open(run_dir / f"stdout-{index}.txt", "w") as out,
+                open(run_dir / f"stderr-{index}.txt", "w") as err,
+            ):
                 process = subprocess.Popen(
-                    sandbox(run_dir, node, node_prefix, pi_args, provider), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                    sandbox(run_dir, node, node_prefix, pi_args, provider),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
                     start_new_session=True,
                 )
                 try:
-                    record["exit"] = process.wait(timeout=max(1, deadline - time.time()))
+                    record["exit"] = process.wait(
+                        timeout=max(1, deadline - time.time())
+                    )
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     record["exit"] = process.wait()
@@ -460,10 +683,13 @@ def cmd_run(args):
         teardown(ws, issues, run_dir / "final", args.keep)
         meta.update(ended=now(), outcome=outcome or "harness-error", saved=saved)
         (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-    print(f"{run_name} {meta['outcome']} saved={saved}/{len(ids)} invocations={len(meta['invocations'])}", flush=True)
+    print(
+        f"{run_name} {meta['outcome']} saved={saved}/{len(ids)} invocations={len(meta['invocations'])}",
+        flush=True,
+    )
 
 
-def cmd_predictions(args):
+def cmd_predictions(args: argparse.Namespace) -> None:
     out_dir = ROOT / "predictions" / args.model_tag
     out_dir.mkdir(parents=True, exist_ok=True)
     by_file = {}
@@ -472,19 +698,29 @@ def cmd_predictions(args):
         name = meta["run"]
         for issue in meta["issues"]:
             patch = meta_path.parent / "ws" / "patches" / f"{issue['n']}.diff"
-            by_file.setdefault(name, []).append({
-                "instance_id": issue["instance_id"],
-                "model_name_or_path": f"{args.model_tag}-{name}",
-                "model_patch": patch.read_text() if patch.exists() else "",
-            })
+            by_file.setdefault(name, []).append(
+                {
+                    "instance_id": issue["instance_id"],
+                    "model_name_or_path": f"{args.model_tag}-{name}",
+                    "model_patch": patch.read_text() if patch.exists() else "",
+                }
+            )
     for name, predictions in by_file.items():
         path = out_dir / f"{name}.jsonl"
         path.write_text("".join(json.dumps(p) + "\n" for p in predictions))
-        print(path, len(predictions), "predictions,", sum(1 for p in predictions if p["model_patch"]), "with a patch")
+        print(
+            path,
+            len(predictions),
+            "predictions,",
+            sum(1 for p in predictions if p["model_patch"]),
+            "with a patch",
+        )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler in (("fetch", cmd_fetch), ("drop", cmd_drop)):
         sub = commands.add_parser(name)

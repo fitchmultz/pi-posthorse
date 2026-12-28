@@ -69,7 +69,7 @@ export function checkPolicy(root: string): readonly string[] {
 if (import.meta.main) {
 	if (process.argv.includes("--help") || process.argv.includes("-h")) {
 		console.log(
-			"Usage: node scripts/quality-policy.ts [repository]\nCheck standard settings, source coverage, canonical compiler membership and suppression comments.\nExample: npm run quality:policy",
+			"Usage: node scripts/quality-policy.ts [repository]\nCheck required verification commands, JS/TS source coverage, compiler membership, and suppression comments.\nExample: npm run quality:policy",
 		);
 	} else {
 		const problems = checkPolicy(resolve(process.argv[2] ?? "."));

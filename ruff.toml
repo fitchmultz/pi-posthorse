@@ -1,0 +1,47 @@
+target-version = "py312"
+
+[lint]
+select = [
+	"F",
+	"E",
+	"W",
+	"B",
+	"I",
+	"UP",
+	"SIM",
+	"ASYNC",
+	"S",
+	"BLE",
+	"DTZ",
+	"T20",
+	"RUF",
+	"PERF",
+	"FURB",
+	"LOG",
+	"G",
+	"PIE",
+	"RSE",
+	"RET",
+	"TID",
+	"PGH",
+	"ISC001",
+	"PLE",
+	"PLW0120",
+	"PLW1508",
+	"PLW1510",
+	"C400",
+	"C401",
+	"C402",
+	"ANN001",
+	"ANN002",
+	"ANN003",
+	"ANN201",
+	"ANN202",
+	"ANN204",
+	"ANN205",
+	"ANN206",
+]
+ignore = ["E111", "E114", "E117", "W191", "E501", "S311", "S603", "S606", "S607"]
+
+[lint.per-file-ignores]
+"ARTIFACTS/controlled-comparison/harness/**/*.py" = ["T20"]

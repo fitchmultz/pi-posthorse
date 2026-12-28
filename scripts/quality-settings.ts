@@ -9,6 +9,14 @@ export { objectValue };
 
 const requiredScripts = {
 	check: "tsc --noEmit",
+	typecheck: "npm run check",
+	"check:assets": "node scripts/verify.ts check:python check:shell check:workflows",
+	"check:python":
+		"ruff check --no-cache . && ruff format --check --no-cache . && ty check --error-on-warning --output-format concise ARTIFACTS/controlled-comparison/harness/*.py",
+	"check:shell":
+		"shellcheck scripts/release-quality-controls.sh ARTIFACTS/controlled-comparison/harness/*.sh",
+	"check:workflows":
+		'sc=$(command -v shellcheck) && actionlint -shellcheck "$sc" -ignore \'unexpected key "queue" for "concurrency" section\' .github/workflows/*.yml',
 	"quality:policy": "node scripts/quality-policy.ts",
 	"quality:config": "node scripts/config-policy.ts",
 	"quality:probes": 'node --test "test/quality/**/*.test.ts"',

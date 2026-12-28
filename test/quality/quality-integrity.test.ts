@@ -35,6 +35,12 @@ await test("the real policy rejects configuration, composition and acceptance do
 			value: "npm run lint",
 			problem: "package.json:scripts.verify must retain",
 		},
+		{
+			file: "package.json",
+			path: ["scripts", "check:assets"],
+			value: "npm run check:shell",
+			problem: "package.json:scripts.check:assets must retain",
+		},
 	] as const;
 	try {
 		assert.deepEqual(checkPolicy(project.root), []);

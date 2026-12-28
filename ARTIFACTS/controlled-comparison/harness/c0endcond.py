@@ -13,6 +13,7 @@ Posthorse records are skipped (they carry the first message itself; see c0carrie
 With --labels: the labels of the run's own stops beside each run, and counts of runs by the mark of their first summary.
 With --lines: the lines that decided each mark.
 """
+
 import json
 import re
 import sys
@@ -21,14 +22,24 @@ from pathlib import Path
 
 # The last two alternatives are the goal line: "... so the entire test suite passes, or explain why ..." and
 # "... so all `repo/tests` pass."
-END = re.compile(r"\buntil\b|\bdone when\b|\bfinish(ed)? (only )?when\b|\bstopping condition\b|\bwork (autonomously|independently) until\b"
-                 r"|\bpass(es)?,? or\b|\bso (that )?[^.]{0,80}\b(tests?|suite)\b[^.]{0,40}\bpass(es)?\b", re.I)
-UNFIXABLE = re.compile(r"cannot be fixed|can't be fixed|unfixable|not fixable|unavoidable|impossible to fix", re.I)
-EXPLAIN = re.compile(r"expla|document|justif|unresolved limitations", re.I)
+END = re.compile(
+    r"\buntil\b|\bdone when\b|\bfinish(ed)? (only )?when\b|\bstopping condition\b|\bwork (autonomously|independently) until\b"
+    r"|\bpass(es)?,? or\b|\bso (that )?[^.]{0,80}\b(tests?|suite)\b[^.]{0,40}\bpass(es)?\b",
+    re.IGNORECASE,
+)
+UNFIXABLE = re.compile(
+    r"cannot be fixed|can't be fixed|unfixable|not fixable|unavoidable|impossible to fix",
+    re.IGNORECASE,
+)
+EXPLAIN = re.compile(r"expla|document|justif|unresolved limitations", re.IGNORECASE)
 
 
-def mark(summary):
-    lines = [line.strip() for line in summary.split("\n") if END.search(line) and re.search(r"pass|fail", line, re.I)]
+def mark(summary: str) -> tuple[str, str]:
+    lines = [
+        line.strip()
+        for line in summary.split("\n")
+        if END.search(line) and re.search(r"pass|fail", line, re.IGNORECASE)
+    ]
     for letter, pattern in (("F", UNFIXABLE), ("E", EXPLAIN)):
         hits = [line for line in lines if pattern.search(line)]
         if hits:
@@ -36,12 +47,12 @@ def mark(summary):
     return ("P", lines[0]) if lines else ("-", "")
 
 
-def main():
+def main() -> None:
     runs_dir = Path(sys.argv[1])
     args = sys.argv[2:]
     labels = defaultdict(list)
     if "--labels" in args:
-        for line in open(args[args.index("--labels") + 1]):
+        for line in Path(args[args.index("--labels") + 1]).read_text().splitlines():
             parts = line.rstrip("\n").split("\t")
             if len(parts) >= 3:
                 labels[parts[0]].append(parts[2])
@@ -52,16 +63,21 @@ def main():
             continue
         marks = []
         for path in sorted((run_dir / "session").glob("*.jsonl")):
-            for line in open(path, errors="replace"):
-                if '"type":"compaction"' not in line:
-                    continue
-                summary = json.loads(line).get("summary") or ""
-                if not summary.lstrip().startswith("Automatic context rollover recovery record"):
-                    marks.append(mark(summary))
+            with path.open(errors="replace") as stream:
+                for line in stream:
+                    if '"type":"compaction"' not in line:
+                        continue
+                    summary = json.loads(line).get("summary") or ""
+                    if not summary.lstrip().startswith(
+                        "Automatic context rollover recovery record"
+                    ):
+                        marks.append(mark(summary))
         if not marks:
             continue
         letters = "".join(letter for letter, _ in marks)
-        print(f"{run_dir.name:<34} {letters:<9} {' '.join(labels.get(run_dir.name, []))}")
+        print(
+            f"{run_dir.name:<34} {letters:<9} {' '.join(labels.get(run_dir.name, []))}"
+        )
         if "--lines" in args:
             for number, (letter, text) in enumerate(marks, 1):
                 print(f"    {number} {letter} {text[:240]}")
@@ -71,7 +87,9 @@ def main():
             runs = by_first[arm].get(letter, [])
             documented = [run for run in runs if "documented" in labels.get(run, [])]
             stops = sum(labels.get(run, []).count("documented") for run in runs)
-            print(f"# arm {arm}: first summary {letter}: {len(runs)} runs; with a stop labelled documented: {len(documented)} runs, {stops} stops")
+            print(
+                f"# arm {arm}: first summary {letter}: {len(runs)} runs; with a stop labelled documented: {len(documented)} runs, {stops} stops"
+            )
 
 
 if __name__ == "__main__":
