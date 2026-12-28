@@ -147,6 +147,25 @@ export const MAX_AUTOMATIC_HANDOFF_CHARS = 40_000;
 export const MAX_RECOVERY_RECORD_CHARS = 4_000;
 export const MAX_NOTE_BYTES = 1024 * 1024;
 export const MAX_PAGE_CHARS = 40_000;
+export type BudgetState = "disabled" | "unsupported" | "enabled";
+export const MIN_USABLE_TOKENS = Math.ceil(MAX_HANDOFF_CHARS / 4) * 2;
+
+export function budgetState(enabled: boolean, usable: number): BudgetState {
+	if (!enabled) {
+		return "disabled";
+	}
+	return usable >= MIN_USABLE_TOKENS ? "enabled" : "unsupported";
+}
+
+/**
+ * Select the fresh-context line from an already-computed rollover line: use it when the
+ * usable budget is supported, otherwise fall back to the full context window.
+ */
+export function freshRolloverLine(contextWindow: number, rolloverLine: number | undefined): number {
+	return rolloverLine !== undefined && rolloverLine - 1 >= MIN_USABLE_TOKENS
+		? rolloverLine
+		: contextWindow;
+}
 
 /**
  * Automatic recovery records stay at 20,000 chars on small-to-medium contexts (<= 200k) and

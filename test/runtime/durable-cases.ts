@@ -1335,6 +1335,47 @@ await test("new_context still accepts a handoff when the usable budget equals th
 	}
 });
 
+await test("new_context handoff limits follow the native usable-budget fallback and rollover line", async () => {
+	for (const { reserveTokens, handoffLength, accepted } of [
+		{ reserveTokens: 14_999, handoffLength: 8, accepted: true },
+		{ reserveTokens: 7_000, handoffLength: 18_000, accepted: true },
+		{ reserveTokens: 5_999, handoffLength: 18_004, accepted: true },
+		{ reserveTokens: 5_999, handoffLength: 18_005, accepted: false },
+	] as const) {
+		const { faux, models } = makeModels(16_000);
+		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{
+					model: { provider: "faux", modelId: "faux-1" },
+					compaction: { reserveTokens, backgroundTokens: 0 },
+				},
+				BACKGROUND_CONTEXT,
+			);
+			const handoff = "x".repeat(handoffLength);
+			faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("new_context", { handoff })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("continued"),
+			]);
+			const turn = await root.submit({ type: "input", content: "reset" }, BACKGROUND_CONTEXT);
+			await turn.wait(BACKGROUND_CONTEXT);
+			const entries = await allEntries(root);
+			const reset = entries.find((entry) => ResetEntry.is(entry));
+			if (accepted) {
+				assert.equal(reset?.model?.[0]?.content, handoff);
+			} else {
+				assert.equal(reset, undefined);
+				assert.equal(toolResultError(entries, "new_context"), true);
+			}
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
+});
+
 await test("new_context rejects nested calls, applies the last handoff despite sibling errors, and preserves history", async () => {
 	const { faux, models } = makeModels(16_000);
 	const nestedCaller = defineExtension({
