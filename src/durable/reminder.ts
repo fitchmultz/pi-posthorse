@@ -1,4 +1,4 @@
-import type { ConversationId, HookResult, InputEntry, TaskId } from "@earendil-works/pi-durable";
+import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import { isRecord, POSTHORSE_SOFT_REMINDER_TEXT } from "../core-contracts.ts";
 
 export const POSTHORSE_REMINDER_ENTRY_KIND = "posthorse.reminder";
@@ -11,13 +11,6 @@ type ReminderInput = {
 	readonly tokens: number;
 	readonly threshold: number;
 	readonly contextWindow: number;
-};
-
-export type SoftReminderSettings = {
-	readonly threshold: number;
-	readonly hook: (
-		input: ReminderInput,
-	) => HookResult<{ readonly key: string; readonly entry: InputEntry }>;
 };
 
 function validThreshold(threshold: unknown): boolean {
