@@ -25,7 +25,7 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
 import { createDurableHistoryTool } from "./history.ts";
-import { hostCompactionPolicy, storedProviderSummary } from "./host.ts";
+import { forEstimate, hostCompactionPolicy, storedProviderSummary } from "./host.ts";
 import { createDurableNoteDocs, createDurableNotesTool } from "./notes.ts";
 import { createBeforeCompactHook } from "./recovery.ts";
 import {
@@ -283,7 +283,8 @@ function usageEstimate(primitives: TokenEstimates, model?: Model<Api>) {
 
 	return {
 		add(entry: EntryRecord, edit: ContextEdit | undefined, canMeasure: boolean) {
-			const messages = (edit === undefined ? entry.model : edit.messages) ?? [];
+			const messages =
+				(edit === undefined ? entry.model : edit.messages)?.map(forEstimate) ?? [];
 			if (replay !== undefined && entry.head !== undefined) {
 				summary = storedProviderSummary(entry);
 				head = summary?.messages ?? messages;
@@ -588,9 +589,14 @@ async function renderGuidanceSection(
 		negotiated,
 		compactionOption,
 	);
+	const notesStatus = toolStatus(input.agent, negotiated.notesToolName);
 	if (negotiated.compactionMode !== "off") {
 		lines.push(rolloverGuidance(compaction));
-		if (compaction.enabled && hostSoftReminderConfigured(compaction)) {
+		if (
+			notesStatus !== "unavailable" &&
+			compaction.enabled &&
+			hostSoftReminderConfigured(compaction)
+		) {
 			const state = await input.read.snapshot(
 				primitives.AgentDoc,
 				input.conversationId,
@@ -603,7 +609,6 @@ async function renderGuidanceSection(
 			);
 		}
 	}
-	const notesStatus = toolStatus(input.agent, negotiated.notesToolName);
 	if (notesStatus !== "unavailable") {
 		const notesIndex = negotiated.registerNotesTool
 			? await loadSafeNotesIndex(input, docs, context)

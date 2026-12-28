@@ -76,6 +76,7 @@ export {
 	type ProviderSummaryCapability,
 } from "../peer-contract.ts";
 export type {
+	DurableMessage,
 	NoteBodyState,
 	NoteIndexEntry,
 	NoteReceiptState,

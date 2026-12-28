@@ -1,4 +1,3 @@
-import type { Message } from "@earendil-works/pi-ai";
 import type {
 	CompactionHooks,
 	EntryRecord,
@@ -16,6 +15,7 @@ import {
 import type { NegotiatedPosthorseComposition, PosthorseHostKind } from "../peer-contract.ts";
 import { isProviderSummaryRequest, type ProviderSummaryRequest } from "./host.ts";
 import type {
+	DurableMessage,
 	NoteIndexEntry,
 	NotesIndexState,
 	PosthorseContext,
@@ -27,7 +27,7 @@ import type {
 const POST_CUT_SCAN_PAGE_SIZE = 200;
 
 export interface DurableRecoveryBuildInput {
-	readonly messages: readonly Message[];
+	readonly messages: readonly DurableMessage[];
 	readonly entries: readonly EntryRecord[];
 	readonly postCutEntries?: readonly EntryRecord[];
 	readonly notesIndex: Readonly<NotesIndexState> | undefined;
@@ -39,15 +39,15 @@ export interface DurableRecoveryBuildInput {
 	readonly maxChars?: number;
 }
 
-function messageText(
-	content: string | readonly { readonly type: string; readonly text?: string }[],
-): string {
+function messageText(content: string | readonly unknown[]): string {
 	if (typeof content === "string") {
 		return content;
 	}
 	return content
 		.flatMap((part) =>
-			part.type === "text" && typeof part.text === "string" ? [part.text] : [],
+			isRecord(part) && part.type === "text" && typeof part.text === "string"
+				? [part.text]
+				: [],
 		)
 		.join("\n");
 }
@@ -122,7 +122,7 @@ function collectEntryUserQueues(
 }
 
 function resolveOwnerInputText(
-	message: Message,
+	message: DurableMessage,
 	rawText: string,
 	matched: MatchedEntry | undefined,
 	roam: RoamInputHelpers | undefined,
@@ -158,7 +158,7 @@ function clipInputPreview(text: string): string {
 }
 
 function extractOwnerInputs(
-	messages: readonly Message[],
+	messages: readonly DurableMessage[],
 	entries: readonly EntryRecord[],
 	postCutEntries: readonly EntryRecord[],
 	hostKind: PosthorseHostKind | undefined,
