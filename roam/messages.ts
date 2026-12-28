@@ -59,14 +59,9 @@ export const messages = posthorse.messages({
 		checked: "Checked context budget",
 		checks: (n: number, place: "first" | "later") =>
 			`${place === "first" ? "Checked" : "checked"} context budget${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
-		remaining: "Until rollover",
-		line: "Rolls over at",
-		effectiveBudget: "Effective budget",
+		usableBudget: "Usable budget",
 		used: "Used",
-		reserve: "Reply reserve",
-		capacity: "Context window",
-		remainingCapacity: "Before context limit",
-		sessionTotal: "Cumulative session tokens (not active context)",
+		remainingBudget: "Remaining budget",
 		automatic: "Automatic rollover",
 		providerSummary: "Provider summary",
 		providerSummaryAuto: "Chosen by the model",
@@ -81,10 +76,8 @@ export const messages = posthorse.messages({
 				: `${formatNumber(remaining)} ${remaining === 1 ? "token" : "tokens"} remaining · Automatic rollover disabled`,
 		usage: (share: number) =>
 			`${formatNumber(share, { style: "percent" })} of context window used`,
-		headline: (tokens: number, share: number | null) =>
-			`≈${formatNumber(tokens)} ${tokens === 1 ? "token" : "tokens"} until rollover${share === null ? "" : ` · ${formatNumber(share, { style: "percent" })} used`}`,
-		usedTokens: (count: number) =>
-			`${formatNumber(count)} ${count === 1 ? "token" : "tokens"} used`,
+		usableUsage: (share: number) =>
+			`${formatNumber(share, { style: "percent" })} of usable budget used`,
 		tokens: (count: number) => `${formatNumber(count)} ${count === 1 ? "token" : "tokens"}`,
 	},
 });

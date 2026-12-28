@@ -347,50 +347,38 @@ function budget(output: string) {
 	const used = values.get("Active context usage");
 	const capacity = values.get("Context capacity");
 	const line = values.get("Rollover line");
-	const share =
-		used !== undefined && capacity !== undefined && capacity > 0
-			? Math.min(used / capacity, 1)
-			: undefined;
 	const automatic = rolloverStatus(output, line !== undefined);
-	const rolloverShare =
-		automatic === "enabled" && used !== undefined && line !== undefined && line > 0
-			? Math.min(used / line, 1)
+	const usableBudget = line === undefined ? undefined : Math.max(0, line - 1);
+	const share = shareOf(used, capacity);
+	const usableShare = automatic === "enabled" ? shareOf(used, usableBudget) : undefined;
+	const remainingBudget =
+		automatic === "enabled" && used !== undefined && usableBudget !== undefined
+			? Math.max(0, usableBudget - used)
 			: undefined;
 	return {
 		used,
-		capacity,
-		line,
-		effectiveBudget: line === undefined ? undefined : Math.max(0, line - 1),
+		usableBudget,
+		remainingBudget,
 		share,
-		progress: rolloverShare ?? share,
-		remaining: values.get("Remaining until rollover"),
+		usableShare,
+		progress: usableShare ?? share,
 		remainingCapacity: values.get("Remaining tokens"),
-		sessionTotal:
-			values.get("Cumulative session tokens (not active context)") ??
-			values.get("Cumulative session tokens (not active occupancy)"),
-		reserve: values.get("Reserve"),
 		automatic,
 		providerSummary: providerSummaryMode(output),
 	} as const;
 }
 
-function meterTone(
-	used: number | undefined,
-	share: number,
-	line: number | undefined,
-	disabled: boolean,
-): "neutral" | "warning" | "negative" {
-	if (!disabled && used !== undefined && line !== undefined && line > 0) {
-		const ratio = used / line;
-		if (ratio < 0.8) {
-			return "neutral";
-		}
-		return ratio < 1 ? "warning" : "negative";
-	}
+function shareOf(used: number | undefined, total: number | undefined): number | undefined {
+	return used !== undefined && total !== undefined && total > 0
+		? Math.min(used / total, 1)
+		: undefined;
+}
+
+function meterTone(share: number): "neutral" | "warning" | "negative" {
 	if (share < 0.8) {
 		return "neutral";
 	}
-	return share < 0.95 ? "warning" : "negative";
+	return share < 1 ? "warning" : "negative";
 }
 
 function providerSummaryLabel(
@@ -412,17 +400,16 @@ type ParsedBudget = ReturnType<typeof budget>;
 
 function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 	const { t } = useMessages(messages);
-	const { share, progress, automatic, used, line } = parsed;
+	const { share, progress } = parsed;
 	if (share === undefined) {
 		return null;
 	}
-	const disabled = automatic === "disabled";
 	const value = progress ?? share;
 	return (
 		<Meter.Root
 			aria-label={t("used")}
 			value={value * 100}
-			semantic={meterTone(used, value, line, disabled)}
+			semantic={meterTone(value)}
 			render={(props) => (
 				<div {...props}>
 					{/* Supply the track directly: Base UI adds an inline-styled spacer by default. */}
@@ -447,19 +434,7 @@ function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 
 function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
 	const { t } = useMessages(messages);
-	const {
-		automatic,
-		used,
-		capacity,
-		remaining,
-		remainingCapacity,
-		sessionTotal,
-		line,
-		effectiveBudget,
-		reserve,
-		providerSummary,
-	} = parsed;
-	const disabled = automatic === "disabled";
+	const { automatic, used, usableBudget, remainingBudget, providerSummary } = parsed;
 	const tokens = (value: number | undefined) =>
 		value === undefined ? t("unknown") : t("tokens", value);
 	const metric = (label: string, value: string) => (
@@ -470,18 +445,11 @@ function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
 	);
 	return (
 		<dl className={styles.metrics}>
-			{!disabled &&
-				(remaining !== undefined || line !== undefined) &&
-				metric(t("remaining"), tokens(remaining))}
-			{!disabled && line !== undefined && metric(t("line"), t("usedTokens", line))}
-			{!disabled &&
-				line !== undefined &&
-				metric(t("effectiveBudget"), tokens(effectiveBudget))}
+			{automatic === "enabled" &&
+				usableBudget !== undefined &&
+				metric(t("usableBudget"), tokens(usableBudget))}
 			{metric(t("used"), tokens(used))}
-			{metric(t("capacity"), tokens(capacity))}
-			{!disabled && reserve !== undefined && metric(t("reserve"), tokens(reserve))}
-			{remainingCapacity !== undefined &&
-				metric(t("remainingCapacity"), tokens(remainingCapacity))}
+			{remainingBudget !== undefined && metric(t("remainingBudget"), tokens(remainingBudget))}
 			{providerSummary !== undefined &&
 				metric(
 					t("providerSummary"),
@@ -493,7 +461,6 @@ function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
 					),
 				)}
 			{metric(t("automatic"), t(automatic))}
-			{sessionTotal !== undefined && metric(t("sessionTotal"), tokens(sessionTotal))}
 		</dl>
 	);
 }
@@ -526,12 +493,12 @@ export const budgetCard: ToolCard = {
 	describe: () => ({ kind: "agent", verb: messages.message("checked") }),
 	running: () => ({ kind: "agent", verb: messages.message("checking") }),
 	description(call) {
-		const { share, progress, remaining, remainingCapacity, automatic } = budget(call.output);
+		const { share, usableShare, remainingCapacity, automatic } = budget(call.output);
 		if (automatic === "disabled") {
 			return messages.message("off", remainingCapacity ?? null);
 		}
-		if (remaining !== undefined) {
-			return messages.message("headline", remaining, progress ?? null);
+		if (usableShare !== undefined) {
+			return messages.message("usableUsage", usableShare);
 		}
 		return share === undefined ? undefined : messages.message("usage", share);
 	},

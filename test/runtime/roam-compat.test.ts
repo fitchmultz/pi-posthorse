@@ -510,31 +510,29 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			);
 		}
 		const enabled = budget(
-			"Context capacity: 200,000 tokens\nActive context usage: 56,000 tokens\nRemaining tokens: 144,000\nRollover line: 190,001 tokens\nRemaining until rollover: 120,000 tokens\nReserve: 10,000 tokens\nProvider summary: auto\nAutomatic rollover: enabled\nCumulative session tokens (not active occupancy): 45,678",
-			"≈120,000 tokens until rollover · 29% used",
+			"Context capacity: 200,000 tokens\nActive context usage: 56,000 tokens\nRemaining tokens: 144,000\nRollover line: 190,001 tokens\nRemaining until rollover: 134,001 tokens\nReserve: 10,000 tokens\nProvider summary: auto\nAutomatic rollover: enabled\nCumulative session tokens (not active occupancy): 45,678",
+			"29% of usable budget used",
 		);
 		assert.ok(enabled.includes('data-semantic="neutral"'), enabled);
-		assert.match(enabled, /Until rollover<\/dt><dd>120,000 tokens<\/dd>/u);
-		assert.doesNotMatch(enabled, /134,001/u);
-		assert.match(enabled, /Rolls over at<\/dt><dd>190,001 tokens used<\/dd>/u);
-		assert.match(enabled, /Effective budget<\/dt><dd>190,000 tokens<\/dd>/u);
+		assert.match(enabled, /Usable budget<\/dt><dd>190,000 tokens<\/dd>/u);
 		assert.match(enabled, /Used<\/dt><dd>56,000 tokens<\/dd>/u);
-		assert.match(enabled, /Context window<\/dt><dd>200,000 tokens<\/dd>/u);
-		assert.match(enabled, /Reply reserve<\/dt><dd>10,000 tokens<\/dd>/u);
-		assert.match(enabled, /Before context limit<\/dt><dd>144,000 tokens<\/dd>/u);
+		assert.match(enabled, /Remaining budget<\/dt><dd>134,000 tokens<\/dd>/u);
 		assert.match(enabled, /Provider summary<\/dt><dd>Chosen by the model<\/dd>/u);
 		assert.match(enabled, /Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
-		assert.match(enabled, /Cumulative session tokens \(not active context\).*45,678 tokens/su);
+		assert.equal((enabled.match(/<dt\b/g) ?? []).length, 5);
+		assert.doesNotMatch(
+			enabled,
+			/Until rollover|Rolls over at|Effective budget|Context window|Reply reserve|Before context limit|Cumulative session tokens/u,
+		);
 		assert.match(enabled, /aria-valuetext="29%"/u);
-		for (const [used, percent, tone] of [
-			[56_000, 29, "neutral"],
-			[160_000, 84, "warning"],
-			[190_001, 100, "negative"],
+		for (const [used, description, tone] of [
+			[56_000, "29% of usable budget used", "neutral"],
+			[160_000, "84% of usable budget used", "warning"],
+			[190_001, "100% of usable budget used", "negative"],
 		] as const) {
-			const remaining = 190_001 - used;
 			const html = budget(
-				`Context capacity: 200,000 tokens\nActive context usage: ${used} tokens\nRollover line: 190,001 tokens\nRemaining until rollover: ${remaining} tokens\nReserve: 10,000 tokens`,
-				`≈${remaining.toLocaleString("en-US")} ${remaining === 1 ? "token" : "tokens"} until rollover · ${percent}% used`,
+				`Context capacity: 200,000 tokens\nActive context usage: ${used} tokens\nRollover line: 190,001 tokens\nReserve: 10,000 tokens`,
+				description,
 			);
 			assert.ok(html.includes(`data-semantic="${tone}"`), html);
 		}
@@ -549,10 +547,13 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			"Context capacity: 16,000 tokens\nActive context usage: 3,000 tokens\nRemaining tokens: 13,000\nAutomatic rollover: disabled\nCumulative session tokens (not active occupancy): 45,678",
 			"13,000 tokens remaining · Automatic rollover disabled",
 		);
-		assert.match(disabled, /Before context limit<\/dt><dd>13,000 tokens<\/dd>/u);
-		assert.match(disabled, /Cumulative session tokens \(not active context\).*45,678 tokens/su);
+		assert.match(disabled, /Used<\/dt><dd>3,000 tokens<\/dd>/u);
 		assert.match(disabled, /Automatic rollover<\/dt><dd>Disabled<\/dd>/u);
-		assert.doesNotMatch(disabled, /Effective budget|Rolls over at|Reply reserve/u);
+		assert.equal((disabled.match(/<dt\b/g) ?? []).length, 2);
+		assert.doesNotMatch(
+			disabled,
+			/Usable budget|Remaining budget|Context window|Until rollover|Rolls over at|Reply reserve|Before context limit|Cumulative session tokens/u,
+		);
 		assert.match(disabled, /aria-valuetext="19%"/u);
 		assert.match(
 			budget("Automatic rollover: unknown until the active model context window is known"),
@@ -563,14 +564,19 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			"10% of context window used",
 		);
 		assert.match(unresolved, /Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
-		assert.match(unresolved, /Before context limit<\/dt><dd>180,000 tokens<\/dd>/u);
-		assert.doesNotMatch(unresolved, /Until rollover|Effective budget|Rolls over at/u);
+		assert.match(unresolved, /Used<\/dt><dd>20,000 tokens<\/dd>/u);
+		assert.doesNotMatch(
+			unresolved,
+			/Usable budget|Remaining budget|Context window|Until rollover|Effective budget|Rolls over at/u,
+		);
 		const full = budget(
 			"Context capacity: 32,768 tokens\nActive context usage: 32,768 tokens\nRemaining tokens: 0 tokens\nRollover line: 16,385 tokens\nRemaining until rollover: 0 tokens\nReserve: 16,384 tokens\nProvider summary: window",
-			"≈0 tokens until rollover · 100% used",
+			"100% of usable budget used",
 		);
-		assert.match(full, /Before context limit<\/dt><dd>0 tokens<\/dd>/u);
-		assert.match(full, /Effective budget<\/dt><dd>16,384 tokens<\/dd>/u);
+		assert.match(full, /Usable budget<\/dt><dd>16,384 tokens<\/dd>/u);
+		assert.match(full, /Used<\/dt><dd>32,768 tokens<\/dd>/u);
+		assert.match(full, /Remaining budget<\/dt><dd>0 tokens<\/dd>/u);
+		assert.match(full, /Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
 		assert.match(full, /Provider summary.*Whole context window/su);
 		assert.ok(full.includes('data-semantic="negative"'), full);
 		assert.match(

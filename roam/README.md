@@ -15,19 +15,18 @@ Roam reads an optional `posthorse.json` from the Pi’s config folder. Find the 
     "backgroundTokens": 0,
     "providerSummary": "auto",
     "softReminder": {
-      "threshold": 0.9,
-      "band": { "maxTokens": 32000, "fraction": 0.1 }
+      "threshold": 0.9
     }
   }
 }
 ```
 
 - `enabled` turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.
-- `reserveTokens` is the room kept free for the reply. Automatic rollover starts after the usable budget is used; a Context budget card shows the exact rollover point.
+- `reserveTokens` is the room kept free for the reply. The usable budget is the context window minus this reserve.
 - `keepRecentTokens` is the recent context kept verbatim after rollover.
-- `backgroundTokens` starts early background compaction that far below the rollover point; `0` turns it off.
+- `backgroundTokens` starts background compaction that far before rollover. Durable defaults it to 32,768 when omitted; `0` turns it off. Background compaction can roll over before the usable budget is full.
 - `providerSummary` is `off`, `prefix`, `window`, or `auto` on hosts that support provider summaries. `auto` lets the model choose; a provider summary can make an extra model request. Hosts without provider-summary support ignore it.
-- `softReminder.threshold` sets when the task-note reminder fires as a fraction of the usable budget. `softReminder.band` can set the last part of the usable budget with `maxTokens` and `fraction`; hosts without band support use `threshold`.
+- `softReminder.threshold` sets when the task-note reminder fires as a fraction of the usable budget.
 
 Omitted files or fields keep the host defaults. Official Pi 1.12 applies the token settings and `enabled` only.
 
@@ -35,11 +34,9 @@ Omitted files or fields keep the host defaults. Official Pi 1.12 applies the tok
 
 Ask the agent to check the context budget. Its run steps show a **Context budget** card with:
 
-- **Until rollover**: tokens left before automatic rollover, from the tool’s model-resolved budget.
-- **Rolls over at** and **Effective budget**: the usage that triggers rollover and the budget before it.
-- **Used**, **Context window**, **Reply reserve**, and **Before context limit**: current usage, the model’s configured window, room kept for the reply, and tokens left before the context limit.
+- **Usable budget**, **Remaining budget**, and **Used**: your budget after the reply reserve, how much of it is left, and current usage.
 - **Provider summary**: what rollover requests, in plain terms.
-- **Automatic rollover**: whether rollover is enabled for this conversation.
+- **Automatic rollover**: whether rollover is enabled. Background compaction can start rollover before the remaining budget runs out.
 
 Open **Notes** from a session’s **Add a view** menu to read or copy the current task note. Notes update live and are read-only in Roam. On a phone or in a narrow pane, use **Back to notes** to return to the list. A note path in a run’s steps opens its current version in **Notes**. Each conversation, including a fork, has its own notes.
 
