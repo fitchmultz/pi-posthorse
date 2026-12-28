@@ -1343,24 +1343,14 @@ await test("new_context handoff limits follow the native usable-budget fallback 
 		{ reserveTokens: 5_999, handoffLength: 18_005, accepted: false },
 	] as const) {
 		const { faux, models } = makeModels(16_000);
-		const harness = await makeHarness(
-			new MemoryStorage(),
-			[
-				makeExtension({
-					compaction: () => ({
-						enabled: true,
-						reserveTokens,
-						keepRecentTokens: 200,
-						backgroundTokens: 0,
-					}),
-				}),
-			],
-			models,
-		);
+		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
 		try {
 			const root = await harness.root(BACKGROUND_CONTEXT);
 			await root.configure(
-				{ model: { provider: "faux", modelId: "faux-1" } },
+				{
+					model: { provider: "faux", modelId: "faux-1" },
+					compaction: { reserveTokens, backgroundTokens: 0 },
+				},
 				BACKGROUND_CONTEXT,
 			);
 			const handoff = "x".repeat(handoffLength);
