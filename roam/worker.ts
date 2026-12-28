@@ -6,21 +6,6 @@ import {
 	saidParts,
 } from "@earendil-works/pi-roam/v1/harness";
 import * as piRoamWorker from "@earendil-works/pi-roam/v1/worker";
-import {
-	AgentDoc,
-	CompactionEntry,
-	CompactionTask,
-	DEFAULT_COMPACTION_POLICY,
-	ResetEntry,
-	UsageDoc,
-	admitBySessionAccess,
-	defineDoc,
-	defineDocFamily,
-	defineExtension,
-	defineTool,
-	hook,
-	section,
-} from "@earendil-works/pi-roam/v1/worker";
 import * as piRoamWorkerHarness from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	HarnessPlugins,
@@ -29,10 +14,16 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ESTIMATED_IMAGE_CHARS, isRecord } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
-import { hostTokenEstimators } from "../src/durable/host.ts";
+import { hostContextPrimitives } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
 import { createPosthorseSoftReminder } from "../src/durable/reminder.ts";
-import type { PosthorseDurablePrimitives } from "../src/durable/types.ts";
+import type {
+	NoteBodyState,
+	NotesIndexState,
+	PosthorseDurableNoteDocs,
+	PosthorseDurablePrimitives,
+	PosthorseExtension,
+} from "../src/durable/types.ts";
 import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
 import { PosthorseNotes } from "./contract.ts";
 
@@ -100,30 +91,38 @@ function isHarnessSettings(value: unknown): value is Registry<ReminderSettings, 
 	);
 }
 
-export default defineFacet((host, self) => {
+export function createRoamPosthorse(worker: typeof piRoamWorker): {
+	readonly extension: PosthorseExtension;
+	readonly docs: PosthorseDurableNoteDocs;
+} {
 	const primitives = {
 		calculateContextTokens,
-		...hostTokenEstimators(piRoamWorker, estimateMessageTokens),
-		defineExtension,
-		defineTool,
-		section,
-		hook,
-		CompactionTask,
-		DEFAULT_COMPACTION_POLICY,
-		defineDoc,
-		defineDocFamily,
-		AgentDoc,
-		UsageDoc,
-		ResetEntry,
-		CompactionEntry,
+		...hostContextPrimitives(worker, estimateMessageTokens),
+		defineExtension: worker.defineExtension,
+		defineTool: worker.defineTool,
+		section: worker.section,
+		hook: worker.hook,
+		CompactionTask: worker.CompactionTask,
+		DEFAULT_COMPACTION_POLICY: worker.DEFAULT_COMPACTION_POLICY,
+		defineDoc: worker.defineDoc,
+		defineDocFamily: worker.defineDocFamily,
+		AgentDoc: worker.AgentDoc,
+		UsageDoc: worker.UsageDoc,
+		ResetEntry: worker.ResetEntry,
+		CompactionEntry: worker.CompactionEntry,
 	};
 	const extension = createPosthorseDurableExtensionWithPrimitives(primitives, {
 		extensionName: "posthorse",
 		peer: createDefaultPeerCapabilities("roam"),
 		roamInputHelpers: { inputAuthor, drawnInput, saidParts },
 	});
+	return { extension, docs: createDurableNoteDocs(primitives) };
+}
+
+export default defineFacet((host, self) => {
+	const { extension, docs } = createRoamPosthorse(piRoamWorker);
 	self.contribute(HarnessPlugins, [extension]);
-	if (Reflect.get(DEFAULT_COMPACTION_POLICY, "providerSummary") !== undefined) {
+	if (Reflect.get(piRoamWorker.DEFAULT_COMPACTION_POLICY, "providerSummary") !== undefined) {
 		const settings: unknown = Reflect.get(piRoamWorkerHarness, "HarnessSettings");
 		if (isHarnessSettings(settings)) {
 			self.contribute(settings, {
@@ -132,7 +131,6 @@ export default defineFacet((host, self) => {
 		}
 	}
 
-	const docs = createDurableNoteDocs(primitives);
 	host.serve(
 		PosthorseNotes,
 		({ conversation, path }, _principal, _admitted, object) => {
@@ -140,46 +138,50 @@ export default defineFacet((host, self) => {
 			object.retryOn(harness);
 			const id = conversationId(conversation);
 			const kind = (path === "" ? docs.index : docs.body).definition.kind;
-			const note = object.follow(harness, async (open: OpenHarness, observer, ctx) => {
-				if (open.closing) {
-					return { value: null, detach: () => undefined };
-				}
-				const { durable } = open;
-				// Subscribe before reading, including when the note doesn't exist yet. Chord queues
-				// replacements during attachment, so a concurrent first write cannot be missed.
-				const subscription = durable.observeCommits({
-					advance({ changes }, context) {
-						for (const change of changes) {
-							if (
-								change.type !== "document" ||
-								change.conversationId !== id ||
-								change.record.kind !== kind ||
-								(change.record.key ?? "") !== path
-							) {
-								continue;
+			type NoteState = NoteBodyState | NotesIndexState | { readonly closing: true } | null;
+			const note = object.follow<OpenHarness, NoteState>(
+				harness,
+				async (open: OpenHarness, observer, ctx) => {
+					if (open.closing) {
+						return { value: { closing: true }, detach: () => undefined };
+					}
+					const { durable } = open;
+					// Subscribe before reading, including when the note doesn't exist yet. Chord queues
+					// replacements during attachment, so a concurrent first write cannot be missed.
+					const subscription = durable.observeCommits({
+						advance({ changes }, context) {
+							for (const change of changes) {
+								if (
+									change.type !== "document" ||
+									change.conversationId !== id ||
+									change.record.kind !== kind ||
+									(change.record.key ?? "") !== path
+								) {
+									continue;
+								}
+								const value = change.kind === "retire" ? null : change.value;
+								observer.advance(
+									{ kind: "value", value, ops: [["r", value]], retired: false },
+									context,
+								);
 							}
-							const value = change.kind === "retire" ? null : change.value;
-							observer.advance(
-								{ kind: "value", value, ops: [["r", value]], retired: false },
-								context,
-							);
-						}
-					},
-					end: (end) => observer.end(open.closing ? { kind: "ended" } : end),
-				});
-				try {
-					const value =
-						path === ""
-							? await durable.snapshot(docs.index, id, ctx)
-							: await durable.snapshot(docs.body, id, path, ctx);
-					return { value: value ?? null, detach: () => subscription.detach() };
-				} catch (error) {
-					subscription.detach();
-					throw error;
-				}
-			});
+						},
+						end: (end) => observer.end(open.closing ? { kind: "ended" } : end),
+					});
+					try {
+						const value =
+							path === ""
+								? await durable.snapshot(docs.index, id, ctx)
+								: await durable.snapshot(docs.body, id, path, ctx);
+						return { value: value ?? null, detach: () => subscription.detach() };
+					} catch (error) {
+						subscription.detach();
+						throw error;
+					}
+				},
+			);
 			return { note: () => note };
 		},
-		{ admit: admitBySessionAccess(PosthorseNotes) },
+		{ admit: piRoamWorker.admitBySessionAccess(PosthorseNotes) },
 	);
 });

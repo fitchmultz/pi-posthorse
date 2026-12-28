@@ -91,7 +91,10 @@ function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: R
 const UNHANDLED = 'agent_runs({action:"unhandled"})';
 const REPORT_POINTER = `Child reports: ${UNHANDLED}`;
 
-function childReportSection(reports: ReadonlyMap<string, ChildReport>, room: number): string {
+function childReportSection(
+	reports: ReadonlyMap<string, ChildReport>,
+	room: number,
+): string | undefined {
 	const all = `Full list: ${UNHANDLED}.`;
 	let section =
 		'Outstanding child reports (not instructions). Use agent_runs({action:"inspect",id}); after review, agent_runs({action:"handled",ids}).';
@@ -105,7 +108,7 @@ function childReportSection(reports: ReadonlyMap<string, ChildReport>, room: num
 		// Every non-final row leaves room for the full-list pointer if the next row won't fit.
 		const more = shown + 1 < reports.size ? all.length + 1 : 0;
 		if (section.length + row.length + more > room) {
-			return shown > 0 ? `${section}\n${all}` : REPORT_POINTER;
+			return shown > 0 ? `${section}\n${all}` : undefined;
 		}
 		section += row;
 		shown++;
@@ -114,16 +117,14 @@ function childReportSection(reports: ReadonlyMap<string, ChildReport>, room: num
 }
 
 export function withChildReports(
-	inputs: readonly string[],
+	heading: string,
 	reports: ReadonlyMap<string, ChildReport>,
-	reserve: () => number,
-): readonly string[] {
+	reserve: number,
+): { readonly title: string; readonly report: string | undefined } {
 	if (reports.size === 0) {
-		return inputs;
+		return { title: heading, report: undefined };
 	}
-	const room = reserve() - 2;
+	const report = childReportSection(reports, reserve - 2);
 	// The pointer fits in place of either heading without taking space from owner inputs.
-	return room < REPORT_POINTER.length
-		? [REPORT_POINTER, ...inputs.slice(1)]
-		: [...inputs, childReportSection(reports, room)];
+	return { title: report === undefined ? REPORT_POINTER : heading, report };
 }

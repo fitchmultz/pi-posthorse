@@ -15,6 +15,7 @@ import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_AUTOMATIC_HANDOFF_CHARS,
 	MAX_HANDOFF_CHARS,
+	MIN_PAGE_CHARS,
 	RETAINED_MARKER_PREFIX,
 	automaticHandoffCap,
 	posthorseDetails,
@@ -690,6 +691,29 @@ function tightRecovery(entries: SessionEntry[]) {
 		automaticRecovery(entries, projected, { host, toolTokens: (capacity - chars) / 2 }, false)
 			?.handoff;
 }
+
+await test("a minimum-size rollover keeps the request, hold, and follow-up ahead of older work and notices", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage(userMessage("Build the chart."));
+	const boundary = manager.appendCompaction(
+		`${AUTO_HANDOFF_PREFIX}\nOlder tool evidence.`,
+		null,
+		50_000,
+		posthorseDetails("threshold"),
+	);
+	manager.appendMessage(userMessage("Apply the monthly totals."));
+	manager.appendMessage(userMessage("Do not publish this."));
+	manager.appendMessage(userMessage("Save the draft."));
+	manager.appendCustomMessageEntry("background-command-complete", "Export finished.", true, {});
+	const handoff = requireValue(tightRecovery(manager.getBranch())(MIN_PAGE_CHARS));
+	assert.ok(handoff.length <= MIN_PAGE_CHARS);
+	assert.match(
+		handoff,
+		/Apply the monthly totals\.[\s\S]*Do not publish this\.[\s\S]*Save the draft\./u,
+	);
+	assert.ok(handoff.includes(`use history read): ${boundary}`));
+	assert.doesNotMatch(handoff, /Older tool evidence/u);
+});
 
 await test("delegation preserves carry selection and rollover eligibility across the prior-input cutoff", () => {
 	const manager = SessionManager.inMemory();

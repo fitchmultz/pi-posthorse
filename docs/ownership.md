@@ -158,10 +158,33 @@ the destination has a matching private binding, recovery uses absolute paths for
 
 Snapshot creation owns its `.staging-*` folder until publication and cleans it on a handled
 failure. Discovery ignores staging folders, including crash leftovers. Atomic note publication
-reserves filenames `.posthorse-<lowercase UUID v4>.tmp`. Notes list and search omit these
-temporary names, including a directly selected temporary file. They are not deleted by
-inventory, session shutdown, journal removal, or an age-based sweep. Explicit reads remain
-available for inspecting a leftover file. Other `.tmp` filenames remain ordinary notes.
+reserves filenames `.posthorse-<lowercase UUID v4>.tmp`, and keyed note mutations reserve
+`.posthorse-append-*` metadata in the notes directory:
+
+- `.posthorse-append-claim-<targetHash>` is the per-note mutation claim directory and
+  `.posthorse-append-key-<sha256>` is the per-key claim directory. Each holds one owner marker
+  (`<pid>-<uuid>` with process start metadata), is acquired from a staged
+  `.posthorse-<uuid>.tmp` directory, and is released by renaming to `.posthorse-<uuid>.tmp`
+  and removing it.
+- `.posthorse-append-intent-<targetHash>-<sha256>.json` records a keyed mutation's identity,
+  canonical target, idempotency key, and pre/post digests before applying it.
+- `.posthorse-append-receipt-<sha256>.json` records the settled `committed` (`appliedAt`) or
+  `conflict` (`message`) receipt for an idempotency key and is retained for future replays and
+  conflicts.
+
+A dead marked claim owner is recovered on the next mutation under the same one-second wait
+budget as manifest claims; an unmarked legacy claim directory is preserved and reported busy.
+Intents are removed when a mutation settles or recovery proves no bytes were applied; an
+externally changed target settles as a conflict receipt. Receipts are never removed
+automatically.
+
+Standalone notes list and search omit publication temporaries (`.posthorse-<uuid>.tmp`
+with a lowercase version 4 UUID) and append metadata (`.posthorse-append-*`, case-insensitive),
+including directly selected paths and symlink aliases. Other names, such as `.posthorse-plan.md`
+and `.posthorse-user.tmp`, remain ordinary notes. Explicit reads can inspect a leftover
+publication temporary. Reads and writes reject append metadata names as reserved. Durable
+relative note paths reject any `.posthorse-*` segment. Inventory, session shutdown, journal
+removal, and age-based sweeps never delete publication temporaries or append metadata.
 
 Adoption is performed while holding the destination file's native mutation queue. It does not
 acquire that queue recursively. Manifest updates acquire a different queue after the note queue;

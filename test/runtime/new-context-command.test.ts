@@ -135,7 +135,7 @@ for (const command of ["new-context", "rollover"] as const) {
 		await f.run(command, "", { model: undefined });
 		assert.deepEqual(f.notices, [
 			{
-				message: `Wait for the current turn to finish, then run /${command}.`,
+				message: `Wait for the current turn or compaction to finish, then run /${command}.`,
 				level: "warning",
 			},
 			{ message: `Select a model before running /${command}.`, level: "error" },
@@ -219,7 +219,11 @@ for (const command of ["new-context", "rollover"] as const) {
 			const value = await f.draft();
 			requireValue(f.compactions.at(-1)?.onComplete)({ ...value, ...change });
 			await running;
-			assert.match(requireValue(f.notices.at(-1)).message, /did not commit/);
+			const notice = requireValue(f.notices.at(-1)).message;
+			assert.match(notice, /did not commit/);
+			if (command === "rollover") {
+				assert.doesNotMatch(notice, /context reset/);
+			}
 		}
 		assert.deepEqual(f.sent, []);
 	});
@@ -319,8 +323,8 @@ await test("/rollover counts both projected and reported active usage when the w
 		assert.deepEqual(
 			f.notices.slice(0, 2).map((n) => n.message),
 			[
-				"Context already fits within the retained recent tail.",
-				"Context already fits within the retained recent tail; sending your message.",
+				"The conversation fits within Pi's compaction.keepRecentTokens (20,000 tokens), so nothing earlier can be compacted. Send more messages first or lower compaction.keepRecentTokens.",
+				"The conversation fits within Pi's compaction.keepRecentTokens (20,000 tokens), so nothing earlier can be compacted; sending your message.",
 			],
 		);
 		assert.equal(f.notices.at(-1)?.level, "error");
@@ -374,4 +378,100 @@ await test("/rollover reports how to recover when the prepared window no longer 
 		assert.match(notice.message, /Shorten|larger-context model/);
 		assert.deepEqual(f.sent, []);
 	}
+});
+
+await test("/new-context leaves short-window and compaction-leaf refusals to Pi without sending", async () => {
+	const boundary = await commandFixture({ contextWindow: 30_000, keepRecentTokens: 20_000 });
+	const first = boundary.seed();
+	boundary.manager.appendMessage({ role: "user", content: "x".repeat(24_000), timestamp: 3 });
+	boundary.manager.appendCompaction(
+		AUTO_HANDOFF_PREFIX,
+		first,
+		100,
+		posthorseDetails("rollover"),
+	);
+	const runningBoundary = boundary.run("new-context", "do not send");
+	assert.equal(boundary.compactions.length, 1);
+	requireValue(boundary.compactions[0]?.onError)(new Error("Already compacted"));
+	await runningBoundary;
+	assert.equal(boundary.notices.length, 1);
+	assert.equal(requireValue(boundary.notices[0]).level, "warning");
+	assert.match(
+		requireValue(boundary.notices[0]).message,
+		/No new messages follow the last checkpoint\. Your context is unchanged; no message was sent\./,
+	);
+	assert.deepEqual(boundary.sent, []);
+
+	const fits = await commandFixture({ contextWindow: 100_000, keepRecentTokens: 20_000 });
+	fits.seed();
+	const runningFits = fits.run("new-context", "do not send");
+	assert.equal(fits.compactions.length, 1);
+	requireValue(fits.compactions[0]?.onError)(new Error("Nothing to compact (session too small)"));
+	await runningFits;
+	assert.equal(fits.notices.length, 1);
+	assert.equal(requireValue(fits.notices[0]).level, "warning");
+	assert.equal(
+		requireValue(fits.notices[0]).message,
+		"Pi found no earlier safe cut to compact. Your context is unchanged; no message was sent.",
+	);
+	assert.deepEqual(fits.sent, []);
+});
+
+await test("command refusals distinguish an existing checkpoint from a missing safe cut", async () => {
+	for (const command of ["new-context", "rollover"] as const) {
+		const already = await commandFixture();
+		already.seed();
+		const runningAlready = already.run(command, "do not send");
+		requireValue(already.compactions[0]?.onError)(new Error("Already compacted"));
+		await runningAlready;
+		assert.equal(already.notices.length, 1);
+		const alreadyNotice = requireValue(already.notices[0]);
+		assert.equal(alreadyNotice.level, "warning");
+		assert.match(alreadyNotice.message, /No new messages follow the last checkpoint/);
+		assert.match(alreadyNotice.message, /Your context is unchanged; no message was sent\./);
+		assert.doesNotMatch(alreadyNotice.message, /short window/);
+		assert.deepEqual(already.sent, []);
+
+		const nothing = await commandFixture();
+		nothing.seed();
+		const runningNothing = nothing.run(command);
+		requireValue(nothing.compactions[0]?.onError)(
+			new Error("Nothing to compact (session too small)"),
+		);
+		await runningNothing;
+		assert.equal(nothing.notices.length, 1);
+		const nothingNotice = requireValue(nothing.notices[0]);
+		assert.equal(nothingNotice.level, "warning");
+		assert.equal(
+			nothingNotice.message,
+			"Pi found no earlier safe cut to compact. Your context is unchanged.",
+		);
+
+		const zero = await commandFixture({ keepRecentTokens: 0 });
+		zero.seed();
+		const runningZero = zero.run(command, "do not send");
+		requireValue(zero.compactions[0]?.onError)(
+			new Error("Nothing to compact (session too small)"),
+		);
+		await runningZero;
+		assert.equal(
+			zero.notices[0]?.message,
+			"Pi found no earlier safe cut to compact. Your context is unchanged; no message was sent.",
+		);
+		assert.deepEqual(zero.sent, []);
+	}
+});
+
+await test("an in-flight command reports concurrency before busy state and never calls /rollover a reset", async () => {
+	const f = await commandFixture();
+	f.seed();
+	const running = f.run("rollover");
+	await f.run("new-context", "reject", { isIdle: () => false });
+	assert.equal(f.notices.length, 1);
+	const notice = requireValue(f.notices[0]);
+	assert.equal(notice.level, "warning");
+	assert.match(notice.message, /\/new-context or \/rollover request is already in progress/);
+	assert.doesNotMatch(notice.message, /context reset/);
+	requireValue(f.compactions[0]?.onError)(new Error("Compaction cancelled"));
+	await running;
 });

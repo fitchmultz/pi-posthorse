@@ -809,14 +809,34 @@ await test("a task note written in the automatic chain supersedes the older chec
 	assert.ok(superseded.endsWith(`${ownerText}\n\n${pointers}`));
 
 	// A record too small for the notes section keeps the checkpoint's history id.
-	const tight = recordFor([reset, ...write, automatic, owner], 1_500);
-	assert.ok(tight.length <= 1_500);
+	const tight = recordFor([reset, ...write, automatic, owner], 1_000);
+	assert.ok(tight.length <= 1_000);
 	assert.doesNotMatch(tight, /Task notes in this session|task\.md/u);
-	assert.ok(
-		tight.endsWith(
-			`\n\n[owner input | 2026-11-16T10:00:00Z | entry owner]\n\n[older checkpoint; possibly stale | context-window entry explicit-reset]\n\n${pointers}`,
-		),
+	assert.match(tight, /entry owner\]\nOWNER_START[\s\S]*OWNER_TAIL/u);
+	assert.match(
+		tight,
+		/\[older checkpoint; possibly stale \| context-window entry explicit-reset\]/u,
 	);
+	assert.ok(tight.endsWith(pointers));
+	// Scaling the optional reserve leaves room for notes and the owner anchor on a 1,500-char record.
+	const tighter = recordFor([reset, ...write, automatic, owner], 1_500);
+	assert.ok(tighter.length <= 1_500);
+	assert.match(tighter, /Task notes in this session:\n- Active note \(written\): task\.md/u);
+	assert.doesNotMatch(tighter, /older checkpoint|SUPERSEDED_HANDOFF/u);
+	assert.match(tighter, /entry owner\]\nOWNER_START[\s\S]*OWNER_TAIL/u);
+
+	const corrections = ["Keep the existing key active.", "Do not deploy yet."].map(
+		(content, index) => ({
+			type: "message",
+			id: `correction-${index}`,
+			message: { role: "user", content },
+		}),
+	);
+	const crowded = recordFor([reset, ...corrections, ...write, automatic, owner], 1_500);
+	assert.ok(crowded.length <= 1_500);
+	assert.ok(crowded.includes(activeNote));
+	assert.match(crowded, /entry owner\]\nOWNER_START[\s\S]*OWNER_TAIL/u);
+	assert.doesNotMatch(crowded, /older checkpoint|SUPERSEDED_HANDOFF/u);
 
 	// A notes section too small to list the written note still tells the model to read it.
 	const longNote = `${"n".repeat(400)}.md`;
@@ -1167,46 +1187,37 @@ await test("automatic recovery keeps verified paths from a partially failed edit
 	);
 });
 
-await test("automatic recovery resolves a notes folder read that sent an empty scope", () => {
-	const entries: EntryLike[] = [
-		{
-			type: "message",
-			id: "folder-call",
-			message: {
-				role: "assistant",
-				content: [
-					{
-						type: "toolCall",
-						id: "folder",
-						name: "notes",
-						arguments: { op: "read", path: "subdir", scope: "" },
-					},
-				],
+await test("notes listings, folder reads, and search results are not note touches, even with receipt-like filenames", () => {
+	const header = "Notes directory: /workspace/.pi/notes\n";
+	for (const [args, content] of [
+		[{ op: "read", path: "subdir", scope: "" }, `${header}subdir/state.md  16B  2026-11-10`],
+		[{ op: "list" }, `${header}Wrote draft.md  16B  2026-11-10`],
+		[{ op: "search", query: "checkpoint" }, "Appended to draft.md:1: checkpoint"],
+	] as const) {
+		const { op } = args;
+		const handoff = discardedHandoff([
+			{
+				type: "message",
+				id: `${op}-call`,
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: op, name: "notes", arguments: args }],
+				},
 			},
-		},
-		{
-			type: "message",
-			id: "folder-receipt",
-			message: {
-				role: "toolResult",
-				toolName: "notes",
-				toolCallId: "folder",
-				isError: false,
-				content: "Notes directory: /workspace/.pi/notes\nsubdir/state.md  16B  2026-11-10",
+			{
+				type: "message",
+				id: `${op}-receipt`,
+				message: {
+					role: "toolResult",
+					toolName: "notes",
+					toolCallId: op,
+					isError: false,
+					content,
+				},
 			},
-		},
-	];
-	const projected = entries.map((sourceEntry) => ({
-		sourceEntry,
-		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
-	}));
-	const handoff = buildAutoRecovery(entries, projected, 20_000, {
-		ownerQuestionRegistered: false,
-	}).handoff;
-	assert.match(
-		handoff,
-		/^- Referenced note \(read\): subdir \(\/workspace\/\.pi\/notes\/subdir\)/mu,
-	);
+		]);
+		assert.doesNotMatch(handoff, /^- (?:Active|Referenced) note/mu);
+	}
 });
 
 await test("automatic recovery ignores relative file-tool note paths whose working directory is unknown", () => {
@@ -1357,7 +1368,7 @@ await test("automatic recovery summarizes non-image media in owner inputs and to
 	);
 	assert.match(
 		handoff,
-		/\[result entry res-mixed\]\n\[1 image: image\/png\] \[1 audio: audio\/wav\] — recover with history read id res-mixed/u,
+		/\[result entry res-mixed\]\n\[1 image: image\/png\] — recover with history read id res-mixed; \[1 audio: audio\/wav\] \(summary only\)/u,
 	);
 	assert.doesNotMatch(handoff, /recover with history read id (?:owner-audio|res-video|res-doc)/u);
 	assert.doesNotMatch(handoff, /non-text content|empty result|VklERU9CQVNFNjQ|SU1BR0U|QVVESU8/u);

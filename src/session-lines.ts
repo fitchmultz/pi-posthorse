@@ -3,6 +3,27 @@ import { StringDecoder } from "node:string_decoder";
 import { isRecord, optionalString, type EntryLike, type MessageLike } from "./contracts.ts";
 import { lfChunks } from "./files.ts";
 
+/** Pi writes these keys first on ordinary messages. Unusual field orders need JSON.parse. */
+const ENTRY_HEAD =
+	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(?:null|"([^"\\]*)")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)"|,"targetId":"([^"\\]*)")?[,}]/u;
+
+/** A usable prefix rules out window and system patches and identifies any edit target. */
+export function entryHead(prefix: string): EntryLike | undefined {
+	const head = ENTRY_HEAD.exec(prefix);
+	if (head === null) {
+		return;
+	}
+	const [, type, id, parentId = null, role, targetId] = head;
+	if (
+		type === "compaction" ||
+		(type === "message" && (role === undefined || role === "system")) ||
+		(type === "context_edit" && targetId === undefined)
+	) {
+		return undefined;
+	}
+	return { type, id, parentId, message: role === undefined ? undefined : { role }, targetId };
+}
+
 function messageFrom(value: unknown): MessageLike | undefined {
 	if (!isRecord(value)) {
 		return undefined;

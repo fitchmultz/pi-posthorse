@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { calculateCost, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
-import { shouldCompact } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import {
+	buildSessionProjection,
+	parseSessionEntries,
+	shouldCompact,
+} from "@earendil-works/pi-coding-agent";
 import { budgetFor } from "../../src/budget.ts";
+import { tokenEstimates } from "../../src/host.ts";
+import { retentionCosts } from "../../src/retention-cost.ts";
 
 const WINDOW = 335_000;
 const scenarios = [
-	{ reserve: 64_000, usable: 271_000, line: 271_001, headroom: 63_999 },
-	{ reserve: 32_000, usable: 303_000, line: 303_001, headroom: 31_999 },
-	{ reserve: 24_000, usable: 311_000, line: 311_001, headroom: 23_999 },
+	{ reserve: 64_000, usable: 271_000, line: 271_001 },
+	{ reserve: 32_000, usable: 303_000, line: 303_001 },
+	{ reserve: 24_000, usable: 311_000, line: 311_001 },
 ] as const;
 
 for (const scenario of scenarios) {
@@ -28,29 +34,85 @@ for (const scenario of scenarios) {
 		assert.equal(budget.rolloverAt, scenario.line);
 		assert.equal(shouldCompact(scenario.usable, WINDOW, settings), false);
 		assert.equal(shouldCompact(scenario.line, WINDOW, settings), true);
-		assert.equal(WINDOW - scenario.line, scenario.headroom);
 	});
 }
 
-await test("synthetic prices distinguish a cache read, fresh input, and both write lifetimes", () => {
-	const model = {
-		...fauxProvider().getModel(),
-		cost: { input: 10, output: 30, cacheRead: 1, cacheWrite: 12.5 },
+function project(rows: readonly Record<string, unknown>[]) {
+	const journal = rows
+		.map((row, index) =>
+			JSON.stringify({
+				...row,
+				parentId: rows[index - 1]?.id ?? null,
+				timestamp: "2026-12-25T10:00:00Z",
+			}),
+		)
+		.join("\n");
+	return buildSessionProjection(
+		parseSessionEntries(journal).filter((entry) => entry.type !== "session"),
+	).entries;
+}
+
+function assistant(usage: Readonly<Record<string, unknown>>) {
+	const reply = fauxAssistantMessage("Done.");
+	return {
+		...reply,
+		provider: "google",
+		model: "gemini",
+		usage: {
+			...reply.usage,
+			...usage,
+			totalTokens:
+				Number(usage.input ?? 0) +
+				Number(usage.cacheRead ?? 0) +
+				Number(usage.cacheWrite ?? 0),
+		},
 	};
-	const price = (
-		tokens: Readonly<{
-			input: number;
-			cacheRead: number;
-			cacheWrite: number;
-			cacheWrite1h?: number;
-		}>,
-	) => calculateCost(model, { ...fauxAssistantMessage("").usage, ...tokens }).total;
-	const read = price({ input: 0, cacheRead: 1_000_000, cacheWrite: 0 });
-	assert.equal(read, 1);
-	assert.equal(price({ input: 1_000_000, cacheRead: 0, cacheWrite: 0 }) - read, 9);
-	assert.equal(price({ input: 0, cacheRead: 0, cacheWrite: 1_000_000 }) - read, 11.5);
-	assert.equal(
-		price({ input: 0, cacheRead: 0, cacheWrite: 1_000_000, cacheWrite1h: 1_000_000 }) - read,
-		19,
-	);
+}
+
+await test("retention costs count system entries and compaction checkpoint messages", () => {
+	const entries = project([
+		{
+			type: "compaction",
+			id: "cp",
+			summary: "Checkpoint summary ".repeat(20),
+			firstKeptEntryId: null,
+		},
+		{
+			type: "message",
+			id: "sys",
+			message: { role: "system", content: "System guidance ".repeat(20) },
+		},
+		{ type: "message", id: "user", message: { role: "user", content: "hello" } },
+	]);
+	const costs = retentionCosts(entries, undefined);
+	const byId = (id: string) => costs.find((cost) => cost.entry.sourceEntry.id === id);
+	assert.ok((byId("cp")?.content ?? 0) > 0);
+	assert.ok((byId("sys")?.content ?? 0) > 0);
+});
+
+await test("zero-baseline media uses measured modality instead of unattributed prompt growth", () => {
+	const clip = {
+		type: "video",
+		mimeType: "video/mp4",
+		source: { kind: "file", path: "/clip.mp4", size: 1024, mtimeMs: 1 },
+	};
+	const costsFor = (usage: Readonly<Record<string, unknown>>) =>
+		retentionCosts(
+			project([
+				{ type: "message", id: "video", message: { role: "user", content: [clip] } },
+				{ type: "message", id: "reply", message: assistant(usage) },
+			]),
+			undefined,
+		).find((cost) => cost.media)?.content ?? 0;
+	if (tokenEstimates.computeEntryTokenWeights === undefined) {
+		const unmeasured = costsFor({ input: 500_000, cacheRead: 0, cacheWrite: 0 });
+		assert.ok(unmeasured < 10_000);
+	}
+	const measured = costsFor({
+		input: 500_000,
+		cacheRead: 0,
+		cacheWrite: 0,
+		inputTokensByModality: { video: 5_000 },
+	});
+	assert.equal(measured, 5_000);
 });

@@ -3,12 +3,14 @@ import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	ownerQuestionRegistered,
+	queryExecutionCwd,
 	sessionBranchMetadata,
 	sessionEntry,
 	sessionIdentity,
 	sessionProjection,
 	toolFacts,
 } from "../../src/host.ts";
+import { isPersonalSignInWithChatGPT } from "../../src/provider-summary.ts";
 
 await test("an in-memory session has an identity, an empty projection, and no file or leaf", () => {
 	const manager = SessionManager.inMemory();
@@ -99,5 +101,60 @@ await test("tool facts report deferred and codemode tools only when a discovery 
 	assert.deepEqual(
 		[...withCodemode.deferredUnnamespaced],
 		["new_context", "get_context_remaining", "tools_only_deferred"],
+	);
+});
+
+await test("execution cwd queries include the session cwd and resolve or fall back cleanly", () => {
+	const ctx = { cwd: "/launch/project", sessionManager: { id: "session-1" } };
+	let request: unknown;
+	const active = queryExecutionCwd(
+		{
+			emit(event, data) {
+				if (event !== "pi-change-working-dir:resolve-execution-cwd") {
+					return;
+				}
+				request = data;
+				if (data !== null && typeof data === "object") {
+					Object.assign(data, { result: { cwd: "/resolved/project" } });
+				}
+			},
+		},
+		ctx,
+	);
+	assert.equal(active.active, true);
+	assert.equal(active.resolve(), "/resolved/project");
+	assert.deepEqual(request, {
+		cwd: "/launch/project",
+		sessionManager: ctx.sessionManager,
+		result: { cwd: "/resolved/project" },
+	});
+	const fallback = queryExecutionCwd(undefined, ctx);
+	assert.equal(fallback.active, false);
+	assert.equal(fallback.resolve(), "/launch/project");
+});
+
+await test("chatgpt-rotate personal sign-in is detected without OAuth metadata", () => {
+	const model = {
+		provider: "chatgpt-rotate",
+		api: "openai-responses",
+		id: "gpt-6.3-astra",
+	};
+	assert.equal(
+		isPersonalSignInWithChatGPT(model, {
+			isUsingOAuth: false,
+			lastAssistantApi: "openai-responses",
+		}),
+		true,
+	);
+	assert.equal(
+		isPersonalSignInWithChatGPT(model, { lastAssistantApi: "openai-responses" }),
+		true,
+	);
+	assert.equal(
+		isPersonalSignInWithChatGPT(model, {
+			isUsingOAuth: true,
+			lastAssistantApi: "openai-codex-responses",
+		}),
+		false,
 	);
 });

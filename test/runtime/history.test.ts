@@ -11,13 +11,13 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue, record, stringValue } from "../harness.ts";
 import { hostFixture, textOf, toolResults, toolTurn } from "../host-helpers.ts";
-import { flattenEntry } from "../../src/history-entries.ts";
+import { toWindowedEntry, windowProjection } from "../../src/history-entries.ts";
 import { needleLines, prefilterNeedles } from "../../src/session-files.ts";
 import {
 	historySearchPage,
@@ -441,6 +441,26 @@ await test("history ranks matching original content before recovery and lookup e
 			},
 		},
 		{
+			type: "message",
+			id: "namespaced-call",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "history",
+						namespace: "lab",
+						arguments: { query: "needle" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "namespaced-result",
+			message: { role: "toolResult", toolName: "notes", namespace: "lab", content: "needle" },
+		},
+		{
 			type: "compaction",
 			details: { posthorse: 1, reason: "explicit" },
 			id: "window",
@@ -557,6 +577,8 @@ await test("history ranks matching original content before recovery and lookup e
 	assert.deepEqual(ids(all), [
 		"mixed-prose",
 		"mixed-call",
+		"namespaced-result",
+		"namespaced-call",
 		"result",
 		"assistant",
 		"owner",
@@ -570,8 +592,8 @@ await test("history ranks matching original content before recovery and lookup e
 		"summary",
 		"window",
 	]);
-	const originals = await search("needle", 5);
-	assert.deepEqual(ids(originals), ids(all).slice(0, 5));
+	const originals = await search("needle", 7);
+	assert.deepEqual(ids(originals), ids(all).slice(0, 7));
 	assert.match(originals, /MATCHING PROSE/);
 	assert.match(originals, /MATCHING SIBLING/);
 	assert.doesNotMatch(originals, /ECHO/);
@@ -1266,6 +1288,111 @@ await test("history flattens bashExecution entries and honors excludeFromContext
 	const hidden = toolText(await run(tools, "history", { op: "read", id: "hidden" }, context));
 	assert.match(hidden, /\[bashExecution\] \(excluded from model context by Pi\)$/);
 	assert.doesNotMatch(hidden, /TOPSECRET|cat token/);
+	const excluded = requireValue(branch[1]);
+	context.sessionManager = {
+		...context.sessionManager,
+		buildSessionProjection: () => ({
+			entries: [{ sourceEntry: excluded, messages: [excluded.message] }],
+		}),
+	};
+	const result = await run(
+		tools,
+		"history",
+		{ op: "search", query: "excluded from model context" },
+		context,
+	);
+	assert.match(
+		toolText(result),
+		/\[hidden\] \[bashExecution\] \(excluded from model context by Pi\)/,
+	);
+	assert.doesNotMatch(toolText(result), /Skipped/);
+});
+
+await test("history ignores stray paging fields and distinguishes the end of an entry from overshooting it", async () => {
+	const { tools, context: base } = await setup();
+	const branch = ["one", "two"].map((id) => ({
+		type: "message",
+		id,
+		message: { role: "user", content: `needle ${id}` },
+	}));
+	const context = branchContext(base, { branch });
+	const search = async (cursor?: string) =>
+		historySearchPage(
+			await run(
+				tools,
+				"history",
+				{ op: "search", query: "needle", limit: 1, cursor, offset: 5 },
+				context,
+			),
+		);
+	const first = await search();
+	assert.equal(first.id, "two");
+	assert.match(first.output, /Search uses cursor, not offset/);
+	const cursor = requireValue(first.output.match(/continue with cursor "([^"]+)"/)?.[1]);
+	const next = await search(cursor);
+	assert.equal(next.id, "one");
+	assert.match(next.output, /Search uses cursor, not offset/);
+	const read = async (offset: number) =>
+		toolText(
+			await run(tools, "history", { op: "read", id: next.id, limit: 1, offset }, context),
+		);
+	const entry = await read(0);
+	assert.match(entry, /\[user\] needle one/);
+	assert.match(entry, /\[Omit limit for history read/);
+	const end = "[user] needle one".length;
+	assert.match(await read(end), /End of history entry "one"/);
+	assert.match(await read(end + 1), /Offset \d+ is past the end of history entry "one"/);
+});
+
+await test("project search skips visible fork copies and edits once, retaining originals and fork-only changes", async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-lineage-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const manager = SessionManager.create(dir, dir);
+	const original = manager.appendMessage({
+		role: "user",
+		content: "lineage original",
+		timestamp: 1,
+	});
+	manager.appendMessage(fauxAssistantMessage("lineage answer"));
+	manager.appendContextEdit(original, { content: "lineage edited" });
+	manager.appendContextEdit(original, { content: "lineage edited and extended" });
+	const file = requireValue(manager.getSessionFile());
+	const fork = SessionManager.forkFrom(file, dir, dir);
+	const change = fork.appendContextEdit(original, { content: "lineage fork only" });
+	const forkFile = requireValue(fork.getSessionFile());
+	// Reused entry IDs in independent sessions must not hide even identical text.
+	writeFileSync(
+		join(dir, "other.jsonl"),
+		[
+			JSON.stringify({ type: "session", version: 3, id: "other", cwd: dir }),
+			JSON.stringify({
+				type: "message",
+				id: original,
+				parentId: null,
+				timestamp: "2026-01-01T00:00:00Z",
+				message: { role: "user", content: "lineage edited and extended" },
+			}),
+		].join("\n"),
+	);
+	const { tools, context } = await setup();
+	const result = await run(
+		tools,
+		"history",
+		{ op: "search", query: "lineage", all: true },
+		{ ...context, cwd: dir, sessionManager: manager },
+	);
+	const text = toolText(result);
+	assert.ok(text.includes(`[${archivedId(original, basename(file))}]`), text);
+	assert.ok(text.includes(`[${archivedId(original, basename(forkFile))}]`), text);
+	assert.ok(text.includes(`[${archivedId(change, basename(forkFile))}]`), text);
+	assert.ok(
+		text.includes(
+			`[${archivedId(original, "other.jsonl")}] [user] lineage edited and extended`,
+		),
+		text,
+	);
+	assert.doesNotMatch(text, /lineage answer|\[context_edit\] lineage edited/);
+	assert.equal(result.details?.kind === "history-search" && result.details.skipped, 3);
 });
 
 await test("all-session search returns fork copies with their source-qualified references", async () => {
@@ -1532,7 +1659,7 @@ await test("all-session search finds the same entries with or without ripgrep, i
 		archive("quoted", 'say "needle" twice');
 		archive("plain", "a plain needle");
 		archive("other", "nothing here");
-		archive("dotted", "İSTANBUL");
+		archive("dotted", `${"İstanbul Airport (IST)\n".repeat(144)}Arrival gate changed to B19.`);
 		archive("lone", "half \ud83d moon");
 		writeArchive(
 			join(dir, "image.jsonl"),
@@ -1585,6 +1712,17 @@ await test("all-session search finds the same entries with or without ripgrep, i
 			}
 		}
 		assert.deepEqual(await Promise.all(queries.map(hits)), expected);
+		assert.match(
+			toolText(
+				await run(
+					tools,
+					"history",
+					{ op: "search", query: "arrival gate", all: true },
+					context,
+				),
+			),
+			/Arrival gate changed to B19/,
+		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1728,8 +1866,9 @@ await test("archive prefilters preserve every normalized-only query", () => {
 			replacement: { content: "trimmed" },
 		},
 	];
+	const project = windowProjection();
 	for (const entry of entries) {
-		const normalized = requireValue(flattenEntry(entry)).toLowerCase();
+		const normalized = requireValue(toWindowedEntry(entry, project(entry))).text.toLowerCase();
 		const raw = JSON.stringify(entry);
 		for (const query of normalizedOnlyQueries(normalized, raw.toLowerCase())) {
 			const needles = prefilterNeedles(query);

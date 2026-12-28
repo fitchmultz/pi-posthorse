@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BoundedCache, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
@@ -15,19 +14,24 @@ import {
 import { NoteInventory } from "./note-inventory.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
+	createReferenceResolver,
 	loadNotesBinding,
-	resolveReference,
 	scanSourceEntries,
 	sourceEntries,
 	type NoteSource,
 } from "./note-provenance.ts";
 import {
+	CONFIG_DIR_NAME,
+	FORKS_DIR,
 	NOTES_BINDING,
 	NOTES_TOUCH,
 	addressIn,
 	bindingsOf,
 	canonicalPath,
+	forksDirectory,
 	inside,
+	isCaseInsensitiveNotesRoot,
+	noteOwnershipKey,
 	notePath,
 	noteRelative,
 	ownedPaths,
@@ -45,7 +49,7 @@ import {
 	type NoteTouchRecord,
 	type ResolvedNoteScope,
 } from "./note-scopes.ts";
-import { noteLookupKey, samePath, toPosixSlashes } from "./paths.ts";
+import { samePath, toPosixSlashes } from "./paths.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
@@ -56,7 +60,6 @@ type NotesApi = Pick<ExtensionAPI, "appendEntry"> & {
 export type NoteCall = { readonly id: string; readonly rootId: string };
 type Adoption = "owned" | "adopted";
 type AncestorScan = {
-	readonly scopes: readonly NoteScope[];
 	readonly resolvedScopes: readonly ResolvedNoteScope[];
 	readonly lexicalRoots: readonly string[];
 	readonly missing: readonly string[];
@@ -108,16 +111,16 @@ function hasNotesPathSegment(resolvedPath: string): boolean {
 	const slash = toPosixSlashes(resolvedPath);
 	const text = process.platform === "win32" ? slash.toLowerCase() : slash;
 	return (
-		text.includes("/.pi/notes/") ||
-		text.includes("/.forks/") ||
-		text.includes("/.pi/package-notes/")
+		text.includes(`/${CONFIG_DIR_NAME}/notes/`) ||
+		text.includes(`/${FORKS_DIR}/`) ||
+		text.includes(`/${CONFIG_DIR_NAME}/package-notes/`)
 	);
 }
 /**
  * One note path as this session may use it: a private copy it can write (own scope, whether or not
  * the file exists yet), or an inherited file it reads in place and copies on first edit.
  */
-export type NoteAccess =
+type NoteAccess =
 	| { readonly kind: "own"; readonly address: NoteAddress; readonly path: string }
 	| { readonly kind: "inherited"; readonly address: NoteAddress; readonly path: string };
 export class SessionNotes {
@@ -128,6 +131,7 @@ export class SessionNotes {
 	readonly #manager: NotesManager;
 	readonly #source: NoteSource;
 	readonly #owned: Set<string>;
+	readonly #caseInsensitive: boolean;
 	readonly scopes: readonly NoteScope[];
 	readonly resolvedScopes: readonly ResolvedNoteScope[];
 	readonly #lexicalRoots: readonly string[];
@@ -140,7 +144,8 @@ export class SessionNotes {
 		this.#manager = manager;
 		this.#source = source;
 		const entries = sessionEntriesMetadata(manager);
-		this.#owned = ownedPaths(binding, entries);
+		this.#caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
+		this.#owned = ownedPaths(binding, entries, process.platform, this.#caseInsensitive);
 		this.scopes = [
 			binding,
 			{ root: binding.root, scope: "" },
@@ -151,7 +156,6 @@ export class SessionNotes {
 		this.#lexicalRoots = collectLexicalRoots(this.resolvedScopes);
 		if (source.file === undefined || source.entries.length > 0 || source.missing.length > 0) {
 			this.#ancestorScan = {
-				scopes: [],
 				resolvedScopes: [],
 				lexicalRoots: [],
 				missing: source.missing,
@@ -178,6 +182,9 @@ export class SessionNotes {
 	revision(path: string): number {
 		return this.#revisions.get(canonicalPath(path)) ?? 0;
 	}
+	ownershipKey(path: string): string {
+		return noteOwnershipKey(path, this.#caseInsensitive);
+	}
 	get entries(): readonly EntryLike[] {
 		return sessionEntriesMetadata(this.#manager);
 	}
@@ -185,7 +192,7 @@ export class SessionNotes {
 	#ownsPath(path: string): boolean {
 		return (
 			this.binding.kind === "project" ||
-			this.#owned.has(noteLookupKey(path)) ||
+			this.#owned.has(this.ownershipKey(path)) ||
 			existsSync(notePath(this.binding, path))
 		);
 	}
@@ -198,7 +205,7 @@ export class SessionNotes {
 			if (file.kind !== "read" && sameScope(file, this.binding)) {
 				// Includes append (no directory change) and verified edits through other tools.
 				this.inventory.invalidate(this.binding, file.path);
-				this.#owned.add(noteLookupKey(file.path));
+				this.#owned.add(this.ownershipKey(file.path));
 				const resolved = paths ?? new Map<string, string>();
 				const path = canonicalPath(notePath(file, file.path, resolved), resolved);
 				this.#revisions.set(path, (this.#revisions.get(path) ?? 0) + 1);
@@ -216,7 +223,7 @@ export class SessionNotes {
 	async #scanAncestors(): Promise<AncestorScan> {
 		const file = this.#source.file;
 		if (file === undefined) {
-			return { scopes: [], resolvedScopes: [], lexicalRoots: [], missing: [] };
+			return { resolvedScopes: [], lexicalRoots: [], missing: [] };
 		}
 		if (this.#ancestorScanPending === undefined) {
 			const pending = scanSourceEntries(file)
@@ -224,7 +231,6 @@ export class SessionNotes {
 					const scopes = scopesOf(entries);
 					const resolvedScopes = resolveNoteScopes(scopes);
 					const scan: AncestorScan = {
-						scopes,
 						resolvedScopes,
 						lexicalRoots: collectLexicalRoots(resolvedScopes),
 						missing,
@@ -256,41 +262,56 @@ export class SessionNotes {
 		}
 		return { scan: await this.#scanAncestors(), cached: false };
 	}
-	async ancestorScopes(): Promise<readonly NoteScope[]> {
-		return (await this.#loadAncestorScopes()).scan.scopes;
-	}
 	async resolvedAncestorScopes(): Promise<readonly ResolvedNoteScope[]> {
 		return (await this.#loadAncestorScopes()).scan.resolvedScopes;
 	}
-	async selectScope(selector: string): Promise<NoteScope> {
+	async #resolveScope(selector: string): Promise<{
+		readonly scope: NoteScope;
+		readonly manifest: ForkBinding | undefined;
+	}> {
 		const directory = canonicalPath(selector);
 		const matchesResolved = (item: ResolvedNoteScope) => item.canonicalDirectory === directory;
 		const known = this.resolvedScopes.find(matchesResolved);
 		if (known !== undefined) {
-			return known.scope;
+			return { scope: known.scope, manifest: undefined };
 		}
 		const manifest = await readManifest(directory, this.manifests);
 		if (
 			manifest !== undefined &&
 			manifest.root === this.binding.root &&
-			inside(join(this.binding.root, ".forks"), directory)
+			inside(forksDirectory(this.binding.root), directory)
 		) {
-			return manifest;
+			return { scope: manifest, manifest };
 		}
 		const { scan, cached } = await this.#loadAncestorScopes();
 		const ancestor = scan.resolvedScopes.find(matchesResolved);
 		if (ancestor !== undefined) {
-			return ancestor.scope;
+			return { scope: ancestor.scope, manifest: undefined };
 		}
 		if (cached && this.#source.file !== undefined) {
 			const refreshed = (await this.#scanAncestors()).resolvedScopes.find(matchesResolved);
 			if (refreshed !== undefined) {
-				return refreshed.scope;
+				return { scope: refreshed.scope, manifest: undefined };
 			}
 		}
 		throw new Error(
 			`Unknown notes scope ${JSON.stringify(selector)}. Omit scope for this session's notes, or copy a scope selector from notes list/search.`,
 		);
+	}
+	async selectScope(selector: string): Promise<NoteScope> {
+		return (await this.#resolveScope(selector)).scope;
+	}
+	async selectScopeInventory(
+		selector: string,
+	): Promise<{ readonly scope: NoteScope; readonly manifest: ForkBinding | undefined }> {
+		const resolved = await this.#resolveScope(selector);
+		if (resolved.manifest !== undefined || resolved.scope.scope === "") {
+			return { scope: resolved.scope, manifest: resolved.manifest };
+		}
+		return {
+			scope: resolved.scope,
+			manifest: await readManifest(scopeDirectory(resolved.scope), this.manifests),
+		};
 	}
 	async #reference(
 		path: string,
@@ -309,7 +330,7 @@ export class SessionNotes {
 			...sessionEntriesMetadata(this.#manager),
 			...(live.length > 0 ? live : this.#source.entries),
 		];
-		return resolveReference(this.binding.source, path, entries, {
+		return createReferenceResolver(entries).resolve(this.binding.source, path, {
 			includeDirectories: options.includeDirectories,
 		});
 	}

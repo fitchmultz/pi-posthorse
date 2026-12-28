@@ -55,6 +55,7 @@ import {
 	buildDurableRecoveryRecord,
 	createDefaultPeerCapabilities,
 	createPosthorseDurableExtension,
+	createPosthorseDurableExtensionWithPrimitives,
 	createPosthorseSoftReminder,
 	DEFAULT_SOFT_REMINDER_THRESHOLD,
 	POSTHORSE_REMINDER_ENTRY_KIND,
@@ -69,7 +70,7 @@ import { createDurableNoteDocs } from "../../src/durable/notes.ts";
 import { activeContextUsage } from "../../src/durable/core.ts";
 import {
 	hostCompactionPolicy,
-	hostTokenEstimators,
+	hostContextPrimitives,
 	storedProviderSummary,
 } from "../../src/durable/host.ts";
 import { createBeforeCompactHook, hostProviderSummaryRequest } from "../../src/durable/recovery.ts";
@@ -164,6 +165,27 @@ function makeExtension(options: PosthorseDurableOptions = {}) {
 	return createPosthorseDurableExtension(options);
 }
 
+function makeSummarySupportedExtension(options: PosthorseDurableOptions = {}) {
+	return createPosthorseDurableExtensionWithPrimitives(
+		{
+			calculateContextTokens,
+			...hostContextPrimitives(
+				{ getProviderSummaryScope: () => "window" },
+				estimateMessageTokens,
+			),
+			defineExtension,
+			defineTool,
+			section,
+			hook,
+			CompactionTask,
+			defineDoc,
+			defineDocFamily,
+			AgentDoc,
+		},
+		options,
+	);
+}
+
 const WINDOW_POLICY = {
 	enabled: true,
 	reserveTokens: 2_000,
@@ -183,13 +205,21 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 	const policy = { ...WINDOW_POLICY, softReminder };
 	const disabled = { ...policy, enabled: false };
 	assert.equal(hostCompactionPolicy({ policy: { ...policy, reserveTokens: "0" } }), undefined);
-	const extension = makeExtension({ compaction: { enabled: false, reserveTokens: 1_000 } });
+	const { faux, models } = makeModels(16_000);
+	const extension = makeSummarySupportedExtension({
+		compaction: { enabled: false, reserveTokens: 1_000 },
+		models,
+	});
 	const guidance = extension.sections?.[0];
+	const toolOnly = makeExtension({
+		peer: createDefaultPeerCapabilities("coding-agent-tool-host"),
+	}).sections?.[0];
 	const budget = extension.tools?.find((tool) => tool.name === "get_context_remaining");
 	const notes = extension.tools?.find((tool) => tool.name === "notes");
-	assert.ok(guidance && budget && notes);
+	assert.ok(guidance && budget && notes && toolOnly);
 	const sections: string[] = [];
 	const restrictedSections: string[] = [];
+	const inactiveToolSections: (string | undefined)[] = [];
 	const probe = defineExtension({
 		name: "posthorse",
 		sections: [
@@ -198,8 +228,13 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 				const disabledText = await guidance.render(inactive, context);
 				assert.match(disabledText ?? "", /rollover is disabled/u);
 				assert.doesNotMatch(disabledText ?? "", /Provider summary:/u);
+				assert.doesNotMatch(disabledText ?? "", /rollover is near|After rollover/u);
+				const toolText = await toolOnly.render(input, context);
+				assert.match(toolText ?? "", /Task notes:/u);
+				assert.doesNotMatch(toolText ?? "", /rollover/iu);
 				const pinned = { ...input, agent: { ...input.agent, policy: disabled }, policy };
 				const restricted = { ...pinned, agent: { ...pinned.agent, tools: [] } };
+				inactiveToolSections.push(await toolOnly.render(restricted, context));
 				restrictedSections.push((await guidance.render(restricted, context)) ?? "");
 				const text = await guidance.render(pinned, context);
 				assert.ok(text !== undefined);
@@ -246,7 +281,6 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 			}),
 		],
 	});
-	const { faux, models } = makeModels(16_000);
 	const harness = await makeHarness(new MemoryStorage(), [probe], models, { enabled: false });
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
@@ -275,7 +309,9 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 		);
 		assert.equal(sections[0]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), false);
 		assert.equal(sections[1]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), true);
+		assert.match(sections[0], /rollover is near.*\nAfter rollover, restore/u);
 		assert.equal(restrictedSections.length, 2);
+		assert.deepEqual(inactiveToolSections, [undefined, undefined]);
 		for (const restricted of restrictedSections) {
 			assert.match(restricted, /Provider summary: window/u);
 			assert.doesNotMatch(restricted, /One routine task-note update reminder/u);
@@ -290,6 +326,7 @@ await test("a native provider request delegates the cut, while a policy preferen
 	const base = createDefaultPeerCapabilities("durable");
 	const extension = makeExtension({
 		peer: { ...base, compaction: { ...base.compaction, mode: "all" } },
+		compaction: { enabled: true, reserveTokens: 200, keepRecentTokens: 40 },
 	});
 	const handlers = extension.hooks?.[0]?.handlers;
 	assert.ok(handlers && hasBeforeCompact(handlers));
@@ -394,13 +431,19 @@ await test("a native provider request delegates the cut, while a policy preferen
 });
 
 await test("blocking threshold and overflow rollovers use zero LLM summary calls, while manual compact summarizes natively", async () => {
-	const { faux, models } = makeModels(1_000);
-	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
+	const compaction: CompactionSettings = {
 		enabled: true,
-		reserveTokens: 200,
+		reserveTokens: 2_000,
 		keepRecentTokens: 120,
 		backgroundTokens: 0,
-	});
+	};
+	const { faux, models } = makeModels(12_000);
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction })],
+		models,
+		compaction,
+	);
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
@@ -408,8 +451,8 @@ await test("blocking threshold and overflow rollovers use zero LLM summary calls
 			BACKGROUND_CONTEXT,
 		);
 
-		const bigA = `First owner goal: ship durable support. ${"alpha ".repeat(140)}`;
-		const bigB = `Second owner detail: preserve edits. ${"beta ".repeat(140)}`;
+		const bigA = `First owner goal: ship durable support. ${"alpha ".repeat(4_000)}`;
+		const bigB = `Second owner detail: preserve edits. ${"beta ".repeat(4_000)}`;
 		faux.setResponses([
 			fauxAssistantMessage("ack one"),
 			fauxAssistantMessage("ack two"),
@@ -444,12 +487,18 @@ await test("blocking threshold and overflow rollovers use zero LLM summary calls
 
 		// Overflow compaction also avoids LLM summarization (use a large context window
 		// so threshold compaction does not preempt the provider overflow response).
+		const overflowCompaction: CompactionSettings = {
+			enabled: true,
+			reserveTokens: 200,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+		};
 		const overflowSetup = makeModels(16_000);
 		const overflowHarness = await makeHarness(
 			new MemoryStorage(),
-			[makeExtension()],
+			[makeExtension({ compaction: overflowCompaction })],
 			overflowSetup.models,
-			{ enabled: true, reserveTokens: 200, keepRecentTokens: 80, backgroundTokens: 0 },
+			overflowCompaction,
 		);
 		try {
 			const overflowRoot = await overflowHarness.root(BACKGROUND_CONTEXT);
@@ -506,13 +555,19 @@ await test("blocking threshold and overflow rollovers use zero LLM summary calls
 });
 
 await test("background compaction uses Posthorse recovery and no-cut history completes cleanly", async () => {
-	const { faux, models } = makeModels(1_800);
-	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
+	const compaction: CompactionSettings = {
 		enabled: true,
-		reserveTokens: 200,
+		reserveTokens: 2_000,
 		keepRecentTokens: 120,
-		backgroundTokens: 600,
-	});
+		backgroundTokens: 1_000,
+	};
+	const { faux, models } = makeModels(13_000);
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction })],
+		models,
+		compaction,
+	);
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
@@ -526,7 +581,7 @@ await test("background compaction uses Posthorse recovery and no-cut history com
 		assert.equal(noCutResult.state.outcome.status, "completed");
 		assert.deepEqual(noCutResult.state.outcome.result, {});
 
-		// Crossing background threshold (1,000) without crossing blocking threshold (1,600)
+		// Crossing background threshold (10,000) without crossing blocking threshold (11,000)
 		// triggers a background compaction (owner === undefined, background === true)
 		// with zero LLM summarization calls.
 		const beforeBgCalls = faux.state.callCount;
@@ -535,12 +590,12 @@ await test("background compaction uses Posthorse recovery and no-cut history com
 			fauxAssistantMessage("bg trigger ack"),
 		]);
 		const bgSub1 = await root.submit(
-			{ type: "input", content: `Background seed ${"epsilon ".repeat(65)}` },
+			{ type: "input", content: `Background seed ${"epsilon ".repeat(2_100)}` },
 			BACKGROUND_CONTEXT,
 		);
 		await bgSub1.wait(BACKGROUND_CONTEXT);
 		const bgSub2 = await root.submit(
-			{ type: "input", content: `Background trigger ${"zeta ".repeat(110)}` },
+			{ type: "input", content: `Background trigger ${"zeta ".repeat(3_800)}` },
 			BACKGROUND_CONTEXT,
 		);
 		await bgSub2.wait(BACKGROUND_CONTEXT);
@@ -837,11 +892,17 @@ await test("beforeCompact memoization resumes the exact same taskId across SQLit
 
 	let innerStorage = await openNodeSqliteStorage(dbPath);
 	const crashedStorage = wrapStorageCrashOnPlacement(innerStorage, () => crashNextPlacement);
+	const compaction: CompactionSettings = {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 80,
+		backgroundTokens: 0,
+	};
 	let harness = await makeHarness(
 		crashedStorage,
-		[observerExt, makeExtension({ peer })],
+		[observerExt, makeExtension({ peer, compaction })],
 		models,
-		{ enabled: true, reserveTokens: 200, keepRecentTokens: 80, backgroundTokens: 0 },
+		compaction,
 	);
 	let compactTaskId: TaskId | undefined;
 	try {
@@ -889,12 +950,12 @@ await test("beforeCompact memoization resumes the exact same taskId across SQLit
 
 		// Reopen the SAME SQLite file, mutate live notes BEFORE resuming the crashed task!
 		crashNextPlacement = false;
-		harness = await makeHarness(innerStorage, [observerExt, makeExtension({ peer })], models, {
-			enabled: true,
-			reserveTokens: 200,
-			keepRecentTokens: 80,
-			backgroundTokens: 0,
-		});
+		harness = await makeHarness(
+			innerStorage,
+			[observerExt, makeExtension({ peer, compaction })],
+			models,
+			compaction,
+		);
 		const reopenedRoot = await harness.root(BACKGROUND_CONTEXT);
 		await reopenedRoot.commit(async (tx) => {
 			const idx = await tx.doc(notesIndexDoc, reopenedRoot.id);
@@ -937,8 +998,9 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 	const tempDir = await mkdtemp(join(tmpdir(), "posthorse-durable-"));
 	const dbPath = join(tempDir, "session.sqlite");
 	const { faux, models } = makeModels(16_000);
+	const compaction: CompactionSettings = { enabled: true, reserveTokens: 2_000 };
 	let storage = await openNodeSqliteStorage(dbPath);
-	let harness = await makeHarness(storage, [makeExtension()], models);
+	let harness = await makeHarness(storage, [makeExtension({ compaction })], models, compaction);
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
@@ -1159,7 +1221,7 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 		// Reopen SQLite across restart and verify parent kept original note and fork kept forked note.
 		await harness.close(BACKGROUND_CONTEXT);
 		storage = await openNodeSqliteStorage(dbPath);
-		harness = await makeHarness(storage, [makeExtension()], models);
+		harness = await makeHarness(storage, [makeExtension({ compaction })], models, compaction);
 		const reopenedRoot = await harness.root(BACKGROUND_CONTEXT);
 		const reopenedFork = await harness.conversation(fork.id, BACKGROUND_CONTEXT);
 		assert.ok(reopenedFork !== undefined);
@@ -1205,7 +1267,7 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 	}
 });
 
-await test("new_context appends ResetEntry, rejects nested calls, and history fallback works", async () => {
+await test("new_context rejects nested calls, applies the last handoff despite sibling errors, and preserves history", async () => {
 	const { faux, models } = makeModels(16_000);
 	const nestedCaller = defineExtension({
 		name: "nested-caller",
@@ -1256,6 +1318,12 @@ await test("new_context appends ResetEntry, rejects nested calls, and history fa
 			fauxAssistantMessage("nested rejected"),
 			fauxAssistantMessage(
 				[
+					fauxToolCall("new_context", { handoff: "Superseded" }, { id: "r0" }),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "../bad.md", content: "state" },
+						{ id: "w1" },
+					),
 					fauxToolCall(
 						"new_context",
 						{ handoff: "Continue with milestone B" },
@@ -1272,13 +1340,17 @@ await test("new_context appends ResetEntry, rejects nested calls, and history fa
 						{ op: "search", query: "unique-alpha-token" },
 						{ id: "h1" },
 					),
+					fauxToolCall("history", { op: "search", query: "call_nested" }, { id: "h2" }),
 				],
 				{ stopReason: "toolUse" },
 			),
 			fauxAssistantMessage("found history"),
 		]);
 		const first = await root.submit(
-			{ type: "input", content: "Remember unique-alpha-token" },
+			{
+				type: "input",
+				content: `Remember ${"İ".repeat(100)}😀${"a".repeat(79)}unique-alpha-token${"b".repeat(79)}😀`,
+			},
 			BACKGROUND_CONTEXT,
 		);
 		await first.wait(BACKGROUND_CONTEXT);
@@ -1295,8 +1367,17 @@ await test("new_context appends ResetEntry, rejects nested calls, and history fa
 
 		const entries = await allEntries(root);
 		assert.equal(toolResultError(entries, "call_nested", "n1"), true);
-		assert.ok(entries.some((entry) => ResetEntry.is(entry)));
-		assert.ok(toolResultText(entries, "history", "h1").includes("unique-alpha-token"));
+		assert.equal(toolResultError(entries, "notes", "w1"), true);
+		const resets = entries.filter((entry) => ResetEntry.is(entry));
+		assert.equal(resets.length, 1);
+		assert.equal(resets[0]?.model?.[0]?.content, "Continue with milestone B");
+		const snippet = toolResultText(entries, "history", "h1");
+		assert.ok(snippet.includes("unique-alpha-token"));
+		assert.ok(snippet.isWellFormed(), snippet);
+		assert.match(
+			toolResultText(entries, "history", "h2"),
+			/\[toolResult\]: Tool: call_nested/u,
+		);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
@@ -1376,7 +1457,7 @@ await test("buildDurableRecoveryRecord caps active note preview so long note pat
 	});
 	assert.ok(summary.startsWith(AUTO_HANDOFF_PREFIX));
 	assert.ok(
-		summary.includes("more note(s)"),
+		summary.includes("more notes"),
 		`expected (+N more) truncation line, got:\n${summary}`,
 	);
 	assert.ok(
@@ -1392,12 +1473,18 @@ await test("live Harness editContext omit removes the omitted user input from pl
 		...basePeer,
 		compaction: { ...basePeer.compaction, mode: "all" as const },
 	};
-	const harness = await makeHarness(new MemoryStorage(), [makeExtension({ peer })], models, {
+	const compaction: CompactionSettings = {
 		enabled: true,
 		reserveTokens: 200,
 		keepRecentTokens: 60,
 		backgroundTokens: 0,
-	});
+	};
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ peer, compaction })],
+		models,
+		compaction,
+	);
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
@@ -1462,7 +1549,7 @@ await test("live Harness editContext omit removes the omitted user input from pl
 				return messages.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
 			},
 		};
-		const estimators = hostTokenEstimators(host, () => assert.fail("unexpected fallback"));
+		const estimators = hostContextPrimitives(host, () => assert.fail("unexpected fallback"));
 		assert.equal(estimators.estimateMessageTokens, host.estimateMessageTokens);
 		assert.equal(estimators.estimateContentTokens, host.estimateContentTokens);
 		const replayUsage = await root.commit(
@@ -1475,9 +1562,9 @@ await test("live Harness editContext omit removes the omitted user input from pl
 		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
 		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
 		const afterEntries = await allEntries(root);
-		const compaction = afterEntries.find((entry) => CompactionEntry.is(entry));
-		assert.ok(compaction !== undefined, "expected placed CompactionEntry");
-		const placedText = JSON.stringify(compaction.model ?? []);
+		const placedCompaction = afterEntries.find((entry) => CompactionEntry.is(entry));
+		assert.ok(placedCompaction !== undefined, "expected placed CompactionEntry");
+		const placedText = JSON.stringify(placedCompaction.model ?? []);
 		assert.ok(placedText.includes(AUTO_HANDOFF_PREFIX));
 		assert.equal(
 			placedText.includes("SECRET_OMITTED_TOKEN_987"),
@@ -1494,13 +1581,19 @@ await test("live Harness editContext omit removes the omitted user input from pl
 });
 
 await test("a notes snapshot version mismatch still places a threshold recovery record without a model summary", async () => {
-	const { faux, models } = makeModels(1_000);
-	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
+	const compaction: CompactionSettings = {
 		enabled: true,
-		reserveTokens: 200,
+		reserveTokens: 2_000,
 		keepRecentTokens: 120,
 		backgroundTokens: 0,
-	});
+	};
+	const { faux, models } = makeModels(12_000);
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction })],
+		models,
+		compaction,
+	);
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
@@ -1529,12 +1622,12 @@ await test("a notes snapshot version mismatch still places a threshold recovery 
 			fauxAssistantMessage("after zero-llm rollover"),
 		]);
 		const s1 = await root.submit(
-			{ type: "input", content: `Owner goal one. ${"alpha ".repeat(140)}` },
+			{ type: "input", content: `Owner goal one. ${"alpha ".repeat(4_000)}` },
 			BACKGROUND_CONTEXT,
 		);
 		await s1.wait(BACKGROUND_CONTEXT);
 		const s2 = await root.submit(
-			{ type: "input", content: `Owner goal two. ${"beta ".repeat(140)}` },
+			{ type: "input", content: `Owner goal two. ${"beta ".repeat(4_000)}` },
 			BACKGROUND_CONTEXT,
 		);
 		await s2.wait(BACKGROUND_CONTEXT);
@@ -1631,7 +1724,7 @@ await test("overflow recovers from storage failures without a model summary and 
 								...api,
 								agent: api.agent.bind(api),
 								memo: failure === "memo" ? fail : api.memo.bind(api),
-								entries: fail,
+								entries: failure === "entries" ? fail : api.entries.bind(api),
 							};
 							return capturedBeforeCompact(compaction, failingApi, context);
 						},
@@ -1691,7 +1784,7 @@ await test("overflow recovers from storage failures without a model summary and 
 				const { body } = stripDurableSummaryEnvelope(block.text);
 				assert.ok(body.startsWith(AUTO_HANDOFF_PREFIX));
 				assert.ok(body.includes("Owner goal before overflow"));
-				if (failure === "memo persistence") {
+				if (failure === "memo" || failure === "memo persistence") {
 					assert.match(body, /saved-plan\.md \(v3, 42 bytes\)/u);
 				}
 				assert.ok(body.length <= MAX_AUTOMATIC_HANDOFF_CHARS);
@@ -1797,7 +1890,7 @@ await test("notes search reads only through the first matching body beyond the r
 		const writes = Array.from({ length: 10 }, (_, index) =>
 			fauxToolCall(
 				"notes",
-				{ op: "write", path: `${index}.md`, content: "shared-marker" },
+				{ op: "write", path: `${index}.md`, content: `${"İ".repeat(100)} shared-marker` },
 				{ id: `seed-${index}` },
 			),
 		);
@@ -2025,7 +2118,7 @@ await test("notes search reads index and candidate bodies inside one atomic cons
 
 await test("get_context_remaining and prompt guidance honor compaction.modelOverrides and compaction.enabled === false", async () => {
 	const { faux, models } = makeModels(16_000);
-	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension({ models })], models);
 	const seenPosthorseSections: string[] = [];
 	const capturePromptSection = (context: TranscriptContext): void => {
 		for (const message of context.messages) {
@@ -2272,12 +2365,18 @@ await test("modelTools: [] without a script executor suppresses notes, history, 
 		...createDefaultPeerCapabilities("durable"),
 		compaction: { mode: "all" as const },
 	};
-	const harness = await makeHarness(new MemoryStorage(), [makeExtension({ peer })], models, {
+	const compaction: CompactionSettings = {
 		enabled: true,
 		reserveTokens: 200,
 		keepRecentTokens: 60,
 		backgroundTokens: 0,
-	});
+	};
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ peer, compaction, models })],
+		models,
+		compaction,
+	);
 	const renderedSections: string[] = [];
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
@@ -2327,13 +2426,20 @@ await test("modelTools: [] without a script executor suppresses notes, history, 
 		assert.equal(guidance.includes("History:"), false, guidance);
 		assert.equal(guidance.includes("new_context"), false, guidance);
 		assert.equal(guidance.includes("get_context_remaining"), false, guidance);
+		assert.ok(
+			guidance.includes(
+				"After rollover, verify live state before stateful or external work.",
+			),
+			guidance,
+		);
+		assert.equal(guidance.includes("restore relevant notes"), false, guidance);
 
 		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
 		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
 		const entries = await allEntries(root);
-		const compaction = entries.find((entry) => CompactionEntry.is(entry));
-		assert.ok(compaction !== undefined, "expected compaction entry");
-		const recoveryText = JSON.stringify(compaction.model ?? []);
+		const placedCompaction = entries.find((entry) => CompactionEntry.is(entry));
+		assert.ok(placedCompaction !== undefined, "expected compaction entry");
+		const recoveryText = JSON.stringify(placedCompaction.model ?? []);
 		assert.ok(recoveryText.includes(AUTO_HANDOFF_PREFIX), recoveryText);
 		assert.ok(
 			recoveryText.includes("- Task notes: unavailable in this composition"),
@@ -2376,6 +2482,128 @@ await test("standalone durable recovery preserves owner messages starting with l
 			hostKind: "durable",
 		});
 		assert.ok(summary.includes(literal), summary);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("prompt guidance stays conditional when the active context window is unknown", async () => {
+	const { faux, models } = makeModels(16_000);
+	const compaction: CompactionSettings = { enabled: true, reserveTokens: 2_000 };
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction })],
+		models,
+		compaction,
+	);
+	const guidanceSections: string[] = [];
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			(context: TranscriptContext) => {
+				for (const message of context.messages) {
+					if (
+						message.role === "system" &&
+						"sections" in message &&
+						typeof message.sections.posthorse === "string"
+					) {
+						guidanceSections.push(message.sections.posthorse);
+					}
+				}
+				return fauxAssistantMessage("checked unknown window");
+			},
+		]);
+		const turn = await root.submit(
+			{ type: "input", content: "check unknown window" },
+			BACKGROUND_CONTEXT,
+		);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const guidance = guidanceSections.at(-1) ?? "";
+		assert.match(
+			guidance,
+			/when the active model context window supports automatic rollover/u,
+			guidance,
+		);
+		assert.equal(guidance.includes("Automatic context rollover preserves"), false, guidance);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("small-threshold Durable beforeCompact still runs zero-LLM rollover", async () => {
+	const { faux, models } = makeModels(4_000);
+	const compaction: CompactionSettings = {
+		enabled: true,
+		reserveTokens: 3_500,
+		keepRecentTokens: 80,
+		backgroundTokens: 0,
+	};
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction, models })],
+		models,
+		compaction,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage("ack big input"),
+			fauxAssistantMessage("ack after small rollover"),
+		]);
+		const first = await root.submit(
+			{ type: "input", content: `Trigger threshold ${"token ".repeat(450)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await first.wait(BACKGROUND_CONTEXT);
+		const second = await root.submit(
+			{ type: "input", content: "continue after small rollover" },
+			BACKGROUND_CONTEXT,
+		);
+		await second.wait(BACKGROUND_CONTEXT);
+
+		assert.equal(faux.state.callCount, 2);
+		const entries = await allEntries(root);
+		const threshold = entries.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(threshold !== undefined, "expected zero-LLM threshold compaction");
+		assert.ok(JSON.stringify(threshold.model).includes(AUTO_HANDOFF_PREFIX));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("default Durable extension options resolve the host default compaction reserve", async () => {
+	const { faux, models } = makeModels(30_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("get_context_remaining", {})], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("checked default reserve"),
+		]);
+		const turn = await root.submit(
+			{ type: "input", content: "check default reserve" },
+			BACKGROUND_CONTEXT,
+		);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const text = toolResultText(await allEntries(root), "get_context_remaining");
+		assert.ok(text.includes("Reserve: 16,384 tokens"), text);
+		assert.ok(text.includes("Rollover line: 13,616 tokens"), text);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}

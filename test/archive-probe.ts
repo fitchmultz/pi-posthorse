@@ -27,6 +27,7 @@ subscribe("child_process", () => {
 });
 const source = {
 	launchScope: scope,
+	agentDir: () => cwd,
 	projectScope: () => scope,
 	projection: () => [],
 	branch: () => [],

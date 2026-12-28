@@ -6,7 +6,7 @@ import {
 	type Component,
 	type Text,
 } from "@earendil-works/pi-tui";
-import { clean, hint, leadingRows, textBlock, textOf } from "./src/ui/text.ts";
+import { PREVIEW_ROWS, caret, clean, hint, leadingRows, textBlock, textOf } from "./src/ui/text.ts";
 import { REMINDER_TYPE } from "./src/contracts.ts";
 
 export type { PosthorseDisplay } from "./src/ui/display.ts";
@@ -37,19 +37,29 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 		const nativeToggle = typeof Reflect.get(options, "compactView") === "boolean";
 		const view = nativeToggle ? undefined : localExpansion(states, message, options.expanded);
 		const raw = textOf(message.content);
-		const previewRows = 3;
-		const previewText = leadingRows(raw, theme, "toolOutput", previewRows);
+		const previewText = leadingRows(raw, theme, "customMessageText", PREVIEW_ROWS);
 		const expandHint = options.keyHint("app.tools.expand", "to expand");
 		let fullText: Text | undefined;
 		let cached:
 			| { readonly width: number; readonly lines: ReturnType<Component["render"]> }
 			| undefined;
 		const messageLines = (inner: number, expanded: boolean): string[] => {
-			const title = `${expanded ? "▾" : "▸"} Checkpoint reminder`;
-			const heading = truncateToWidth(theme.fg("warning", theme.bold(clean(title))), inner);
-			const body = expanded
-				? (fullText ??= textBlock(raw, theme)).render(inner)
-				: [...previewText(inner).slice(0, previewRows), hint(theme, inner, expandHint)];
+			const rows = previewText(inner);
+			const hidden = rows.length > PREVIEW_ROWS;
+			const title = hidden ? `${caret(expanded)} Checkpoint reminder` : "Checkpoint reminder";
+			const heading = truncateToWidth(
+				theme.fg("customMessageLabel", theme.bold(clean(title))),
+				inner,
+			);
+			let body: readonly string[];
+			if (expanded) {
+				body = (fullText ??= textBlock(raw, theme, "customMessageText")).render(inner);
+			} else {
+				body = [
+					...rows.slice(0, PREVIEW_ROWS),
+					...(hidden ? [hint(theme, inner, expandHint)] : []),
+				];
+			}
 			return [heading, ...body];
 		};
 		const content: Component = {

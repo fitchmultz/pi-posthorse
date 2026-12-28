@@ -641,6 +641,7 @@ await test("past-end offsets on notes list, search, read, and history read retur
 		];
 		const context = branchContext({ ...base, cwd: dir }, { branch });
 		await run(tools, "notes", { op: "write", path: "note.md", content: "hello" }, context);
+		await run(tools, "notes", { op: "write", path: "empty.md", content: "seed" }, context);
 		await run(tools, "notes", { op: "write", path: "empty.md", content: "" }, context);
 
 		assert.equal(
@@ -690,7 +691,7 @@ await test("past-end offsets on notes list, search, read, and history read retur
 					context,
 				),
 			),
-			`Offset ${textLen} is past the end of history entry "text-entry" (${textLen} chars). Restart with offset 0.`,
+			`End of history entry "text-entry" (${textLen} chars). Restart with offset 0.`,
 		);
 		assert.equal(
 			toolText(
@@ -725,7 +726,7 @@ await test("past-end offsets on notes list, search, read, and history read retur
 					context,
 				),
 			),
-			`Offset ${mixedLen} is past the end of history entry "mixed-entry" (${mixedLen} chars). Restart with offset 0 and imageOffset 0.`,
+			`End of history entry "mixed-entry" (${mixedLen} chars, 1 image). Restart with offset 0 and imageOffset 0.`,
 		);
 		const remainingImage = await run(
 			tools,

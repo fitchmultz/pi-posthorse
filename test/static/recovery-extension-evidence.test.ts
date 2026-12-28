@@ -187,8 +187,29 @@ await test("the header and evidence use only slack after notes, working set and 
 		...options,
 		collectEvidence,
 	});
+	assert.equal(requests.length, 1);
 	assert.equal(requests[0]?.maxChars, 100);
 	assert.equal(handoff, baseline.handoff + prefix + "y".repeat(100));
+});
+
+await test("an owner request can use the whole record before optional extension evidence", () => {
+	const sourceEntry = entry("owner", {
+		role: "user",
+		content: `Review ${"the draft ".repeat(200)}but do not publish.`,
+	});
+	const { requests, collectEvidence } = listener((add) => add("extra"));
+	const { handoff } = buildAutoRecovery(
+		[sourceEntry],
+		[{ sourceEntry, messages: [sourceEntry.message] }],
+		1_000,
+		{
+			ownerQuestionRegistered: false,
+			collectEvidence,
+		},
+	);
+	assert.equal(handoff.length, 1_000);
+	assert.match(handoff, /entry owner\]\nReview [\s\S]+but do not publish\.$/u);
+	assert.equal(requests.length, 0);
 });
 
 await test("expanding index previews get every remaining character before extension evidence", () => {

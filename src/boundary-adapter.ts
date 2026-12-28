@@ -6,6 +6,7 @@ import {
 	stripDurableSummaryEnvelope,
 	unknownArray,
 } from "./core-contracts.ts";
+import { hasStoredProviderSummary } from "./durable/host.ts";
 
 export type UniversalBoundaryKind = BoundaryKind | "reset";
 export type UniversalBoundaryRecord = {
@@ -70,12 +71,14 @@ export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryReco
 	if (entry.kind !== "pi.compaction" && entry.kind !== "pi.reset") {
 		return;
 	}
+	const providerSummaryBlocked =
+		entry.kind === "pi.compaction" && hasStoredProviderSummary(entry);
 	const base = {
 		source: "durable",
-		freshGuidance: true,
+		freshGuidance: !providerSummaryBlocked,
 		firstKeptId:
 			typeof entry.head === "number" ? entry.head : (optionalString(entry.head) ?? null),
-		providerSummaryBlocked: false,
+		providerSummaryBlocked,
 	} as const;
 	const text = userText(entry.model);
 	if (entry.kind === "pi.reset") {

@@ -530,24 +530,26 @@ await test("outstanding child reports return once a retained notice leaves the t
 
 await test("outstanding child reports can replace just the heading at an exact-fit boundary", () => {
 	const branch = [
-		ownerEntry("first", "First request."),
+		ownerEntry(
+			"first",
+			"Review the failing integration tests and identify which changes caused the regression before editing the migration script.",
+		),
 		childReport("earlier"),
-		{
-			type: "compaction",
-			id: "boundary",
-			details: { posthorse: 1, reason: "threshold" },
-			summary: "Automatic context rollover recovery record.",
-		},
-		ownerEntry("latest", "Latest request."),
+		ownerEntry(
+			"latest",
+			"Keep the public interface intact, run the affected tests, and report any remaining failures with examples from the build log.",
+		),
 		...toolPair("call", "result", "test", "bash", { command: "test" }, { content: "Done." }),
 	];
-	const projected = projectEntries(branch.slice(2));
-	const ordinary = buildAutoRecovery(branch, projected, 1_000, {
-		...reportOptions,
+	const projected = projectEntries(branch);
+	const options = { ...reportOptions, retainedEntryIds: new Set(["call", "result"]) };
+	const limit = 1_000;
+	const ordinary = buildAutoRecovery(branch, projected, limit, {
+		...options,
 		sessionId: "other",
 	}).handoff;
-	const limit = Math.max(1_000, ordinary.length);
-	const summary = buildAutoRecovery(branch, projected, limit, reportOptions).handoff;
+	assert.match(ordinary, /Selected tasks and coordination inputs \(chronological\):/u);
+	const summary = buildAutoRecovery(branch, projected, limit, options).handoff;
 	assert.ok(summary.length <= limit);
 	assert.equal(
 		summary,
@@ -883,6 +885,42 @@ function codemodePair(
 		},
 	];
 }
+
+await test("agent_runs respects exact IDs and unique prefixes of at least eight hex digits", () => {
+	const entries: EntryLike[] = [
+		customEntry("hyphen", "agent-completion", "Still active", { id: "run-1" }),
+		customEntry("plain", "agent-completion", "Continued", { id: "run1" }),
+		customEntry("longer", "agent-completion", "Still active", { id: "run-2" }),
+		customEntry("short", "agent-completion", "Still active", {
+			id: "12345678-c001-4000-a000-123456789abc",
+		}),
+		customEntry("unique", "agent-completion", "Continued", {
+			id: "abcdef12-c001-4000-a000-123456789abc",
+		}),
+		...toolPair(
+			"direct",
+			"result",
+			"resume",
+			"agent_runs",
+			{ action: "continue", id: "run1" },
+			{ details: { id: "successor", predecessor: "run1" } },
+		),
+		...codemodePair("script", "nested", "script-call", {
+			complete: true,
+			calls: ["run-", "1234567", "ABCDEF12"].map((id) => ({
+				name: "agent_runs",
+				arguments: { action: "continue", id },
+				status: "ok",
+			})),
+		}),
+	];
+	const map = supersededCoordinationMap(entries, projectEntries(entries), {
+		retained: new Set(),
+	});
+	assert.equal(map.get("plain")?.byEntryId, "result");
+	assert.equal(map.get("unique")?.byEntryId, "nested");
+	assert.equal(map.size, 2);
+});
 
 await test("background codemode coordination calls supersede earlier notices when the completion is visible", () => {
 	const entries: EntryLike[] = [

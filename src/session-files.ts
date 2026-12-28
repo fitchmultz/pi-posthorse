@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
+import type { SessionScope } from "./archive-types.ts";
 import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	NESTED_QUESTION_TYPE,
@@ -15,6 +16,7 @@ import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, uniquePaths } from "./paths.ts";
 import {
+	entryHead,
 	parseSessionLine,
 	sessionLines,
 	type LineMatcher,
@@ -37,18 +39,11 @@ import {
 	type HeaderReader,
 	type ProjectLayout,
 	type SessionFile,
-	type SessionScope,
 } from "./session-project-scope.ts";
-
-export type { SessionScope } from "./session-project-scope.ts";
-export { commandGroups } from "./archive-filter.ts";
 
 /** Newest archive bytes searched before the rest; common queries finish within them. */
 const FIRST_SEARCH_BYTES = 4 * 1024 * 1024;
 const MAX_SEARCH_BYTES = 256 * 1024 * 1024;
-/** Pi writes these keys first, so most lines yield window metadata without JSON.parse. */
-const ENTRY_HEAD =
-	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(?:null|"([^"\\]*)")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)"|,"targetId":"([^"\\]*)")?[,}]/u;
 const MEDIA_TYPES = [
 	["images", '"type":"image"'],
 	["audio", '"type":"audio"'],
@@ -60,6 +55,7 @@ const MEDIA_NEEDLES: readonly string[] = MEDIA_TYPES.map(([, needle]) => needle)
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
 	["call id", ['"type":"toolCall"', '"toolCallId"']],
 	["execution arguments", ['"executionArguments"']],
+	["arguments error", ['"argumentsError"']],
 	[PARENT_TASK_LABEL, ['"user"']],
 	["owner answer", [NESTED_QUESTION_TYPE]],
 	["context only", [NESTED_QUESTION_TYPE]],
@@ -137,28 +133,6 @@ export function needleLines(needles: readonly string[]): LineMatcher {
 	}
 	const pattern = new RegExp(needles.map((needle) => RegExp.escape(needle)).join("|"), "iu");
 	return { test: (text) => pattern.test(text), encoding: "utf8", overlap };
-}
-/** A usable prefix rules out window and system patches and identifies any edit target. */
-export function entryHead(prefix: string): EntryLike | undefined {
-	const head = ENTRY_HEAD.exec(prefix);
-	if (head === null) {
-		return;
-	}
-	const [, type, id, parentId = null, role, targetId] = head;
-	if (
-		type === "compaction" ||
-		(type === "message" && (role === undefined || role === "system")) ||
-		(type === "context_edit" && targetId === undefined)
-	) {
-		return undefined;
-	}
-	return {
-		type,
-		id,
-		parentId,
-		message: role === "user" ? { role } : undefined,
-		targetId,
-	};
 }
 /** Whether a caller may need a line; other lines only advance window ancestry. */
 type LineFilter = (entry: EntryLike) => boolean;

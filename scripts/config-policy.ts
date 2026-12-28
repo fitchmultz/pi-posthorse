@@ -56,7 +56,9 @@ function sharedJobs(config: Configuration, file: string): string[] {
 		const path = `${file}:jobs.${name}`;
 		const workflowName = uses.slice(0, uses.indexOf("@"));
 		problems.push(...mismatch(`${path}.uses (track @main)`, uses, `${workflowName}@main`));
+		const resolvesHosts = workflowName === `${SHARED_WORKFLOWS}resolve-hosts.yml`;
 		if (
+			resolvesHosts ||
 			workflowName === `${SHARED_WORKFLOWS}npm-release-coverage.yml` ||
 			workflowName === `${SHARED_WORKFLOWS}npm-release-prepare.yml` ||
 			workflowName === `${SHARED_WORKFLOWS}npm-release-qualified.yml`
@@ -65,7 +67,9 @@ function sharedJobs(config: Configuration, file: string): string[] {
 				...mismatch(
 					`${path}.with.automation-ref`,
 					field(job, "with", "automation-ref"),
-					"${{ needs.plan.outputs.automation-ref }}",
+					resolvesHosts
+						? "${{ inputs.automation-ref }}"
+						: "${{ needs.plan.outputs.automation-ref }}",
 				),
 			);
 		} else if (field(job, "with", "automation-ref") !== undefined) {

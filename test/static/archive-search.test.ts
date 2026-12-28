@@ -29,7 +29,12 @@ function fixture(t: TestContext) {
 	const write = (lines: readonly unknown[]) =>
 		writeFileSync(file, [header, ...lines.map((line) => JSON.stringify(line))].join("\r\n"));
 	const scope = { dir, cwd: dir, currentFile: file };
-	const search = (query: string, cursor?: string, active: readonly ProjectedEntry[] = []) => {
+	const search = (
+		query: string,
+		cursor?: string,
+		active: readonly ProjectedEntry[] = [],
+		limit = 1,
+	) => {
 		const source: HistorySource = {
 			launchScope: scope,
 			agentDir: () => dir,
@@ -45,7 +50,7 @@ function fixture(t: TestContext) {
 				all: true,
 				query,
 				...(cursor === undefined ? {} : { cursor }),
-				limit: 1,
+				limit,
 			},
 			undefined,
 			(message) => {
@@ -53,7 +58,7 @@ function fixture(t: TestContext) {
 			},
 		);
 	};
-	return { write, file, search };
+	return { dir, write, file, search };
 }
 function user(id: string, parentId: string | null, content: unknown) {
 	return { type: "message", id, parentId, message: { role: "user", content } };
@@ -123,7 +128,7 @@ await test("project pages equal an unfiltered scan through forks, compactions, r
 			type: "message",
 			id: "lookup",
 			parentId: "mixed",
-			message: { role: "assistant", content: [call] },
+			message: { role: "assistant", content: [{ ...call, argumentsError: "Invalid JSON" }] },
 		},
 		{
 			type: "custom_message",
@@ -152,6 +157,7 @@ await test("project pages equal an unfiltered scan through forks, compactions, r
 		'beacon "escape"',
 		"call id",
 		"execution arguments",
+		"arguments error",
 		"1 image",
 		"[",
 	]) {
@@ -225,6 +231,28 @@ await test("cached offsets follow visibility changes, appended lines, and same-s
 	assert.deepEqual((await search("beacon")).hits, []);
 });
 
+function journalReads(t: TestContext) {
+	const bytes = new Map<string, number>();
+	const open = fs.open.bind(fs);
+	const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+		const path = String(args[0]);
+		const handle = await open(...args);
+		const read = handle.read.bind(handle);
+		t.mock.method(handle, "read", async (...params: Parameters<typeof handle.read>) => {
+			const result = await read(...params);
+			bytes.set(path, (bytes.get(path) ?? 0) + result.bytesRead);
+			return result;
+		});
+		return handle;
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		spy.mock.restore();
+		syncBuiltinESMExports();
+	});
+	return bytes;
+}
+
 await test(
 	"dense hits parse only ranked lookahead and a warm page reads only the tail",
 	{ skip: spawnSync("rg", ["--version"]).status !== 0 },
@@ -246,35 +274,15 @@ await test(
 			}
 			return parse(line);
 		});
-		let bytes = 0;
-		const open = fs.open.bind(fs);
-		const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
-			const handle = await open(...args);
-			if (args[0] === file) {
-				const read = handle.read.bind(handle);
-				t.mock.method(handle, "read", (...params: Parameters<typeof handle.read>) => {
-					const length: unknown = params.at(2);
-					if (typeof length === "number") {
-						bytes += length;
-					}
-					return read(...params);
-				});
-			}
-			return handle;
-		});
-		syncBuiltinESMExports();
-		try {
-			const first = await search("beacon");
-			assert.equal(first.hits.length, 4);
-			assert.equal(parsed, 4);
-			assert.ok(bytes > 4 * 1024 * 1024);
-			bytes = 0;
-			assert.deepEqual(await search("beacon"), first);
-			assert.ok(bytes > 0 && bytes < 256 * 1024, `warm page read ${bytes} bytes`);
-		} finally {
-			spy.mock.restore();
-			syncBuiltinESMExports();
-		}
+		const reads = journalReads(t);
+		const first = await search("beacon");
+		assert.equal(first.hits.length, 4);
+		assert.equal(parsed, 4);
+		assert.ok((reads.get(file) ?? 0) > 4 * 1024 * 1024);
+		reads.clear();
+		assert.deepEqual(await search("beacon"), first);
+		const bytes = reads.get(file) ?? 0;
+		assert.ok(bytes > 0 && bytes < 256 * 1024, `warm page read ${bytes} bytes`);
 	},
 );
 
@@ -341,3 +349,56 @@ await test("searchIndexed rejects a journal replaced between stat and open so st
 	);
 	assert.deepEqual(seenStale, []);
 });
+
+await test(
+	"repeating a search across many small journals reuses their indexes",
+	{ skip: spawnSync("rg", ["--version"]).status !== 0 },
+	async (t) => {
+		const { dir, write, search } = fixture(t);
+		write([user("current", null, "beacon warm current")]);
+		const pad = "x".repeat(150_000);
+		for (let index = 0; index < 40; index++) {
+			const id = `warm-${index}`;
+			writeFileSync(
+				join(dir, `${id}.jsonl`),
+				[
+					JSON.stringify({ type: "session", version: 3, id, cwd: dir }),
+					JSON.stringify(user("pad", null, pad)),
+					JSON.stringify(user("hit", "pad", "beacon warm hit")),
+				].join("\n"),
+			);
+		}
+		const reads = journalReads(t);
+		const first = await search("beacon warm", undefined, [], 50);
+		assert.equal(first.hits.length, 41);
+		assert.equal([...reads.values()].filter((bytes) => bytes >= pad.length).length, 40);
+		reads.clear();
+		assert.deepEqual(await search("beacon warm", undefined, [], 50), first);
+		assert.equal(reads.size, 41);
+		assert.ok([...reads.values()].every((bytes) => bytes < pad.length));
+	},
+);
+
+await test(
+	"seeking an original skips newer originals but keeps recovery hits",
+	{ skip: spawnSync("rg", ["--version"]).status !== 0 },
+	async (t) => {
+		const { file, write, search } = fixture(t);
+		write([
+			user("one", null, "beacon one"),
+			user("two", "one", "beacon two"),
+			user("long", "two", `beacon ${"x".repeat(500_000)}`),
+			echo("echo", "long", "beacon lookup"),
+		]);
+		const expected = await fullScan(file, "beacon");
+		const listing = await search("beacon", undefined, [], 50);
+		assert.deepEqual(listing.hits, expected);
+		const anchor = expected[1];
+		assert.ok(anchor !== undefined && anchor.id.startsWith("two@"));
+		const cursor = cursorFor(listing.key, anchor, anchor.text.length);
+		const reads = journalReads(t);
+		assert.deepEqual((await search("beacon", cursor)).hits, expected.slice(2));
+		const bytes = reads.get(file) ?? 0;
+		assert.ok(bytes > 0 && bytes < 256 * 1024, `cursor read ${bytes} bytes`);
+	},
+);

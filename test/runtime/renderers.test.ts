@@ -353,21 +353,19 @@ await test("collapsed previews show exactly the first rows of the expanded text"
 			undefined,
 			0,
 		);
-		for (const [component, alwaysHints] of [
-			[note, false],
-			[reminder, true],
-		] as const) {
+		for (const component of [note, reminder] as const) {
 			for (const width of [24, 40, 80, 196]) {
 				component.setExpanded(true);
 				const expanded = lines(component, width);
 				component.setExpanded(false);
 				const collapsed = lines(component, width);
-				const start = collapsed.findIndex((row) => row.includes("▸")) + 1;
+				const heading = component === reminder ? "Checkpoint reminder" : "▸ Notes";
+				const start = collapsed.findIndex((row) => row.includes(heading)) + 1;
 				const hinted = collapsed.at(-2)?.includes("…") === true;
 				const full = expanded.slice(start, -1);
 				const label = `${body.slice(0, 12)} at ${width} columns`;
 				assert.deepEqual(collapsed.slice(start, hinted ? -2 : -1), full.slice(0, 3), label);
-				assert.equal(hinted, alwaysHints || full.length > 3, label);
+				assert.equal(hinted, full.length > 3, label);
 			}
 		}
 	}
@@ -801,8 +799,10 @@ await test("history pages keep paging, metadata, and native image attachments wi
 	component.updateResult({ ...output, isError: false });
 	component.setShowImages(false);
 	assert.match(text(component, 40), /Next offset 40,000/);
-	assert.match(text(component, 40), /1 image attached/);
-	assert.ok(lines(component, 40).length <= 10);
+	assert.match(text(component, 40), /Images 1–1 of 1 \(hidden\)/);
+	assert.doesNotMatch(text(component, 40), /images? attached/);
+	assert.doesNotMatch(text(component, 40), /Image offset|imageOffset/);
+	assert.ok(lines(component, 40).filter((row) => row.trim().length > 0).length <= 8);
 	assert.deepEqual(output.content.slice(1), [image]);
 	assert.ok(JSON.stringify(output.details).length < 200);
 	component.setExpanded(true);
@@ -836,11 +836,65 @@ await test("history pages keep paging, metadata, and native image attachments wi
 		const compact = text(component, width);
 		assert.match(
 			compact,
+			new RegExp(
+				`Chars 0–${imageDetails.end.toLocaleString("en-US")} of\\s+${imageDetails.total.toLocaleString("en-US")}`,
+			),
+		);
+		assert.match(
+			compact,
 			new RegExp(`Next offset ${imageDetails.end.toLocaleString("en-US")}`),
 		);
-		assert.match(compact, new RegExp(`imageOffset ${requireValue(imageDetails.imageEnd)}`));
+		assert.match(compact, new RegExp(`Image offset ${requireValue(imageDetails.imageEnd)}`));
+		assert.doesNotMatch(compact, /imageOffset/);
+		assert.match(
+			compact,
+			new RegExp(
+				`Images ${(imageDetails.imageOffset ?? 0) + 1}–${requireValue(imageDetails.imageEnd)} of ${requireValue(imageDetails.imageTotal)}\\s+\\(hidden\\)`,
+			),
+		);
+		assert.doesNotMatch(compact, /images attached/);
+		assert.match(compact, /details hidden|to expand/, "hidden content keeps an expand cue");
 		assert.equal(compact.match(/Next offset/g)?.length, 1);
+		assert.ok(lines(component, width).filter((row) => row.trim().length > 0).length <= 8);
 	}
+	const narrowImageRows = lines(component, 24);
+	assert.ok(narrowImageRows.some((row) => row.trim() === "Images 1–9 of 13"));
+	assert.ok(narrowImageRows.some((row) => row.trim() === "(hidden)"));
+	assert.ok(
+		narrowImageRows.some(
+			(row) => row.trim() === `Next offset ${imageDetails.end.toLocaleString("en-US")}`,
+		),
+	);
+	assert.ok(
+		narrowImageRows.some(
+			(row) => row.trim() === `Image offset ${requireValue(imageDetails.imageEnd)}`,
+		),
+	);
+	// Overflowing narrow (24-column) summaries keep priority paging offsets and the expand cue.
+	const crowdedSearch = card("notes", { op: "search", query: "needle" });
+	crowdedSearch.updateResult(
+		result("note.md:1: needle", {
+			kind: "notes-search",
+			count: 20,
+			warningCount: 12,
+			skipped: 3,
+			headerLength: 0,
+			page: { offset: 0, end: 1200, total: 50_000 },
+			more: true,
+		}),
+	);
+	const narrowCrowded = text(crowdedSearch, 24);
+	assert.match(narrowCrowded, /Next offset 1,200/);
+	assert.match(narrowCrowded, /details hidden|to expand/);
+	assert.ok(lines(crowdedSearch, 24).filter((row) => row.trim().length > 0).length <= 8);
+	const wide = text(component, 80);
+	assert.match(wide, /ENTRY HEAD/, "image-bearing history cards keep a preview row at width 80");
+	assert.match(wide, /Images 1–9 of 13 \(hidden\)/);
+	assert.doesNotMatch(wide, /images attached/);
+	component.setShowImages(true);
+	const shown = text(component, 80);
+	assert.match(shown, /Images 1–9 of 13/);
+	assert.doesNotMatch(shown, /\(hidden\)|images attached/);
 	component.setExpanded(true);
 	assert.match(
 		text(component, 196),
@@ -848,6 +902,55 @@ await test("history pages keep paging, metadata, and native image attachments wi
 			`and offset ${imageDetails.end} and imageOffset ${requireValue(imageDetails.imageEnd)}`,
 		),
 	);
+
+	// Short history read with continuation + limit hint keeps footers out of the compact preview.
+	const shortManyImages = [
+		{
+			...branch[0],
+			message: {
+				role: "user",
+				content: [
+					{ type: "text", text: "SHORT BODY" },
+					...Array.from({ length: 13 }, () => image),
+				],
+			},
+		},
+	];
+	const shortRead = await execute(
+		"history",
+		{ op: "read", id: "picture-entry", limit: 5 },
+		context(tmpdir(), shortManyImages),
+	);
+	const shortCard = card("history", { op: "read", id: "picture-entry", limit: 5 });
+	shortCard.updateResult({ ...shortRead, isError: false });
+	const shortCompact = text(shortCard, 80);
+	assert.match(shortCompact, /SHORT BODY/);
+	assert.match(shortCompact, /Next offset/);
+	assert.match(shortCompact, /Image offset/);
+	assert.doesNotMatch(shortCompact, /More remains|Omit limit/);
+	shortCard.setExpanded(true);
+	const shortExpanded = text(shortCard, 196);
+	assert.match(shortExpanded, /More remains; call history read/);
+	assert.match(shortExpanded, /Omit limit for history read/);
+
+	// Legacy history-read receipts without image range fields retain separate attachment lines.
+	const legacy = card("history", { op: "read", id: "legacy-img" });
+	const legacyHeader = "2026-09-06T17:43:46Z [window w] [legacy-img] [user] [chars 0-5 of 50] ";
+	legacy.updateResult({
+		content: [{ type: "text", text: `${legacyHeader}hello` }, image],
+		details: {
+			kind: "history-read",
+			headerLength: legacyHeader.length,
+			offset: 0,
+			end: 5,
+			total: 50,
+		},
+		isError: false,
+	});
+	legacy.setShowImages(false);
+	const legacyText = text(legacy, 80);
+	assert.match(legacyText, /1 image attached \(display hidden\)/);
+	assert.doesNotMatch(legacyText, /Images /);
 });
 
 await test("legacy history and malformed display spans fall back to the complete returned text", async () => {
@@ -1041,5 +1144,179 @@ await test("registerPosthorseMessages delegates clicks on compactView and keeps 
 			`compactView=${compactView} lets clicks bubble to CustomMessageComponent`,
 		);
 		assert.match(text(direct), /▸ Checkpoint reminder/);
+	}
+});
+
+await test("reminder cards omit expand cues when content fits and use custom message theme tokens", () => {
+	const theme = captureTheme();
+	const colors: string[] = [];
+	const spyTheme: Theme = new Proxy(theme, {
+		get(target, property) {
+			if (property === "fg") {
+				return (color: Parameters<Theme["fg"]>[0], value: string) => {
+					colors.push(color);
+					return target.fg(color, value);
+				};
+			}
+			if (property === "bg") {
+				return (color: Parameters<Theme["bg"]>[0], value: string) =>
+					target.bg(color, value);
+			}
+			if (property === "bold") {
+				return (value: string) => target.bold(value);
+			}
+			throw new Error(`unexpected theme property ${String(property)}`);
+		},
+	});
+	const renderer = requireValue(renderers.messages.get("posthorse-reminder"));
+	const options = {
+		expanded: false,
+		outputPad: 0,
+		keyText: (_id: Keybinding) => "ctrl+o",
+		keyHint: (_id: Keybinding, description: string) => `ctrl+o ${description}`,
+	};
+	const message = {
+		role: "custom" as const,
+		customType: "posthorse-reminder",
+		display: true,
+		timestamp: 0,
+		content: "Line 1\nLine 2\nLine 3",
+	};
+	const short = requireValue(renderer(message, options, spyTheme));
+	const shortText = text(short, 80);
+	assert.match(shortText, /Checkpoint reminder/);
+	assert.doesNotMatch(shortText, /[▸▾] Checkpoint reminder/);
+	assert.match(shortText, /Line 3/);
+	assert.doesNotMatch(shortText, /details hidden|to expand/);
+	assert.ok(colors.includes("customMessageLabel"));
+	assert.ok(colors.includes("customMessageText"));
+	assert.equal(colors.includes("warning"), false);
+
+	colors.length = 0;
+	const long = requireValue(
+		renderer({ ...message, content: "Line 1\nLine 2\nLine 3\nLine 4" }, options, spyTheme),
+	);
+	if (!(long instanceof MouseRegion)) {
+		assert.fail("legacy Pi wraps reminder in MouseRegion");
+	}
+	assert.match(text(long, 80), /▸ Checkpoint reminder/);
+	assert.match(text(long, 80), /ctrl\+o to expand/);
+	colors.length = 0;
+	assert.equal(click(long, 80, 1)?.handled, true);
+	assert.match(text(long, 80), /▾ Checkpoint reminder/);
+	assert.match(text(long, 80), /Line 4/);
+	assert.ok(colors.includes("customMessageText"));
+	assert.ok(colors.includes("customMessageLabel"));
+});
+
+await test("collapsed note previews strip continuation footers from real tool output while expanded keeps them", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-note-footer-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const ctx = context(cwd);
+	await execute(
+		"notes",
+		{ op: "write", path: "page.md", content: "alpha\n" + "z".repeat(40) },
+		ctx,
+	);
+	const readOut = await execute("notes", { op: "read", path: "page.md", limit: 5 }, ctx);
+	const readCard = card("notes", { op: "read", path: "page.md", limit: 5 });
+	readCard.updateResult({ ...readOut, isError: false });
+	const readCompact = text(readCard, 80);
+	assert.match(readCompact, /Next offset 5/);
+	assert.match(readCompact, /alpha/);
+	assert.doesNotMatch(readCompact, /\[chars|continue with offset/);
+	readCard.setExpanded(true);
+	assert.match(text(readCard, 80), /\[chars 0-5 of 46; continue with offset 5\]/);
+
+	await execute(
+		"notes",
+		{ op: "write", path: "more.md", content: "needle one\nneedle two\nneedle three" },
+		ctx,
+	);
+	const searchOut = await execute("notes", { op: "search", query: "needle", limit: 1 }, ctx);
+	const searchCard = card("notes", { op: "search", query: "needle", limit: 1 });
+	searchCard.updateResult({ ...searchOut, isError: false });
+	const searchCompact = text(searchCard, 80);
+	assert.match(searchCompact, /1 match returned/);
+	assert.match(searchCompact, /Next offset/);
+	assert.match(searchCompact, /more\.md:1: needle one/);
+	assert.doesNotMatch(searchCompact, /\[chars|continue with offset/);
+	assert.match(
+		searchCompact,
+		/details hidden|to expand/,
+		"trimmed continuation footer still signals expandable details",
+	);
+	searchCard.setExpanded(true);
+	assert.match(text(searchCard, 80), /\[chars 0-\d+.*continue with offset \d+\]/);
+});
+
+await test("notes cards surface foreign scopes, read-only references, and clean whitespace list paths", () => {
+	for (const args of [
+		{ op: "read", path: "task.md", scope: "/repo/.pi/notes/.forks/abc/notes" },
+		{ op: "list", scope: "/repo/.pi/notes/.forks/abc/notes" },
+		{ op: "search", query: "plan", scope: "/repo/.pi/notes/.forks/abc/notes" },
+	]) {
+		const scoped = card("notes", args);
+		scoped.markExecutionStarted();
+		assert.doesNotMatch(text(scoped, 120), /Scope:/);
+		scoped.setExpanded(true);
+		assert.match(text(scoped, 120), /Scope: \/repo\/\.pi\/notes\/\.forks\/abc\/notes/);
+	}
+	const blankScope = card("notes", { op: "read", path: "task.md", scope: "   " });
+	blankScope.markExecutionStarted();
+	blankScope.setExpanded(true);
+	assert.doesNotMatch(text(blankScope, 120), /Scope:/);
+
+	for (const path of ["", "   ", "\t\n"]) {
+		const list = card("notes", { op: "list", path });
+		list.markExecutionStarted();
+		const callLine = lines(list, 80).find((line) => line.includes("Notes · list"));
+		assert.equal(callLine?.trim(), "▸ Notes · list");
+	}
+	const withPath = card("notes", { op: "list", path: "ledger" });
+	withPath.markExecutionStarted();
+	assert.match(text(withPath, 80), /▸ Notes · list · ledger/);
+
+	const header =
+		'Read-only live reference: notes read {"scope":"/repo/.pi/notes/.forks/abc/notes","path":"task.md"}\n';
+	const raw = `${header}restored checkpoint`;
+	const baseDisplay = {
+		kind: "note-read" as const,
+		headerLength: header.length,
+		offset: 0,
+		end: "restored checkpoint".length,
+		total: "restored checkpoint".length,
+	};
+	for (const details of [{ ...baseDisplay, readOnly: true }, baseDisplay]) {
+		const readCard = card("notes", { op: "read", path: "task.md" });
+		readCard.updateResult(result(raw, details));
+		const compact = text(readCard, 80);
+		assert.match(compact, /Read-only reference/);
+		assert.match(compact, /restored checkpoint/);
+		assert.doesNotMatch(compact, /Read-only live reference/);
+		readCard.setExpanded(true);
+		assert.match(text(readCard, 120), /Read-only live reference:/);
+	}
+	// Pre-display legacy receipt without metadata still surfaces Read-only reference.
+	const legacy = card("notes", { op: "read", path: "task.md" });
+	legacy.updateResult(result(raw, undefined));
+	assert.match(text(legacy, 80), /Read-only reference/);
+});
+
+await test("new_context trims handoffs and reports when none is supplied", () => {
+	const trimmed = card("new_context", { handoff: "  next station  " });
+	trimmed.updateResult(result("Requested fresh context.", { kind: "new-context" }));
+	trimmed.setExpanded(true);
+	const trimmedText = text(trimmed, 80);
+	assert.match(trimmedText, /Handoff supplied:\s*\n\s*next station/);
+	assert.doesNotMatch(trimmedText, /[ \t]{2}next station/);
+
+	for (const args of [{ handoff: " \n\t " }, {}]) {
+		const empty = card("new_context", args);
+		empty.updateResult(result("Requested fresh context.", { kind: "new-context" }));
+		empty.setExpanded(true);
+		const emptyText = text(empty, 80);
+		assert.match(emptyText, /No handoff supplied/);
+		assert.doesNotMatch(emptyText, /Handoff supplied:/);
 	}
 });

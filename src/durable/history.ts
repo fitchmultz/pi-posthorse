@@ -5,17 +5,27 @@ import type {
 	ToolExecutionApi,
 	ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import { classifyUniversalBoundary } from "../boundary-adapter.ts";
 import {
-	DEFAULT_SEARCH_LIMIT,
+	HISTORY_SEARCH_DEFAULT_LIMIT,
+	HISTORY_SEARCH_MAX_LIMIT,
 	MAX_PAGE_CHARS,
-	MAX_SEARCH_LIMIT,
 	formatCount,
 	isRecord,
 	optionalString,
+	prepareHistoryArguments,
 	presentText,
+	safeJsonStringify,
+	unknownArray,
 } from "../core-contracts.ts";
+import { codePointBoundary, lowerCaseIndexOf, pageEnd } from "../text-boundaries.ts";
 import { storedProviderSummary } from "./host.ts";
+import {
+	ToolValidationError,
+	buildSnippet,
+	parseNonNegativeInt,
+	parsePositiveInt,
+	textResult,
+} from "./tool-support.ts";
 import type {
 	PosthorseContext,
 	PosthorseDurablePrimitives,
@@ -23,10 +33,9 @@ import type {
 } from "./types.ts";
 
 const SCAN_PAGE_SIZE = 200;
-const SNIPPET_RADIUS_CHARS = 80;
-const MAX_SNIPPET_CHARS = 240;
 
 type HistoryOp = "search" | "read";
+type DurableMessage = NonNullable<EntryRecord["model"]>[number];
 
 type ParsedHistoryArgs = {
 	readonly op: HistoryOp;
@@ -36,49 +45,25 @@ type ParsedHistoryArgs = {
 	readonly limit: number;
 };
 
-class HistoryValidationError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "HistoryValidationError";
-	}
-}
-
-function textResult(text: string, isError = false): ToolExecutionResult {
-	return isError
-		? { output: [{ type: "text", text }], isError: true }
-		: { output: [{ type: "text", text }] };
-}
-
-function parseNonNegativeInt(value: unknown, name: string, fallback: number): number {
-	if (value === undefined) {
-		return fallback;
-	}
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-		throw new HistoryValidationError(`"${name}" must be a non-negative integer.`);
-	}
-	return value;
-}
-
-function parsePositiveInt(value: unknown, name: string, fallback: number, max: number): number {
-	if (value === undefined) {
-		return fallback;
-	}
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-		throw new HistoryValidationError(`"${name}" must be a positive integer.`);
-	}
-	return Math.min(value, max);
-}
+const ENTRY_LABELS: Readonly<Record<string, string>> = {
+	"pi.user": "user",
+	"pi.assistant": "assistant",
+	"pi.tool-result": "toolResult",
+	"pi.compaction": "compaction",
+	"pi.reset": "reset",
+	"pi.system": "system",
+};
 
 function parseHistoryArgs(raw: unknown): ParsedHistoryArgs {
 	if (!isRecord(raw)) {
-		throw new HistoryValidationError("Arguments must be an object.");
+		throw new ToolValidationError("Arguments must be an object.");
 	}
 	if (raw.op !== "search" && raw.op !== "read") {
-		throw new HistoryValidationError('"op" must be "search" or "read".');
+		throw new ToolValidationError('"op" must be "search" or "read".');
 	}
 	const op = raw.op;
-	const defaultLimit = op === "read" ? MAX_PAGE_CHARS : DEFAULT_SEARCH_LIMIT;
-	const maxLimit = op === "read" ? MAX_PAGE_CHARS : MAX_SEARCH_LIMIT;
+	const defaultLimit = op === "read" ? MAX_PAGE_CHARS : HISTORY_SEARCH_DEFAULT_LIMIT;
+	const maxLimit = op === "read" ? MAX_PAGE_CHARS : HISTORY_SEARCH_MAX_LIMIT;
 	const query = optionalString(raw.query);
 	const id = optionalString(raw.id);
 	return {
@@ -103,70 +88,155 @@ function parseEntryId(raw: string): EntryId | undefined {
 	return isEntryId(parsed) ? parsed : undefined;
 }
 
-function extractPartText(content: unknown): string {
-	if (typeof content === "string") {
-		return content;
-	}
-	if (!Array.isArray(content)) {
-		return "";
-	}
-	const parts: string[] = [];
-	for (const item of content) {
-		if (isRecord(item) && item.type === "text" && typeof item.text === "string") {
-			parts.push(item.text);
-		}
-	}
-	return parts.join("\n");
+function entryLabel(entry: EntryRecord): string {
+	return ENTRY_LABELS[entry.kind] ?? entry.kind;
 }
 
-function entryLabel(entry: EntryRecord): string {
-	const boundary = classifyUniversalBoundary(entry);
-	if (boundary !== undefined) {
-		const detail =
-			boundary.reason === undefined ? boundary.kind : `${boundary.kind}:${boundary.reason}`;
-		return `boundary/${detail}`;
+function mediaSummary(part: Readonly<Record<string, unknown>>): string | undefined {
+	const type = optionalString(part.type);
+	if (type === "text" || type === "thinking" || type === "toolCall") {
+		return undefined;
 	}
-	return entry.kind;
+	const mimeType = optionalString(part.mimeType);
+	const blobRef = optionalString(part.blobRef);
+	if (type === undefined && mimeType === undefined && blobRef === undefined) {
+		return undefined;
+	}
+	const fields = [type ?? "media", mimeType ?? "unknown"];
+	const filename = optionalString(part.filename);
+	if (filename !== undefined && filename !== "") {
+		fields.push(`filename=${filename}`);
+	}
+	if (blobRef !== undefined && blobRef !== "") {
+		fields.push(`blobRef=${blobRef}`);
+	}
+	if (typeof part.size === "number" && Number.isFinite(part.size)) {
+		fields.push(`size=${part.size}`);
+	}
+	return `[${fields.join(" ")}]`;
+}
+
+function partText(
+	item: Readonly<Record<string, unknown>>,
+	historyToolName: string,
+): string | undefined {
+	const type = optionalString(item.type);
+	if (type === "text" || type === "thinking") {
+		const value = optionalString(type === "text" ? item.text : item.thinking)?.trim();
+		return value !== undefined && value.length > 0 ? value : undefined;
+	}
+	if (type === "toolCall") {
+		const name = optionalString(item.name) ?? "tool";
+		return name === historyToolName
+			? undefined
+			: `${name}(${safeJsonStringify(item.arguments ?? {})})`;
+	}
+	return mediaSummary(item);
+}
+
+function contentParts(content: unknown, historyToolName: string): string[] {
+	if (typeof content === "string") {
+		const trimmed = content.trim();
+		return trimmed.length > 0 ? [trimmed] : [];
+	}
+	const parts: string[] = [];
+	for (const item of unknownArray(content) ?? []) {
+		if (!isRecord(item)) {
+			continue;
+		}
+		const text = partText(item, historyToolName);
+		if (text !== undefined) {
+			parts.push(text);
+		}
+	}
+	return parts;
+}
+
+function toolResultText(
+	message: Extract<DurableMessage, { role: "toolResult" }>,
+	historyToolName: string,
+): string[] {
+	if (message.toolName === historyToolName) {
+		return [];
+	}
+	const lines = [`Tool: ${message.toolName === "" ? "tool" : message.toolName}`];
+	if (message.toolCallId !== "") {
+		lines.push(`Call ID: ${message.toolCallId}`);
+	}
+	if (message.isError) {
+		lines.push("[error]");
+	}
+	lines.push(...contentParts(message.content, historyToolName));
+	return lines;
+}
+
+function assistantText(
+	message: Extract<DurableMessage, { role: "assistant" }>,
+	historyToolName: string,
+): string[] {
+	const lines = contentParts(message.content, historyToolName);
+	const error = message.errorMessage ?? "";
+	if (message.stopReason !== "error" && message.stopReason !== "aborted" && error === "") {
+		return lines;
+	}
+	lines.push(`[${message.stopReason}]${error === "" ? "" : ` ${error}`}`);
+	return lines;
+}
+
+function systemText(
+	message: Extract<DurableMessage, { role: "system" }>,
+	historyToolName: string,
+): string[] {
+	const lines = contentParts(message.content, historyToolName);
+	if (message.sections === undefined) {
+		return lines;
+	}
+	for (const value of Object.values(message.sections)) {
+		if (typeof value === "string" && value !== "") {
+			lines.push(value);
+		}
+	}
+	return lines;
+}
+
+function messageText(message: DurableMessage, historyToolName: string): string[] {
+	switch (message.role) {
+		case "user":
+			return contentParts(message.content, historyToolName);
+		case "toolResult":
+			return toolResultText(message, historyToolName);
+		case "assistant":
+			return assistantText(message, historyToolName);
+		case "system":
+			return systemText(message, historyToolName);
+	}
 }
 
 function extractSearchableEntryText(entry: EntryRecord, historyToolName: string): string {
+	const lines: string[] = [];
 	const summary = storedProviderSummary(entry);
 	if (summary !== undefined) {
-		return `Provider summary: ${summary.mode}`;
+		if (summary.mode === "prefix") {
+			lines.push("Provider summary: prefix");
+			if (summary.content !== undefined && summary.content.trim() !== "") {
+				lines.push(summary.content.trim());
+			}
+		} else {
+			lines.push("Provider summary: window (encrypted content)");
+		}
 	}
-	const lines: string[] = [];
 	for (const message of entry.model ?? []) {
-		if (message.role === "toolResult" && message.toolName === historyToolName) {
+		lines.push(...messageText(message, historyToolName));
+	}
+	for (const edit of entry.edits ?? []) {
+		if (edit.action !== "replace") {
 			continue;
 		}
-		if (message.role === "user" || message.role === "toolResult") {
-			const text = extractPartText(message.content).trim();
-			if (text.length > 0) {
-				lines.push(text);
-			}
-		} else if (message.role === "assistant") {
-			for (const block of message.content) {
-				if (block.type === "text" && block.text.trim().length > 0) {
-					lines.push(block.text.trim());
-				} else if (block.type === "toolCall" && block.name !== historyToolName) {
-					lines.push(`${block.name}(${JSON.stringify(block.arguments)})`);
-				}
-			}
+		for (const message of edit.messages) {
+			lines.push(...messageText(message, historyToolName));
 		}
 	}
 	return lines.join("\n");
-}
-
-function buildSnippet(text: string, matchIndex: number, queryLength: number): string {
-	const start = Math.max(0, matchIndex - SNIPPET_RADIUS_CHARS);
-	const end = Math.min(
-		text.length,
-		matchIndex + queryLength + SNIPPET_RADIUS_CHARS,
-		start + MAX_SNIPPET_CHARS,
-	);
-	const prefix = start > 0 ? "..." : "";
-	const suffix = end < text.length ? "..." : "";
-	return `${prefix}${text.slice(start, end).replaceAll("\n", " ")}${suffix}`;
 }
 
 async function handleSearch(
@@ -177,7 +247,7 @@ async function handleSearch(
 ): Promise<ToolExecutionResult> {
 	const query = presentText(args.query);
 	if (query === undefined) {
-		throw new HistoryValidationError('"search" requires a non-empty "query".');
+		throw new ToolValidationError('"search" requires a non-empty "query".');
 	}
 	const needle = query.toLowerCase();
 	const matches: string[] = [];
@@ -192,7 +262,7 @@ async function handleSearch(
 			);
 			for (const entry of page.items) {
 				const text = extractSearchableEntryText(entry, historyToolName);
-				const matchIndex = text.toLowerCase().indexOf(needle);
+				const matchIndex = lowerCaseIndexOf(text, needle);
 				if (matchIndex < 0) {
 					continue;
 				}
@@ -214,7 +284,11 @@ async function handleSearch(
 		}
 	}, context);
 	if (matches.length === 0) {
-		return textResult(`No history entries match "${query}".`);
+		return textResult(
+			skipped === 0
+				? `No history entries match "${query}".`
+				: `No matches at offset ${formatCount(args.offset)} (${formatCount(skipped)} total).`,
+		);
 	}
 	if (hasMore) {
 		matches.push(
@@ -233,9 +307,7 @@ async function handleRead(
 	const rawId = presentText(args.id);
 	const numericId = rawId === undefined ? undefined : parseEntryId(rawId);
 	if (numericId === undefined) {
-		throw new HistoryValidationError(
-			'"read" requires a positive entry "id" (for example: "42").',
-		);
+		throw new ToolValidationError('"read" requires a positive entry "id" (for example: "42").');
 	}
 	const page = await api.commit(
 		(tx) =>
@@ -255,17 +327,17 @@ async function handleRead(
 	}
 	const text = extractSearchableEntryText(entry, historyToolName);
 	const header = `Entry #${entry.id} [${entryLabel(entry)}]\n`;
-	if (args.offset >= text.length && text.length > 0) {
+	const offset = codePointBoundary(text, args.offset);
+	if (offset > 0 && offset >= text.length) {
 		return textResult(
-			`Offset ${formatCount(args.offset)} is past end of entry #${entry.id} (${formatCount(text.length)} chars).`,
-			true,
+			`Offset ${formatCount(args.offset)} is past the end of entry #${entry.id} (${formatCount(text.length)} chars). Restart with offset 0.`,
 		);
 	}
-	const end = Math.min(text.length, args.offset + args.limit);
-	const slice = text.slice(args.offset, end);
+	const end = pageEnd(text, offset, offset + args.limit);
+	const slice = text.slice(offset, end);
 	const footer =
 		end < text.length
-			? `\n[Showing chars ${formatCount(args.offset)}-${formatCount(end)} of ${formatCount(text.length)}. Pass offset=${end} to continue.]`
+			? `\n[Showing chars ${formatCount(offset)}-${formatCount(end)} of ${formatCount(text.length)}. Pass offset=${end} to continue.]`
 			: "";
 	return textResult(`${header}${slice}${footer}`);
 }
@@ -291,12 +363,13 @@ const HISTORY_PARAMETERS = {
 		offset: {
 			type: "integer",
 			minimum: 0,
-			description: "Match offset (search) or UTF-16 character offset (read).",
+			description:
+				"Match offset for search (default 0) or UTF-16 character offset for read (default 0).",
 		},
 		limit: {
 			type: "integer",
 			minimum: 1,
-			description: "Maximum matches (search) or UTF-16 characters (read).",
+			description: `Maximum matches for search (default ${HISTORY_SEARCH_DEFAULT_LIMIT}, max ${HISTORY_SEARCH_MAX_LIMIT}) or maximum UTF-16 characters for read (default ${formatCount(MAX_PAGE_CHARS)}, max ${formatCount(MAX_PAGE_CHARS)}). Larger values are clamped.`,
 		},
 	},
 } as const;
@@ -312,6 +385,7 @@ export function createDurableHistoryTool(
 		description:
 			"Search or read earlier entries in this conversation across compaction and reset boundaries.",
 		parameters: HISTORY_PARAMETERS,
+		prepareArguments: prepareHistoryArguments,
 		replay: "safe",
 		async execute(rawArgs, api, context) {
 			try {
@@ -320,7 +394,7 @@ export function createDurableHistoryTool(
 					? await handleSearch(args, historyToolName, api, context)
 					: await handleRead(args, historyToolName, api, context);
 			} catch (error) {
-				if (error instanceof HistoryValidationError) {
+				if (error instanceof ToolValidationError) {
 					return textResult(error.message, true);
 				}
 				throw error;

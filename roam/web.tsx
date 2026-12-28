@@ -8,10 +8,18 @@ import {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { isRecord } from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
-import { NotesPane, notesPane } from "./notes-pane.tsx";
+import { NotesPane, notesPane, notesRoute } from "./notes-pane.tsx";
 import { posthorse } from "./plugin.ts";
 import styles from "./posthorse.module.css";
-import { budgetCard, historyCard, newContextCard, notesCard } from "./tool-cards.tsx";
+import { budgetCard, notesCard } from "./tool-cards.tsx";
+
+function reminderText(data: unknown): string | undefined {
+	if (!isRecord(data) || typeof data.text !== "string") {
+		return undefined;
+	}
+	const text = data.text.trim().replace(/^\[posthorse\]\s*/u, "");
+	return text === "" ? undefined : text;
+}
 
 export default defineFacet((_host, self) => {
 	self.contribute(Translations, messages.translations);
@@ -31,14 +39,12 @@ export default defineFacet((_host, self) => {
 							</span>
 						)}
 				</header>
-				<span>{t("checkpointDetail")}</span>
+				<span>{reminderText(data) ?? t("checkpointDetail")}</span>
 			</aside>
 		);
 	});
 	toolCard(self, "notes", notesCard);
 	toolCard(self, "get_context_remaining", budgetCard);
-	toolCard(self, "new_context", newContextCard);
-	toolCard(self, "history", historyCard);
 	self.contribute(SessionParts, [
 		sidePart({
 			token: notesPane,
@@ -46,13 +52,7 @@ export default defineFacet((_host, self) => {
 			icon: DescriptionIcon,
 			component: NotesPane,
 			keepMounted: true,
-			route: {
-				parse: (parts) => {
-					const names = parts.filter((part) => part.length > 0);
-					return { value: names.length === 0 ? undefined : names.join("/"), inner: [] };
-				},
-				format: (path) => (path === undefined ? [] : path.split("/")),
-			},
+			route: notesRoute,
 		}),
 	]);
 });

@@ -1,7 +1,9 @@
-import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
+import { BoundedCache } from "./bounded-cache.ts";
 import { errorCode, type EntryLike, type Immutable } from "./contracts.ts";
 import {
 	hasWindowsDrivePrefix,
@@ -15,8 +17,11 @@ import {
 	toPosixSlashes,
 } from "./paths.ts";
 
+export { CONFIG_DIR_NAME };
 export const NOTES_BINDING = "posthorse-notes-scope";
 export const NOTES_TOUCH = "posthorse-note-touch";
+export const FORKS_DIR = ".forks";
+const FORK_SCOPE_PATTERN = new RegExp(`^${RegExp.escape(FORKS_DIR)}/[^/\\\\]+/notes$`, "u");
 const ownerSchema = Type.Object({ id: Type.String(), timestamp: Type.String() });
 const scopeSchema = Type.Object({ root: Type.String(), scope: Type.String() });
 const addressSchema = Type.Object({ ...scopeSchema.properties, path: Type.String() });
@@ -78,7 +83,10 @@ export function sameOwner(left: NoteOwner, right: NoteOwner): boolean {
 	return left.id === right.id && left.timestamp === right.timestamp;
 }
 export function forkScope(owner: NoteOwner): string {
-	return `.forks/${new Date(owner.timestamp).toISOString().replace(/[:.]/gu, "-")}_${encodeURIComponent(owner.id)}/notes`;
+	return `${FORKS_DIR}/${new Date(owner.timestamp).toISOString().replace(/[:.]/gu, "-")}_${encodeURIComponent(owner.id)}/notes`;
+}
+export function forksDirectory(root: string): string {
+	return join(root, FORKS_DIR);
 }
 export function scopeDirectory(scope: NoteScope): string {
 	return join(scope.root, scope.scope);
@@ -92,6 +100,56 @@ export function addressIn(scope: NoteScope, path: string): NoteAddress {
 }
 export function sameScope(left: NoteScope, right: NoteScope): boolean {
 	return samePath(left.root, right.root) && left.scope === right.scope;
+}
+/**
+ * Relative note-path key for ownership and seed lookups. The volume probe handles
+ * case-insensitive macOS APFS trees; Windows is always case-insensitive.
+ */
+export function noteOwnershipKey(
+	relativePath: string,
+	caseInsensitive: boolean,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	return caseInsensitive ? relativePath.toLowerCase() : noteLookupKey(relativePath, platform);
+}
+const caseSensitivity = new BoundedCache<string, boolean>({ maxEntries: 64 });
+function swapAsciiCase(text: string): string {
+	return text.replace(/[a-zA-Z]/gu, (character) => {
+		const code = character.charCodeAt(0);
+		return String.fromCharCode(code >= 65 && code <= 90 ? code + 32 : code - 32);
+	});
+}
+function probeCaseInsensitive(root: string): boolean {
+	let current = resolve(root);
+	for (;;) {
+		const parent = dirname(current);
+		if (parent === current) {
+			return false;
+		}
+		const info = statSync(current, { throwIfNoEntry: false });
+		if (info !== undefined) {
+			const name = basename(current);
+			const alternate = swapAsciiCase(name);
+			if (alternate !== name) {
+				const other = statSync(join(parent, alternate), { throwIfNoEntry: false });
+				return other !== undefined && other.dev === info.dev && other.ino === info.ino;
+			}
+		}
+		current = parent;
+	}
+}
+export function isCaseInsensitiveNotesRoot(root: string): boolean {
+	if (process.platform === "win32") {
+		return true;
+	}
+	const key = resolve(root);
+	const cached = caseSensitivity.get(key);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const probed = probeCaseInsensitive(key);
+	caseSensitivity.set(key, probed);
+	return probed;
 }
 export function inside(directory: string, path: string): boolean {
 	const part = relative(directory, path);
@@ -198,30 +256,23 @@ export function notePath(
 	const escapesPrivate =
 		scope.scope !== "" && !inside(canonicalPath(directory, paths), canonical);
 	const entersManaged =
-		scope.scope === "" && inside(canonicalPath(join(scope.root, ".forks"), paths), canonical);
+		scope.scope === "" && inside(canonicalPath(forksDirectory(scope.root), paths), canonical);
 	if (escapesPrivate || entersManaged) {
 		throw new Error(`Note path leaves its scope through a filesystem alias: ${target}`);
 	}
 	return target;
 }
 function validScope(scope: NoteScope): boolean {
-	return (
-		isAbsolute(scope.root) &&
-		(scope.scope === "" || /^\.forks\/[^/\\]+\/notes$/u.test(scope.scope))
-	);
+	return isAbsolute(scope.root) && (scope.scope === "" || FORK_SCOPE_PATTERN.test(scope.scope));
 }
 function validSeed(seed: NoteSeed): boolean {
-	try {
-		return (
-			noteRelative(seed.path) === seed.path &&
-			validScope(seed.source) &&
-			validScope(seed.lineage) &&
-			noteRelative(seed.source.path) === seed.source.path &&
-			noteRelative(seed.lineage.path) === seed.lineage.path
-		);
-	} catch {
-		return false;
-	}
+	return (
+		validNoteName(seed.path) &&
+		validScope(seed.source) &&
+		validScope(seed.lineage) &&
+		validNoteName(seed.source.path) &&
+		validNoteName(seed.lineage.path)
+	);
 }
 function validNoteName(path: string): boolean {
 	try {
@@ -288,17 +339,23 @@ export function touchRecords(entries: readonly EntryLike[]): NoteTouchRecord[] {
 	});
 }
 /** Replay journal effects oldest first so later same-path adoption seeds replace earlier ones. */
-export function seedsOf(binding: NoteBinding, entries: readonly EntryLike[]): readonly NoteSeed[] {
+export function seedsOf(
+	binding: NoteBinding,
+	entries: readonly EntryLike[],
+	caseInsensitive = process.platform === "win32",
+	records: readonly NoteTouchRecord[] = touchRecords(entries),
+): readonly NoteSeed[] {
+	const keyOf = (path: string): string => noteOwnershipKey(path, caseInsensitive);
 	const seeds = new Map(
-		binding.kind === "fork" ? binding.seeds.map((seed) => [seed.path, seed]) : [],
+		binding.kind === "fork" ? binding.seeds.map((seed) => [keyOf(seed.path), seed]) : [],
 	);
-	for (const record of touchRecords(entries)) {
+	for (const record of records) {
 		if (!sameOwner(record.owner, binding.owner)) {
 			continue;
 		}
 		for (const file of record.files) {
 			if (file.seed !== undefined && sameScope(file, binding)) {
-				seeds.set(file.path, file.seed);
+				seeds.set(keyOf(file.path), file.seed);
 			}
 		}
 	}
@@ -308,14 +365,16 @@ export function ownedPaths(
 	binding: NoteBinding,
 	entries: readonly EntryLike[],
 	platform: NodeJS.Platform = process.platform,
+	caseInsensitive = platform === "win32",
+	records: readonly NoteTouchRecord[] = touchRecords(entries),
 ): Set<string> {
-	const keyOf = (path: string): string => noteLookupKey(path, platform);
+	const keyOf = (path: string): string => noteOwnershipKey(path, caseInsensitive, platform);
 	const paths = new Set(
 		binding.kind === "fork"
 			? [...binding.absent.map(keyOf), ...binding.seeds.map((seed) => keyOf(seed.path))]
 			: [],
 	);
-	for (const record of touchRecords(entries)) {
+	for (const record of records) {
 		if (!sameOwner(record.owner, binding.owner)) {
 			continue;
 		}
@@ -378,7 +437,7 @@ export function resolveNoteScopes(scopes: readonly NoteScope[]): readonly Resolv
 				scope.scope === "" ? canonicalRoot : canonicalPath(directory, paths),
 			canonicalRoot,
 			canonicalForksDir:
-				scope.scope === "" ? canonicalPath(join(scope.root, ".forks"), paths) : undefined,
+				scope.scope === "" ? canonicalPath(forksDirectory(scope.root), paths) : undefined,
 		};
 	});
 }

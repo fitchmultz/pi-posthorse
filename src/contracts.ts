@@ -3,12 +3,19 @@ import type { CompactionPolicy, ContextUsage, GuidanceTools } from "./core-contr
 
 export * from "./core-contracts.ts";
 
+export type GuidanceUpdates = {
+	readonly leading: string;
+	readonly updates: readonly { readonly text: string }[];
+	readonly measured: number;
+};
+
 export type PolicyContext = {
 	readonly estimationModel?: ExtensionContext["model"];
 	readonly getCompactionSettings: () => CompactionPolicy;
 	readonly getContextUsage: () => ContextUsage | undefined;
 	readonly getSystemPrompt: () => string;
 	readonly getGuidance?: () => string;
+	readonly getGuidanceUpdates?: () => GuidanceUpdates | undefined;
 	readonly getGuidanceTools?: () => GuidanceTools;
 };
 export type PolicyReader = (ctx: ExtensionContext) => CompactionPolicy;

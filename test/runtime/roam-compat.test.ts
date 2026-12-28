@@ -14,7 +14,11 @@ import {
 import { AUTO_HANDOFF_PREFIX } from "../../src/core-contracts.ts";
 import { POSTHORSE_REMINDER_ENTRY_KIND } from "../../src/durable/reminder.ts";
 import type { MessageData, Schema, Static } from "@earendil-works/pi-roam/v1";
-import type { ToolCall, ToolCardEntry } from "@earendil-works/pi-roam/v1/web/transcript";
+import type {
+	NestedCall,
+	ToolCall,
+	ToolCardEntry,
+} from "@earendil-works/pi-roam/v1/web/transcript";
 import type { TestHarness, TestServer } from "@earendil-works/pi-roam/v1/testing";
 import { peerSkipReason, versionAtLeast } from "../pi-loader.ts";
 
@@ -172,6 +176,7 @@ async function buildRoamWeb(roam: Roam, dir: string) {
 	const hostPackages = {
 		"@earendil-works/pi-roam/v1": roam.api,
 		"@earendil-works/pi-roam/v1/web": await import("@earendil-works/pi-roam/v1/web"),
+		"@earendil-works/pi-roam/v1/harness": await import("@earendil-works/pi-roam/v1/harness"),
 		"@earendil-works/elanor-react": await import("@earendil-works/elanor-react"),
 		"@earendil-works/elanor-markdown/react":
 			await import("@earendil-works/elanor-markdown/react"),
@@ -200,7 +205,7 @@ async function buildRoamWeb(roam: Roam, dir: string) {
 await test("Chord builds the worker and web facets, and renders registered transcript cards and Notes", async (roam) => {
 	const { api } = roam;
 	const { defineFacet } = await import("@earendil-works/chord");
-	const { EntryRenderers, ToolCards, SessionParts } =
+	const { EntryRenderers, ToolCards, SessionParts, SessionSideProvider } =
 		await import("@earendil-works/pi-roam/v1/web/transcript");
 	const { HostProvider } = await import("@earendil-works/chord/react");
 	const { createElement } = await import("react");
@@ -258,18 +263,32 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.ok(pane?.slot === "side");
 		assert.equal(pane.keepMounted, true);
 		assert.equal(render(pane.title), "Notes");
-		assert.deepEqual(pane.pieceOf("design/ideas.md"), ["design", "ideas.md"]);
-		assert.deepEqual([...cards.keys()].toSorted(), [
-			"get_context_remaining",
-			"history",
-			"new_context",
-			"notes",
+		assert.deepEqual(pane.pieceOf({ path: "design/ideas.md" }), ["design", "ideas.md"]);
+		assert.deepEqual(pane.pieceOf({ conversation: "1", path: "design/ideas.md" }), [
+			".posthorse-notes-1",
+			"design",
+			"ideas.md",
 		]);
+		assert.deepEqual(pane.pieceOf({ conversation: "1" }), [".posthorse-notes-1"]);
+		assert.deepEqual([...cards.keys()].toSorted(), ["get_context_remaining", "notes"]);
 		const id: unknown = "12345678-1234-4234-8234-123456789012";
 		assertRoamValue(roam, api.SessionId, id);
 		const session = id;
 		const conversation: unknown = "1";
 		assertRoamValue(roam, roam.harness.ConversationKey, conversation);
+		const index = renderToStaticMarkup(
+			createElement(
+				HostProvider,
+				{ host },
+				createElement(pane.component, {
+					session,
+					conversation,
+					piece: [".posthorse-notes-1", ""],
+					onPiece: () => undefined,
+				}),
+			),
+		);
+		assert.match(index, /data-reading="false"/u);
 		const renderer = (await host.registry(EntryRenderers, ctx)).value.get(
 			POSTHORSE_REMINDER_ENTRY_KIND,
 		);
@@ -291,7 +310,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		);
 		assert.match(
 			reminder,
-			/Checkpoint reminder.*72% used.*Agents with task notes are reminded to refresh them before continuing\./su,
+			/Task-note reminder.*72% of context window.*Update the task’s current-state note if it is stale, or write one if the task has none, then continue with the next step in this run\./su,
 		);
 		assert.doesNotMatch(reminder, /<style\b|\sstyle=/iu);
 		function check(
@@ -301,7 +320,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			kind: string,
 			running: string,
 			done: string,
-			description?: string,
+			target?: string,
 		) {
 			const card = cards.get(name)?.value.card;
 			assert.ok(card);
@@ -319,7 +338,13 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			assert.equal(render(card.running(call).verb), running);
 			assert.equal(card.describe?.(call).kind, kind);
 			assert.equal(render(card.describe(call).verb), done);
-			assert.equal(render(card.description?.(call)), description);
+			if (name === "notes") {
+				assert.equal(card.running(call).object, target);
+				assert.equal(card.describe(call).object, target);
+				assert.equal(card.description?.(call), undefined);
+			} else {
+				assert.equal(render(card.description?.(call)), target);
+			}
 			assert.equal(card.input?.(call), null);
 			if (card.detail === undefined) {
 				return "";
@@ -394,6 +419,18 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			path,
 		);
 		assert.match(tail, /Done.*Partial read: characters 10–13\.<\/footer>/su);
+		const pastEnd = "Offset 500 is past the end of task.md (13 chars). Restart with offset 0.";
+		const notice = check(
+			"notes",
+			{ op: "read", path, offset: 500 },
+			pastEnd,
+			"read",
+			"Reading task note",
+			"Read task note",
+			path,
+		);
+		assert.ok(notice.includes(pastEnd), notice);
+		assert.doesNotMatch(notice, /Partial read|<footer|<p>/u);
 		assert.match(
 			check(
 				"notes",
@@ -404,6 +441,17 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				"Listed task notes",
 			),
 			/task\.md.*v3 · 13 bytes/su,
+		);
+		assert.match(
+			check(
+				"notes",
+				{ op: "list" },
+				"- task.md (v1, 1 byte)",
+				"read",
+				"Listing task notes",
+				"Listed task notes",
+			),
+			/task\.md.*v1 · 1 byte</su,
 		);
 		assert.match(
 			check(
@@ -440,19 +488,16 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			"plan",
 		);
 		assert.ok(hits.includes(noMore), hits);
-		const notes = cards.get("notes")?.value.card;
-		assert.equal(render(notes?.summary?.(1, "first").message), "Used task notes");
-		assert.equal(render(notes?.summary?.(2, "later").message), "used task notes 2 times");
-		for (const [name, expected] of [
-			["get_context_remaining", "checked context budget"],
-			["new_context", "started fresh context"],
-			["history", "checked conversation history"],
-		] as const) {
-			assert.equal(
-				render(cards.get(name)?.value.card.summary?.(1, "later").message),
-				expected,
-			);
-		}
+		const notesCard = cards.get("notes")?.value.card;
+		assert.ok(notesCard);
+		assert.equal(render(notesCard.summary?.(1, "first").message), "Used task notes");
+		assert.equal(render(notesCard.summary?.(2, "later").message), "used task notes 2 times");
+		assert.equal(
+			render(cards.get("get_context_remaining")?.value.card.summary?.(1, "later").message),
+			"checked context budget",
+		);
+		assert.equal(cards.has("new_context"), false);
+		assert.equal(cards.has("history"), false);
 		function budget(output: string, description?: string) {
 			return check(
 				"get_context_remaining",
@@ -491,47 +536,215 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			"13,000 tokens remaining · Automatic rollover disabled",
 		);
 		assert.match(disabled, /Remaining capacity.*13,000 tokens/su);
-		assert.match(disabled, /Session total.*45,678 tokens/su);
+		assert.match(disabled, /Cumulative session tokens \(not active context\).*45,678 tokens/su);
 		assert.match(disabled, /aria-valuetext="19%"/u);
+		assert.match(
+			budget("Automatic rollover: unknown until the active model context window is known"),
+			/Automatic rollover<\/dt><dd>Unknown<\/dd>/u,
+		);
 		const full = budget(
 			"Context capacity: 16,000 tokens\nActive context usage: 16,000 tokens\nRemaining tokens: 0 tokens\nRemaining until rollover: 0 tokens\nProvider summary: window",
 			"≈0 tokens to rollover · 100% used",
 		);
 		assert.match(full, /Remaining capacity.*0 tokens/su);
-		assert.match(full, /Provider summary.*window/su);
+		assert.match(full, /Provider summary.*Whole context window/su);
 		assert.doesNotMatch(full, /Session total/u);
-		assert.match(
-			check(
-				"new_context",
-				{ handoff: "Continue here" },
-				"",
-				"agent",
-				"Starting fresh context",
-				"Started fresh context",
-			),
-			/Continue here/u,
-		);
-		check(
-			"history",
-			{ op: "read" },
+		const scriptList = check(
+			"notes",
+			{ op: "list" },
 			"",
 			"read",
-			"Reading conversation history",
-			"Read conversation history",
+			"Listing task notes",
+			"Listed task notes",
 		);
-		check(
-			"history",
-			{ op: "search", query: "choice" },
+		assert.match(scriptList, /Result isn’t kept for script calls/u);
+		assert.doesNotMatch(scriptList, /No task notes yet/u);
+		const scriptBudget = check(
+			"get_context_remaining",
+			{},
 			"",
-			"search",
-			"Searching conversation history",
-			"Searched conversation history",
-			"choice",
+			"agent",
+			"Checking context budget",
+			"Checked context budget",
 		);
+		assert.match(scriptBudget, /Result isn’t kept for script calls/u);
+		assert.doesNotMatch(scriptBudget, /role="meter"/u);
+		const notesTool = roam.posthorse
+			.createPosthorseDurableExtension()
+			.tools?.find((tool) => tool.name === "notes");
+		assert.ok(typeof notesTool?.subject === "function");
+		const write = { op: "write", content: "plan".repeat(1_000), path };
+		const outcome = { details: { conversation }, structuredOutput: undefined };
+		const subject = notesTool.subject(write, outcome);
+		assert.deepEqual(subject, { op: "write", path, conversation });
+		assert.deepEqual(notesTool.subject({ op: "search", query: "plan" }, outcome), {
+			op: "search",
+			query: "plan",
+			conversation,
+		});
+		assert.deepEqual(
+			notesTool.subject({ op: "search", query: "plan".repeat(1_000) }, outcome),
+			{
+				op: "search",
+				conversation,
+			},
+		);
+		const cutCall: NestedCall = {
+			session,
+			name: "notes",
+			args: { kind: "cut", text: JSON.stringify(write).slice(0, 128) },
+			subject,
+			status: "done",
+			toolCall: "cut",
+			depth: 1,
+		};
+		const notesDetail = notesCard.detail;
+		const nestedDetail = notesCard.callDetail;
+		assert.ok(notesDetail);
+		assert.ok(nestedDetail);
+		assert.ok(typeof notesCard.describe === "function");
+		assert.equal(notesCard.describe(cutCall).kind, "edit");
+		assert.equal(notesCard.describe(cutCall).object, path);
+		assert.equal(notesCard.running?.(cutCall).object, path);
+		const cutHtml = renderToStaticMarkup(
+			createElement(
+				HostProvider,
+				{ host },
+				createElement(
+					SessionSideProvider,
+					{ value: { area: "steps", open: () => undefined } },
+					createElement(nestedDetail, { call: cutCall }),
+				),
+			),
+		);
+		assert.match(
+			cutHtml,
+			/Write.*aria-label="Open task\.md in Notes".*task\.md.*Arguments were truncated\..*Result isn’t kept for script calls/su,
+		);
+		const retainedCut: NestedCall = {
+			...cutCall,
+			output: "Saved task.md (v2, 5 bytes)",
+		};
+		const retainedCutHtml = renderToStaticMarkup(
+			createElement(
+				HostProvider,
+				{ host },
+				createElement(nestedDetail, { call: retainedCut }),
+			),
+		);
+		assert.match(
+			retainedCutHtml,
+			/Arguments were truncated\..*Saved task\.md \(v2, 5 bytes\)/su,
+		);
+		assert.doesNotMatch(retainedCutHtml, /Result isn’t kept for script calls/u);
+		const failedCut: NestedCall = {
+			...cutCall,
+			subject: notesTool.subject(write),
+			status: "error",
+			error: "Note task.md exceeds 1,024 UTF-8 bytes (4,000 bytes).",
+		};
+		const failedCutHtml = renderToStaticMarkup(
+			createElement(HostProvider, { host }, createElement(nestedDetail, { call: failedCut })),
+		);
+		assert.match(
+			failedCutHtml,
+			/Arguments were truncated\..*role="alert".*Note task\.md exceeds/su,
+		);
+		assert.doesNotMatch(failedCutHtml, /Result isn’t kept for script calls/u);
+		const unknownCut: NestedCall = {
+			...cutCall,
+			subject: null,
+			args: { kind: "cut", text: '{"op":"read","path":"task.md"' },
+		};
+		assert.equal(notesCard.describe(unknownCut).kind, "tool");
+		assert.equal(render(notesCard.describe(unknownCut).verb), "Worked with task notes");
+		const failedCall: ToolCall = {
+			session,
+			name: "notes",
+			args: { kind: "object", value: {} },
+			status: "error",
+			toolCall: "failed",
+			output: "",
+			images: [],
+			diagnostics: [{ severity: "error", message: "Invalid arguments: op is required" }],
+		};
+		const failedHtml = renderToStaticMarkup(
+			createElement(HostProvider, { host }, createElement(notesDetail, { call: failedCall })),
+		);
+		assert.match(failedHtml, /role="alert".*Invalid arguments: op is required/su);
 		assert.deepEqual(errors, []);
 	} finally {
 		await host.close(ctx);
 		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+await test("Roam reports provider summary only when its worker supports the requested scope", async (roam) => {
+	const worker = await import("@earendil-works/pi-roam/v1/worker");
+	const { createRoamPosthorse } = await import("../../roam/worker.ts");
+	const { Harness, MemoryStorage, createRegistry, defineExtension, wrapTool } = roam.durable;
+	const ctx = BACKGROUND_CONTEXT;
+	const faux = fauxProvider({ models: [{ id: "test", contextWindow: 16_000 }] });
+	const model = faux.getModel();
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const capable = {
+		...worker,
+		getProviderSummaryScope: (candidate: typeof model) =>
+			candidate.id === model.id ? ("window" as const) : undefined,
+	};
+	for (const host of [worker, capable]) {
+		const { extension } = createRoamPosthorse(host);
+		const budget = extension.tools?.find((tool) => tool.name === "get_context_remaining");
+		assert.ok(budget);
+		const registry = createRegistry();
+		registry.install(extension);
+		// Supply the same run-pinned policy on both hosts, including stock Durable without policy.
+		const policy = {
+			...worker.DEFAULT_COMPACTION_POLICY,
+			enabled: true,
+			reserveTokens: 2_000,
+			providerSummary: "window" as const,
+		};
+		registry.install(
+			defineExtension({
+				name: "run-policy",
+				wraps: [
+					wrapTool(budget, (tool) => ({
+						...tool,
+						execute(args, api, context) {
+							const pinned = { ...api, policy };
+							return tool.execute(args, pinned, context);
+						},
+					})),
+				],
+			}),
+		);
+		const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
+		try {
+			const root = await harness.root(ctx);
+			await root.configure({ model: { provider: model.provider, modelId: model.id } }, ctx);
+			faux.setResponses([
+				fauxAssistantMessage([fauxToolCall(budget.name, {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked"),
+			]);
+			const turn = await root.submit({ type: "input", content: "budget" }, ctx);
+			await turn.wait(ctx);
+			const { messages } = await root.context(ctx);
+			const result = messages.find((message) => message.role === "toolResult");
+			assert.ok(result && !result.isError);
+			const output = result.content
+				.flatMap((part) => (part.type === "text" ? [part.text] : []))
+				.join("\n");
+			assert.match(output, /Rollover line: 14,000 tokens/u);
+			if (host === capable) {
+				assert.match(output, /Provider summary: window/u);
+			} else {
+				assert.doesNotMatch(output, /Provider summary:/u);
+			}
+		} finally {
+			await harness.close(ctx);
+		}
 	}
 });
 
@@ -566,7 +779,7 @@ await test("opening Notes during worker shutdown does not subscribe to a closing
 			ctx,
 		);
 		try {
-			assert.equal(list.note?.value, null);
+			assert.deepEqual(list.note?.value, { closing: true });
 			assert.equal(subscription.mock.callCount(), 0);
 			assert.deepEqual(harness.errors, []);
 		} finally {
@@ -723,6 +936,13 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 						{ op: "write", path: "roam.md", content: "fork-only" },
 						{ id: "fw1" },
 					),
+					fauxToolCall(
+						"codemode",
+						{
+							code: 'return await tools.notes({ op: "write", content: "plan".repeat(1000), path: "task.md" });',
+						},
+						{ id: "fc1" },
+					),
 				],
 				{ stopReason: "toolUse" },
 			),
@@ -730,6 +950,18 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		]);
 		const forkSub = await fork.submit({ type: "input", content: "update fork note" }, ctx);
 		await forkSub.wait(ctx);
+		const forkResults = (await fork.entries({}, 20, undefined, ctx)).items.flatMap(
+			(entry) => entry.model ?? [],
+		);
+		const conversation = roam.harness.conversationKey(fork.id);
+		assert.partialDeepStrictEqual(
+			forkResults.find((item) => item.role === "toolResult" && item.toolCallId === "fw1"),
+			{ details: { conversation } },
+		);
+		assert.partialDeepStrictEqual(
+			forkResults.find((item) => item.role === "toolResult" && item.toolCallId === "fc1"),
+			{ details: { calls: [{ subject: { op: "write", path: "task.md", conversation } }] } },
+		);
 		await roam.api.until(
 			child.note,
 			(value) => value !== null && "content" in value && value.content === "fork-only",

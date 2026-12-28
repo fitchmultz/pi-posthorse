@@ -13,6 +13,7 @@ import { backgroundCodemodeCalls, isMediaPart, nestedToolCalls, textOf } from ".
 import {
 	isCoreFileTool,
 	legacyCorePath,
+	normalizeCoreToolPath,
 	replayTarget,
 	type CoreFileTool as CoreOp,
 } from "./core-tool-paths.ts";
@@ -71,7 +72,12 @@ type FileCoverage = {
 	edited: boolean;
 	read: boolean;
 	ranges: LineRange[];
+	order: number;
 };
+type TouchClock = { next: number };
+function clock(): TouchClock {
+	return { next: 0 };
+}
 
 function pathKey(path: string, cwd: string | undefined): string | undefined {
 	if (path === "") {
@@ -84,8 +90,16 @@ function pathKey(path: string, cwd: string | undefined): string | undefined {
 }
 
 function activityPath(tool: string, path: string, cwd: string | undefined): string | undefined {
-	const resolved = isCoreFileTool(tool) ? legacyCorePath(path) : path;
-	return resolved === undefined ? undefined : pathKey(resolved, cwd);
+	if (isCoreFileTool(tool)) {
+		const resolved = legacyCorePath(path);
+		return resolved === undefined ? undefined : pathKey(resolved, cwd);
+	}
+	try {
+		const resolved = normalizeCoreToolPath(path);
+		return pathKey(resolved, cwd);
+	} catch {
+		return undefined;
+	}
 }
 
 function lineNumber(value: unknown): number | undefined {
@@ -182,9 +196,13 @@ function changedDirectory(args: unknown, cwd: string | undefined): string | unde
 	return pathKey(expanded, cwd);
 }
 
-function addActivities(target: Map<string, FileCoverage>, list: readonly FileActivity[]): void {
+function addActivities(
+	target: Map<string, FileCoverage>,
+	list: readonly FileActivity[],
+	order: TouchClock,
+): void {
 	for (const activity of list) {
-		addActivity(target, activity);
+		addActivity(target, activity, order.next++);
 	}
 }
 
@@ -200,6 +218,7 @@ function recordNestedCall(
 		readonly activity: Map<string, FileCoverage>;
 		readonly prepared: Map<string, FileCoverage> | undefined;
 		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
+		readonly order: TouchClock;
 	},
 ): void {
 	if (targets.prepared !== undefined) {
@@ -211,10 +230,14 @@ function recordNestedCall(
 	// Current Fitch Pi persists status and arguments, but not nested output. Keep the
 	// path without claiming that the requested lines were returned or shown to the model.
 	const list = activities(call.name, call.args, {}, call);
-	addActivities(targets.activity, list);
+	addActivities(targets.activity, list, targets.order);
 	if (targets.prepared !== undefined) {
-		addActivities(targets.prepared, list);
+		addActivities(targets.prepared, list, clock());
 	}
+}
+
+function hasChangeDir(calls: readonly unknown[]): boolean {
+	return calls.some((call) => isRecord(call) && presentText(call.name) === "change_dir");
 }
 
 function collectNestedCalls(
@@ -227,6 +250,7 @@ function collectNestedCalls(
 		readonly prepared: Map<string, FileCoverage>;
 		readonly fileTargets: ReadonlyMap<string, string>;
 		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
+		readonly order: TouchClock;
 	},
 ): void {
 	if (calls === undefined) {
@@ -236,13 +260,18 @@ function collectNestedCalls(
 		activity: receipt.retained ? targets.visible : targets.hidden,
 		prepared: receipt.prepared === false ? undefined : targets.prepared,
 		coreReceipts: targets.coreReceipts,
+		order: targets.order,
 	};
-	let nestedCwd = outerCall === undefined ? receipt.cwd : outerCall.entry.cwd;
+	// A completion-time receipt already reflects nested change_dir. Without the launch
+	// caller, relative paths before an absolute change_dir have no reliable base.
+	let nestedCwd = outerCall?.entry.cwd ?? (hasChangeDir(calls) ? undefined : receipt.cwd);
 	for (const call of calls.filter(isRecord)) {
 		const name = presentText(call.name);
 		const ok = call.status === "ok";
 		if (name === "change_dir") {
-			nestedCwd = ok ? changedDirectory(call.arguments, nestedCwd) : nestedCwd;
+			if (ok) {
+				nestedCwd = changedDirectory(call.arguments, nestedCwd);
+			}
 			continue;
 		}
 		const target = replayTarget(targets.fileTargets, call.id, call.details ?? call.result);
@@ -259,19 +288,25 @@ function collectNestedCalls(
 	}
 }
 
-function addActivity(files: Map<string, FileCoverage>, activity: FileActivity): void {
+function addActivity(
+	files: Map<string, FileCoverage>,
+	activity: FileActivity,
+	order: number,
+): void {
 	const key = pathComparisonKey(activity.path);
 	const file = files.get(key) ?? {
 		displayPath: activity.path,
 		edited: false,
 		read: false,
 		ranges: [],
+		order,
 	};
 	files.delete(key);
 	files.set(key, file);
 	file.displayPath = activity.path;
 	file.edited ||= activity.edit;
 	file.read ||= !activity.edit;
+	file.order = order;
 	if (activity.range !== undefined) {
 		file.ranges.push(activity.range);
 	}
@@ -454,12 +489,32 @@ function backgroundCaller(
 	const runId = entry.background?.runId;
 	return runId === undefined ? undefined : calls.get(runId);
 }
+export function sessionHasChangeDir(entries: readonly EntryLike[]): boolean {
+	return entries.some(
+		(entry) =>
+			(entry.customType === "change-working-dir:context" &&
+				isRecord(entry.details) &&
+				typeof entry.details.cwd === "string" &&
+				isAbsolute(entry.details.cwd)) ||
+			(
+				backgroundCodemodeCalls(entry) ??
+				nestedToolCalls(entry.message?.nestedCalls) ??
+				[]
+			).some(
+				(call) =>
+					isRecord(call) &&
+					presentText(call.name) === "change_dir" &&
+					call.status === "ok",
+			),
+	);
+}
+
 function collectFiles(
 	entries: readonly RecoveryEntry[],
 	covered: ReadonlySet<RecoveryEntry>,
 	targetPaths: ReadonlyMap<string, string>,
+	calls: ReadonlyMap<string, LinkedCall> = callsById(entries),
 ) {
-	const calls = callsById(entries);
 	const hidden = new Map<string, FileCoverage>();
 	const visible = new Map<string, FileCoverage>();
 	const prepared = new Map<string, FileCoverage>();
@@ -468,12 +523,14 @@ function collectFiles(
 		write: new Map<string, CoreReceipt[]>(),
 		edit: new Map<string, CoreReceipt[]>(),
 	};
+	const order = clock();
 	const targets = {
 		hidden,
 		visible,
 		prepared,
 		coreReceipts,
 		fileTargets: targetPaths,
+		order,
 	};
 	for (const entry of entries) {
 		if (entry.background !== undefined) {
@@ -494,14 +551,19 @@ function collectFiles(
 		const inPrepared = preparedReceipt(entry, call);
 		const target = replayTarget(targetPaths, message.toolCallId, message.details);
 		const directList = directActivities(call, message, target);
-		addActivities(direct, directList);
+		addActivities(direct, directList, order);
 		if (inPrepared) {
-			addActivities(prepared, directList);
+			addActivities(prepared, directList, clock());
 			recordCoreReceipt(coreReceipts, call, message, target);
 		}
 		collectNestedCalls(entry, call, nestedToolCalls(message.nestedCalls), targets);
 	}
-	return { hidden, visible, prepared, coreReceipts: coreReceipts satisfies CoreReceipts };
+	return {
+		hidden,
+		visible,
+		prepared,
+		coreReceipts: coreReceipts satisfies CoreReceipts,
+	};
 }
 
 function confirmedAt(
@@ -518,6 +580,7 @@ function resolvedPreparedTargets(
 	options: {
 		readonly edit: boolean;
 		readonly cwd: string | undefined;
+		readonly changeDir: () => boolean;
 		readonly prepared: ReadonlyMap<string, FileCoverage>;
 	},
 ): string[] {
@@ -530,9 +593,18 @@ function resolvedPreparedTargets(
 				: [],
 		);
 	}
-	// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames).
-	const resolved = pathKey(rawPath, options.cwd);
-	return resolved === undefined ? [] : [resolved];
+	try {
+		// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames).
+		const path = normalizeCoreToolPath(rawPath);
+		const cwd =
+			options.cwd !== undefined && !isAbsolute(path) && options.changeDir()
+				? undefined
+				: options.cwd;
+		const resolved = pathKey(path, cwd);
+		return resolved === undefined ? [] : [resolved];
+	} catch {
+		return [];
+	}
 }
 
 function addPreparedOps(
@@ -544,6 +616,7 @@ function addPreparedOps(
 		readonly collected: {
 			readonly prepared: ReadonlyMap<string, FileCoverage>;
 			readonly coreReceipts: CoreReceipts;
+			readonly changeDir: () => boolean;
 		};
 	},
 ): Map<string, string> {
@@ -557,21 +630,108 @@ function addPreparedOps(
 		const targets = resolvedPreparedTargets(rawPath, byRaw.get(rawPath), {
 			edit,
 			cwd: options.cwd,
+			changeDir: options.collected.changeDir,
 			prepared: options.collected.prepared,
 		});
 		for (const resolved of targets) {
 			accepted.set(pathComparisonKey(resolved), resolved);
-			addActivity(target, { path: resolved, edit });
+			addActivity(target, { path: resolved, edit }, 0);
 		}
 	}
 	return accepted;
 }
 
+type TouchedFile = {
+	order: number;
+	hidden?: FileCoverage | undefined;
+};
+
+function touchedFiles(collected: {
+	readonly hidden: Map<string, FileCoverage>;
+	readonly visible: Map<string, FileCoverage>;
+}): readonly (readonly [string, TouchedFile])[] {
+	const touched = new Map<string, TouchedFile>();
+	for (const [key, file] of collected.hidden) {
+		touched.set(key, { order: file.order, hidden: file });
+	}
+	for (const [key, file] of collected.visible) {
+		const existing = touched.get(key);
+		if (existing === undefined) {
+			touched.set(key, { order: file.order });
+		} else {
+			existing.order = Math.max(existing.order, file.order);
+		}
+	}
+	return [...touched].toSorted((left, right) => left[1].order - right[1].order);
+}
+
+type AcceptedOps = {
+	readonly reads: ReadonlyMap<string, string>;
+	readonly writes: ReadonlyMap<string, string>;
+	readonly edits: ReadonlyMap<string, string>;
+};
+
+function mergeTouchedCoverage(
+	merged: ReadonlyMap<string, FileCoverage>,
+	touched: readonly (readonly [string, TouchedFile])[],
+): Map<string, FileCoverage> {
+	const touchedKeys = new Set(touched.map(([key]) => key));
+	const ordered = new Map<string, FileCoverage>();
+	for (const [key, file] of merged) {
+		if (!touchedKeys.has(key)) {
+			ordered.set(key, file);
+		}
+	}
+	for (const [key, { order, hidden }] of touched) {
+		const prior = merged.get(key);
+		if (hidden === undefined) {
+			if (prior !== undefined) {
+				ordered.set(key, { ...prior, order });
+			}
+			continue;
+		}
+		ordered.set(key, {
+			displayPath: hidden.displayPath,
+			edited: hidden.edited || prior?.edited === true,
+			read: hidden.read || prior?.read === true,
+			ranges: [...hidden.ranges],
+			order,
+		});
+	}
+	return ordered;
+}
+
+function reconcileFileLists(
+	collected: { readonly prepared: ReadonlyMap<string, FileCoverage> },
+	accepted: AcceptedOps,
+): ReconciledFileLists {
+	const modifiedByKey = new Map<string, string>([...accepted.edits, ...accepted.writes]);
+	const readByKey = new Map<string, string>();
+	for (const [key, path] of accepted.reads) {
+		if (!modifiedByKey.has(key)) {
+			readByKey.set(key, path);
+		}
+	}
+	for (const [key, file] of collected.prepared) {
+		if (file.edited) {
+			if (!modifiedByKey.has(key)) {
+				modifiedByKey.set(key, file.displayPath);
+			}
+			readByKey.delete(key);
+		} else if (file.read && !modifiedByKey.has(key) && !readByKey.has(key)) {
+			readByKey.set(key, file.displayPath);
+		}
+	}
+	return { readFiles: [...readByKey.values()], modifiedFiles: [...modifiedByKey.values()] };
+}
+
 function mergePreparedFileOps(
 	collected: {
 		readonly hidden: Map<string, FileCoverage>;
+		readonly visible: Map<string, FileCoverage>;
 		readonly prepared: ReadonlyMap<string, FileCoverage>;
 		readonly coreReceipts: CoreReceipts;
+		readonly changeDir: () => boolean;
 	},
 	options: {
 		readonly fileOps: PreparationFileOps | undefined;
@@ -581,46 +741,29 @@ function mergePreparedFileOps(
 	readonly files: Map<string, FileCoverage>;
 	readonly fileLists: ReconciledFileLists;
 } {
-	const { hidden } = collected;
-	if (options.fileOps === undefined) {
-		return { files: hidden, fileLists: { readFiles: [], modifiedFiles: [] } };
-	}
 	const merged = new Map<string, FileCoverage>();
-	const acceptedReads = addPreparedOps(merged, options.fileOps.read, {
+	const acceptedReads = addPreparedOps(merged, options.fileOps?.read, {
 		op: "read",
 		cwd: options.cwd,
 		collected,
 	});
-	const acceptedWrites = addPreparedOps(merged, options.fileOps.written, {
+	const acceptedWrites = addPreparedOps(merged, options.fileOps?.written, {
 		op: "write",
 		cwd: options.cwd,
 		collected,
 	});
-	const acceptedEdits = addPreparedOps(merged, options.fileOps.edited, {
+	const acceptedEdits = addPreparedOps(merged, options.fileOps?.edited, {
 		op: "edit",
 		cwd: options.cwd,
 		collected,
 	});
-	const modifiedByKey = new Map<string, string>([...acceptedEdits, ...acceptedWrites]);
-	const readFiles: string[] = [];
-	for (const [key, path] of acceptedReads) {
-		if (!modifiedByKey.has(key)) {
-			readFiles.push(path);
-		}
-	}
-	for (const [key, file] of hidden) {
-		const prior = merged.get(key);
-		merged.delete(key);
-		merged.set(key, {
-			displayPath: file.displayPath,
-			edited: file.edited || prior?.edited === true,
-			read: file.read || prior?.read === true,
-			ranges: [...file.ranges],
-		});
-	}
 	return {
-		files: merged,
-		fileLists: { readFiles, modifiedFiles: [...modifiedByKey.values()] },
+		files: mergeTouchedCoverage(merged, touchedFiles(collected)),
+		fileLists: reconcileFileLists(collected, {
+			reads: acceptedReads,
+			writes: acceptedWrites,
+			edits: acceptedEdits,
+		}),
 	};
 }
 
@@ -636,9 +779,20 @@ export function workingSet(
 		readonly fileOps?: PreparationFileOps | undefined;
 		readonly fileTargets?: ReadonlyMap<string, string>;
 		readonly cwd?: string | undefined;
+		readonly calls?: ReadonlyMap<string, LinkedCall> | undefined;
+		readonly changeDir?: () => boolean;
 	},
 ): { readonly index: string | undefined; readonly fileLists: ReconciledFileLists } {
-	const collected = collectFiles(entries, covered, options?.fileTargets ?? new Map());
+	let changeDir: boolean | undefined;
+	const collected = {
+		...collectFiles(entries, covered, options?.fileTargets ?? new Map(), options?.calls),
+		changeDir: () => {
+			if (changeDir === undefined) {
+				changeDir = options?.changeDir?.() ?? sessionHasChangeDir(entries);
+			}
+			return changeDir;
+		},
+	};
 	const { files, fileLists } = mergePreparedFileOps(collected, {
 		fileOps: options?.fileOps,
 		cwd: options?.cwd,
@@ -646,11 +800,21 @@ export function workingSet(
 	if (limit <= HEADER.length) {
 		return { index: undefined, fileLists };
 	}
+	const candidates = [...files].toReversed().flatMap(([key, file]) => {
+		const line = fileLine(file.displayPath, file, collected.visible.get(key));
+		return line === undefined
+			? []
+			: [{ line, edited: file.edited && collected.visible.get(key)?.edited !== true }];
+	});
+	const total = candidates.reduce((sum, { line }) => sum + line.length + 1, HEADER.length);
+	const selection =
+		total <= limit
+			? candidates
+			: [...candidates].sort((left, right) => Number(right.edited) - Number(left.edited));
 	const lines = [HEADER];
 	let used = HEADER.length;
-	for (const [key, file] of [...files].toReversed()) {
-		const line = fileLine(file.displayPath, file, collected.visible.get(key));
-		if (line !== undefined && used + line.length + 1 <= limit) {
+	for (const { line } of selection) {
+		if (used + line.length + 1 <= limit) {
 			lines.push(line);
 			used += line.length + 1;
 		}

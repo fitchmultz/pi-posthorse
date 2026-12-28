@@ -69,6 +69,7 @@ export type ToolCallLike = {
 	readonly name?: string | undefined;
 	readonly namespace?: string | undefined;
 	readonly arguments?: unknown;
+	readonly argumentsError?: string | undefined;
 	readonly executionArguments?: unknown;
 	readonly async?: boolean | undefined;
 };
@@ -215,6 +216,14 @@ export function notesDirectoryHeader(directory: string): string {
 export function unknownArray(value: unknown): readonly unknown[] | undefined {
 	return Array.isArray(value) ? value : undefined;
 }
+export function safeJsonStringify(value: unknown): string {
+	try {
+		const encoded: unknown = JSON.stringify(value);
+		return typeof encoded === "string" ? encoded : "undefined";
+	} catch {
+		return "[unserializable]";
+	}
+}
 export function optionalString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
@@ -243,8 +252,23 @@ export function isReminderType(customType: unknown): boolean {
 	return customType === REMINDER_TYPE;
 }
 
+export const NOTE_LIST_DEFAULT_LIMIT = 100;
 export const DEFAULT_SEARCH_LIMIT = 20;
 export const MAX_SEARCH_LIMIT = 100;
+export const HISTORY_SEARCH_DEFAULT_LIMIT = 10;
+export const HISTORY_SEARCH_MAX_LIMIT = 50;
+
+export function prepareHistoryArguments(args: unknown): unknown {
+	if (!isRecord(args) || !Object.hasOwn(args, "operation") || args.operation === undefined) {
+		return args;
+	}
+	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== args.operation) {
+		return args;
+	}
+	const { operation, ...rest } = args;
+	return { ...rest, op: operation };
+}
+
 export const DURABLE_SUMMARY_PREFIX =
 	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 export const DURABLE_SUMMARY_SUFFIX = "\n</summary>";

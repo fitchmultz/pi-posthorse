@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
-import { noteLookupKey, pathComparisonKey } from "./paths.ts";
+import { pathComparisonKey } from "./paths.ts";
 import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
@@ -13,19 +13,25 @@ import {
 	NOTES_BINDING,
 	NOTES_TOUCH,
 	addressIn,
-	addressOf,
+	addressOfResolved,
 	bindingsOf,
 	forkScope,
+	isCaseInsensitiveNotesRoot,
+	noteOwnershipKey,
 	notePath,
+	resolveNoteScopes,
 	sameOwner,
-	sameScope,
 	scopeDirectory,
 	ownedPaths,
 	seedsOf,
+	touchRecords,
 	type ForkBinding,
 	type NoteAddress,
 	type NoteBinding,
 	type NoteScope,
+	type NoteSeed,
+	type NoteTouchRecord,
+	type ResolvedNoteScope,
 } from "./note-scopes.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
@@ -34,7 +40,7 @@ export type NoteSource = {
 	readonly file: string | undefined;
 	readonly missing: readonly string[];
 };
-export type SourceScan = {
+type SourceScan = {
 	readonly entries: readonly EntryLike[];
 	readonly missing: readonly string[];
 };
@@ -140,55 +146,161 @@ function parentBinding(
 	const owned = foreign.filter((candidate) => sameOwner(candidate.owner, parentOwner));
 	return owned.findLast((candidate) => candidate.root === binding.root) ?? owned.at(-1);
 }
+type BindingSeeds = {
+	readonly seeds: readonly NoteSeed[];
+	readonly byPath: ReadonlyMap<string, NoteSeed>;
+	readonly keyOf: (path: string) => string;
+};
+type ProvenanceIndex = {
+	readonly bindings: readonly NoteBinding[];
+	readonly records: readonly NoteTouchRecord[];
+	readonly resolvedScopes: readonly ResolvedNoteScope[];
+	readonly bindingsByScope: ReadonlyMap<string, NoteBinding>;
+	readonly seedsByBinding: ReadonlyMap<NoteBinding, BindingSeeds>;
+};
+function scopeLookupKey(scope: NoteScope): string {
+	return JSON.stringify([pathComparisonKey(scope.root), scope.scope]);
+}
+function candidateKey(path: string, root: string): string {
+	return noteOwnershipKey(path, isCaseInsensitiveNotesRoot(root));
+}
+function bindingSeeds(
+	binding: NoteBinding,
+	entries: readonly EntryLike[],
+	records: readonly NoteTouchRecord[],
+): BindingSeeds {
+	const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
+	const keyOf = (path: string) => noteOwnershipKey(path, caseInsensitive);
+	const seeds = seedsOf(binding, entries, caseInsensitive, records);
+	return {
+		seeds,
+		byPath: new Map(seeds.map((seed) => [keyOf(seed.path), seed])),
+		keyOf,
+	};
+}
+function provenanceIndex(
+	entries: readonly EntryLike[],
+	bindings: readonly NoteBinding[],
+): ProvenanceIndex {
+	const records = touchRecords(entries);
+	const bindingsByScope = new Map<string, NoteBinding>();
+	for (const binding of bindings) {
+		bindingsByScope.set(scopeLookupKey(binding), binding);
+	}
+	const seedsByBinding = new Map<NoteBinding, BindingSeeds>();
+	for (const binding of bindings) {
+		seedsByBinding.set(binding, bindingSeeds(binding, entries, records));
+	}
+	const seenScopes = new Set<string>();
+	const uniqueBindings = bindings.filter((binding) => {
+		const key = scopeLookupKey(binding);
+		if (seenScopes.has(key)) {
+			return false;
+		}
+		seenScopes.add(key);
+		return true;
+	});
+	return {
+		bindings,
+		records,
+		resolvedScopes: resolveNoteScopes(uniqueBindings),
+		bindingsByScope,
+		seedsByBinding,
+	};
+}
 function hasReferencedTarget(
 	current: NoteScope,
 	path: string,
 	includeDirectories: boolean,
+	paths?: Map<string, string>,
 ): boolean {
-	const info = statSync(notePath(current, path), { throwIfNoEntry: false });
+	const info = statSync(notePath(current, path, paths), { throwIfNoEntry: false });
 	if (info === undefined) {
 		return false;
 	}
 	return info.isFile() || (includeDirectories && info.isDirectory());
 }
-export async function resolveReference(
-	scope: NoteScope,
-	path: string,
+export function createReferenceResolver(
 	entries: readonly EntryLike[],
-	options: { readonly includeDirectories?: boolean | undefined } = {},
-): Promise<NoteAddress | undefined> {
-	let source: NoteScope | null = scope;
-	const bindings = bindingsOf(entries);
-	const visited = new Set<string>();
-	while (source !== null) {
-		const current: NoteScope = source;
-		const directory = scopeDirectory(current);
-		if (visited.has(directory)) {
-			throw new Error(`Cyclic note provenance at ${directory}.`);
-		}
-		visited.add(directory);
-		if (hasReferencedTarget(current, path, options.includeDirectories === true)) {
-			return addressIn(current, path);
-		}
-		// A manifest includes later adoptions; the journal includes later writes and deletions.
-		const binding: NoteBinding | undefined =
-			(await readManifest(directory)) ??
-			bindings.findLast((candidate) => sameScope(candidate, current));
-		if (
-			binding === undefined ||
-			binding.kind === "project" ||
-			ownedPaths(binding, entries).has(noteLookupKey(path))
-		) {
-			return;
-		}
-		source = binding.source;
+	precomputed: {
+		readonly bindings?: readonly NoteBinding[] | undefined;
+		readonly records?: readonly NoteTouchRecord[] | undefined;
+	} = {},
+): {
+	readonly resolve: (
+		scope: NoteScope,
+		path: string,
+		options?: { readonly includeDirectories?: boolean | undefined },
+	) => Promise<NoteAddress | undefined>;
+} {
+	const bindings = precomputed.bindings ?? bindingsOf(entries);
+	const records = precomputed.records ?? touchRecords(entries);
+	const bindingsByScope = new Map<string, NoteBinding>();
+	for (const binding of bindings) {
+		bindingsByScope.set(scopeLookupKey(binding), binding);
 	}
-	return;
+	const manifests = new Map<string, Promise<NoteBinding | undefined>>();
+	const owned = new Map<
+		NoteBinding,
+		{ readonly paths: ReadonlySet<string>; readonly keyOf: (path: string) => string }
+	>();
+	const paths = new Map<string, string>();
+	const manifestOf = (directory: string): Promise<NoteBinding | undefined> => {
+		let pending = manifests.get(directory);
+		if (pending === undefined) {
+			pending = readManifest(directory);
+			manifests.set(directory, pending);
+		}
+		return pending;
+	};
+	const ownedOf = (binding: NoteBinding) => {
+		let item = owned.get(binding);
+		if (item === undefined) {
+			const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
+			item = {
+				paths: ownedPaths(binding, entries, process.platform, caseInsensitive, records),
+				keyOf: (path: string) => noteOwnershipKey(path, caseInsensitive),
+			};
+			owned.set(binding, item);
+		}
+		return item;
+	};
+	const resolveAddress = async (
+		scope: NoteScope,
+		path: string,
+		options: { readonly includeDirectories?: boolean | undefined } = {},
+	): Promise<NoteAddress | undefined> => {
+		let source: NoteScope | null = scope;
+		const visited = new Set<string>();
+		while (source !== null) {
+			const current: NoteScope = source;
+			const directory = scopeDirectory(current);
+			if (visited.has(directory)) {
+				throw new Error(`Cyclic note provenance at ${directory}.`);
+			}
+			visited.add(directory);
+			if (hasReferencedTarget(current, path, options.includeDirectories === true, paths)) {
+				return addressIn(current, path);
+			}
+			// A manifest includes later adoptions; the journal includes later writes and deletions.
+			const binding: NoteBinding | undefined =
+				(await manifestOf(directory)) ?? bindingsByScope.get(scopeLookupKey(current));
+			if (binding === undefined || binding.kind === "project") {
+				return;
+			}
+			const ownedBinding = ownedOf(binding);
+			if (ownedBinding.paths.has(ownedBinding.keyOf(path))) {
+				return;
+			}
+			source = binding.source;
+		}
+		return;
+	};
+	return { resolve: resolveAddress };
 }
 function touchedCandidates(
 	evidence: ReturnType<typeof sessionNoteTouches>,
-	bindings: readonly NoteBinding[],
-	allEntries: readonly EntryLike[],
+	index: ProvenanceIndex,
 ): Map<string, Candidate> {
 	const selected = new Map<string, Candidate>();
 	for (const touch of evidence.touches) {
@@ -197,17 +309,15 @@ function touchedCandidates(
 			(evidence.defaultDir === undefined
 				? undefined
 				: join(evidence.defaultDir, touch.notePath));
-		const address = absolute === undefined ? undefined : addressOf(absolute, bindings);
+		const address =
+			absolute === undefined ? undefined : addressOfResolved(absolute, index.resolvedScopes);
 		if (address === undefined) {
 			continue;
 		}
-		const owner = bindings.findLast((binding) => sameScope(binding, address));
-		const lineage =
-			owner === undefined
-				? address
-				: (seedsOf(owner, allEntries).find((seed) => seed.path === address.path)?.lineage ??
-					address);
-		selected.set(address.path, {
+		const owner = index.bindingsByScope.get(scopeLookupKey(address));
+		const seeds = owner === undefined ? undefined : index.seedsByBinding.get(owner);
+		const lineage = seeds?.byPath.get(seeds.keyOf(address.path))?.lineage ?? address;
+		selected.set(candidateKey(address.path, address.root), {
 			path: address.path,
 			source: address,
 			lineage,
@@ -220,23 +330,25 @@ function touchedCandidates(
 function seedCandidates(
 	manager: NotesManager,
 	allEntries: readonly EntryLike[],
-	bindings: readonly NoteBinding[],
+	index: ProvenanceIndex,
 ): Candidate[] {
 	const evidence = sessionNoteTouches({
 		branch: sessionBranchMetadata(manager),
 		allEntries,
 		projected: manager.buildSessionProjection().entries,
 		retained: new Set(),
-		directories: new Set(bindings.map(scopeDirectory)),
+		directories: new Set(index.bindings.map(scopeDirectory)),
 	});
-	const selected = touchedCandidates(evidence, bindings, allEntries);
-	for (const binding of bindings) {
-		for (const seed of seedsOf(binding, allEntries)) {
-			if (
-				!selected.has(seed.path) &&
-				seed.anchors.some((id) => evidence.visibleIds.has(id))
-			) {
-				selected.set(seed.path, {
+	const selected = touchedCandidates(evidence, index);
+	for (const binding of index.bindings) {
+		const seeds = index.seedsByBinding.get(binding);
+		if (seeds === undefined) {
+			continue;
+		}
+		for (const seed of seeds.seeds) {
+			const key = candidateKey(seed.path, binding.root);
+			if (!selected.has(key) && seed.anchors.some((id) => evidence.visibleIds.has(id))) {
+				selected.set(key, {
 					...seed,
 					source: addressIn(binding, seed.path),
 					cleared: false,
@@ -276,17 +388,22 @@ async function forkBinding(
 ): Promise<ForkBinding> {
 	const entries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const bindings = bindingsOf(entries);
+	const index = provenanceIndex(entries, bindings);
 	const scope = parentBinding(
 		bindings,
 		binding,
 		source.entries.find((entry) => entry.type === "session"),
 	);
-	const candidates = seedCandidates(manager, entries, bindings);
+	const candidates = seedCandidates(manager, entries, index);
+	const resolver = createReferenceResolver(entries, {
+		bindings,
+		records: index.records,
+	});
 	const files: SnapshotNote[] = [];
 	const absent: string[] = [];
 	const addressed = await mapBatch(candidates, async (candidate) => ({
 		candidate,
-		address: await resolveReference(scope ?? candidate.source, candidate.path, entries),
+		address: await resolver.resolve(scope ?? candidate.source, candidate.path),
 	}));
 	for (const { candidate, address } of addressed) {
 		// Resolve against the immediate parent's files, not a historical ancestor's version.

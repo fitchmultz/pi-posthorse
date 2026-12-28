@@ -1,7 +1,6 @@
 import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
 import type {
 	Agent,
-	CompactionSettings,
 	ContextEdit,
 	ConversationId,
 	Cursor,
@@ -13,7 +12,9 @@ import type {
 	Tx,
 } from "@earendil-works/pi-durable";
 import {
+	EMPTY_HANDOFF,
 	MAX_HANDOFF_CHARS,
+	PAGE_MARGIN_TOKENS,
 	POSTHORSE_SOFT_REMINDER_TEXT,
 	formatCount,
 	isRecord,
@@ -25,7 +26,22 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
 import { createDurableHistoryTool } from "./history.ts";
-import { forEstimate, hostCompactionPolicy, storedProviderSummary } from "./host.ts";
+import {
+	configuredDurableModels,
+	durableBudget,
+	durableToolStatus,
+	effectiveProviderSummary,
+	forEstimate,
+	formatDurableToolReference,
+	resolveAgentCompaction,
+	resolveAgentModel,
+	resolveDurableModels,
+	storedProviderSummary,
+	withDefaultCompactionReserve,
+	type DurableBudget,
+	type DurableCompactionResolution,
+	type DurableToolStatus,
+} from "./host.ts";
 import { createDurableNoteDocs, createDurableNotesTool } from "./notes.ts";
 import { createBeforeCompactHook } from "./recovery.ts";
 import {
@@ -45,13 +61,12 @@ import type {
 const RESET_PARAMETERS = {
 	type: "object",
 	additionalProperties: false,
-	required: ["handoff"],
 	properties: {
 		handoff: {
 			type: "string",
-			minLength: 1,
 			maxLength: MAX_HANDOFF_CHARS,
-			description: "Self-contained continuation note for the fresh context.",
+			description:
+				"Optional continuation note for the fresh context; omitted or blank uses the default handoff.",
 		},
 	},
 } as const;
@@ -62,150 +77,114 @@ const CONTEXT_REMAINING_PARAMETERS = {
 	properties: {},
 } as const;
 
-function parseResetHandoff(raw: unknown): string {
-	if (!isRecord(raw) || typeof raw.handoff !== "string") {
-		throw new Error(
-			`Pass { handoff } with a non-empty string up to ${formatCount(MAX_HANDOFF_CHARS)} chars.`,
-		);
+type CompactionSettingsOption = PosthorseDurableOptions["compaction"];
+type ResetArguments = { readonly handoff?: string };
+
+function resolveCompaction(
+	primitives: PosthorseDurablePrimitives,
+	holder: PromptInput<ToolRegistration> | ToolExecutionApi,
+	agent: Agent<ToolRegistration>,
+	peer: PosthorsePeerCapabilitiesV1,
+	negotiated: NegotiatedPosthorseComposition,
+	configured: CompactionSettingsOption | undefined,
+): DurableCompactionResolution {
+	return withDefaultCompactionReserve(
+		resolveAgentCompaction(holder, agent, peer, negotiated, configured),
+		primitives.DEFAULT_COMPACTION_POLICY?.reserveTokens,
+	);
+}
+
+function handoffLimitMessage(actual: number, limit: number): string {
+	return `Handoff is too large for the active model (${formatCount(actual)} characters; limit ${formatCount(limit)}). Save fuller state in notes, then retry with a shorter handoff or no handoff.`;
+}
+
+function invalidResetArgumentsMessage(): string {
+	return `Pass { handoff } with an optional string up to ${formatCount(MAX_HANDOFF_CHARS)} chars.`;
+}
+
+function parseResetHandoff(raw: unknown): ResetArguments {
+	if (!isRecord(raw)) {
+		throw new Error(invalidResetArgumentsMessage());
 	}
-	const trimmed = raw.handoff.trim();
-	if (trimmed.length === 0 || trimmed.length > MAX_HANDOFF_CHARS) {
-		throw new Error(
-			`Pass { handoff } with a non-empty string up to ${formatCount(MAX_HANDOFF_CHARS)} chars.`,
-		);
+	if (raw.handoff !== undefined && typeof raw.handoff !== "string") {
+		throw new Error(invalidResetArgumentsMessage());
 	}
-	return trimmed;
+	const trimmed = typeof raw.handoff === "string" ? raw.handoff.trim() : "";
+	if (trimmed.length > MAX_HANDOFF_CHARS) {
+		throw new Error(handoffLimitMessage(trimmed.length, MAX_HANDOFF_CHARS));
+	}
+	return trimmed.length === 0 ? {} : { handoff: trimmed };
+}
+
+function resetHandoffLimit(
+	compaction: DurableCompactionResolution,
+	contextWindow: number | undefined,
+): number {
+	const budget = durableBudget(compaction, contextWindow);
+	if (budget.contextWindow === undefined) {
+		return MAX_HANDOFF_CHARS;
+	}
+	const line =
+		budget.state === "enabled" &&
+		budget.rolloverLine !== undefined &&
+		budget.rolloverLine > PAGE_MARGIN_TOKENS
+			? budget.rolloverLine
+			: budget.contextWindow;
+	const operational = line - PAGE_MARGIN_TOKENS;
+	return Math.min(MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
 }
 
 function createResetTool(
 	primitives: PosthorseDurablePrimitives,
+	peer: PosthorsePeerCapabilitiesV1,
+	negotiated: NegotiatedPosthorseComposition,
 	toolName: string,
-	direct: boolean,
+	options: Pick<PosthorseDurableOptions, "models" | "compaction"> & {
+		readonly direct: boolean;
+	},
 ): PosthorseToolRegistration {
 	const base = primitives.defineTool({
 		name: toolName,
 		callers: ["model"],
 		description:
-			"Start a fresh context in this conversation with your handoff text as the first message. " +
-			"The transcript stays intact. Call directly, not from nested tool scripts.",
+			"Request a fresh context with an optional handoff. Earlier turns remain available through history. " +
+			"Verify any note writes first, then call this tool directly in a separate round. " +
+			"Durable applies the last handoff in call order even if another tool fails.",
 		parameters: RESET_PARAMETERS,
 		prepareArguments(raw) {
-			return { handoff: parseResetHandoff(raw) };
+			return parseResetHandoff(raw);
 		},
 		replay: "safe",
-		async execute(rawArgs) {
-			const handoff = parseResetHandoff(rawArgs);
+		async execute(rawArgs, api, context) {
+			const args = parseResetHandoff(rawArgs);
+			const agent = await api.agent(context);
+			const models = resolveDurableModels(options.models, api.models);
+			const model = resolveAgentModel(models, agent);
+			const compaction = resolveCompaction(
+				primitives,
+				api,
+				agent,
+				peer,
+				negotiated,
+				options.compaction,
+			);
+			const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+			const limit = resetHandoffLimit(compaction, contextWindow);
+			if (args.handoff !== undefined && args.handoff.length > limit) {
+				throw new Error(handoffLimitMessage(args.handoff.length, limit));
+			}
 			return {
-				output: [{ type: "text", text: "Starting a new context with your handoff." }],
-				control: { handoff },
+				output: [
+					{
+						type: "text",
+						text: "Reset requested. The last handoff in this round takes effect even if another tool fails.",
+					},
+				],
+				control: { handoff: args.handoff ?? EMPTY_HANDOFF },
 			};
 		},
 	});
-	return direct ? { ...base, direct: true } : base;
-}
-
-function resolveModels(configured: Models | (() => Models) | undefined, fallback: Models): Models {
-	if (configured === undefined) {
-		return fallback;
-	}
-	return typeof configured === "function" ? configured() : configured;
-}
-
-const CODEMODE_TOOL_NAME = "codemode";
-const TOOL_SEARCH_TOOL_NAME = "tool_search";
-
-type CompactionSettingsOption = PosthorseDurableOptions["compaction"];
-
-function firstDefined<T>(values: readonly (T | undefined)[]): T | undefined {
-	for (const value of values) {
-		if (value !== undefined) {
-			return value;
-		}
-	}
-	return undefined;
-}
-
-function modelOverrideFor(settings: CompactionSettings | undefined, modelKey: string | undefined) {
-	return modelKey === undefined ? undefined : settings?.modelOverrides?.[modelKey];
-}
-
-function resolveCompactionEnabled(
-	conversation: CompactionSettings | undefined,
-	harness: CompactionSettings | undefined,
-	modelKey: string | undefined,
-	peer: PosthorsePeerCapabilitiesV1,
-	negotiated: NegotiatedPosthorseComposition,
-): boolean {
-	if (negotiated.compactionMode === "off") {
-		return false;
-	}
-	const conversationModel = modelOverrideFor(conversation, modelKey);
-	if (conversationModel?.enabled !== undefined) {
-		return conversationModel.enabled;
-	}
-	if (conversation?.enabled === false) {
-		return false;
-	}
-	const harnessModel = modelOverrideFor(harness, modelKey);
-	return (
-		firstDefined([
-			harnessModel?.enabled,
-			conversation?.enabled,
-			harness?.enabled,
-			peer.contextBudget?.enabled,
-		]) ?? true
-	);
-}
-
-function resolveCompactionReserve(
-	conversation: CompactionSettings | undefined,
-	harness: CompactionSettings | undefined,
-	modelKey: string | undefined,
-	peer: PosthorsePeerCapabilitiesV1,
-): number | undefined {
-	const conversationModel = modelOverrideFor(conversation, modelKey);
-	const harnessModel = modelOverrideFor(harness, modelKey);
-	return firstDefined([
-		conversationModel?.reserveTokens,
-		harnessModel?.reserveTokens,
-		conversation?.reserveTokens,
-		harness?.reserveTokens,
-		peer.contextBudget?.reserveTokens,
-	]);
-}
-
-function resolveAgentCompaction(
-	holder: PromptInput<ToolRegistration> | ToolExecutionApi,
-	agent: Agent<ToolRegistration>,
-	peer: PosthorsePeerCapabilitiesV1,
-	negotiated: NegotiatedPosthorseComposition,
-	configured: CompactionSettingsOption,
-): {
-	readonly enabled: boolean;
-	readonly reserveTokens: number | undefined;
-	readonly providerSummary?: "prefix" | "window";
-	readonly softReminder?: unknown;
-} {
-	// A run-pinned policy already includes conversation and model overrides.
-	const policy = hostCompactionPolicy(holder) ?? hostCompactionPolicy(agent);
-	if (policy !== undefined) {
-		const enabled = negotiated.compactionMode !== "off" && policy.enabled;
-		return {
-			enabled,
-			reserveTokens: policy.reserveTokens,
-			softReminder: policy.softReminder,
-			...(enabled && policy.providerSummary !== "off"
-				? { providerSummary: policy.providerSummary }
-				: {}),
-		};
-	}
-	const harness = typeof configured === "function" ? configured() : configured;
-	const modelKey =
-		agent.model === undefined ? undefined : `${agent.model.provider}/${agent.model.modelId}`;
-	return {
-		enabled: resolveCompactionEnabled(agent.compaction, harness, modelKey, peer, negotiated),
-		reserveTokens: resolveCompactionReserve(agent.compaction, harness, modelKey, peer),
-	};
+	return options.direct ? { ...base, direct: true } : base;
 }
 
 type TokenEstimates = Pick<
@@ -342,42 +321,86 @@ export async function activeContextUsage(
 	return usage.total();
 }
 
+function capacityModeLines(budget: DurableBudget, used: number | undefined): readonly string[] {
+	if (budget.state === "disabled") {
+		return ["Automatic rollover: disabled"];
+	}
+	if (budget.state === "unknown") {
+		return ["Automatic rollover: unknown until the active model context window is known"];
+	}
+	if (
+		budget.rolloverLine !== undefined &&
+		budget.reserveTokens !== undefined &&
+		budget.contextWindow !== undefined
+	) {
+		const lines = [`Rollover line: ${formatCount(budget.rolloverLine)} tokens`];
+		if (used !== undefined) {
+			lines.push(
+				`Remaining until rollover: ${formatCount(Math.max(0, budget.rolloverLine - used))} tokens`,
+			);
+		}
+		lines.push(`Reserve: ${formatCount(budget.reserveTokens)} tokens`);
+		return lines;
+	}
+	return [
+		"Automatic rollover: enabled (rollover line unknown without resolved compaction settings)",
+	];
+}
+
 function appendCapacityLines(
 	lines: string[],
-	contextWindow: number | undefined,
-	compaction: { readonly enabled: boolean; readonly reserveTokens: number | undefined },
+	budget: DurableBudget,
 	used: number | undefined,
 ): void {
-	const hasWindow =
-		contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0;
+	const window = budget.contextWindow;
 	lines.push(
-		hasWindow
-			? `Context capacity: ${formatCount(contextWindow)} tokens`
-			: "Context capacity: unknown",
+		window === undefined
+			? "Context capacity: unknown"
+			: `Context capacity: ${formatCount(window)} tokens`,
 		used === undefined
 			? "Active context usage: unknown"
 			: `Active context usage: ${formatCount(used)} tokens`,
-		used === undefined || !hasWindow
+		used === undefined || window === undefined
 			? "Remaining tokens: unknown"
-			: `Remaining tokens: ${formatCount(Math.max(0, contextWindow - used))}`,
+			: `Remaining tokens: ${formatCount(Math.max(0, window - used))}`,
+		...capacityModeLines(budget, used),
 	);
-	if (!compaction.enabled) {
-		lines.push("Automatic rollover: disabled");
-		return;
+}
+
+function cumulativeUsageTokens(
+	primitives: PosthorseDurablePrimitives,
+	usage:
+		| Readonly<{
+				readonly models: Readonly<Record<string, unknown>>;
+				readonly tools: Readonly<Record<string, unknown>>;
+		  }>
+		| undefined,
+): number {
+	if (usage === undefined) {
+		return 0;
 	}
-	if (
-		hasWindow &&
-		compaction.reserveTokens !== undefined &&
-		Number.isFinite(compaction.reserveTokens) &&
-		compaction.reserveTokens >= 0
-	) {
-		const line = Math.max(0, contextWindow - compaction.reserveTokens);
-		lines.push(`Rollover line: ${formatCount(line)} tokens`);
-		if (used !== undefined) {
-			lines.push(`Remaining until rollover: ${formatCount(Math.max(0, line - used))} tokens`);
+	let total = 0;
+	for (const bucket of [usage.models, usage.tools]) {
+		for (const entry of Object.values(bucket)) {
+			if (isUsageLike(entry)) {
+				total += primitives.calculateContextTokens(entry);
+			}
 		}
-		lines.push(`Reserve: ${formatCount(compaction.reserveTokens)} tokens`);
 	}
+	return total;
+}
+
+function isUsageLike(
+	value: unknown,
+): value is Parameters<PosthorseDurablePrimitives["calculateContextTokens"]>[0] {
+	return (
+		isRecord(value) &&
+		typeof value.input === "number" &&
+		typeof value.output === "number" &&
+		typeof value.cacheRead === "number" &&
+		typeof value.cacheWrite === "number" &&
+		typeof value.totalTokens === "number"
+	);
 }
 
 async function buildContextRemainingLines(
@@ -390,38 +413,41 @@ async function buildContextRemainingLines(
 	context: PosthorseContext,
 ): Promise<string[]> {
 	const agent = await api.agent(context);
-	const models = resolveModels(modelsOption, api.models);
-	const model =
-		agent.model === undefined
-			? undefined
-			: models.getModel(agent.model.provider, agent.model.modelId);
-	const compaction = resolveAgentCompaction(api, agent, peer, negotiated, compactionOption);
-	const lines: string[] = [];
-	const { UsageDoc: usageDoc, DEFAULT_COMPACTION_POLICY } = primitives;
+	const models = resolveDurableModels(modelsOption, api.models);
+	const model = resolveAgentModel(models, agent);
+	const compaction = resolveCompaction(
+		primitives,
+		api,
+		agent,
+		peer,
+		negotiated,
+		compactionOption,
+	);
 	const window = peer.contextBudget?.contextWindow ?? model?.contextWindow;
-	appendCapacityLines(
-		lines,
-		window,
-		{
-			...compaction,
-			reserveTokens: compaction.reserveTokens ?? DEFAULT_COMPACTION_POLICY?.reserveTokens,
-		},
+	const budget = durableBudget(compaction, window);
+	const lines: string[] = [];
+	const { UsageDoc: usageDoc } = primitives;
+	const used =
 		window === undefined
 			? undefined
 			: await api.commit(
 					(tx) => activeContextUsage(tx, api.conversationId, primitives, model),
 					context,
-				),
-	);
-	if (compaction.providerSummary !== undefined) {
-		lines.push(`Provider summary: ${compaction.providerSummary}`);
+				);
+	appendCapacityLines(lines, budget, used);
+	if (budget.state === "enabled") {
+		const providerSummary = effectiveProviderSummary(
+			compaction.providerSummary,
+			model,
+			primitives.providerSummaryScope,
+		);
+		if (providerSummary !== undefined) {
+			lines.push(`Provider summary: ${providerSummary}`);
+		}
 	}
 	if (usageDoc !== undefined) {
 		const usage = await api.snapshot(usageDoc, api.conversationId, context);
-		const cumulative =
-			usage === undefined
-				? 0
-				: Object.values(usage.models).reduce((sum, entry) => sum + entry.totalTokens, 0);
+		const cumulative = cumulativeUsageTokens(primitives, usage);
 		if (cumulative > 0) {
 			lines.push(
 				`Cumulative session tokens (not active occupancy): ${formatCount(cumulative)}`,
@@ -459,50 +485,16 @@ function createContextRemainingTool(
 	return options.direct ? { ...base, direct: true } : base;
 }
 
-function hasScriptExecutor(agent: Agent<ToolRegistration>): boolean {
-	return agent.tools.some((tool) => tool.name === CODEMODE_TOOL_NAME);
-}
-
-function hasToolSearch(agent: Agent<ToolRegistration>): boolean {
-	return (
-		agent.tools.some((tool) => tool.name === TOOL_SEARCH_TOOL_NAME) ||
-		(hasScriptExecutor(agent) &&
-			agent.callable.some((tool) => tool.name === TOOL_SEARCH_TOOL_NAME))
-	);
-}
-
-function toolStatus(
-	agent: Agent<ToolRegistration>,
-	name: string,
-): "direct" | "callable" | "deferred" | "unavailable" {
-	if (agent.tools.some((tool) => tool.name === name)) {
-		return "direct";
-	}
-	if (hasScriptExecutor(agent) && agent.callable.some((tool) => tool.name === name)) {
-		return "callable";
-	}
-	if (hasToolSearch(agent) && agent.deferred.some((tool) => tool.name === name)) {
-		return "deferred";
-	}
-	return "unavailable";
-}
-
 function formatNotesLine(
 	toolName: string,
-	status: "direct" | "callable" | "deferred" | "unavailable",
+	status: DurableToolStatus,
 	noteCount: number,
 ): string | undefined {
 	if (status === "unavailable") {
 		return undefined;
 	}
 	const countSuffix = noteCount > 0 ? ` (${formatCount(noteCount)} saved)` : "";
-	if (status === "deferred") {
-		return `Task notes: use ${toolName} (deferred)${countSuffix} to keep goal, decisions, and progress durable across rollovers.`;
-	}
-	if (status === "callable") {
-		return `Task notes: use ${toolName} (callable via tool scripts)${countSuffix} to keep goal, decisions, and progress durable across rollovers.`;
-	}
-	return `Task notes: use ${toolName}${countSuffix} to keep goal, decisions, and progress durable across rollovers.`;
+	return `Task notes: use ${formatDurableToolReference(toolName, status)}${countSuffix} to record the goal, decisions, and progress.`;
 }
 
 function formatHistoryLine(
@@ -510,25 +502,20 @@ function formatHistoryLine(
 	negotiated: NegotiatedPosthorseComposition,
 ): string | undefined {
 	if (negotiated.historyDelegateTools.length > 0) {
-		const available = negotiated.historyDelegateTools.filter((name) => {
-			const status = toolStatus(agent, name);
-			return status === "direct" || status === "callable";
+		const available = negotiated.historyDelegateTools.flatMap((name) => {
+			const status = durableToolStatus(agent, name);
+			return status === "unavailable" ? [] : [formatDurableToolReference(name, status)];
 		});
 		if (available.length === 0) {
 			return undefined;
 		}
 		return `Earlier entries remain retrievable through ${available.join(" and ")}.`;
 	}
-	const status = toolStatus(agent, negotiated.historyToolName);
+	const status = durableToolStatus(agent, negotiated.historyToolName);
 	if (status === "unavailable") {
 		return undefined;
 	}
-	if (status === "callable") {
-		return `History: use ${negotiated.historyToolName} (callable via tool scripts) to search or read earlier turns.`;
-	}
-	return status === "deferred"
-		? `History: use ${negotiated.historyToolName} (deferred) to search or read earlier turns.`
-		: `History: use ${negotiated.historyToolName} to search or read earlier turns.`;
+	return `History: use ${formatDurableToolReference(negotiated.historyToolName, status)} to search or read earlier turns.`;
 }
 
 function formatResetLine(
@@ -536,15 +523,14 @@ function formatResetLine(
 	negotiated: NegotiatedPosthorseComposition,
 ): string | undefined {
 	if (negotiated.resetDelegateTool !== undefined) {
-		const status = toolStatus(agent, negotiated.resetDelegateTool);
+		const status = durableToolStatus(agent, negotiated.resetDelegateTool);
 		return status === "direct" || status === "callable"
 			? `${negotiated.resetDelegateTool} is only when the person asks for a fresh context; never trigger it proactively.`
 			: undefined;
 	}
-	const status = toolStatus(agent, negotiated.resetToolName);
+	const status = durableToolStatus(agent, negotiated.resetToolName);
 	if (status === "direct" || status === "deferred") {
-		const suffix = status === "deferred" ? " (deferred)" : "";
-		return `${negotiated.resetToolName}${suffix} is an optional clean reset when a fresh context helps.`;
+		return `${formatDurableToolReference(negotiated.resetToolName, status)} is an optional clean reset when a fresh context helps.`;
 	}
 	return undefined;
 }
@@ -562,14 +548,72 @@ async function loadSafeNotesIndex(
 	}
 }
 
-function rolloverGuidance(compaction: ReturnType<typeof resolveAgentCompaction>): string {
-	if (!compaction.enabled) {
+function rolloverGuidance(
+	budget: DurableBudget,
+	providerSummary: "prefix" | "window" | undefined,
+): string {
+	if (budget.state === "disabled") {
 		return "Automatic context rollover is disabled for this conversation.";
 	}
-	if (compaction.providerSummary !== undefined) {
-		return `Automatic context rollover preserves a recent tail. Provider summary: ${compaction.providerSummary} on supported models.`;
+	if (budget.contextWindow === undefined) {
+		return "Automatic context rollover applies when the active model context window supports automatic rollover; the active model's context capacity is not known until the host resolves it.";
+	}
+	if (providerSummary !== undefined) {
+		return `Automatic context rollover preserves a recent tail. Provider summary: ${providerSummary} on supported models.`;
 	}
 	return "Automatic context rollover preserves a recent tail without summarizing, so the context window is not a deadline.";
+}
+
+function contextRemainingGuidanceLine(status: DurableToolStatus): string | undefined {
+	if (status === "unavailable") {
+		return undefined;
+	}
+	return `Call ${formatDurableToolReference("get_context_remaining", status)} before reporting remaining capacity; never guess from response-token limits.`;
+}
+
+async function softReminderSentence(
+	input: PromptInput<ToolRegistration>,
+	primitives: PosthorseDurablePrimitives,
+	compaction: DurableCompactionResolution,
+	notesStatus: DurableToolStatus,
+	budget: DurableBudget,
+	context: PosthorseContext,
+): Promise<string | undefined> {
+	if (
+		notesStatus === "unavailable" ||
+		!compaction.enabled ||
+		budget.state === "disabled" ||
+		!hostSoftReminderConfigured(compaction)
+	) {
+		return undefined;
+	}
+	const state = await input.read.snapshot(primitives.AgentDoc, input.conversationId, context);
+	const key = hostSoftReminderKey(state);
+	if (key === "") {
+		// The host marked this budget's reminder suppressed; emit no reminder sentence.
+		return undefined;
+	}
+	if (key !== undefined && key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
+		return POSTHORSE_SOFT_REMINDER_TEXT;
+	}
+	return "One routine task-note update reminder may arrive near the rollover line.";
+}
+
+async function notesGuidanceLine(
+	input: PromptInput<ToolRegistration>,
+	docs: PosthorseDurableNoteDocs,
+	negotiated: NegotiatedPosthorseComposition,
+	notesStatus: DurableToolStatus,
+	context: PosthorseContext,
+): Promise<string | undefined> {
+	if (notesStatus === "unavailable") {
+		return undefined;
+	}
+	const notesIndex = negotiated.registerNotesTool
+		? await loadSafeNotesIndex(input, docs, context)
+		: undefined;
+	const noteCount = notesIndex === undefined ? 0 : notesIndex.entries.length;
+	return formatNotesLine(negotiated.notesToolName, notesStatus, noteCount);
 }
 
 async function renderGuidanceSection(
@@ -578,58 +622,69 @@ async function renderGuidanceSection(
 	docs: PosthorseDurableNoteDocs,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
-	compactionOption: CompactionSettingsOption,
+	options: Pick<PosthorseDurableOptions, "compaction" | "models">,
 	context: PosthorseContext,
 ): Promise<string | undefined> {
-	const lines: string[] = [];
-	const compaction = resolveAgentCompaction(
+	const agent = input.agent;
+	const compaction = resolveCompaction(
+		primitives,
 		input,
-		input.agent,
+		agent,
 		peer,
 		negotiated,
-		compactionOption,
+		options.compaction,
 	);
-	const notesStatus = toolStatus(input.agent, negotiated.notesToolName);
+	const models = configuredDurableModels(options.models);
+	const model = models === undefined ? undefined : resolveAgentModel(models, agent);
+	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const budget = durableBudget(compaction, contextWindow);
+	const providerSummary = effectiveProviderSummary(
+		compaction.providerSummary,
+		model,
+		primitives.providerSummaryScope,
+	);
+	const lines: string[] = [];
+	const notesStatus = durableToolStatus(agent, negotiated.notesToolName);
 	if (negotiated.compactionMode !== "off") {
-		lines.push(rolloverGuidance(compaction));
-		if (
-			notesStatus !== "unavailable" &&
-			compaction.enabled &&
-			hostSoftReminderConfigured(compaction)
-		) {
-			const state = await input.read.snapshot(
-				primitives.AgentDoc,
-				input.conversationId,
-				context,
-			);
-			lines.push(
-				hostSoftReminderKey(state)?.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX) === true
-					? POSTHORSE_SOFT_REMINDER_TEXT
-					: "One routine task-note update reminder may arrive near the rollover line.",
-			);
+		lines.push(rolloverGuidance(budget, providerSummary));
+		const reminder = await softReminderSentence(
+			input,
+			primitives,
+			compaction,
+			notesStatus,
+			budget,
+			context,
+		);
+		if (reminder !== undefined) {
+			lines.push(reminder);
 		}
 	}
-	if (notesStatus !== "unavailable") {
-		const notesIndex = negotiated.registerNotesTool
-			? await loadSafeNotesIndex(input, docs, context)
-			: undefined;
-		const noteCount = notesIndex === undefined ? 0 : notesIndex.entries.length;
-		const notesLine = formatNotesLine(negotiated.notesToolName, notesStatus, noteCount);
-		if (notesLine !== undefined) {
-			lines.push(notesLine);
-		}
+	const notesLine = await notesGuidanceLine(input, docs, negotiated, notesStatus, context);
+	if (notesLine !== undefined) {
+		lines.push(notesLine);
 	}
-	const historyLine = formatHistoryLine(input.agent, negotiated);
+	const historyLine = formatHistoryLine(agent, negotiated);
 	if (historyLine !== undefined) {
 		lines.push(historyLine);
 	}
-	const resetLine = formatResetLine(input.agent, negotiated);
+	const resetLine = formatResetLine(agent, negotiated);
 	if (resetLine !== undefined) {
 		lines.push(resetLine);
 	}
-	if (toolStatus(input.agent, "get_context_remaining") !== "unavailable") {
+	const remainingLine = contextRemainingGuidanceLine(
+		durableToolStatus(agent, "get_context_remaining"),
+	);
+	if (remainingLine !== undefined) {
+		lines.push(remainingLine, "No routine budget checks are needed.");
+	}
+	if (negotiated.compactionMode !== "off" && budget.state !== "disabled") {
+		const afterRollover =
+			notesStatus === "unavailable"
+				? "After rollover, verify live state before stateful or external work."
+				: "After rollover, restore relevant notes and todos, then verify live state before stateful or external work.";
 		lines.push(
-			"Call get_context_remaining before reporting remaining capacity; never guess from response-token limits.",
+			'Do not reduce scope, skip steps or verification, or write a final summary because rollover is near, and do not wait for the user to say "continue". Finish when the requested work and its verification are complete, or report a genuine blocker.',
+			`${afterRollover} History keeps prior turns; automatic handoffs record inputs, not progress.`,
 		);
 	}
 	return lines.length > 0 ? lines.join("\n") : undefined;
@@ -648,52 +703,38 @@ export function createPosthorseDurableExtensionWithPrimitives(
 	const extensionName = options.extensionName ?? "posthorse";
 	const docs = createDurableNoteDocs(primitives);
 	const tools: PosthorseToolRegistration[] = [];
+	const toolOptions = { ...options, direct: negotiated.directTools };
 
 	if (negotiated.registerNotesTool) {
-		tools.push(
-			createDurableNotesTool(primitives, docs, negotiated.notesToolName, {
-				direct: negotiated.directTools,
-				...(options.maxNoteBytes === undefined
-					? {}
-					: { maxNoteBytes: options.maxNoteBytes }),
-			}),
-		);
+		tools.push(createDurableNotesTool(primitives, docs, negotiated.notesToolName, toolOptions));
 	}
 	if (negotiated.registerHistoryTool) {
-		tools.push(
-			createDurableHistoryTool(primitives, negotiated.historyToolName, {
-				direct: negotiated.directTools,
-			}),
-		);
+		tools.push(createDurableHistoryTool(primitives, negotiated.historyToolName, toolOptions));
 	}
 	if (negotiated.registerResetTool) {
-		tools.push(createResetTool(primitives, negotiated.resetToolName, negotiated.directTools));
+		tools.push(
+			createResetTool(primitives, peer, negotiated, negotiated.resetToolName, toolOptions),
+		);
 	}
 	if (negotiated.registerContextRemainingTool) {
-		tools.push(
-			createContextRemainingTool(primitives, peer, negotiated, {
-				direct: negotiated.directTools,
-				...(options.models === undefined ? {} : { models: options.models }),
-				...(options.compaction === undefined ? {} : { compaction: options.compaction }),
-			}),
-		);
+		tools.push(createContextRemainingTool(primitives, peer, negotiated, toolOptions));
 	}
 
 	const guidanceSection = primitives.section(negotiated.sectionKey, (input, context) =>
-		renderGuidanceSection(
-			input,
-			primitives,
-			docs,
-			peer,
-			negotiated,
-			options.compaction,
-			context,
-		),
+		renderGuidanceSection(input, primitives, docs, peer, negotiated, options, context),
 	);
 	const hooks =
 		negotiated.compactionMode === "off"
 			? []
-			: [createBeforeCompactHook(primitives, docs, negotiated, options.roamInputHelpers)];
+			: [
+					createBeforeCompactHook(
+						primitives,
+						docs,
+						negotiated,
+						options.roamInputHelpers,
+						options,
+					),
+				];
 
 	return primitives.defineExtension({
 		name: extensionName,

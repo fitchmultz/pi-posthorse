@@ -149,6 +149,58 @@ await test("/new-context resets without starting a run and points to notes from 
 	assert.equal(h.session.isIdle, true);
 });
 
+for (const initial of ["missing", "existing"]) {
+	await test(`/new-context keeps the latest note after a keyed clear of an initially ${initial} note is replayed`, async (t) => {
+		const h = await fixture(t, { keepRecentTokens: 1 });
+		const clear = { op: "write", path: "task.md", content: "", idempotencyKey: "clear" };
+		const dir = join(h.cwd, ".pi", "notes");
+		const path = join(dir, clear.path);
+		if (initial === "existing") {
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(path, "prior");
+		}
+		h.faux.setResponses([
+			toolTurn(fauxToolCall("notes", clear)),
+			toolTurn(fauxToolCall("notes", { op: "write", path: clear.path, content: "latest" })),
+			toolTurn(fauxToolCall("notes", clear)),
+			fauxAssistantMessage("Done."),
+		]);
+		await h.session.prompt("Update the task note.");
+		const receipt =
+			initial === "missing" ? "No note at task.md; nothing to clear." : `Wrote ${path}`;
+		assert.deepEqual(toolResults(h.sessionManager, "notes").map(textOf), [
+			receipt,
+			`Wrote ${path}`,
+			receipt,
+		]);
+		assert.equal(readFileSync(path, "utf8"), "latest");
+		await h.session.prompt("/new-context");
+		assert.match(
+			requireValue(boundaries(h).at(-1)).summary,
+			/Active note \(written\): task\.md/,
+		);
+	});
+}
+
+await test("/new-context uses recorded effects for keyed notes nested in codemode", async (t) => {
+	const h = await fixture(t, { keepRecentTokens: 1, extension: createCodemodeExtension() });
+	h.session.setActiveToolsByName([...h.session.getActiveToolNames(), "codemode"]);
+	const clear =
+		'await tools.notes({op:"write",path:"task.md",content:"",idempotencyKey:"clear"});';
+	const write =
+		'await tools.notes({op:"write",path:"task.md",content:"latest",idempotencyKey:"write"});';
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("codemode", { code: `${clear}\n${write}` })),
+		toolTurn(fauxToolCall("codemode", { code: clear })),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Update the task note.");
+	assert.equal(toolResult(h, "codemode").isError, false);
+	assert.equal(readFileSync(join(h.cwd, ".pi", "notes", "task.md"), "utf8"), "latest");
+	await h.session.prompt("/new-context");
+	assert.match(requireValue(boundaries(h).at(-1)).summary, /Active note \(written\): task\.md/);
+});
+
 await test("/new-context sends optional text once, as a user message after resetting", async (t) => {
 	const nextRun = afterNextRun();
 	const h = await fixture(t, {
@@ -396,8 +448,8 @@ await test("/new-context on a short official-host window leaves it unchanged and
 	await h.session.prompt("/new-context");
 	await h.session.prompt("/new-context do not send");
 	assert.deepEqual(notices, [
-		"This Pi host can't reset this short window. Your context is unchanged.",
-		"This Pi host can't reset this short window. Your context is unchanged; no message was sent.",
+		"Pi found no earlier safe cut to compact. Your context is unchanged.",
+		"Pi found no earlier safe cut to compact. Your context is unchanged; no message was sent.",
 	]);
 	assert.deepEqual(h.sessionManager.buildSessionProjection().messages, before);
 	assert.equal(boundaries(h).length, 0);
@@ -884,17 +936,23 @@ await test("history explains search and read paging through Pi's tool validation
 		"history",
 	);
 	assert.equal(requireValue(plainRead).isError, false);
-	assert.equal(requireValue(smallRead).isError, false);
-	assert.deepEqual(smallRead?.content, plainRead?.content);
-	assert.deepEqual(smallRead?.details, plainRead?.details);
-	assert.equal(requireValue(largeRead).isError, false, textOf(largeRead));
-	assert.equal(textOf(largeRead).split("\n[Omit limit")[0], textOf(plainRead));
-	assert.match(textOf(largeRead), /\[Omit limit for history read/);
-	assert.deepEqual(
-		requireValue(largeRead).content.filter((part) => part.type === "image"),
-		[FIXTURE_PNG],
-	);
-	assert.deepEqual(largeRead?.details, plainRead?.details);
+	const plainDetails = record(plainRead?.details);
+	const { footerLength } = plainDetails;
+	assert.ok(typeof footerLength === "number");
+	const limitHint =
+		"\n[Omit limit for history read. It sets the search result count, not the read page size.]";
+	for (const read of [requireValue(smallRead), requireValue(largeRead)]) {
+		assert.equal(read.isError, false, textOf(read));
+		assert.equal(textOf(read), textOf(plainRead) + limitHint);
+		assert.deepEqual(
+			read.content.filter((part) => part.type === "image"),
+			[FIXTURE_PNG],
+		);
+		assert.deepEqual(read.details, {
+			...plainDetails,
+			footerLength: footerLength + limitHint.length,
+		});
+	}
 	assert.equal(requireValue(badSearch).isError, true);
 	assert.match(textOf(badSearch), /history search limit must be between 1 and 50/i);
 	assert.match(textOf(nextSearch), /PAGING_HIT first/);

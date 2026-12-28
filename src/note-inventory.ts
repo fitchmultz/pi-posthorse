@@ -2,10 +2,11 @@ import type { Stats } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BoundedCache, matchesStat } from "./bounded-cache.ts";
-import { presentText } from "./contracts.ts";
-import { ignoreMissingPath, isHiddenNoteName } from "./files.ts";
+import { errorCode, presentText } from "./contracts.ts";
+import { isHiddenNoteName } from "./files.ts";
 import {
 	canonicalPath,
+	forksDirectory,
 	inside,
 	notePath,
 	scopeDirectory,
@@ -17,8 +18,15 @@ import { fileIdentity } from "./note-snapshots.ts";
 export type NoteFile = NoteIdentity & { readonly path: string };
 /** Maximum overlapped stats; 256 measured equivalent on the 212,751-note tree and faster on small temp trees. */
 const WALK_BATCH = 256;
+/** A dangling alias or symlink loop cannot be inventoried; skip it without aborting the walk. */
+function ignoreMissingOrLoop(error: unknown): undefined {
+	const code = errorCode(error);
+	if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") {
+		throw error instanceof Error ? error : new Error(String(error));
+	}
+}
 function statIfPresent(path: string) {
-	return stat(path).catch(ignoreMissingPath);
+	return stat(path).catch(ignoreMissingOrLoop);
 }
 
 type Entry = {
@@ -190,7 +198,7 @@ type WalkState = {
 };
 function allowedTarget(scope: NoteScope, notice: (text: string) => void) {
 	if (scope.scope === "") {
-		const managed = canonicalPath(join(scope.root, ".forks"));
+		const managed = canonicalPath(forksDirectory(scope.root));
 		return (path: string) => !inside(managed, path);
 	}
 	const root = canonicalPath(scopeDirectory(scope));
@@ -207,7 +215,7 @@ function allowedTarget(scope: NoteScope, notice: (text: string) => void) {
  * dangling aliases, and resolve aliases again even when their target identity matches. */
 async function walk(directory: string, info: NoteIdentity, state: WalkState): Promise<void> {
 	state.signal?.throwIfAborted();
-	const root = await realpath(directory).catch(ignoreMissingPath);
+	const root = await realpath(directory).catch(ignoreMissingOrLoop);
 	if (root === undefined) {
 		state.cache.remove(directory);
 		return;
@@ -215,7 +223,7 @@ async function walk(directory: string, info: NoteIdentity, state: WalkState): Pr
 	if (state.ancestors.has(root) || !state.allowed(root)) {
 		return;
 	}
-	const entries = await state.cache.entries(directory, info).catch(ignoreMissingPath);
+	const entries = await state.cache.entries(directory, info).catch(ignoreMissingOrLoop);
 	if (entries === undefined) {
 		state.cache.remove(directory);
 		return;

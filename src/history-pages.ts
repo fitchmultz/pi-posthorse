@@ -10,7 +10,7 @@ import { textResult, type TextResult } from "./ui/display.ts";
 import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
 import { cursorFor as cursorAt } from "./history-cursor.ts";
 import { entrySkills } from "./history-entries.ts";
-import { MAX_SEARCH_LIMIT, type HistoryParams } from "./history.ts";
+import type { HistoryParams } from "./history.ts";
 import type { HistoryMatches } from "./history-search.ts";
 import type { PageAccess } from "./paging.ts";
 
@@ -93,21 +93,23 @@ export function searchPage(
 				(hit) => searchFooter(cursorAt(matches.key, hit, hit.text.length)).length,
 			),
 		);
-		if (reserve >= chars) {
-			pages.error(host, "History entry id is too large for pagination.");
-		}
 		const skippedNote =
-			matches.skipped > 0 && (params.cursor === undefined || params.cursor === "")
+			matches.skipped > 0 && matches.cursor === undefined
 				? `\n[Skipped ${matches.skipped} match${matches.skipped === 1 ? "" : "es"} already in your active context.]`
 				: "";
-		const page = searchParts(matches, chars - reserve - skippedNote.length);
+		const offsetNote = (params.offset ?? 0) > 0 ? "\n[Search uses cursor, not offset.]" : "";
+		const notes = skippedNote + offsetNote;
+		const available = chars - reserve - notes.length;
+		if (available <= 0) {
+			pages.error(host, "History entry id is too large for pagination.");
+		}
+		const page = searchParts(matches, available);
 		const body =
 			page.parts.length > 0
 				? page.parts.join("\n")
 				: `No history matches "${excerpt(params.query ?? "", 200)}".`;
 		const tail =
-			skippedNote +
-			(page.continuation.kind === "more" ? searchFooter(page.continuation.next) : "");
+			notes + (page.continuation.kind === "more" ? searchFooter(page.continuation.next) : "");
 		return textResult(body + tail, [], {
 			kind: "history-search",
 			entries: [...page.spans],
@@ -131,11 +133,15 @@ function readOffsets(
 	if (imageOffset > item.images.length) {
 		return `Image offset ${imageOffset} is past the end of history entry "${shownId}" (${item.images.length} images). ${restart}`;
 	}
-	if (
-		offset > item.text.length ||
-		(offset === item.text.length && imageOffset === item.images.length)
-	) {
+	if (offset > item.text.length) {
 		return `Offset ${offset} is past the end of history entry "${shownId}" (${item.text.length} chars). ${restart}`;
+	}
+	if (offset === item.text.length && imageOffset === item.images.length) {
+		const images =
+			item.images.length > 0
+				? `, ${item.images.length} image${item.images.length === 1 ? "" : "s"}`
+				: "";
+		return `End of history entry "${shownId}" (${item.text.length} chars${images}). ${restart}`;
 	}
 	return { offset, imageOffset };
 }
@@ -233,17 +239,19 @@ export function historyReadPage(
 				? `\nMore remains; call history read with id "${shownId}" and offset ${continuation.next.offset}${item.images.length > 0 ? ` and imageOffset ${continuation.next.imageOffset}` : ""}.`
 				: "";
 		const limitHint =
-			(params.limit ?? 0) > MAX_SEARCH_LIMIT
+			params.limit !== undefined
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
 		const speaker = offset > 0 ? `${item.label} ` : "";
 		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)}${tag} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
+		const footerLength = more.length + limitHint.length;
 		return textResult(
 			`${header}${item.text.slice(offset, end)}${unavailable}${more}${limitHint}`,
 			images,
 			{
 				kind: "history-read",
 				headerLength: header.length,
+				...(footerLength > 0 ? { footerLength } : {}),
 				offset,
 				end,
 				total: item.text.length,
