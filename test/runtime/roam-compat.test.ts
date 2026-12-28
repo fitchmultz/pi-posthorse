@@ -346,7 +346,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				"Read task note",
 				path,
 			),
-			/v3 · 13 bytes.*Plan.*Partial read: characters 0–4 of 13\.<\/footer>/su,
+			/v3 · 13 bytes.*Plan.*Partial read: characters 1–4 of 13\.<\/footer>/su,
 		);
 		const tail = check(
 			"notes",

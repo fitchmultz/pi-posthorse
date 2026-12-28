@@ -1,4 +1,5 @@
 import { Meter } from "@earendil-works/elanor-react";
+import { formatNumber } from "@earendil-works/pi-roam/v1";
 import { useMessages } from "@earendil-works/pi-roam/v1/web";
 import type {
 	CardCall,
@@ -116,7 +117,8 @@ function ReadPage({ output, path, offset }: { output: string; path: string; offs
 	const [, start, end, total] = footer ?? [];
 	let caption: string | undefined;
 	if (start !== undefined && end !== undefined && total !== undefined) {
-		caption = t("partial", start, end, total);
+		const first = count(start);
+		caption = t("partial", count(end) > first ? formatNumber(first + 1) : start, end, total);
 	} else if (offset > 0 && page.length > 0) {
 		caption = t("tail", offset + 1, offset + page.length);
 	}
