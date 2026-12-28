@@ -1,0 +1,106 @@
+import { classifyBoundary, type BoundaryKind } from "./boundary.ts";
+import {
+	AUTO_HANDOFF_PREFIX,
+	isRecord,
+	optionalString,
+	stripDurableSummaryEnvelope,
+	unknownArray,
+} from "./core-contracts.ts";
+
+export type UniversalBoundaryKind = BoundaryKind | "reset";
+export type UniversalBoundaryRecord = {
+	readonly source: "coding-agent" | "durable";
+	readonly kind: UniversalBoundaryKind;
+	readonly reason: string | undefined;
+	readonly window: boolean;
+	readonly chainsAncestry: boolean;
+	readonly freshGuidance: boolean;
+	readonly firstKeptId: string | number | null;
+	readonly providerSummaryBlocked: boolean;
+	readonly summaryText: string;
+};
+
+function userText(model: unknown): string {
+	const message = unknownArray(model)?.find((item) => isRecord(item) && item.role === "user");
+	if (!isRecord(message)) {
+		return "";
+	}
+	const { content } = message;
+	return (
+		optionalString(content) ??
+		unknownArray(content)
+			?.map((part) =>
+				isRecord(part) && part.type === "text" ? optionalString(part.text) : undefined,
+			)
+			.join("") ??
+		""
+	);
+}
+
+function codingAgentBoundary(
+	entry: Readonly<Record<string, unknown>>,
+): UniversalBoundaryRecord | undefined {
+	const summaryText = optionalString(entry.summary) ?? "";
+	const boundary = classifyBoundary({
+		type: "compaction",
+		summary: summaryText,
+		details: entry.details,
+		providerSummary: entry.providerSummary,
+	});
+	if (boundary === undefined) {
+		return;
+	}
+	return {
+		...boundary,
+		source: "coding-agent",
+		reason: isRecord(entry.details) ? optionalString(entry.details.reason) : undefined,
+		firstKeptId: optionalString(entry.firstKeptEntryId) ?? null,
+		providerSummaryBlocked: !boundary.freshGuidance,
+		summaryText,
+	};
+}
+
+export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryRecord | undefined {
+	if (!isRecord(entry)) {
+		return;
+	}
+	if (entry.type === "compaction") {
+		return codingAgentBoundary(entry);
+	}
+	if (entry.kind !== "pi.compaction" && entry.kind !== "pi.reset") {
+		return;
+	}
+	const base = {
+		source: "durable",
+		freshGuidance: true,
+		firstKeptId:
+			typeof entry.head === "number" ? entry.head : (optionalString(entry.head) ?? null),
+		providerSummaryBlocked: false,
+	} as const;
+	const text = userText(entry.model);
+	if (entry.kind === "pi.reset") {
+		return {
+			...base,
+			kind: "reset",
+			reason: "reset",
+			window: true,
+			chainsAncestry: false,
+			summaryText: text,
+		};
+	}
+	const reason = isRecord(entry.data) ? entry.data.reason : undefined;
+	if (reason !== "threshold" && reason !== "overflow" && reason !== "manual") {
+		return;
+	}
+	const { body } = stripDurableSummaryEnvelope(text);
+	const handoff = body.startsWith(AUTO_HANDOFF_PREFIX);
+	const kind = reason === "manual" ? "rollover" : "automatic";
+	return {
+		...base,
+		kind: handoff ? kind : "native",
+		reason,
+		window: handoff,
+		chainsAncestry: handoff,
+		summaryText: body,
+	};
+}

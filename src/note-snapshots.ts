@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, hash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import {
 	copyFile,
@@ -309,7 +309,7 @@ async function deadPublisher(
 	marker: string,
 	attempt: ClaimAttempt,
 ): Promise<boolean> {
-	const match = /^([1-9]\d*)-[\da-f-]{36}$/u.exec(marker);
+	const match = /^([1-9]\d*)-[\da-f-]{36}(?:-([\da-f]{64}|unknown))?$/u.exec(marker);
 	if (match === null) {
 		return false;
 	}
@@ -319,12 +319,14 @@ async function deadPublisher(
 	} catch (error) {
 		return errorCode(error) === "ESRCH";
 	}
-	const recorded = await readFile(join(claim, marker), "utf8");
-	if (recorded === "") {
+	// A takeover renames the previous marker, so its new owner's start is in the name.
+	const takeover = match[2];
+	const recorded = takeover ?? (await readFile(join(claim, marker), "utf8"));
+	if (recorded === "" || takeover === "unknown") {
 		return false;
 	}
 	const live = pid === process.pid ? attempt.start : await processStart(pid, attempt.deadline);
-	return live !== "" && recorded !== live;
+	return live !== "" && recorded !== (takeover === undefined ? live : hash("sha256", live));
 }
 async function isUnmarkedClaim(claim: string): Promise<boolean> {
 	const info = await lstat(claim).catch(ignoreMissingPath);
@@ -355,7 +357,7 @@ async function recoverClaim(claim: string, attempt: ClaimAttempt): Promise<void>
 			await unlink(join(claim, marker));
 		} else {
 			// An unmarked legacy claim cannot be distinguished from a paused older publisher.
-			throw Object.assign(new Error(`Manifest already claimed: ${claim}`), {
+			throw Object.assign(new Error(`Publication already claimed: ${claim}`), {
 				code: "EEXIST",
 			});
 		}
@@ -376,32 +378,90 @@ async function tryClaim(claim: string, attempt: ClaimAttempt): Promise<string | 
 	return installClaim(claim, attempt.start);
 }
 
+async function tryMutationClaim(claim: string, attempt: ClaimAttempt): Promise<string | undefined> {
+	const owner = `${process.pid}-${randomUUID()}`;
+	const info = await lstat(claim).catch(ignoreMissingPath);
+	if (info !== undefined) {
+		// POSIX rename can replace an empty directory. Preserve legacy unmarked claims.
+		if (!info.isDirectory()) {
+			return undefined;
+		}
+		try {
+			const markers = await readdir(claim);
+			const [marker] = markers;
+			if (
+				markers.length !== 1 ||
+				marker === undefined ||
+				!(await deadPublisher(claim, marker, attempt))
+			) {
+				return undefined;
+			}
+			// Only one reaper can rename this exact dead owner's marker. Renaming the
+			// directory itself here could instead steal a live successor's claim.
+			const start = attempt.start === "" ? "unknown" : hash("sha256", attempt.start);
+			const successor = join(claim, `${owner}-${start}`);
+			await rename(join(claim, marker), successor);
+			return successor;
+		} catch (error) {
+			ignoreMissingPath(error);
+			return undefined;
+		}
+	}
+	const staged = publicationTemporaryPath(claim);
+	await mkdir(staged);
+	let marked = false;
+	try {
+		await writeFile(join(staged, owner), attempt.start, { flag: "wx" });
+		marked = true;
+		await rename(staged, claim);
+		return join(claim, owner);
+	} catch (error) {
+		await rm(staged, { recursive: true, force: true });
+		const code = errorCode(error);
+		if (
+			marked &&
+			(code === "ENOTEMPTY" ||
+				code === "EEXIST" ||
+				(process.platform === "win32" && (code === "EPERM" || code === "EACCES")))
+		) {
+			return undefined;
+		}
+		throw error;
+	}
+}
+
 // A suspended owner keeps its claim, but cannot hold our local mutation queue forever.
 const CLAIM_WAIT_MS = 1_000;
-async function claimManifest(path: string, claim: string): Promise<string | undefined> {
+async function claimPublication(claim: string, path?: string): Promise<string | undefined> {
 	const deadline = performance.now() + CLAIM_WAIT_MS;
 	let delay = 10;
-	while (!(await lstat(path).catch(ignoreMissingPath))) {
+	for (;;) {
+		if (path !== undefined && (await lstat(path).catch(ignoreMissingPath))) {
+			return undefined;
+		}
 		const start = await publisherStart(deadline);
 		// A slow identity lookup can exhaust the wait budget without any contention.
-		const marker = await tryClaim(claim, { start, deadline });
+		const marker =
+			path === undefined
+				? await tryMutationClaim(claim, { start, deadline })
+				: await tryClaim(claim, { start, deadline });
 		if (marker !== undefined) {
 			return marker;
 		}
 		if (performance.now() >= deadline) {
-			if (await lstat(path).catch(ignoreMissingPath)) {
+			if (path !== undefined && (await lstat(path).catch(ignoreMissingPath))) {
 				return undefined;
 			}
 			if (await isUnmarkedClaim(claim)) {
 				throw Object.assign(
 					new Error(
-						`Manifest claim ${claim} has no owner metadata and cannot be verified stale. Confirm no other Pi process is publishing ${path}, then remove that directory and retry.`,
+						`Publication claim ${claim} has no owner metadata and cannot be verified stale. Confirm no other Pi process is using it, then remove that directory and retry.`,
 					),
 					{ code: "EBUSY" },
 				);
 			}
 			throw Object.assign(
-				new Error(`Timed out waiting for manifest publication at ${path}.`),
+				new Error(`Timed out waiting for publication at ${path ?? claim}.`),
 				{
 					code: "EBUSY",
 				},
@@ -410,7 +470,6 @@ async function claimManifest(path: string, claim: string): Promise<string | unde
 		await setTimeout(Math.min(delay, remainingMs(deadline)));
 		delay *= 2;
 	}
-	return undefined;
 }
 async function installClaim(claim: string, start: string): Promise<string | undefined> {
 	// Stage the complete owner marker in one sibling file, then reserve the claim with an
@@ -456,6 +515,45 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 		throw error;
 	}
 }
+/** An optional create-only target lets waiting manifest publishers accept an earlier winner. */
+export async function withPublicationClaim(
+	claim: string,
+	publish: () => Promise<void>,
+	createOnly?: string,
+): Promise<boolean> {
+	const marker = await claimPublication(claim, createOnly);
+	if (marker === undefined) {
+		return false;
+	}
+	if (createOnly === undefined) {
+		try {
+			await publish();
+			return true;
+		} finally {
+			const released = publicationTemporaryPath(claim);
+			await rename(claim, released);
+			await rm(released, { recursive: true, force: true });
+		}
+	}
+	try {
+		// A competing publisher may have finished just before we acquired the claim.
+		if (await lstat(createOnly).catch(ignoreMissingPath)) {
+			return false;
+		}
+		await publish();
+		return true;
+	} finally {
+		await unlink(marker).catch(ignoreMissingPath);
+		await rmdir(claim).catch((error: unknown) => {
+			// Another publisher may already own the nonempty successor.
+			const code = errorCode(error);
+			if (code !== "ENOTEMPTY" && code !== "EEXIST") {
+				ignoreMissingPath(error);
+			}
+		});
+	}
+}
+
 /** A link publishes complete bytes without replacing a competing writer's manifest. */
 async function publishManifest(temporary: string, path: string): Promise<boolean> {
 	try {
@@ -471,30 +569,9 @@ async function publishManifest(temporary: string, path: string): Promise<boolean
 		}
 	}
 	// Queue local creators on the fork directory (saveAdoption holds the manifest queue).
-	return withFileMutationQueue(dirname(path), async () => {
-		const claim = `${path}.claim`;
-		const marker = await claimManifest(path, claim);
-		if (marker === undefined) {
-			return false;
-		}
-		try {
-			// A competing publisher may have finished just before we acquired the claim.
-			if (await lstat(path).catch(ignoreMissingPath)) {
-				return false;
-			}
-			await rename(temporary, path);
-			return true;
-		} finally {
-			await unlink(marker).catch(ignoreMissingPath);
-			await rmdir(claim).catch((error: unknown) => {
-				// Another publisher may already own the nonempty successor.
-				const code = errorCode(error);
-				if (code !== "ENOTEMPTY" && code !== "EEXIST") {
-					ignoreMissingPath(error);
-				}
-			});
-		}
-	});
+	return withFileMutationQueue(dirname(path), () =>
+		withPublicationClaim(`${path}.claim`, () => rename(temporary, path), path),
+	);
 }
 /** Empty initialized scopes publish their manifest when the first note is created. */
 export async function ensureManifest(

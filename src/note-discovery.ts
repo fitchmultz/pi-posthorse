@@ -2,7 +2,7 @@ import { readdir, stat } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { presentText, type EntryLike } from "./contracts.ts";
-import { ignoreMissingPath, isPublicationTemporaryName } from "./files.ts";
+import { ignoreMissingPath, isHiddenNoteName } from "./files.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import type { NoteFile } from "./note-inventory.ts";
 import {
@@ -13,6 +13,7 @@ import {
 	sameIdentity,
 } from "./note-snapshots.ts";
 import {
+	canonicalPath,
 	noteRelative,
 	sameScope,
 	scopeDirectory,
@@ -132,11 +133,11 @@ async function readReference(
 	signal: AbortSignal | undefined,
 	sourceEntries: readonly EntryLike[],
 ): Promise<DiscoveredNote | undefined> {
-	if (isPublicationTemporaryName(basename(path))) {
+	if (isHiddenNoteName(basename(path))) {
 		return;
 	}
 	const target = await session.access(path, { signal, sourceEntries });
-	if (target.kind === "own") {
+	if (target.kind === "own" || isHiddenNoteName(basename(canonicalPath(target.path)))) {
 		return;
 	}
 	const info = await stat(target.path).catch(ignoreMissingPath);

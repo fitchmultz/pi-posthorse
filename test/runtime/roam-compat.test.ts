@@ -1,0 +1,921 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import {
+	createModels,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+} from "@earendil-works/pi-ai";
+import { AUTO_HANDOFF_PREFIX } from "../../src/core-contracts.ts";
+import {
+	buildDurableRecoveryRecord,
+	createDefaultPeerCapabilities,
+	createPosthorseDurableExtension,
+} from "../../src/durable/index.ts";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
+const PI_ROAM_BIN = join(REPO_ROOT, "node_modules/.bin/pi-roam");
+const TEST_TIMEOUT_MS = 30_000;
+const TEARDOWN_TIMEOUT_MS = 10_000;
+
+function createBoundedContext(timeoutMs = TEST_TIMEOUT_MS): {
+	readonly context: typeof BACKGROUND_CONTEXT;
+	readonly dispose: () => void;
+} {
+	const controller = new AbortController();
+	const timer = setTimeout(
+		() => controller.abort(new Error(`roam-compat timeout after ${timeoutMs}ms`)),
+		timeoutMs,
+	);
+	timer.unref();
+	return {
+		context: withAbortSignal(controller.signal, BACKGROUND_CONTEXT),
+		dispose: () => {
+			clearTimeout(timer);
+			controller.abort();
+		},
+	};
+}
+
+async function teardownRoamTest(
+	harness: Awaited<ReturnType<typeof testHarness>> | undefined,
+	server: Awaited<ReturnType<typeof testServer>> | undefined,
+	bounded: ReturnType<typeof createBoundedContext>,
+	tempRoot: string,
+): Promise<void> {
+	let firstError: Error | undefined;
+	const capture = (error: unknown): void => {
+		if (firstError === undefined) {
+			firstError = error instanceof Error ? error : new Error(String(error));
+		}
+	};
+	const harnessTeardown = createBoundedContext(TEARDOWN_TIMEOUT_MS);
+	try {
+		try {
+			await harness?.close(harnessTeardown.context);
+		} catch (error) {
+			capture(error);
+		}
+	} finally {
+		harnessTeardown.dispose();
+	}
+	const serverTeardown = createBoundedContext(TEARDOWN_TIMEOUT_MS);
+	try {
+		try {
+			await server?.close(serverTeardown.context);
+		} catch (error) {
+			capture(error);
+		}
+	} finally {
+		serverTeardown.dispose();
+	}
+	bounded.dispose();
+	try {
+		await rm(tempRoot, { recursive: true, force: true });
+	} catch (error) {
+		capture(error);
+	}
+	if (firstError !== undefined) {
+		throw firstError;
+	}
+}
+
+/**
+ * Copy `{ roam, src, package.json }` to a temp directory without `node_modules/`.
+ * Works around `@earendil-works/chord@1.12.0` (`dist/node/plugins/build.js:761`), where
+ * `#regionOf(path)` matches the plugin repo's own `node_modules/` before `#publishedIn(path)`.
+ */
+async function stagePluginCopy(targetDir: string): Promise<void> {
+	await cp(join(REPO_ROOT, "roam"), join(targetDir, "roam"), { recursive: true });
+	await cp(join(REPO_ROOT, "src"), join(targetDir, "src"), { recursive: true });
+	await cp(join(REPO_ROOT, "package.json"), join(targetDir, "package.json"));
+}
+
+// Roam ships built-in plugins as .ts source under node_modules; register its strip-types hook first.
+await import("@earendil-works/pi-roam/v1/testing/register");
+const { builtInPlugin, TEST_MODEL_PROVIDER, testHarness, testServer } =
+	await import("@earendil-works/pi-roam/v1/testing");
+import type { Schema, Static } from "@earendil-works/pi-roam/v1";
+const { checkValue, until } = await import("@earendil-works/pi-roam/v1");
+const { ExpandedMention, InputAuthor, inputDraft } =
+	await import("@earendil-works/pi-roam/v1/harness");
+const { CompactionEntry, Harness, MemoryStorage, createRegistry, defineExtension, defineTool } =
+	await import("@earendil-works/pi-durable");
+
+function assertRoamValue<S extends Schema>(schema: S, value: unknown): asserts value is Static<S> {
+	const error = checkValue(schema, value);
+	assert.equal(error, undefined, error);
+}
+
+await test("pi-roam plugin check succeeds for repo root and clean checkout without dist/", async () => {
+	const output = execFileSync(PI_ROAM_BIN, ["plugin", "check", REPO_ROOT], {
+		encoding: "utf8",
+		timeout: 30_000,
+	});
+	assert.equal(output.includes("error"), false, output);
+
+	const cleanDir = await mkdtemp(join(tmpdir(), "posthorse-roam-check-nodist-"));
+	try {
+		await stagePluginCopy(cleanDir);
+		const cleanOutput = execFileSync(PI_ROAM_BIN, ["plugin", "check", cleanDir], {
+			encoding: "utf8",
+			timeout: 30_000,
+		});
+		assert.equal(cleanOutput.includes("error"), false, cleanOutput);
+	} finally {
+		await rm(cleanDir, { recursive: true, force: true });
+	}
+});
+
+await test("roam plugin loads cleanly, serves docs, isolates forks, preserves notes across restart, and runs zero-LLM rollover", async () => {
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-main-"));
+	const pluginCopy = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	let server: Awaited<ReturnType<typeof testServer>> | undefined;
+	let harness: Awaited<ReturnType<typeof testHarness>> | undefined;
+	try {
+		await stagePluginCopy(pluginCopy);
+		const serverPlugins = [pluginCopy, TEST_MODEL_PROVIDER];
+		const harnessPlugins = [
+			pluginCopy,
+			builtInPlugin("context"),
+			builtInPlugin("providers"),
+			builtInPlugin("docs"),
+			builtInPlugin("mentions"),
+		];
+		server = await testServer({ plugins: serverPlugins }, ctx);
+		harness = await testHarness(server, { plugins: harnessPlugins }, ctx);
+		const open = await harness.harness(ctx);
+		const root = await open.durable.root(ctx);
+		const agent = await root.agent(ctx);
+		const toolNames = agent.tools.map((tool) => tool.name);
+		const callableNames = agent.callable.map((tool) => tool.name);
+
+		assert.equal(toolNames.includes("notes"), true, `tools: ${toolNames.join(", ")}`);
+		assert.equal(toolNames.includes("get_context_remaining"), true);
+		assert.equal(toolNames.includes("handoff"), true, `tools: ${toolNames.join(", ")}`);
+		assert.equal(
+			callableNames.includes("pi__context__tools__search"),
+			true,
+			`callable: ${callableNames.join(", ")}`,
+		);
+		assert.equal(
+			callableNames.includes("pi__context__tools__read"),
+			true,
+			`callable: ${callableNames.join(", ")}`,
+		);
+		assert.equal(toolNames.includes("new_context"), false, "handoff is owned by pi.context");
+		assert.equal(toolNames.includes("history"), false, "history is owned by pi.context");
+		// Verify zero Posthorse tools were withheld (public Agent API + Roam install error arrays).
+		const posthorseExt = agent.extensions.find((ext) => ext.name === "posthorse");
+		assert.ok(posthorseExt !== undefined, "expected posthorse extension on resolved agent");
+		const exposedTools = new Set([...toolNames, ...callableNames]);
+		for (const tool of posthorseExt.tools ?? []) {
+			assert.equal(
+				exposedTools.has(tool.name),
+				true,
+				`expected posthorse tool "${tool.name}" in agent.tools or agent.callable`,
+			);
+		}
+		assert.deepEqual(harness.errors, []);
+		assert.deepEqual(server.errors, []);
+
+		// Docs read, notes write/read, get_context_remaining, and zero-withheld-tools check.
+		harness.respond([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "roam.md", content: "roam-state-v1" },
+						{ id: "rw1" },
+					),
+					fauxToolCall("get_context_remaining", {}, { id: "rc1" }),
+					fauxToolCall(
+						"codemode",
+						{
+							code: 'return await tools.pi__docs__tools__read({ doc: "posthorse" });',
+						},
+						{ id: "rd1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("roam ready"),
+		]);
+		const settled = await harness.ask("Check posthorse in Roam", ctx);
+		assert.equal(settled.status, "done");
+		const results = harness.results();
+		const notesWrite = results.find((item) => item.tool === "notes");
+		assert.ok(notesWrite !== undefined);
+		assert.equal(notesWrite.isError, false);
+		const remaining = results.find((item) => item.tool === "get_context_remaining");
+		assert.ok(remaining !== undefined);
+		assert.equal(remaining.isError, false);
+		assert.ok(remaining.text.includes("Context capacity:"));
+		const docsResult = results.find((item) => item.tool === "codemode");
+		assert.ok(docsResult !== undefined);
+		assert.equal(docsResult.isError, false, docsResult.text);
+		assert.ok(docsResult.text.includes("Posthorse"), docsResult.text);
+
+		const sections = harness.sections();
+		const posthorseSection = sections.get("posthorse");
+		assert.ok(posthorseSection !== undefined, "expected posthorse system prompt section");
+		assert.ok(posthorseSection.includes("handoff"), posthorseSection);
+		assert.ok(posthorseSection.includes("pi__context__tools__search"), posthorseSection);
+		assert.ok(posthorseSection.includes("pi__context__tools__read"), posthorseSection);
+		assert.equal(posthorseSection.includes("new_context"), false, posthorseSection);
+		assert.equal(posthorseSection.includes("use history"), false, posthorseSection);
+
+		// Fork isolation: fork updates roam.md without changing root.
+		const rootEntries = (await root.entries({}, 20, undefined, ctx)).items;
+		const forkAt = rootEntries[0]?.id;
+		assert.ok(forkAt !== undefined);
+		const fork = await root.fork(forkAt, { ownership: { kind: "ownerless" } }, ctx);
+		harness.respond([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "roam.md", content: "fork-only" },
+						{ id: "fw1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("fork done"),
+		]);
+		const forkSub = await fork.submit({ type: "input", content: "update fork note" }, ctx);
+		await forkSub.wait(ctx);
+
+		// Restart worker and verify root and fork notes persisted isolated from each other.
+		await harness.restart(ctx);
+		harness.respond([
+			fauxAssistantMessage(
+				[fauxToolCall("notes", { op: "read", path: "roam.md" }, { id: "rr1" })],
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("verified root after restart"),
+		]);
+		await harness.ask("verify note after restart", ctx);
+		const readAfterRestart = harness.results().findLast((item) => item.tool === "notes");
+		assert.ok(readAfterRestart !== undefined);
+		assert.equal(readAfterRestart.isError, false);
+		assert.ok(
+			readAfterRestart.text.includes("roam-state-v1"),
+			`Expected root note content after restart, got: ${readAfterRestart.text}`,
+		);
+		assert.equal(readAfterRestart.text.includes("fork-only"), false);
+
+		const reopened = await harness.harness(ctx);
+		const reopenedFork = await reopened.durable.conversation(fork.id, ctx);
+		assert.ok(reopenedFork !== undefined);
+		harness.respond([
+			fauxAssistantMessage(
+				[fauxToolCall("notes", { op: "read", path: "roam.md" }, { id: "fr1" })],
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("verified fork after restart"),
+		]);
+		const forkReadSub = await reopenedFork.submit(
+			{ type: "input", content: "verify fork note after restart" },
+			ctx,
+		);
+		await forkReadSub.wait(ctx);
+		const forkEntries = (
+			await reopenedFork.entries({ order: "ascending" }, 200, undefined, ctx)
+		).items;
+		const forkReadText = forkEntries
+			.flatMap((entry) => entry.model ?? [])
+			.flatMap((message) =>
+				message.role === "toolResult" &&
+				message.toolName === "notes" &&
+				message.toolCallId === "fr1"
+					? message.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+					: [],
+			)
+			.join("\n");
+		assert.ok(
+			forkReadText.includes("fork-only"),
+			`Expected fork note content, got: ${forkReadText}`,
+		);
+		assert.equal(forkReadText.includes("roam-state-v1"), false);
+
+		// Verify overflow, threshold, and manual compactions cleanly.
+		const reopenedRoot = await reopened.durable.root(ctx);
+		// Run overflow first while reserveTokens leaves headroom so threshold does not preempt it.
+		await reopenedRoot.configure(
+			{
+				compaction: {
+					enabled: true,
+					reserveTokens: 200,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+			ctx,
+		);
+		let overflowModelCalls = 0;
+		harness.respond([
+			() => {
+				overflowModelCalls++;
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "prompt is too long: 200000 tokens > 128000 maximum",
+				});
+			},
+			() => {
+				overflowModelCalls++;
+				return fauxAssistantMessage("ack after overflow rollover");
+			},
+		]);
+		await harness.ask("Trigger overflow", ctx);
+		assert.equal(overflowModelCalls, 2);
+		const entriesAfterOverflow = (
+			await reopenedRoot.entries({ order: "ascending" }, 200, undefined, ctx)
+		).items;
+		const overflowCompaction = entriesAfterOverflow.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "overflow",
+		);
+		assert.ok(overflowCompaction !== undefined, "expected Roam overflow compaction entry");
+		assert.ok(JSON.stringify(overflowCompaction.model).includes(AUTO_HANDOFF_PREFIX));
+
+		// FAUX_MODELS contextWindow is 128,000, so reserve 127,500 => blocking threshold 500 tokens.
+		await reopenedRoot.configure(
+			{
+				compaction: {
+					enabled: true,
+					reserveTokens: 127_500,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+			ctx,
+		);
+		let thresholdModelCalls = 0;
+		harness.respond([
+			() => {
+				thresholdModelCalls++;
+				return fauxAssistantMessage("ack big input");
+			},
+			() => {
+				thresholdModelCalls++;
+				return fauxAssistantMessage("ack after threshold rollover");
+			},
+		]);
+		await harness.ask(`Trigger threshold ${"token ".repeat(450)}`, ctx);
+		await harness.ask("continue after threshold", ctx);
+		assert.equal(thresholdModelCalls, 2);
+		const entriesAfterThreshold = (
+			await reopenedRoot.entries({ order: "ascending" }, 200, undefined, ctx)
+		).items;
+		const thresholdCompaction = entriesAfterThreshold.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(thresholdCompaction !== undefined, "expected Roam threshold compaction entry");
+		assert.ok(JSON.stringify(thresholdCompaction.model).includes(AUTO_HANDOFF_PREFIX));
+
+		let manualModelCalls = 0;
+		harness.respond([
+			() => {
+				manualModelCalls++;
+				return fauxAssistantMessage("roam native manual summary");
+			},
+		]);
+		const compactTaskId = await reopenedRoot.compact("native summary please", ctx);
+		await reopened.durable.waitForTask(compactTaskId, ctx);
+		assert.equal(manualModelCalls, 1);
+		const afterEntries = (
+			await reopenedRoot.entries({ order: "ascending" }, 200, undefined, ctx)
+		).items;
+		const manual = afterEntries.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "manual",
+		);
+		assert.ok(manual !== undefined, "expected Roam manual compaction entry");
+		const manualText = JSON.stringify(manual.model);
+		assert.ok(manualText.includes("roam native manual summary"));
+		assert.equal(manualText.includes(AUTO_HANDOFF_PREFIX), false);
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
+await test("roam plugin hot reloads cleanly from a temp copy and coexists with a stacked sibling Durable extension", async () => {
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-reload-"));
+	const pluginCopy = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	let server: Awaited<ReturnType<typeof testServer>> | undefined;
+	let harness: Awaited<ReturnType<typeof testHarness>> | undefined;
+	try {
+		await stagePluginCopy(pluginCopy);
+		const siblingDir = join(tempRoot, "sibling");
+		await cp(join(REPO_ROOT, "roam"), siblingDir, { recursive: true });
+		await writeFile(
+			join(siblingDir, "package.json"),
+			JSON.stringify({
+				name: "posthorse-test-sibling",
+				version: "1.0.0",
+				private: true,
+				type: "module",
+				keywords: ["pi-roam-plugin"],
+				peerDependencies: { "@earendil-works/pi-roam": "*" },
+			}),
+		);
+		await writeFile(
+			join(siblingDir, "plugin.json"),
+			JSON.stringify({
+				name: "test.sibling",
+				version: "1.0.0",
+				title: "Sibling",
+				description: "Test sibling Durable extension.",
+				default: "on",
+			}),
+		);
+		await writeFile(
+			join(siblingDir, "plugin.ts"),
+			'import { plugin } from "@earendil-works/pi-roam/v1";\nexport const sibling = plugin("test.sibling");\n',
+		);
+		await writeFile(
+			join(siblingDir, "worker.ts"),
+			[
+				'import { defineFacet } from "@earendil-works/pi-roam/v1";',
+				'import { defineExtension, defineTool } from "@earendil-works/pi-roam/v1/worker";',
+				'import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";',
+				"export default defineFacet((_host, self) => {",
+				'  const ext = defineExtension({ name: "test-sibling", tools: [defineTool({ name: "sibling_ping", direct: true, description: "Ping", parameters: { type: "object", properties: {} }, async execute() { return { output: [{ type: "text", text: "pong" }] }; } })] });',
+				"  self.contribute(HarnessPlugins, [ext]);",
+				"});",
+			].join("\n"),
+		);
+		assert.equal(typeof defineExtension, "function");
+		assert.equal(typeof defineTool, "function");
+
+		const serverPlugins = [pluginCopy, siblingDir, TEST_MODEL_PROVIDER];
+		const harnessPlugins = [
+			pluginCopy,
+			siblingDir,
+			builtInPlugin("context"),
+			builtInPlugin("providers"),
+			builtInPlugin("mentions"),
+		];
+		server = await testServer({ plugins: serverPlugins }, ctx);
+		harness = await testHarness(server, { plugins: harnessPlugins }, ctx);
+		const initialOpen = await harness.harness(ctx);
+		const initialRoot = await initialOpen.durable.root(ctx);
+		const initialAgent = await initialRoot.agent(ctx);
+		assert.ok(initialAgent.sections.some((section) => section.key === "posthorse"));
+		assert.ok(initialAgent.extensions.some((ext) => ext.name === "test-sibling"));
+
+		// Edit the staged temp copy so hot reload must actually rebuild and swap behavior.
+		const workerFile = join(pluginCopy, "roam/worker.ts");
+		await writeFile(
+			workerFile,
+			[
+				'import { defineFacet } from "@earendil-works/pi-roam/v1";',
+				'import { AgentDoc, CompactionEntry, CompactionTask, ResetEntry, UsageDoc, defineDoc, defineDocFamily, defineExtension, defineTool, hook, section } from "@earendil-works/pi-roam/v1/worker";',
+				'import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";',
+				'import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";',
+				'import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";',
+				"export default defineFacet((_host, self) => {",
+				'  const extension = createPosthorseDurableExtensionWithPrimitives({ defineExtension, defineTool, section, hook, CompactionTask, defineDoc, defineDocFamily, AgentDoc, UsageDoc, ResetEntry, CompactionEntry }, { extensionName: "posthorse", peer: { ...createDefaultPeerCapabilities("roam"), sectionKey: "posthorse_reloaded" } });',
+				"  self.contribute(HarnessPlugins, [extension]);",
+				"});",
+			].join("\n"),
+		);
+		await until(server.plugins, (state) => state.dirty.length > 0, ctx);
+		await server.apply(ctx);
+		await harness.reload(ctx);
+		assert.equal(harness.errors.length, 0);
+		const open = await harness.harness(ctx);
+		const root = await open.durable.root(ctx);
+		const agent = await root.agent(ctx);
+		assert.ok(agent.extensions.some((ext) => ext.name === "posthorse"));
+		assert.ok(agent.extensions.some((ext) => ext.name === "test-sibling"));
+		assert.equal(
+			agent.sections.some((section) => section.key === "posthorse_reloaded"),
+			true,
+			"expected reloaded temp copy sectionKey to take effect",
+		);
+		assert.equal(
+			agent.sections.some((section) => section.key === "posthorse"),
+			false,
+		);
+
+		// Run a real turn exercising the sibling tool and trigger Posthorse automatic rollover.
+		await root.configure(
+			{
+				compaction: {
+					enabled: true,
+					reserveTokens: 127_500,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+			ctx,
+		);
+		let stackedModelCalls = 0;
+		harness.respond([
+			() => {
+				stackedModelCalls++;
+				return fauxAssistantMessage([fauxToolCall("sibling_ping", {}, { id: "sp1" })], {
+					stopReason: "toolUse",
+				});
+			},
+			() => {
+				stackedModelCalls++;
+				return fauxAssistantMessage("sibling pong ack");
+			},
+			() => {
+				stackedModelCalls++;
+				return fauxAssistantMessage("post-rollover ack");
+			},
+		]);
+		await harness.ask(`Run sibling tool ${"stacked ".repeat(450)}`, ctx);
+		const siblingResult = harness.results().findLast((item) => item.tool === "sibling_ping");
+		await harness.ask("continue after stacked rollover", ctx);
+		assert.ok(siblingResult !== undefined, "expected sibling_ping tool result");
+		assert.equal(siblingResult.isError, false);
+		assert.ok(siblingResult.text.includes("pong"));
+		assert.equal(stackedModelCalls, 3);
+		const stackedEntries = (await root.entries({ order: "ascending" }, 200, undefined, ctx))
+			.items;
+		const stackedCompaction = stackedEntries.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(
+			stackedCompaction !== undefined,
+			"expected Posthorse rollover with sibling active",
+		);
+		assert.ok(JSON.stringify(stackedCompaction.model).includes(AUTO_HANDOFF_PREFIX));
+		const afterAgent = await root.agent(ctx);
+		assert.ok(afterAgent.extensions.some((ext) => ext.name === "test-sibling"));
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
+await test("roam recovery extracts owner text from real inputDraft before clipping and filters out digests, mention expansions, subagent reports, plugin notices, and pi.user continuations", async () => {
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-authorship-"));
+	const pluginCopy = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	let server: Awaited<ReturnType<typeof testServer>> | undefined;
+	let harness: Awaited<ReturnType<typeof testHarness>> | undefined;
+	try {
+		await stagePluginCopy(pluginCopy);
+		server = await testServer({ plugins: [pluginCopy, TEST_MODEL_PROVIDER] }, ctx);
+		harness = await testHarness(
+			server,
+			{
+				plugins: [
+					pluginCopy,
+					builtInPlugin("context"),
+					builtInPlugin("providers"),
+					builtInPlugin("mentions"),
+				],
+			},
+			ctx,
+		);
+		const open = await harness.harness(ctx);
+		const root = await open.durable.root(ctx);
+		await root.configure(
+			{
+				compaction: {
+					enabled: true,
+					reserveTokens: 127_500,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+			ctx,
+		);
+
+		const personAuthor: unknown = {
+			kind: "person",
+			person: "person-1",
+			name: "Mitch",
+		};
+		assertRoamValue(InputAuthor, personAuthor);
+		const subagentAuthor: unknown = {
+			kind: "subagent",
+			conversation: "2",
+			name: "scout",
+			outcome: "answered",
+		};
+		assertRoamValue(InputAuthor, subagentAuthor);
+		const pluginAuthor: unknown = {
+			kind: "plugin",
+			plugin: "acme.alerts",
+			name: "Pager",
+		};
+		assertRoamValue(InputAuthor, pluginAuthor);
+
+		const longDigest = `CHAT_DIGEST_NOISE ${"digest-chatter ".repeat(120)}`;
+		const longMention = `MENTION_EXPANSION_NOISE ${"expanded-file-body ".repeat(120)}`;
+		const ownerCorrection = "OWNER_CORRECTION: switch transport to unix socket";
+		const expandedMention: unknown = {
+			mention: {
+				type: "pi.files.file",
+				subject: { path: "server.ts" },
+				label: "server.ts",
+				at: 0,
+				end: 9,
+				outcome: "expanded",
+			},
+			content: [{ type: "text", text: longMention }],
+		};
+		assertRoamValue(ExpandedMention, expandedMention);
+		const personDraft = inputDraft(
+			personAuthor,
+			ownerCorrection,
+			[expandedMention],
+			undefined,
+			{ text: longDigest, messages: 12 },
+		);
+		const subagentDraft = inputDraft(subagentAuthor, "SUBAGENT_REPORT_MUST_NOT_BE_OWNER", []);
+		const pluginDraft = inputDraft(pluginAuthor, "PLUGIN_NOTICE_MUST_NOT_BE_OWNER", []);
+		const drawnPluginDraft = inputDraft(
+			pluginAuthor,
+			"DRAWN_PLUGIN_WEBHOOK_MUST_NOT_BE_OWNER",
+			[],
+			{ kind: "acme.webhook", data: { event: "deploy" } },
+		);
+
+		let modelCalls = 0;
+		harness.respond([
+			() => {
+				modelCalls++;
+				return fauxAssistantMessage("ack owner correction");
+			},
+			() => {
+				modelCalls++;
+				return fauxAssistantMessage("ack subagent");
+			},
+			() => {
+				modelCalls++;
+				return fauxAssistantMessage("ack plugin");
+			},
+			() => {
+				modelCalls++;
+				return fauxAssistantMessage("ack drawn plugin");
+			},
+			() => {
+				modelCalls++;
+				return fauxAssistantMessage("ack continuation");
+			},
+			() => {
+				modelCalls++;
+				return fauxAssistantMessage("ack post-rollover");
+			},
+		]);
+
+		const s1 = await root.submit(personDraft, ctx);
+		await s1.wait(ctx);
+		const s2 = await root.submit(subagentDraft, ctx);
+		await s2.wait(ctx);
+		const s3 = await root.submit(pluginDraft, ctx);
+		await s3.wait(ctx);
+		const s4 = await root.submit(drawnPluginDraft, ctx);
+		await s4.wait(ctx);
+		const s5 = await root.submit(
+			{ type: "input", content: "DURABLE_PI_USER_CONTINUATION_MUST_NOT_BE_OWNER" },
+			ctx,
+		);
+		await s5.wait(ctx);
+		const s6 = await root.submit(
+			inputDraft(personAuthor, `FINAL_TRIGGER ${"pad ".repeat(200)}`, []),
+			ctx,
+		);
+		await s6.wait(ctx);
+
+		assert.equal(modelCalls, 6);
+		const entries = (await root.entries({ order: "ascending" }, 200, undefined, ctx)).items;
+		const compaction = entries.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(compaction !== undefined, "expected automatic Roam threshold compaction");
+		const recoveryText = JSON.stringify(compaction.model);
+		assert.ok(recoveryText.includes(AUTO_HANDOFF_PREFIX), recoveryText);
+		assert.ok(
+			recoveryText.includes(ownerCorrection),
+			`expected owner correction to survive unclipped, got:\n${recoveryText}`,
+		);
+		assert.equal(recoveryText.includes("CHAT_DIGEST_NOISE"), false, recoveryText);
+		assert.equal(recoveryText.includes("MENTION_EXPANSION_NOISE"), false, recoveryText);
+		assert.equal(recoveryText.includes("<sender "), false, recoveryText);
+		assert.equal(
+			recoveryText.includes("SUBAGENT_REPORT_MUST_NOT_BE_OWNER"),
+			false,
+			recoveryText,
+		);
+		assert.equal(recoveryText.includes("PLUGIN_NOTICE_MUST_NOT_BE_OWNER"), false, recoveryText);
+		assert.equal(
+			recoveryText.includes("DRAWN_PLUGIN_WEBHOOK_MUST_NOT_BE_OWNER"),
+			false,
+			recoveryText,
+		);
+		assert.equal(
+			recoveryText.includes("DURABLE_PI_USER_CONTINUATION_MUST_NOT_BE_OWNER"),
+			false,
+			recoveryText,
+		);
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
+await test("post-cut ContextEdit replacement of a Roam plugin input never appears as owner input", async () => {
+	const faux = fauxProvider({
+		provider: "faux",
+		models: [{ id: "faux-1", contextWindow: 16_000, maxTokens: 512 }],
+	});
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const registry = createRegistry();
+	registry.install(
+		createPosthorseDurableExtension({
+			peer: {
+				...createDefaultPeerCapabilities("roam"),
+				compaction: { mode: "all" },
+			},
+		}),
+	);
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			models,
+			registry,
+			settings: {
+				compaction: {
+					enabled: true,
+					reserveTokens: 200,
+					keepRecentTokens: 60,
+					backgroundTokens: 0,
+				},
+			},
+		},
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		const personAuthor: unknown = {
+			kind: "person",
+			person: "person-1",
+			name: "Mitch",
+		};
+		assertRoamValue(InputAuthor, personAuthor);
+		const pluginAuthor: unknown = {
+			kind: "plugin",
+			plugin: "acme.alerts",
+			name: "Pager",
+		};
+		assertRoamValue(InputAuthor, pluginAuthor);
+
+		faux.setResponses([
+			fauxAssistantMessage("ack owner"),
+			fauxAssistantMessage("ack plugin 1"),
+			fauxAssistantMessage("ack plugin 2"),
+			fauxAssistantMessage("ack tail"),
+		]);
+		const s1 = await root.submit(
+			inputDraft(personAuthor, "OWNER_GOAL_MUST_SURVIVE", []),
+			BACKGROUND_CONTEXT,
+		);
+		await s1.wait(BACKGROUND_CONTEXT);
+		const s2 = await root.submit(
+			inputDraft(pluginAuthor, "PLUGIN_ORIGINAL_TAGGED", []),
+			BACKGROUND_CONTEXT,
+		);
+		await s2.wait(BACKGROUND_CONTEXT);
+		const s3 = await root.submit(
+			inputDraft(pluginAuthor, "PLUGIN_ORIGINAL_PLAIN", []),
+			BACKGROUND_CONTEXT,
+		);
+		await s3.wait(BACKGROUND_CONTEXT);
+		const s4 = await root.submit(
+			inputDraft(personAuthor, `KEEP_TAIL ${"tail ".repeat(140)}`, []),
+			BACKGROUND_CONTEXT,
+		);
+		await s4.wait(BACKGROUND_CONTEXT);
+
+		const beforeEntries = (
+			await root.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT)
+		).items;
+		const pluginTaggedEntry = beforeEntries.find((entry) =>
+			JSON.stringify(entry.model ?? []).includes("PLUGIN_ORIGINAL_TAGGED"),
+		);
+		const pluginPlainEntry = beforeEntries.find((entry) =>
+			JSON.stringify(entry.model ?? []).includes("PLUGIN_ORIGINAL_PLAIN"),
+		);
+		assert.ok(pluginTaggedEntry !== undefined, "expected first plugin entry");
+		assert.ok(pluginPlainEntry !== undefined, "expected second plugin entry");
+
+		// Post-cut ContextEdit replacements placed AFTER the kept tail entry.
+		const editSub = await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "pi.user",
+					edits: [
+						{
+							target: pluginTaggedEntry.id,
+							action: "replace",
+							messages: [
+								{
+									role: "user",
+									content: [
+										{
+											type: "text",
+											text: '<sender kind="plugin" plugin="acme.alerts" name="Pager"/> PLUGIN_REPLACEMENT_WITH_TAG',
+										},
+									],
+									timestamp: 9001,
+								},
+							],
+						},
+						{
+							target: pluginPlainEntry.id,
+							action: "replace",
+							messages: [
+								{
+									role: "user",
+									content: [
+										{ type: "text", text: "PLUGIN_REPLACEMENT_PLAIN_TEXT" },
+									],
+									timestamp: 9002,
+								},
+							],
+						},
+					],
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		await editSub.wait(BACKGROUND_CONTEXT);
+
+		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
+		const afterEntries = (
+			await root.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT)
+		).items;
+		const compaction = afterEntries.find((entry) => CompactionEntry.is(entry));
+		assert.ok(compaction !== undefined, "expected compaction entry");
+		const recoveryText = JSON.stringify(compaction.model ?? []);
+		assert.ok(recoveryText.includes(AUTO_HANDOFF_PREFIX), recoveryText);
+		assert.ok(recoveryText.includes("OWNER_GOAL_MUST_SURVIVE"), recoveryText);
+		assert.equal(recoveryText.includes("PLUGIN_REPLACEMENT_WITH_TAG"), false, recoveryText);
+		assert.equal(recoveryText.includes("PLUGIN_REPLACEMENT_PLAIN_TEXT"), false, recoveryText);
+		assert.equal(recoveryText.includes("PLUGIN_ORIGINAL_TAGGED"), false, recoveryText);
+		assert.equal(recoveryText.includes("PLUGIN_ORIGINAL_PLAIN"), false, recoveryText);
+
+		// Also verify pure buildDurableRecoveryRecord excludes <sender kind="plugin".../> even
+		// when postCutEntries are omitted.
+		const directSummary = buildDurableRecoveryRecord({
+			entries: [pluginTaggedEntry],
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: '<sender kind="plugin" plugin="acme.alerts" name="Pager"/> PLUGIN_REPLACEMENT_WITH_TAG',
+						},
+					],
+					timestamp: 9001,
+				},
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: '<sender kind="person" person="person-1" name="Mitch"/> PERSON_REPLACEMENT_ALLOWED',
+						},
+					],
+					timestamp: 9003,
+				},
+			],
+			notesIndex: undefined,
+			historyPointer: "use pi__context__tools__search",
+			hostKind: "roam",
+		});
+		assert.equal(directSummary.includes("PLUGIN_REPLACEMENT_WITH_TAG"), false, directSummary);
+		assert.ok(directSummary.includes("PERSON_REPLACEMENT_ALLOWED"), directSummary);
+		assert.equal(directSummary.includes("<sender "), false, directSummary);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});

@@ -33,9 +33,10 @@ import * as sdk from "@earendil-works/pi-coding-agent";
 import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
+import { resolveAgentDir } from "./host.ts";
 import { samePath } from "./paths.ts";
 
-const { CONFIG_DIR_NAME, getAgentDir } = sdk;
+const { CONFIG_DIR_NAME } = sdk;
 const resolveGitPackagePath: unknown = Reflect.get(sdk, "resolveGitPackagePath");
 
 /** A discovered entry or one of its parent directories can disappear before use. */
@@ -108,6 +109,13 @@ export function isPublicationTemporaryName(name: string): boolean {
 	return /^\.posthorse-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(
 		name,
 	);
+}
+export const APPEND_METADATA_PREFIX = ".posthorse-append-";
+export function isAppendMetadataName(name: string): boolean {
+	return name.toLowerCase().startsWith(APPEND_METADATA_PREFIX);
+}
+export function isHiddenNoteName(name: string): boolean {
+	return isPublicationTemporaryName(name) || isAppendMetadataName(name);
 }
 export function publicationTemporaryPath(target: string): string {
 	return join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
@@ -447,12 +455,16 @@ function projectPackageNotes(root: string, cwd: string): PackageStore | undefine
  * Pi's package manager installs Git sources in <agent>/git or <project>/.pi/git and runs
  * `git clean -fdx` inside their checkouts on update. Keep notes alongside, not inside, that tree.
  */
-function packageNotes(root: string, cwd: string, checkout: string): PackageStore | undefined {
+function packageNotes(
+	root: string,
+	cwd: string,
+	checkout: string,
+	agentDir: string,
+): PackageStore | undefined {
 	// Pi cleans only the checkouts; folders that hold several of them keep their own notes.
 	if (root !== checkout && !existsSync(join(root, ".git"))) {
 		return;
 	}
-	const agentDir = getAgentDir();
 	const installs = join(agentDir, "git");
 	const global = packageStore(
 		existsSync(installs) ? realpathSync(installs) : installs,
@@ -568,14 +580,14 @@ function migrateDir(source: string, destination: string): void {
 	}
 }
 /** The notes directory for `cwd`, moving any notes found inside a Pi package checkout. */
-export function notesDir(cwd: string): string {
+export function notesDir(cwd: string, agentDir = resolveAgentDir()): string {
 	const checkout = gitWorktreeRoot(cwd);
 	if (checkout === undefined) {
 		return join(cwd, CONFIG_DIR_NAME, "notes");
 	}
 	const root = notesRoot(checkout);
 	const local = join(root, CONFIG_DIR_NAME, "notes");
-	const store = packageNotes(root, cwd, checkout);
+	const store = packageNotes(root, cwd, checkout, agentDir);
 	if (store === undefined) {
 		return local;
 	}

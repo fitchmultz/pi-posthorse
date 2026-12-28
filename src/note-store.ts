@@ -1,15 +1,12 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import {
-	getAgentDir,
-	type ExtensionAPI,
-	type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BoundedCache, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { notesDir } from "./files.ts";
 import {
 	queryExecutionCwd,
+	resolveAgentDir,
 	sessionBranchMetadata,
 	sessionEntriesMetadata,
 	type EventHost,
@@ -468,14 +465,14 @@ const MAX_TRACKED_CALLS = 1_024;
 /** Only file classification may reuse a resolution. A cwd change evicts the entire lookup. */
 export function createNotesRootResolver() {
 	const cache = new BoundedCache<string, string>({ maxEntries: 1, ttlMs: 2_000 });
-	return (cwd: string, purpose?: "tracking"): string => {
-		const key = `${getAgentDir()}\0${cwd}`;
+	return (cwd: string, purpose?: "tracking", agentDir = resolveAgentDir()): string => {
+		const key = `${agentDir}\0${cwd}`;
 		const cached = purpose === "tracking" ? cache.get(key) : undefined;
 		if (cached !== undefined) {
 			return cached;
 		}
 		cache.clear();
-		const root = canonicalPath(notesDir(cwd));
+		const root = canonicalPath(notesDir(cwd, agentDir));
 		cache.set(key, root);
 		return root;
 	};
@@ -504,6 +501,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		const root = resolveRoot(
 			queried.resolve(),
 			tracking === undefined ? undefined : "tracking",
+			resolveAgentDir(ctx),
 		);
 		if (queried.active) {
 			return root;

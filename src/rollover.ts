@@ -25,6 +25,7 @@ import type { ProjectionCache } from "./epoch-cache.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";
 import {
 	type BorrowedMessage,
+	isToolOnlyHost,
 	onReadOnlyContext,
 	ownerQuestionRegistered as ownerQuestionTool,
 	recoveryEvidenceCollector,
@@ -209,6 +210,9 @@ function registerReminderFilter(
 	retainedTail: RetainedTailLookup,
 ): void {
 	onReadOnlyContext(pi, (event, ctx) => {
+		if (isToolOnlyHost(ctx)) {
+			return;
+		}
 		const filter = reminderFilter(event.messages, ctx, policy(ctx), reminders);
 		const { stale, staleKey, removable, newlySuppressedIds } = filter;
 		const filtered =
@@ -329,13 +333,20 @@ function fallbackTurnEligible(event: TurnEndEvent, ctx: ExtensionContext): boole
 type Preparation<Draft> =
 	| { readonly kind: "delegate" }
 	| { readonly kind: "draft"; readonly value: Draft };
-function automaticProviderSummary(
+export function automaticProviderSummary(
 	ctx: ExtensionContext,
-	projected: readonly ProjectedEntry[],
+	projected?: readonly ProjectedEntry[],
 ): ProviderSummaryScope | undefined {
 	return hostProviderSummaryScope(ctx.model, {
+		hostSupportsProviderSummary: !isToolOnlyHost(ctx),
 		isUsingOAuth: isOAuthModel(ctx),
-		lastAssistantApi: lastAssistantApi(projected, ctx.model?.provider),
+		lastAssistantApi:
+			ctx.model?.provider === "chatgpt-rotate"
+				? lastAssistantApi(
+						projected ?? ctx.sessionManager.buildSessionProjection().entries,
+						ctx.model.provider,
+					)
+				: undefined,
 	});
 }
 function thresholdFallback(
@@ -488,6 +499,9 @@ function prepareCompaction(
 function registerCompaction(pi: ExtensionAPI, capacity: CompactionResources): void {
 	const takeCommand = registerContextCommands(pi, capacity);
 	pi.on("session_before_compact", (event, ctx) => {
+		if (isToolOnlyHost(ctx)) {
+			return;
+		}
 		let request: ReturnType<typeof takeCommand>;
 		try {
 			request = takeCommand(event, ctx);
@@ -561,6 +575,9 @@ export function registerRollover(
 	};
 	registerCompaction(pi, { ...capacity, projection: resources.projection });
 	pi.on("turn_end", (event, ctx) => {
+		if (isToolOnlyHost(ctx)) {
+			return;
+		}
 		const { reset, terminates } = resetRequests.settle(event.toolResults, {
 			aborted: event.outcome === "aborted" || ctx.signal?.aborted === true,
 		});

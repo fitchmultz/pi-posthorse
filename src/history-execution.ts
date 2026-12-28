@@ -4,7 +4,7 @@ import { requireValue, type PolicyContext, type WindowedEntry } from "./contract
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
 import { historyMatches, type HistorySource } from "./history-search.ts";
-import { journalImageReader, queryExecutionCwd, sessionAgentDir, type EventHost } from "./host.ts";
+import { journalImageReader, queryExecutionCwd, resolveAgentDir, type EventHost } from "./host.ts";
 import type { HistoryParams, HistorySnapshot } from "./history.ts";
 import type { TextResult } from "./ui/display.ts";
 import type { PageAccess } from "./paging.ts";
@@ -116,8 +116,9 @@ function historySource(
 	const header = manager.getHeader();
 	const launchCwd = resolve(fallbackHistoryCwd(header?.cwd, ctx.cwd));
 	const dir = manager.getSessionDir();
+	const agentDir = resolveAgentDir(ctx);
 	const launchScope: SessionScope = {
-		dir: dir === "" ? join(sessionAgentDir(manager), "sessions", encodedCwd(launchCwd)) : dir,
+		dir: dir === "" ? join(agentDir, "sessions", encodedCwd(launchCwd)) : dir,
 		cwd: launchCwd,
 		currentFile: manager.getSessionFile(),
 		currentSessionId: header?.id,
@@ -125,7 +126,7 @@ function historySource(
 	};
 	return {
 		launchScope,
-		agentDir: () => sessionAgentDir(manager),
+		agentDir: () => agentDir,
 		projectScope: () => {
 			const queried = queryExecutionCwd(events, ctx);
 			const cwd = queried.active
@@ -179,9 +180,7 @@ export async function executeHistory(
 			source: located.source,
 			subagent: located.subagent,
 			readBlob:
-				located.file === undefined
-					? undefined
-					: journalImageReader(ctx.sessionManager, located.file, sdk),
+				located.file === undefined ? undefined : journalImageReader(ctx, located.file, sdk),
 		},
 	);
 }

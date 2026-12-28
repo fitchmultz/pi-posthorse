@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -6,9 +7,17 @@ export async function build(esbuild) {
 	const root = join(import.meta.dirname, "..");
 	const outdir = join(root, "dist");
 	await rm(outdir, { recursive: true, force: true });
+	/** @type {Record<string, string>} */
+	const entryPoints = { index: "./index.ts" };
+	if (existsSync(join(root, "src/durable/index.ts"))) {
+		entryPoints.durable = "./src/durable/index.ts";
+	}
+	if (existsSync(join(root, "src/peer-contract.ts"))) {
+		entryPoints.contract = "./src/peer-contract.ts";
+	}
 	await esbuild.build({
 		absWorkingDir: root,
-		entryPoints: ["./index.ts"],
+		entryPoints,
 		outdir,
 		bundle: true,
 		format: "esm",

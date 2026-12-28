@@ -26,6 +26,7 @@
 	"include": [
 		"index.ts",
 		"ui.ts",
+		"roam/**/*.ts",
 		"src/**/*.ts",
 		"test/**/*.ts",
 		"test/**/*.mjs",
