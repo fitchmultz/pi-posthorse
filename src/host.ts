@@ -134,15 +134,64 @@ function hasDirectoryGetter<Key extends string>(
 ): manager is Record<Key, () => unknown> {
 	return typeof Reflect.get(manager, key) === "function";
 }
-export function sessionAgentDir(manager: ExtensionContext["sessionManager"]): string {
-	if (hasDirectoryGetter(manager, "getAgentDir")) {
-		const dir: unknown = manager.getAgentDir();
-		if (typeof dir === "string" && dir !== "") {
+// Pi creates new contexts for each callback. The manager is stable across those calls.
+const toolHosts = new WeakSet<object>();
+const sessionStartAgentDirs = new WeakMap<object, string>();
+
+function sessionManager(ctx: unknown): object | undefined {
+	return isRecord(ctx) && isRecord(ctx.sessionManager) ? ctx.sessionManager : undefined;
+}
+export function observeSessionStart(event: unknown, ctx: unknown): void {
+	const manager = sessionManager(ctx);
+	if (manager === undefined) {
+		return;
+	}
+	if (isRecord(event) && Reflect.get(event, "toolHost") === true) {
+		toolHosts.add(manager);
+	} else {
+		toolHosts.delete(manager);
+	}
+	const dir = isRecord(event) ? presentText(Reflect.get(event, "agentDir")) : undefined;
+	if (dir === undefined) {
+		sessionStartAgentDirs.delete(manager);
+	} else {
+		sessionStartAgentDirs.set(manager, dir);
+	}
+}
+export function isToolOnlyHost(ctx: unknown): boolean {
+	const manager = sessionManager(ctx);
+	return manager !== undefined && toolHosts.has(manager);
+}
+/** A tool host can use project-local storage without authorizing any agent directory. */
+export function availableAgentDir(ctx?: unknown): string | null {
+	const direct = isRecord(ctx) ? presentText(ctx.agentDir) : undefined;
+	if (direct !== undefined) {
+		return direct;
+	}
+	const manager = sessionManager(ctx);
+	if (manager !== undefined) {
+		const dir =
+			(hasDirectoryGetter(manager, "getAgentDir")
+				? presentText(manager.getAgentDir())
+				: undefined) ?? sessionStartAgentDirs.get(manager);
+		if (dir !== undefined) {
 			return dir;
 		}
 	}
-	return sdk.getAgentDir();
+	return isToolOnlyHost(ctx) ? null : sdk.getAgentDir();
 }
+export function requireAgentDir(dir: string | null): string {
+	if (dir === null) {
+		throw new Error(
+			"Tool-only host must provide an explicit agentDir on the context, session manager, or session_start event.",
+		);
+	}
+	return dir;
+}
+export function resolveAgentDir(ctx?: unknown): string {
+	return requireAgentDir(availableAgentDir(ctx));
+}
+
 type BlobHost = {
 	readonly readJournalImageBlob: (
 		file: string,
@@ -155,7 +204,7 @@ function hasBlobReader(host: unknown): host is BlobHost {
 }
 /** Only the loaded host knows the blob store layout and integrity checks. Never open the journal. */
 export function journalImageReader(
-	manager: ExtensionContext["sessionManager"],
+	ctx: ExtensionContext,
 	file: string,
 	host: unknown = sdk,
 ): (ref: string) => string | undefined {
@@ -164,11 +213,12 @@ export function journalImageReader(
 			return;
 		}
 		try {
+			const manager = ctx.sessionManager;
 			const customSessionDir: unknown = hasDirectoryGetter(manager, "getCustomSessionDir")
 				? manager.getCustomSessionDir()
 				: manager.getSessionDir();
 			const data = host.readJournalImageBlob(file, ref, {
-				agentDir: sessionAgentDir(manager),
+				agentDir: resolveAgentDir(ctx),
 				customSessionDir: presentText(customSessionDir),
 			});
 			return typeof data === "string" ? data : undefined;

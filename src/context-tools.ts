@@ -9,6 +9,7 @@ import {
 	type GuidanceToolAvailability,
 } from "./budget.ts";
 import { activeGuidanceTools } from "./guidance.ts";
+import { isToolOnlyHost } from "./host.ts";
 import { EMPTY_HANDOFF, MAX_HANDOFF_CHARS, formatCount, type PolicyContext } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
 
@@ -79,6 +80,11 @@ export function registerContextTools(
 			{ additionalProperties: false },
 		),
 		async execute(...[id, { handoff }, , , ctx]) {
+			if (isToolOnlyHost(ctx)) {
+				throw new Error(
+					"new_context is unavailable in a tool-only host without an active model loop.",
+				);
+			}
 			const trimmed = handoff?.trim();
 			const limit = freshPayloadChars(policy(ctx), activeToolTokens());
 			if (trimmed !== undefined && trimmed !== "" && trimmed.length > limit) {
@@ -105,6 +111,13 @@ export function registerContextTools(
 			"verify remaining context before reporting a token count or changing plans because of context limits",
 		parameters: Type.Object({}, { additionalProperties: false }),
 		async execute(...[, , , , ctx]) {
+			if (isToolOnlyHost(ctx)) {
+				return textResult(
+					"Context usage is unavailable in a tool-only host without an active model loop.",
+					[],
+					{ kind: "context" },
+				);
+			}
 			return contextReport(policy(ctx), activeGuidanceTools(pi).newContext);
 		},
 	});

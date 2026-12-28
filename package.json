@@ -18,10 +18,26 @@
 		"CHANGELOG.md",
 		"dist",
 		"index.ts",
-		"ui.ts",
-		"src"
+		"roam",
+		"src",
+		"ui.ts"
 	],
 	"type": "module",
+	"exports": {
+		".": {
+			"types": "./index.ts",
+			"import": "./dist/index.js"
+		},
+		"./durable": {
+			"types": "./src/durable/index.ts",
+			"import": "./dist/durable.js"
+		},
+		"./contract": {
+			"types": "./src/peer-contract.ts",
+			"import": "./dist/contract.js"
+		},
+		"./package.json": "./package.json"
+	},
 	"scripts": {
 		"check": "tsc --noEmit",
 		"typecheck": "npm run check",
@@ -55,6 +71,8 @@
 	"devDependencies": {
 		"@earendil-works/pi-ai": "1.12.0",
 		"@earendil-works/pi-coding-agent": "1.12.0",
+		"@earendil-works/pi-durable": "1.12.0",
+		"@earendil-works/pi-roam": "1.12.0",
 		"@earendil-works/pi-tui": "1.12.0",
 		"@types/node": "24.19.5",
 		"esbuild": "0.28.2",
@@ -69,6 +87,8 @@
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-durable": "*",
+		"@earendil-works/pi-roam": "*",
 		"@earendil-works/pi-tui": "*",
 		"typebox": "*"
 	},
@@ -77,6 +97,12 @@
 			"optional": true
 		},
 		"@earendil-works/pi-coding-agent": {
+			"optional": true
+		},
+		"@earendil-works/pi-durable": {
+			"optional": true
+		},
+		"@earendil-works/pi-roam": {
 			"optional": true
 		},
 		"@earendil-works/pi-tui": {
@@ -93,6 +119,11 @@
 		"node": ">=24.22.3 <25 || >=26.13.1"
 	},
 	"packageManager": "npm@12.2.3",
+	"chord": {
+		"plugins": [
+			"roam"
+		]
+	},
 	"pi": {
 		"extensions": [
 			"./dist/index.js"

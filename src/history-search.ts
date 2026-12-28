@@ -1,6 +1,6 @@
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, type HistoryParams } from "./history.ts";
 import { dirname, resolve } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { resolveAgentDir } from "./host.ts";
 import { headerReader, projectRunContext, resolveProjectLayout } from "./session-project-scope.ts";
 import { openArchive } from "./sqlite-archive.ts";
 import type { ArchiveOffsets } from "./archive-filter.ts";
@@ -280,9 +280,8 @@ async function scanArchive(
 function archiveCurrent(scope: SessionScope) {
 	return scope.detachedCurrentFile ?? scope.currentFile;
 }
-async function searchScan(source: HistorySource, scope: SessionScope, signal?: AbortSignal) {
+async function searchScan(agentDir: string, scope: SessionScope, signal?: AbortSignal) {
 	signal?.throwIfAborted();
-	const agentDir = source.agentDir?.() ?? getAgentDir();
 	// The launch root is known before reading any journal. Cache the ancestry there
 	// so the next process can resolve the layout without reopening those headers.
 	const run = projectRunContext(scope);
@@ -322,7 +321,8 @@ async function archivedMatches(
 	const currentFile = archiveCurrent(scope);
 	const current = presentText(currentFile);
 	let skipped = 0;
-	const { archive, scan, layout } = await searchScan(source, scope, search.signal);
+	const agentDir = source.agentDir?.() ?? resolveAgentDir();
+	const { archive, scan, layout } = await searchScan(agentDir, scope, search.signal);
 	try {
 		// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
 		if (current === undefined || (await scan.readHeader(current)) === undefined) {
@@ -334,6 +334,7 @@ async function archivedMatches(
 		for await (const { file, source: entrySource, subagent, candidates } of scopedSessionFiles(
 			{
 				...scope,
+				agentDir,
 				signal: search.signal,
 				needles,
 			},

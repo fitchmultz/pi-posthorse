@@ -1,4 +1,9 @@
-import { isReminderType, PARENT_TASK_LABEL, type EntryLike } from "./contracts.ts";
+import {
+	isReminderType,
+	MAX_RECOVERY_RECORD_CHARS,
+	PARENT_TASK_LABEL,
+	type EntryLike,
+} from "./contracts.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
 	boundedBlock,
@@ -12,7 +17,6 @@ import {
 } from "./message-text.ts";
 import type { Supersession } from "./recovery-coordination.ts";
 
-export const MAX_RECOVERY_RECORD_CHARS = 4_000;
 export const INPUT_PREVIEW_CHARS = 120;
 export type RecoveryRecord = {
 	readonly id: string;

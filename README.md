@@ -13,6 +13,8 @@ pi install npm:pi-posthorse
 pi
 ```
 
+`pi-posthorse` also ships a Worker-safe [Pi Durable](https://pi.dev) extension entrypoint (`pi-posthorse/durable`), a versioned peer capability contract (`pi-posthorse/contract`), and a [Pi Roam](https://pi.dev) plugin (`roam/plugin.json`) across official Pi and Fitch Pi hosts.
+
 In a long debugging session, ask:
 
 > Save the failing test, what we’ve ruled out, and the next thing to try in a task note.

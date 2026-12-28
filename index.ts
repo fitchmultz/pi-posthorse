@@ -14,16 +14,29 @@ import {
 import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import { registerPosthorseMessages } from "./ui.ts";
 import { policySnapshot } from "./src/budget.ts";
-import type { CompactionPolicy, PolicyReader } from "./src/contracts.ts";
+import { isRecord, type CompactionPolicy, type PolicyReader } from "./src/contracts.ts";
 import { createProjectionCache } from "./src/epoch-cache.ts";
 import { activeGuidanceTools, createWindowGuidance } from "./src/guidance.ts";
 import { registerHistory } from "./src/history.ts";
-import { allowsCaller, onReadOnlyContext, type ToolInfo } from "./src/host.ts";
+import {
+	allowsCaller,
+	isToolOnlyHost,
+	observeSessionStart,
+	onReadOnlyContext,
+	type ToolInfo,
+} from "./src/host.ts";
 import { registerNotes } from "./src/notes.ts";
 import { createNotesStore } from "./src/note-store.ts";
 import { registerNoteGuards } from "./src/note-guards.ts";
 import { PageReservations } from "./src/paging.ts";
-import { registerRollover } from "./src/rollover.ts";
+import {
+	POSTHORSE_CAPABILITIES_REQUEST,
+	POSTHORSE_CAPABILITIES_REPLY,
+	POSTHORSE_PEER_PROTOCOL,
+	negotiatePosthorseComposition,
+	type PosthorsePeerCapabilitiesV1,
+} from "./src/peer-contract.ts";
+import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
 
 type RegisteredToolEntry = ToolInfo & { readonly description: string };
 
@@ -139,6 +152,60 @@ function activeToolTokens(pi: ExtensionAPI, prepared: number | undefined): numbe
 			.map(({ name, description, parameters }) => ({ name, description, parameters })),
 	);
 }
+function liveCapabilities(ctx: ExtensionContext) {
+	const toolHostOnly = isToolOnlyHost(ctx);
+	const summary = toolHostOnly ? undefined : automaticProviderSummary(ctx);
+	const capabilities: PosthorsePeerCapabilitiesV1 = {
+		protocol: POSTHORSE_PEER_PROTOCOL,
+		hostKind: toolHostOnly ? "coding-agent-tool-host" : "coding-agent",
+		toolHostOnly,
+		compaction: {
+			mode: toolHostOnly ? "off" : "automatic",
+			providerSummary: summary === undefined ? "unsupported" : "persist-block",
+		},
+	};
+	return { capabilities, negotiated: negotiatePosthorseComposition(capabilities) };
+}
+
+type CapabilityRequest = { readonly requestId: unknown; readonly reply: unknown };
+function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void {
+	let session: ExtensionContext | undefined;
+	const pending: CapabilityRequest[] = [];
+	const respond = (
+		{ requestId, reply }: CapabilityRequest,
+		current: ReturnType<typeof liveCapabilities>,
+	) => {
+		const result = requestId === undefined ? current : { ...current, requestId };
+		if (typeof reply === "function") {
+			Reflect.apply(reply, undefined, [result]);
+		} else {
+			pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, result);
+		}
+	};
+	pi.events.on(POSTHORSE_CAPABILITIES_REQUEST, (payload) => {
+		const request = isRecord(payload)
+			? { requestId: payload.requestId, reply: payload.reply ?? payload.callback }
+			: { requestId: undefined, reply: payload };
+		if (session !== undefined) {
+			respond(request, liveCapabilities(session));
+		} else {
+			pending.push(request);
+		}
+	});
+	return (ctx) => {
+		session = ctx;
+		const current = liveCapabilities(ctx);
+		pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, current);
+		for (const request of pending.splice(0)) {
+			try {
+				respond(request, current);
+			} catch {
+				// A peer's callback must not prevent other replies or abort session startup.
+			}
+		}
+	};
+}
+
 /** Use Pi's live effective settings by default; SDK hosts can inject a policy reader. */
 export function createPosthorse(
 	getPolicy?: PolicyReader,
@@ -189,9 +256,14 @@ export function createPosthorse(
 		};
 		pi.on("agent_settled", resetPrompt);
 		pi.on("session_tree", resetPrompt);
-		pi.on("session_start", async (_event, ctx) => {
+		const announce = registerCapabilities(pi);
+		pi.on("session_start", async (event, ctx) => {
+			observeSessionStart(event, ctx);
+			announce(ctx);
 			resetPrompt();
-			await notes.get(ctx);
+			if (!isToolOnlyHost(ctx)) {
+				await notes.get(ctx);
+			}
 		});
 		registerNoteGuards(pi, notes);
 		registerNotes(pi, policy, pages, notes);

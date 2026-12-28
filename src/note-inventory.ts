@@ -3,7 +3,7 @@ import { readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BoundedCache, matchesStat } from "./bounded-cache.ts";
 import { presentText } from "./contracts.ts";
-import { ignoreMissingPath, isPublicationTemporaryName } from "./files.ts";
+import { ignoreMissingPath, isHiddenNoteName } from "./files.ts";
 import {
 	canonicalPath,
 	inside,
@@ -113,7 +113,7 @@ class ScopeInventory {
 		}
 		const names = await readdir(directory, { withFileTypes: true });
 		const entries = names
-			.filter((entry) => !isPublicationTemporaryName(entry.name))
+			.filter((entry) => !isHiddenNoteName(entry.name))
 			.map((entry) => ({
 				path: join(directory, entry.name),
 				alias: entry.isSymbolicLink(),
@@ -244,11 +244,16 @@ async function visit(entries: readonly Entry[], state: WalkState): Promise<void>
 			} else if (current.isDirectory()) {
 				await walk(entry.path, current, state);
 				break;
-			} else if (!entry.alias || state.allowed(canonicalPath(entry.path))) {
+			} else if (!entry.alias || visibleAlias(entry.path, state)) {
 				state.files.push(state.cache.file(entry.path, current));
 			}
 		}
 	}
+}
+
+function visibleAlias(path: string, state: WalkState): boolean {
+	const target = canonicalPath(path);
+	return !isHiddenNoteName(basename(target)) && state.allowed(target);
 }
 
 export class NoteInventory {
@@ -271,7 +276,7 @@ export class NoteInventory {
 		const directory = scopeDirectory(scope);
 		const target =
 			requested === undefined || requested === "." ? directory : notePath(scope, requested);
-		if (isPublicationTemporaryName(basename(target))) {
+		if (isHiddenNoteName(basename(target))) {
 			return [];
 		}
 		const cache = this.#scopes.get(directory) ?? new ScopeInventory();
@@ -287,7 +292,9 @@ export class NoteInventory {
 			return [];
 		}
 		if (!info.isDirectory()) {
-			return [cache.file(target, info)];
+			return isHiddenNoteName(basename(canonicalPath(target)))
+				? []
+				: [cache.file(target, info)];
 		}
 		const state: WalkState = {
 			cache,

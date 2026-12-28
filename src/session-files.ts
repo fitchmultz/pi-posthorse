@@ -212,7 +212,7 @@ async function* searchPhases(
 	const prefilter =
 		scope.needles === undefined
 			? () => undefined
-			: ripgrepFilter(root, scope.needles, scope.signal);
+			: ripgrepFilter(root, scope.needles, scope.signal, scope.agentDir);
 	let phase: SessionFile[] = [];
 	let bytes = 0;
 	let budget = FIRST_SEARCH_BYTES;

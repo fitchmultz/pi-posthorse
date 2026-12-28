@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { resolveAgentDir } from "./host.ts";
 import { StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { isRecord } from "./contracts.ts";
 import { ripgrepArgumentBudget, ripgrepBinaryName } from "./paths.ts";
@@ -67,9 +67,14 @@ function lineOffsets(output: string, paths: readonly string[]): Map<string, numb
 	return offsets;
 }
 
-function offsetReader(dir: string, needles: readonly string[], signal?: AbortSignal) {
+function offsetReader(
+	dir: string,
+	needles: readonly string[],
+	agentDir: string,
+	signal?: AbortSignal,
+) {
 	const rg = ripgrepBinaryName();
-	let binaries = [join(getAgentDir(), "bin", rg), rg];
+	let binaries = [join(agentDir, "bin", rg), rg];
 	const flags = [
 		"--no-config",
 		"--text",
@@ -118,8 +123,13 @@ function offsetReader(dir: string, needles: readonly string[], signal?: AbortSig
 }
 
 /** Absent files are proven misses. An undefined selection stays eligible for streaming. */
-export function ripgrepFilter(dir: string, needles: readonly string[], signal?: AbortSignal) {
-	const read = offsetReader(dir, needles, signal);
+export function ripgrepFilter(
+	dir: string,
+	needles: readonly string[],
+	signal?: AbortSignal,
+	agentDir = resolveAgentDir(),
+) {
+	const read = offsetReader(dir, needles, agentDir, signal);
 	const key = hash("sha256", JSON.stringify(needles));
 	return async (files: readonly SessionFile[]): Promise<Candidates> => {
 		const found: Candidates = new Map();

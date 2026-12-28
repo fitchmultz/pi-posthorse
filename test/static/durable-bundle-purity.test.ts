@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { builtinModules } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import * as esbuild from "esbuild";
+import { parseSync } from "oxc-parser";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
+const BARE_NODE_BUILTINS = new Set(
+	builtinModules.map((name) => (name.startsWith("node:") ? name.slice("node:".length) : name)),
+);
+
+const FORBIDDEN_PACKAGES = new Set([
+	"@earendil-works/pi-coding-agent",
+	"@earendil-works/pi-tui",
+	"typebox",
+]);
+
+function isForbiddenRuntimeSpecifier(
+	specifier: string,
+	extraForbidden: ReadonlySet<string>,
+): boolean {
+	if (specifier.startsWith("node:") || BARE_NODE_BUILTINS.has(specifier)) {
+		return true;
+	}
+	if (FORBIDDEN_PACKAGES.has(specifier) || extraForbidden.has(specifier)) {
+		return true;
+	}
+	for (const pkg of FORBIDDEN_PACKAGES) {
+		if (specifier.startsWith(`${pkg}/`)) {
+			return true;
+		}
+	}
+	for (const pkg of extraForbidden) {
+		if (specifier.startsWith(`${pkg}/`)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function runtimeImportSpecifiers(filePath: string, source: string): readonly string[] {
+	const parsed = parseSync(filePath, source);
+	assert.equal(
+		parsed.errors.length,
+		0,
+		`Failed to parse ${filePath}: ${parsed.errors.map((error) => error.message).join("; ")}`,
+	);
+	const specifiers: string[] = [];
+	for (const entry of parsed.module.staticImports) {
+		const hasValueEntry = entry.entries.some((item) => !item.isType);
+		if (entry.entries.length === 0 || hasValueEntry) {
+			specifiers.push(entry.moduleRequest.value);
+		}
+	}
+	for (const entry of parsed.module.staticExports) {
+		for (const item of entry.entries) {
+			if (item.moduleRequest !== null && !item.isType) {
+				specifiers.push(item.moduleRequest.value);
+			}
+		}
+	}
+	for (const entry of parsed.module.dynamicImports) {
+		const text = source.slice(entry.moduleRequest.start, entry.moduleRequest.end).trim();
+		const match = /^["']([^"']+)["']$/u.exec(text);
+		if (match?.[1] !== undefined) {
+			specifiers.push(match[1]);
+		}
+	}
+	return specifiers;
+}
+
+function collectVirtualBundleImports(
+	entryFile: string,
+	filesByPath: ReadonlyMap<string, string>,
+): readonly { file: string; specifier: string }[] {
+	const visited = new Set<string>();
+	const queue = [entryFile];
+	const imports: { file: string; specifier: string }[] = [];
+	while (queue.length > 0) {
+		const current = queue.shift();
+		if (current === undefined || visited.has(current)) {
+			continue;
+		}
+		visited.add(current);
+		const source = filesByPath.get(current);
+		assert.ok(source !== undefined, `Missing bundled output ${current}`);
+		for (const specifier of runtimeImportSpecifiers(current, source)) {
+			imports.push({ file: current, specifier });
+			if (specifier.startsWith(".")) {
+				const target = resolve(dirname(current), specifier);
+				if (filesByPath.has(target)) {
+					queue.push(target);
+				}
+			}
+		}
+	}
+	return imports;
+}
+
+function listTypeScriptFiles(dir: string): readonly string[] {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		const full = join(dir, entry.name);
+		if (entry.isDirectory()) {
+			return listTypeScriptFiles(full);
+		}
+		return entry.name.endsWith(".ts") ? [full] : [];
+	});
+}
+
+await test("fresh in-memory durable and contract bundles have zero coding-agent, tui, node, or typebox runtime imports", async () => {
+	const outdir = join(REPO_ROOT, "dist");
+	const result = await esbuild.build({
+		absWorkingDir: REPO_ROOT,
+		entryPoints: {
+			durable: "./src/durable/index.ts",
+			contract: "./src/peer-contract.ts",
+		},
+		outdir,
+		bundle: true,
+		format: "esm",
+		platform: "node",
+		target: "node24",
+		splitting: true,
+		packages: "external",
+		write: false,
+	});
+	const filesByPath = new Map(result.outputFiles.map((file) => [file.path, file.text]));
+	const durableEntry = join(outdir, "durable.js");
+	const contractEntry = join(outdir, "contract.js");
+	assert.equal(filesByPath.has(durableEntry), true, "durable.js must be emitted");
+	assert.equal(filesByPath.has(contractEntry), true, "contract.js must be emitted");
+
+	const durableViolations = collectVirtualBundleImports(durableEntry, filesByPath).filter(
+		({ specifier }) => isForbiddenRuntimeSpecifier(specifier, new Set()),
+	);
+	assert.deepEqual(durableViolations, []);
+
+	const contractViolations = collectVirtualBundleImports(contractEntry, filesByPath).filter(
+		({ specifier }) =>
+			isForbiddenRuntimeSpecifier(
+				specifier,
+				new Set(["@earendil-works/pi-durable", "@earendil-works/pi-roam"]),
+			),
+	);
+	assert.deepEqual(contractViolations, []);
+});
+
+await test("src/durable and roam sources contain zero forbidden runtime imports", () => {
+	const files = [
+		...listTypeScriptFiles(join(REPO_ROOT, "src/durable")),
+		...listTypeScriptFiles(join(REPO_ROOT, "roam")),
+	];
+	assert.ok(files.length >= 6);
+	for (const file of files) {
+		const isDurableAdapterEntry = file.replaceAll("\\", "/").endsWith("/src/durable/index.ts");
+		const extra = isDurableAdapterEntry
+			? new Set<string>()
+			: new Set(["@earendil-works/pi-durable"]);
+		const source = readFileSync(file, "utf8");
+		const violations = runtimeImportSpecifiers(file, source).filter((specifier) =>
+			isForbiddenRuntimeSpecifier(specifier, extra),
+		);
+		assert.deepEqual(violations, [], `Unexpected runtime import in ${file}`);
+	}
+});

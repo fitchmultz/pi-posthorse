@@ -9,6 +9,7 @@ function isProbe(value: unknown): value is SupportProbe {
 	return typeof value === "function";
 }
 export type ProviderSummarySupportOptions = {
+	readonly hostSupportsProviderSummary?: boolean;
 	readonly isUsingOAuth?: boolean | undefined;
 	readonly lastAssistantApi?: string | undefined;
 };
@@ -43,6 +44,7 @@ export function hostMakesProviderSummary(
 	options?: ProviderSummarySupportOptions,
 ): boolean {
 	return (
+		options?.hostSupportsProviderSummary !== false &&
 		isProbe(hostSupport) &&
 		model !== undefined &&
 		hostSupport(model) === true &&
