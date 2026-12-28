@@ -180,14 +180,16 @@ function resolveAgentCompaction(
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
 	configured: CompactionSettingsOption,
+	supportsAuto: boolean | undefined,
 ): {
 	readonly enabled: boolean;
 	readonly reserveTokens: number | undefined;
-	readonly providerSummary?: "prefix" | "window";
+	readonly providerSummary?: "auto" | "prefix" | "window";
 	readonly softReminder?: unknown;
 } {
 	// A run-pinned policy already includes conversation and model overrides.
-	const policy = hostCompactionPolicy(holder) ?? hostCompactionPolicy(agent);
+	const policy =
+		hostCompactionPolicy(holder, supportsAuto) ?? hostCompactionPolicy(agent, supportsAuto);
 	if (policy !== undefined) {
 		const enabled = negotiated.compactionMode !== "off" && policy.enabled;
 		return {
@@ -342,41 +344,58 @@ export async function activeContextUsage(
 	return usage.total();
 }
 
+function contextBudget(
+	model: unknown,
+	peer: PosthorsePeerCapabilitiesV1,
+	compaction: ReturnType<typeof resolveAgentCompaction>,
+	primitives: PosthorseDurablePrimitives,
+) {
+	const capacity =
+		peer.contextBudget?.contextWindow ?? (isRecord(model) ? model.contextWindow : undefined);
+	const contextWindow =
+		typeof capacity === "number" && Number.isFinite(capacity) && capacity > 0
+			? capacity
+			: undefined;
+	const reserve = compaction.reserveTokens ?? primitives.DEFAULT_COMPACTION_POLICY?.reserveTokens;
+	// Durable blocks above the usable budget, not at it.
+	const rollover =
+		compaction.enabled &&
+		contextWindow !== undefined &&
+		reserve !== undefined &&
+		Number.isFinite(reserve) &&
+		reserve >= 0
+			? { line: Math.max(0, contextWindow - reserve) + 1, reserve }
+			: undefined;
+	return { contextWindow, enabled: compaction.enabled, rollover };
+}
+
 function appendCapacityLines(
 	lines: string[],
-	contextWindow: number | undefined,
-	compaction: { readonly enabled: boolean; readonly reserveTokens: number | undefined },
+	{ contextWindow, enabled, rollover }: ReturnType<typeof contextBudget>,
 	used: number | undefined,
 ): void {
-	const hasWindow =
-		contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0;
 	lines.push(
-		hasWindow
+		contextWindow !== undefined
 			? `Context capacity: ${formatCount(contextWindow)} tokens`
 			: "Context capacity: unknown",
 		used === undefined
 			? "Active context usage: unknown"
 			: `Active context usage: ${formatCount(used)} tokens`,
-		used === undefined || !hasWindow
+		used === undefined || contextWindow === undefined
 			? "Remaining tokens: unknown"
 			: `Remaining tokens: ${formatCount(Math.max(0, contextWindow - used))}`,
 	);
-	if (!compaction.enabled) {
+	if (!enabled) {
 		lines.push("Automatic rollover: disabled");
 		return;
 	}
-	if (
-		hasWindow &&
-		compaction.reserveTokens !== undefined &&
-		Number.isFinite(compaction.reserveTokens) &&
-		compaction.reserveTokens >= 0
-	) {
-		const line = Math.max(0, contextWindow - compaction.reserveTokens);
+	if (rollover !== undefined) {
+		const { line, reserve } = rollover;
 		lines.push(`Rollover line: ${formatCount(line)} tokens`);
 		if (used !== undefined) {
 			lines.push(`Remaining until rollover: ${formatCount(Math.max(0, line - used))} tokens`);
 		}
-		lines.push(`Reserve: ${formatCount(compaction.reserveTokens)} tokens`);
+		lines.push(`Reserve: ${formatCount(reserve)} tokens`);
 	}
 }
 
@@ -395,18 +414,21 @@ async function buildContextRemainingLines(
 		agent.model === undefined
 			? undefined
 			: models.getModel(agent.model.provider, agent.model.modelId);
-	const compaction = resolveAgentCompaction(api, agent, peer, negotiated, compactionOption);
+	const compaction = resolveAgentCompaction(
+		api,
+		agent,
+		peer,
+		negotiated,
+		compactionOption,
+		primitives.supportsAutoProviderSummary,
+	);
 	const lines: string[] = [];
-	const { UsageDoc: usageDoc, DEFAULT_COMPACTION_POLICY } = primitives;
-	const window = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const { UsageDoc: usageDoc } = primitives;
+	const budget = contextBudget(model, peer, compaction, primitives);
 	appendCapacityLines(
 		lines,
-		window,
-		{
-			...compaction,
-			reserveTokens: compaction.reserveTokens ?? DEFAULT_COMPACTION_POLICY?.reserveTokens,
-		},
-		window === undefined
+		budget,
+		budget.contextWindow === undefined
 			? undefined
 			: await api.commit(
 					(tx) => activeContextUsage(tx, api.conversationId, primitives, model),
@@ -572,6 +594,20 @@ function rolloverGuidance(compaction: ReturnType<typeof resolveAgentCompaction>)
 	return "Automatic context rollover preserves a recent tail without summarizing, so the context window is not a deadline.";
 }
 
+function appendBudgetGuidance(
+	lines: string[],
+	{ contextWindow, rollover }: ReturnType<typeof contextBudget>,
+): void {
+	if (contextWindow !== undefined) {
+		lines.push(
+			`Configured context capacity: ${formatCount(contextWindow)} tokens (not remaining space).`,
+		);
+	}
+	if (rollover !== undefined) {
+		lines.push(`The rollover line is ${formatCount(rollover.line)} tokens used.`);
+	}
+}
+
 async function renderGuidanceSection(
 	input: PromptInput<ToolRegistration>,
 	primitives: PosthorseDurablePrimitives,
@@ -588,10 +624,16 @@ async function renderGuidanceSection(
 		peer,
 		negotiated,
 		compactionOption,
+		primitives.supportsAutoProviderSummary,
 	);
 	const notesStatus = toolStatus(input.agent, negotiated.notesToolName);
 	if (negotiated.compactionMode !== "off") {
 		lines.push(rolloverGuidance(compaction));
+		// Older hosts supply only the model reference on the agent, not the resolved model.
+		appendBudgetGuidance(
+			lines,
+			contextBudget(Reflect.get(input, "model"), peer, compaction, primitives),
+		);
 		if (
 			notesStatus !== "unavailable" &&
 			compaction.enabled &&

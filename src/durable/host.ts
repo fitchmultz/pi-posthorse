@@ -30,7 +30,7 @@ export function forEstimate(message: DurableMessage): Message {
 type ResolvedPolicy = {
 	readonly enabled: boolean;
 	readonly reserveTokens: number;
-	readonly providerSummary: "off" | "prefix" | "window";
+	readonly providerSummary: "off" | "auto" | "prefix" | "window";
 	readonly softReminder?: unknown;
 };
 
@@ -41,17 +41,30 @@ function isPolicy(value: unknown): value is ResolvedPolicy {
 		typeof value.reserveTokens === "number" &&
 		Number.isFinite(value.reserveTokens) &&
 		(value.providerSummary === "off" ||
+			value.providerSummary === "auto" ||
 			value.providerSummary === "prefix" ||
 			value.providerSummary === "window")
 	);
 }
 
-export function hostCompactionPolicy(holder: unknown): ResolvedPolicy | undefined {
+export function supportsAutoProviderSummary(host: object): boolean {
+	return Reflect.get(host, "SUPPORTS_AUTO_PROVIDER_SUMMARY") === true;
+}
+
+export function hostCompactionPolicy(
+	holder: unknown,
+	supportsAuto = false,
+): ResolvedPolicy | undefined {
 	if (!isRecord(holder)) {
 		return undefined;
 	}
 	const policy: unknown = Reflect.get(holder, "policy");
-	return isPolicy(policy) ? policy : undefined;
+	if (!isPolicy(policy)) {
+		return;
+	}
+	return policy.providerSummary === "auto" && !supportsAuto
+		? { ...policy, providerSummary: "off" }
+		: policy;
 }
 
 function isMessageEstimator(

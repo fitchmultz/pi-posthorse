@@ -83,6 +83,7 @@ export interface PosthorseDurablePrimitives {
 	readonly defineDocFamily: typeof defineDocFamily;
 	readonly AgentDoc: typeof AgentDoc;
 	readonly DEFAULT_COMPACTION_POLICY?: typeof DEFAULT_COMPACTION_POLICY;
+	readonly supportsAutoProviderSummary?: boolean;
 	readonly UsageDoc?: typeof UsageDoc;
 	readonly ResetEntry?: typeof ResetEntry;
 	readonly CompactionEntry?: typeof CompactionEntry;

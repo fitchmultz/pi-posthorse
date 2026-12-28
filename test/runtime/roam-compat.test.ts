@@ -535,6 +535,93 @@ await test("Chord builds the worker and web facets, and renders registered trans
 	}
 });
 
+await test("posthorse.json updates Roam's compaction settings and budget without restarting the worker", async (roam) => {
+	const { builtInPlugin, TEST_MODEL_PROVIDER, testHarness, testServer } = roam.testing;
+	const { HarnessSettings } = await import("@earendil-works/pi-roam/v1/worker/harness");
+	const { ServerRuntime } = await import("@earendil-works/pi-roam/v1/server");
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-settings-"));
+	const plugin = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	let server: TestServer | undefined;
+	let harness: TestHarness | undefined;
+	try {
+		await stagePluginCopy(plugin);
+		server = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, ctx);
+		const { config } = (await server.host.registry(ServerRuntime, ctx)).value;
+		const path = join(server.dataDir, "posthorse.json");
+		const band = { maxTokens: 32_000, fraction: 0.1 };
+		const compaction = {
+			enabled: true,
+			reserveTokens: 64_000,
+			keepRecentTokens: 30_000,
+			backgroundTokens: 0,
+			providerSummary: "auto",
+			softReminder: { band, threshold: 0.85 },
+		};
+		await writeFile(path, JSON.stringify({ compaction }));
+		const report = await config.check(ctx);
+		assert.ok(report.files.some((file) => file.name === "posthorse.json"));
+		harness = await testHarness(
+			server,
+			{ plugins: [plugin, builtInPlugin("providers"), builtInPlugin("mentions")] },
+			ctx,
+		);
+		await harness.harness(ctx);
+		const settings = await harness.host.registry(HarnessSettings, ctx);
+		const actual = settings.value.compaction;
+		assert.equal(actual?.reserveTokens, 64_000);
+		assert.equal(actual.keepRecentTokens, 30_000);
+		assert.equal(actual.backgroundTokens, 0);
+		const reminders = "providerSummary" in roam.durable.DEFAULT_COMPACTION_POLICY;
+		const auto = Reflect.get(roam.durable, "SUPPORTS_AUTO_PROVIDER_SUMMARY") === true;
+		assert.equal(Reflect.get(actual, "providerSummary"), auto ? "auto" : undefined);
+		if (reminders) {
+			assert.partialDeepStrictEqual(actual, { softReminder: compaction.softReminder });
+		} else {
+			assert.equal("softReminder" in actual, false);
+		}
+		harness.respond([
+			fauxAssistantMessage([fauxToolCall("get_context_remaining", {})], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("checked"),
+		]);
+		await harness.ask("Check the configured budget", ctx);
+		const budget = harness.results().find((item) => item.tool === "get_context_remaining");
+		assert.match(budget?.text ?? "", /Rollover line: 64,001 tokens/u);
+		assert.equal(budget?.text.includes("Provider summary: auto"), auto);
+		assert.equal(harness.sections().get("posthorse")?.includes("Provider summary: auto"), auto);
+		await writeFile(path, JSON.stringify({ compaction: { softReminder: { threshold: 1 } } }));
+		const invalid = await config.check(ctx);
+		const file = invalid.files.find((item) => item.name === "posthorse.json");
+		assert.ok(file && file.problems.length > 0);
+		assert.equal(settings.value.compaction?.reserveTokens, 64_000);
+		await writeFile(path, JSON.stringify({ compaction: { enabled: false } }));
+		await config.check(ctx);
+		const disabled = await roam.api.until(
+			settings,
+			(value) => value.compaction?.enabled === false,
+			ctx,
+		);
+		assert.equal(disabled.compaction?.reserveTokens, undefined);
+		await rm(path);
+		await config.check(ctx);
+		await roam.api.until(settings, (value) => value.compaction?.enabled === undefined, ctx);
+		if (reminders) {
+			assert.partialDeepStrictEqual(settings.value, {
+				compaction: { softReminder: { threshold: 0.9 } },
+			});
+		} else {
+			assert.equal(settings.value.compaction, undefined);
+		}
+		assert.deepEqual(harness.errors, []);
+		assert.deepEqual(server.errors, []);
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
 await test("opening Notes during worker shutdown does not subscribe to a closing Durable session", async (roam, t) => {
 	const { testServer, testHarness, TEST_MODEL_PROVIDER, builtInPlugin } = roam.testing;
 	const { PosthorseNotes } = await import("../../roam/contract.ts");
@@ -910,6 +997,7 @@ await test("roam plugin hot reloads cleanly from a temp copy and coexists with a
 		await stagePluginCopy(pluginCopy);
 		const siblingDir = join(tempRoot, "sibling");
 		await cp(join(REPO_ROOT, "roam"), siblingDir, { recursive: true });
+		await rm(join(siblingDir, "server.ts"));
 		await writeFile(
 			join(siblingDir, "package.json"),
 			JSON.stringify({

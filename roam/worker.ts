@@ -1,4 +1,4 @@
-import { defineFacet, type Registry } from "@earendil-works/pi-roam/v1";
+import { contribute, defineFacet, type Static } from "@earendil-works/pi-roam/v1";
 import {
 	conversationId,
 	drawnInput,
@@ -21,20 +21,22 @@ import {
 	hook,
 	section,
 } from "@earendil-works/pi-roam/v1/worker";
-import * as piRoamWorkerHarness from "@earendil-works/pi-roam/v1/worker/harness";
 import {
 	HarnessPlugins,
+	HarnessSettings,
 	type OpenHarness,
 	SessionHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { ESTIMATED_IMAGE_CHARS, isRecord } from "../src/core-contracts.ts";
+import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
-import { hostTokenEstimators } from "../src/durable/host.ts";
+import { hostTokenEstimators, supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
 import { createPosthorseSoftReminder } from "../src/durable/reminder.ts";
 import type { PosthorseDurablePrimitives } from "../src/durable/types.ts";
 import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
 import { PosthorseNotes } from "./contract.ts";
+import { type Compaction, PosthorseSettings } from "./own.ts";
+import { posthorse } from "./plugin.ts";
 
 // Roam workers cannot import pi-ai. Match Roam's plugins/transcript/conversation-figures.ts
 // on the original model messages (before transcript rendering elides mention expansions).
@@ -87,20 +89,27 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 	return tokens(chars);
 };
 
-type ReminderSettings = {
-	compaction: { softReminder: ReturnType<typeof createPosthorseSoftReminder> };
-};
+const supportsAuto = supportsAutoProviderSummary(piRoamWorker);
+// The installed host's declarations may predate reminders or automatic summary selection.
+type SharedCompaction = Omit<Static<typeof Compaction>, "providerSummary" | "softReminder">;
 
-function isHarnessSettings(value: unknown): value is Registry<ReminderSettings, unknown> {
-	return (
-		isRecord(value) &&
-		value.kind === "registry" &&
-		value.name === "pi.harness.settings" &&
-		typeof value.version === "number"
-	);
+function harnessSettings({ providerSummary, softReminder, ...base }: Static<typeof Compaction>) {
+	if (!("providerSummary" in DEFAULT_COMPACTION_POLICY)) {
+		// Official Durable supports the token settings, but not provider summaries or reminders.
+		return Object.keys(base).length === 0 ? {} : { compaction: base };
+	}
+	return {
+		compaction: {
+			...base,
+			...(providerSummary === undefined || (providerSummary === "auto" && !supportsAuto)
+				? {}
+				: { providerSummary }),
+			softReminder: createPosthorseSoftReminder(softReminder),
+		},
+	};
 }
 
-export default defineFacet((host, self) => {
+export default defineFacet((host) => {
 	const primitives = {
 		calculateContextTokens,
 		...hostTokenEstimators(piRoamWorker, estimateMessageTokens),
@@ -110,6 +119,7 @@ export default defineFacet((host, self) => {
 		hook,
 		CompactionTask,
 		DEFAULT_COMPACTION_POLICY,
+		supportsAutoProviderSummary: supportsAuto,
 		defineDoc,
 		defineDocFamily,
 		AgentDoc,
@@ -117,20 +127,24 @@ export default defineFacet((host, self) => {
 		ResetEntry,
 		CompactionEntry,
 	};
-	const extension = createPosthorseDurableExtensionWithPrimitives(primitives, {
-		extensionName: "posthorse",
-		peer: createDefaultPeerCapabilities("roam"),
-		roamInputHelpers: { inputAuthor, drawnInput, saidParts },
+	// Install the tools and hooks immediately, even while the server config is connecting.
+	contribute(host, posthorse.id("worker"), (part) => {
+		const settings = part.registry(HarnessSettings);
+		const extension = createPosthorseDurableExtensionWithPrimitives(primitives, {
+			extensionName: "posthorse",
+			peer: createDefaultPeerCapabilities("roam"),
+			roamInputHelpers: { inputAuthor, drawnInput, saidParts },
+			compaction: () => settings.value.compaction,
+		});
+		part.contribute(HarnessPlugins, [extension]);
 	});
-	self.contribute(HarnessPlugins, [extension]);
-	if (Reflect.get(DEFAULT_COMPACTION_POLICY, "providerSummary") !== undefined) {
-		const settings: unknown = Reflect.get(piRoamWorkerHarness, "HarnessSettings");
-		if (isHarnessSettings(settings)) {
-			self.contribute(settings, {
-				compaction: { softReminder: createPosthorseSoftReminder() },
-			});
-		}
-	}
+	contribute(host, posthorse.id("policy"), (part) => {
+		const config = part.get(PosthorseSettings, {});
+		// The hook is a worker-local function, not part of the JSON sent over Chord.
+		const contribution = part.writable<{ compaction?: SharedCompaction }>(harnessSettings({}));
+		part.on(config.compaction, ({ value }) => contribution.set(harnessSettings(value)));
+		part.contribute(HarnessSettings, contribution);
+	});
 
 	const docs = createDurableNoteDocs(primitives);
 	host.serve(
