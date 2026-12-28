@@ -1,5 +1,6 @@
 import {
 	DEFAULT_SEARCH_LIMIT,
+	MAX_NOTE_BYTES,
 	MAX_PAGE_CHARS,
 	MAX_SEARCH_LIMIT,
 	formatCount,
@@ -20,7 +21,7 @@ import type {
 	PosthorseToolRegistration,
 } from "./types.ts";
 
-export const DEFAULT_MAX_NOTE_BYTES = 64 * 1024;
+export const DEFAULT_MAX_NOTE_BYTES = MAX_NOTE_BYTES;
 const SNIPPET_RADIUS_CHARS = 80;
 const MAX_SNIPPET_CHARS = 240;
 const encoder = new TextEncoder();
@@ -322,40 +323,46 @@ async function handleSearch(
 	if (existingIndex === undefined) {
 		return textResult(`No notes match "${query}".`);
 	}
-	const matches = await api.commit(async (tx) => {
+	const page = await api.commit(async (tx) => {
 		const index = await tx.doc(docs.index, api.conversationId);
-		const notes = sortedIndexedNotes(index);
-		const found: string[] = [];
-		for (const entry of notes) {
+		const hits: string[] = [];
+		let skipped = 0;
+		for (const entry of sortedIndexedNotes(index)) {
 			const body = await tx.doc(docs.body, api.conversationId, entry.path, entry.path);
 			if (!body.exists) {
 				continue;
 			}
 			const matchIndex = body.content.toLowerCase().indexOf(needle);
-			if (matchIndex >= 0) {
-				found.push(
-					`- ${entry.path} (v${body.version}): ${buildSnippet(body.content, matchIndex, query.length)}`,
-				);
+			if (matchIndex < 0) {
+				continue;
 			}
+			if (skipped < args.offset) {
+				skipped++;
+				continue;
+			}
+			if (hits.length === args.limit) {
+				return { hits, skipped, hasMore: true };
+			}
+			hits.push(
+				`- ${entry.path} (v${body.version}): ${buildSnippet(body.content, matchIndex, query.length)}`,
+			);
 		}
-		return found;
+		return { hits, skipped, hasMore: false };
 	}, context);
-	if (matches.length === 0) {
-		return textResult(`No notes match "${query}".`);
-	}
-	const page = matches.slice(args.offset, args.offset + args.limit);
-	if (page.length === 0) {
+	const { hits, skipped, hasMore } = page;
+	if (hits.length === 0) {
 		return textResult(
-			`No matches at offset ${formatCount(args.offset)} (${formatCount(matches.length)} total).`,
+			skipped === 0
+				? `No notes match "${query}".`
+				: `No matches at offset ${formatCount(args.offset)} (${formatCount(skipped)} total).`,
 		);
 	}
-	const nextOffset = args.offset + page.length;
-	if (nextOffset < matches.length) {
-		page.push(
-			`[Showing ${formatCount(args.offset + 1)}-${formatCount(nextOffset)} of ${formatCount(matches.length)}. Pass offset=${nextOffset} to continue.]`,
+	if (hasMore) {
+		hits.push(
+			`[More matches available. Pass offset=${args.offset + hits.length} to continue.]`,
 		);
 	}
-	return textResult(page.join("\n"));
+	return textResult(hits.join("\n"));
 }
 
 async function handleWrite(

@@ -162,7 +162,8 @@ export function isToolOnlyHost(ctx: unknown): boolean {
 	const manager = sessionManager(ctx);
 	return manager !== undefined && toolHosts.has(manager);
 }
-export function resolveAgentDir(ctx?: unknown): string {
+/** A tool host can use project-local storage without authorizing any agent directory. */
+export function availableAgentDir(ctx?: unknown): string | null {
 	const direct = isRecord(ctx) ? presentText(ctx.agentDir) : undefined;
 	if (direct !== undefined) {
 		return direct;
@@ -177,7 +178,18 @@ export function resolveAgentDir(ctx?: unknown): string {
 			return dir;
 		}
 	}
-	return sdk.getAgentDir();
+	return isToolOnlyHost(ctx) ? null : sdk.getAgentDir();
+}
+export function requireAgentDir(dir: string | null): string {
+	if (dir === null) {
+		throw new Error(
+			"Tool-only host must provide an explicit agentDir on the context, session manager, or session_start event.",
+		);
+	}
+	return dir;
+}
+export function resolveAgentDir(ctx?: unknown): string {
+	return requireAgentDir(availableAgentDir(ctx));
 }
 
 type BlobHost = {

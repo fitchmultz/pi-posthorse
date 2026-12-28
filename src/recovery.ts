@@ -1,5 +1,6 @@
 import {
 	AUTO_HANDOFF_PREFIX,
+	MAX_RECOVERY_RECORD_CHARS,
 	RETAINED_MARKER_PREFIX,
 	type EntryLike,
 	type ProjectedEntry,
@@ -16,7 +17,6 @@ import {
 	formatRecord,
 	indexLine,
 	INPUT_PREVIEW_CHARS,
-	MAX_RECOVERY_RECORD_CHARS,
 	sharedLimit,
 	type IndexLine,
 	type RecoveryRecord,

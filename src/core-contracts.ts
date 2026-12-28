@@ -143,6 +143,8 @@ export type ReminderFingerprint = {
 export const PARENT_TASK_LABEL = "parent task";
 export const MAX_HANDOFF_CHARS = 20_000;
 export const MAX_AUTOMATIC_HANDOFF_CHARS = 40_000;
+export const MAX_RECOVERY_RECORD_CHARS = 4_000;
+export const MAX_NOTE_BYTES = 1024 * 1024;
 export const MAX_PAGE_CHARS = 40_000;
 
 /**

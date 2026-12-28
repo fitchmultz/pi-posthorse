@@ -63,6 +63,54 @@ await test("session-start directories and tool-only flags remain isolated across
 	assert.equal(resolveAgentDir(right), "/agent/right");
 });
 
+await test("a tool host without an agentDir can use project notes but never ambient package notes or history", async (t) => {
+	const root = project(t);
+	const ambient = join(root, ".pi", "agent");
+	const pkg = join(ambient, "git", "github.com", "owner", "package");
+	const repo = join(root, "git", "work", "team", "repo");
+	for (const cwd of [pkg, repo]) {
+		mkdirSync(cwd, { recursive: true });
+		execFileSync("git", ["init", "-q"], { cwd });
+	}
+	const { context, handlers, tools } = await setup();
+	const ctx = {
+		...context,
+		cwd: pkg,
+		sessionManager: {
+			...context.sessionManager,
+			getAgentDir: () => "",
+			getSessionDir: () => "",
+		},
+	};
+	let ambientReads = 0;
+	// Count lookups, not environment copies passed to child processes during a local write.
+	t.mock.property(
+		process,
+		"env",
+		Object.defineProperty({ ...process.env }, "PI_CODING_AGENT_DIR", {
+			enumerable: false,
+			get() {
+				ambientReads++;
+				return ambient;
+			},
+		}),
+	);
+	await requireValue(handlers.get("session_start"))({ toolHost: true }, ctx);
+	const missing = /tool-only host.*explicit agentDir/iu;
+	assert.throws(() => resolveAgentDir(ctx), missing);
+	const write = { op: "write", path: "task.md", content: "local" };
+	await assert.rejects(run(tools, "notes", write, ctx), missing);
+	await assert.rejects(
+		run(tools, "history", { op: "search", query: "local", all: true }, ctx),
+		missing,
+	);
+	await run(tools, "notes", write, { ...ctx, cwd: repo });
+	assert.equal(readFileSync(join(repo, ".pi", "notes", "task.md"), "utf8"), "local");
+	assert.equal(ambientReads, 0);
+	assert.deepEqual(readdirSync(ambient), ["git"]);
+	assert.equal(existsSync(join(pkg, ".pi")), false);
+});
+
 for (const source of ["context", "manager", "event"]) {
 	await test(`package notes and history use only the ${source} agent directory`, async (t) => {
 		const root = project(t);

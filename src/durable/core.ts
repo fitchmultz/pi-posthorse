@@ -1,10 +1,16 @@
-import type { Models } from "@earendil-works/pi-ai";
+import type { Message, Models } from "@earendil-works/pi-ai";
 import type {
 	Agent,
 	CompactionSettings,
+	ContextEdit,
+	ConversationId,
+	Cursor,
+	EntryId,
+	EntryRecord,
 	PromptInput,
 	ToolExecutionApi,
 	ToolRegistration,
+	Tx,
 } from "@earendil-works/pi-durable";
 import { MAX_HANDOFF_CHARS, formatCount, isRecord } from "../core-contracts.ts";
 import {
@@ -183,10 +189,93 @@ function resolveAgentCompaction(
 	};
 }
 
+type TokenEstimates = Pick<
+	PosthorseDurablePrimitives,
+	"calculateContextTokens" | "estimateMessageTokens"
+>;
+
+function entryUsage(
+	messages: readonly Message[],
+	canUseMeasurement: boolean,
+	primitives: TokenEstimates,
+): { readonly tokens: number; readonly measured: boolean } | undefined {
+	let tokens: number | undefined;
+	for (const message of messages.toReversed()) {
+		if (message.role === "assistant") {
+			if (["aborted", "error", "deferred"].includes(message.stopReason)) {
+				continue;
+			}
+			const measured = primitives.calculateContextTokens(message.usage);
+			if (canUseMeasurement && measured > 0) {
+				return { tokens: measured + (tokens ?? 0), measured: true };
+			}
+		}
+		tokens = (tokens ?? 0) + primitives.estimateMessageTokens(message);
+	}
+	return tokens === undefined ? undefined : { tokens, measured: false };
+}
+
+function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): void {
+	for (const edit of entry.edits?.toReversed() ?? []) {
+		if (!edits.has(edit.target)) {
+			edits.set(edit.target, edit);
+		}
+	}
+}
+
+/** Match Durable's compaction estimate: only usage measured after the latest head
+ * includes its reset or summary. Older retained messages contribute estimates only. */
+export async function activeContextUsage(
+	tx: Tx,
+	conversationId: ConversationId,
+	primitives: TokenEstimates,
+): Promise<number | undefined> {
+	const edits = new Map<EntryId, ContextEdit>();
+	let firstKept: EntryId | undefined;
+	let estimated: number | undefined;
+	let cursor: Cursor | undefined;
+	do {
+		const page = await tx.scanEntries({ conversationId, order: "descending" }, 256, cursor);
+		for (const entry of page.items) {
+			if (firstKept !== undefined && entry.id < firstKept) {
+				return estimated;
+			}
+			// Walking backwards, any pending edit changes this request or an earlier
+			// message it included. Only measurements before its target remain valid.
+			const unedited = edits.size === 0;
+			const edit = edits.get(entry.id);
+			edits.delete(entry.id);
+			rememberEdits(entry, edits);
+			if (entry.head !== undefined) {
+				if (firstKept !== undefined) {
+					continue;
+				}
+				firstKept = entry.head;
+			}
+			const messages = edit === undefined ? entry.model : edit.messages;
+			const usage = entryUsage(
+				messages ?? [],
+				firstKept === undefined && unedited,
+				primitives,
+			);
+			if (usage === undefined) {
+				continue;
+			}
+			estimated = (estimated ?? 0) + usage.tokens;
+			if (usage.measured) {
+				return estimated;
+			}
+		}
+		cursor = page.next;
+	} while (cursor !== undefined);
+	return estimated;
+}
+
 function appendCapacityLines(
 	lines: string[],
 	contextWindow: number | undefined,
 	compaction: { readonly enabled: boolean; readonly reserveTokens: number | undefined },
+	used: number | undefined,
 ): void {
 	const hasWindow =
 		contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0;
@@ -194,6 +283,12 @@ function appendCapacityLines(
 		hasWindow
 			? `Context capacity: ${formatCount(contextWindow)} tokens`
 			: "Context capacity: unknown",
+		used === undefined
+			? "Active context usage: unknown"
+			: `Active context usage: ${formatCount(used)} tokens`,
+		used === undefined || !hasWindow
+			? "Remaining tokens: unknown"
+			: `Remaining tokens: ${formatCount(Math.max(0, contextWindow - used))}`,
 	);
 	if (!compaction.enabled) {
 		lines.push("Automatic rollover: disabled");
@@ -205,9 +300,11 @@ function appendCapacityLines(
 		Number.isFinite(compaction.reserveTokens) &&
 		compaction.reserveTokens >= 0
 	) {
-		lines.push(
-			`Rollover line: ${formatCount(Math.max(0, contextWindow - compaction.reserveTokens))} tokens`,
-		);
+		const line = Math.max(0, contextWindow - compaction.reserveTokens);
+		lines.push(`Rollover line: ${formatCount(line)} tokens`);
+		if (used !== undefined) {
+			lines.push(`Remaining until rollover: ${formatCount(Math.max(0, line - used))} tokens`);
+		}
 		lines.push(`Reserve: ${formatCount(compaction.reserveTokens)} tokens`);
 	}
 }
@@ -218,7 +315,7 @@ async function buildContextRemainingLines(
 	negotiated: NegotiatedPosthorseComposition,
 	compactionOption: CompactionSettingsOption,
 	modelsOption: Models | (() => Models) | undefined,
-	usageDoc: PosthorseDurablePrimitives["UsageDoc"],
+	primitives: PosthorseDurablePrimitives,
 	context: PosthorseContext,
 ): Promise<string[]> {
 	const agent = await api.agent(context);
@@ -234,12 +331,22 @@ async function buildContextRemainingLines(
 		resolveCompactionSettings(compactionOption),
 	);
 	const lines: string[] = [];
+	const { UsageDoc: usageDoc, DEFAULT_COMPACTION_POLICY } = primitives;
+	const window = peer.contextBudget?.contextWindow ?? model?.contextWindow;
 	appendCapacityLines(
 		lines,
-		peer.contextBudget?.contextWindow ?? model?.contextWindow,
-		compaction,
+		window,
+		{
+			...compaction,
+			reserveTokens: compaction.reserveTokens ?? DEFAULT_COMPACTION_POLICY?.reserveTokens,
+		},
+		window === undefined
+			? undefined
+			: await api.commit(
+					(tx) => activeContextUsage(tx, api.conversationId, primitives),
+					context,
+				),
 	);
-	lines.push("Active context usage: unknown", "Remaining tokens: unknown");
 	if (usageDoc !== undefined) {
 		const usage = await api.snapshot(usageDoc, api.conversationId, context);
 		const cumulative =
@@ -278,7 +385,7 @@ function createContextRemainingTool(
 				negotiated,
 				options.compaction,
 				options.models,
-				primitives.UsageDoc,
+				primitives,
 				context,
 			);
 			return { output: [{ type: "text", text: lines.join("\n") }] };
@@ -489,7 +596,7 @@ export function createPosthorseDurableExtensionWithPrimitives(
 	const hooks =
 		negotiated.compactionMode === "off"
 			? []
-			: [createBeforeCompactHook(primitives, docs, negotiated)];
+			: [createBeforeCompactHook(primitives, docs, negotiated, options.roamInputHelpers)];
 
 	return primitives.defineExtension({
 		name: extensionName,

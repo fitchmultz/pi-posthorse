@@ -5,8 +5,8 @@ import { BoundedCache, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, ProjectedEntry } from "./contracts.ts";
 import { notesDir } from "./files.ts";
 import {
+	availableAgentDir,
 	queryExecutionCwd,
-	resolveAgentDir,
 	sessionBranchMetadata,
 	sessionEntriesMetadata,
 	type EventHost,
@@ -465,8 +465,8 @@ const MAX_TRACKED_CALLS = 1_024;
 /** Only file classification may reuse a resolution. A cwd change evicts the entire lookup. */
 export function createNotesRootResolver() {
 	const cache = new BoundedCache<string, string>({ maxEntries: 1, ttlMs: 2_000 });
-	return (cwd: string, purpose?: "tracking", agentDir = resolveAgentDir()): string => {
-		const key = `${agentDir}\0${cwd}`;
+	return (cwd: string, purpose?: "tracking", agentDir = availableAgentDir()): string => {
+		const key = `${agentDir ?? ""}\0${cwd}`;
 		const cached = purpose === "tracking" ? cache.get(key) : undefined;
 		if (cached !== undefined) {
 			return cached;
@@ -501,7 +501,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		const root = resolveRoot(
 			queried.resolve(),
 			tracking === undefined ? undefined : "tracking",
-			resolveAgentDir(ctx),
+			availableAgentDir(ctx),
 		);
 		if (queried.active) {
 			return root;

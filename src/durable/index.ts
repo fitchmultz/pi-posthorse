@@ -1,7 +1,12 @@
 import {
+	calculateContextTokens,
+	estimateMessageTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
+import {
 	AgentDoc,
 	CompactionEntry,
 	CompactionTask,
+	DEFAULT_COMPACTION_POLICY,
 	ResetEntry,
 	UsageDoc,
 	defineDoc,
@@ -19,11 +24,14 @@ import type {
 } from "./types.ts";
 
 const DURABLE_PRIMITIVES: PosthorseDurablePrimitives = {
+	calculateContextTokens,
+	estimateMessageTokens,
 	defineExtension,
 	defineTool,
 	section,
 	hook,
 	CompactionTask,
+	DEFAULT_COMPACTION_POLICY,
 	defineDoc,
 	defineDocFamily,
 	AgentDoc,
@@ -69,4 +77,5 @@ export type {
 	PosthorseDurablePrimitives,
 	PosthorseExtension,
 	PosthorseToolRegistration,
+	RoamInputHelpers,
 } from "./types.ts";

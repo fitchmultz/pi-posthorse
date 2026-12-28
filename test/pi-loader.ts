@@ -8,7 +8,22 @@ const packageDir = fileURLToPath(new URL("..", sdkEntry));
 const manifest: unknown = JSON.parse(readFileSync(new URL("../package.json", sdkEntry), "utf8"));
 assert.ok(typeof manifest === "object" && manifest !== null && "version" in manifest);
 const { version } = manifest;
-assert.equal(typeof version, "string");
+assert.ok(typeof version === "string");
+export function versionAtLeast(
+	value: string,
+	major: number,
+	minor: number,
+	patch: number,
+): boolean {
+	const [actualMajor = 0, actualMinor = 0, actualPatch = 0] = value.split(".").map(Number);
+	if (actualMajor !== major) {
+		return actualMajor > major;
+	}
+	return actualMinor !== minor ? actualMinor > minor : actualPatch >= patch;
+}
+export const peerSkipReason = versionAtLeast(version, 1, 12, 0)
+	? undefined
+	: `Durable and Roam tests require Pi >= 1.12.0 (running ${version}).`;
 const { PI_HOST_INDEX, PI_COMPAT_EXPECTED_PACKAGE_DIR, PI_COMPAT_EXPECTED_VERSION } = process.env;
 if (PI_HOST_INDEX !== undefined && PI_HOST_INDEX !== "") {
 	assert.equal(

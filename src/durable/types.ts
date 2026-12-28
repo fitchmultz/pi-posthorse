@@ -2,12 +2,18 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai";
 import type {
+	calculateContextTokens,
+	estimateMessageTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
+import type {
 	AgentDoc,
 	CompactionEntry,
 	CompactionSettings,
 	CompactionTask,
 	ConversationDocFamilyToken,
 	ConversationDocToken,
+	DEFAULT_COMPACTION_POLICY,
+	EntryRecord,
 	Extension,
 	ResetEntry,
 	RewindableConversationDocFamilyToken,
@@ -37,6 +43,8 @@ export type PosthorseToolRegistration<
  * `@earendil-works/pi-roam/v1/worker` without creating a runtime package dependency in `core.ts`.
  */
 export interface PosthorseDurablePrimitives {
+	readonly calculateContextTokens: typeof calculateContextTokens;
+	readonly estimateMessageTokens: typeof estimateMessageTokens;
 	readonly defineExtension: typeof defineExtension;
 	readonly defineTool: typeof defineTool;
 	readonly section: typeof section;
@@ -45,13 +53,24 @@ export interface PosthorseDurablePrimitives {
 	readonly defineDoc: typeof defineDoc;
 	readonly defineDocFamily: typeof defineDocFamily;
 	readonly AgentDoc: typeof AgentDoc;
+	readonly DEFAULT_COMPACTION_POLICY?: typeof DEFAULT_COMPACTION_POLICY;
 	readonly UsageDoc?: typeof UsageDoc;
 	readonly ResetEntry?: typeof ResetEntry;
 	readonly CompactionEntry?: typeof CompactionEntry;
 }
 
+/** Roam owns the input envelope and its author provenance. */
+export interface RoamInputHelpers {
+	readonly inputAuthor: (entry: EntryRecord) => { readonly kind: string } | undefined;
+	readonly drawnInput: (
+		entry: EntryRecord,
+	) => { readonly author: { readonly kind: string } } | undefined;
+	readonly saidParts: <P>(parts: readonly P[], entry: EntryRecord) => readonly P[];
+}
+
 /** Configuration for constructing the Durable-native Posthorse extension. */
 export interface PosthorseDurableOptions {
+	readonly roamInputHelpers?: RoamInputHelpers;
 	readonly extensionName?: string;
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly maxNoteBytes?: number;

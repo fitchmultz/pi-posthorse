@@ -24,6 +24,7 @@ import { Type, type Static } from "typebox";
 import { toolCards } from "../ui.ts";
 import {
 	DEFAULT_SEARCH_LIMIT,
+	MAX_NOTE_BYTES,
 	MAX_PAGE_CHARS,
 	errorCode,
 	isRecord,
@@ -72,8 +73,6 @@ type NotesAccess = {
 	readonly call: NoteCall;
 	readonly discovery: NoteDiscovery;
 };
-/** Larger files are logs or evidence rather than notes; reading them would dominate a search. */
-const SEARCH_FILE_BYTES = 1024 * 1024;
 // V8 can reject large escaped literals on the first RegExp.test call.
 const MAX_ASCII_REGEX_QUERY = 2048;
 /** Overlapping reads cut a full search of a 212,000-file notes tree from 39 s to 14 s. */
@@ -702,7 +701,7 @@ async function noteHits(
 		// Batches keep note order, so a search stops within one batch of the page limit.
 		const batch = await Promise.all(
 			notes.slice(start, start + SEARCH_BATCH).map(async (note) => {
-				if (note.size > SEARCH_FILE_BYTES) {
+				if (note.size > MAX_NOTE_BYTES) {
 					return;
 				}
 				if (lastMiss.get(note) === filter.lower) {

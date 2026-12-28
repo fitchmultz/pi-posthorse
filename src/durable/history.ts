@@ -1,5 +1,6 @@
 import type {
 	Cursor,
+	EntryId,
 	EntryRecord,
 	ToolExecutionApi,
 	ToolExecutionResult,
@@ -88,13 +89,17 @@ function parseHistoryArgs(raw: unknown): ParsedHistoryArgs {
 	};
 }
 
-function parseEntryId(raw: string): number | undefined {
+function isEntryId(value: number): value is EntryId {
+	return Number.isSafeInteger(value) && value > 0;
+}
+
+function parseEntryId(raw: string): EntryId | undefined {
 	const cleaned = raw.startsWith("#") ? raw.slice(1) : raw;
 	if (!/^\d+$/u.test(cleaned)) {
 		return undefined;
 	}
 	const parsed = Number.parseInt(cleaned, 10);
-	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+	return isEntryId(parsed) ? parsed : undefined;
 }
 
 function extractPartText(content: unknown): string {
@@ -227,28 +232,19 @@ async function handleRead(
 			'"read" requires a positive entry "id" (for example: "42").',
 		);
 	}
-	const entry = await api.commit(async (tx) => {
-		let cursor: Cursor | undefined;
-		for (;;) {
-			const page = await tx.scanEntries(
-				{ conversationId: api.conversationId, order: "descending" },
-				SCAN_PAGE_SIZE,
-				cursor,
-			);
-			for (const candidate of page.items) {
-				if (candidate.id === numericId) {
-					return candidate;
-				}
-				if (candidate.id < numericId) {
-					return;
-				}
-			}
-			if (page.next === undefined) {
-				return;
-			}
-			cursor = page.next;
-		}
-	}, context);
+	const page = await api.commit(
+		(tx) =>
+			tx.scanEntries(
+				{
+					conversationId: api.conversationId,
+					minEntryId: numericId,
+					maxEntryId: numericId,
+				},
+				1,
+			),
+		context,
+	);
+	const entry = page.items[0];
 	if (entry === undefined) {
 		return textResult(`History entry not found: ${numericId}`, true);
 	}

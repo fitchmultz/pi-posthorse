@@ -188,7 +188,7 @@ function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void
 			: { requestId: undefined, reply: payload };
 		if (session !== undefined) {
 			respond(request, liveCapabilities(session));
-		} else if (pending.length < 128) {
+		} else {
 			pending.push(request);
 		}
 	});

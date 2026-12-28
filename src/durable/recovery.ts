@@ -7,6 +7,8 @@ import type {
 } from "@earendil-works/pi-durable";
 import {
 	AUTO_HANDOFF_PREFIX,
+	MAX_AUTOMATIC_HANDOFF_CHARS,
+	MAX_RECOVERY_RECORD_CHARS,
 	formatCount,
 	isRecord,
 	stripDurableSummaryEnvelope,
@@ -18,17 +20,10 @@ import type {
 	PosthorseContext,
 	PosthorseDurableNoteDocs,
 	PosthorseDurablePrimitives,
+	RoamInputHelpers,
 } from "./types.ts";
 
-export const DURABLE_RECOVERY_MAX_CHARS = 6_000;
-const MAX_NOTE_POINTERS = 20;
-const MAX_NOTES_PREVIEW_CHARS = 1_200;
-const MAX_INPUT_PREVIEW_CHARS = 800;
-
-const ROAM_INPUT_ENTRY_KIND = "pi.harness.input";
-const ROAM_SENDER_TAG_RE = /^<sender\b[^>]*\bkind="([^"]+)"[^>]*\/>(?:\s*)/u;
 const POST_CUT_SCAN_PAGE_SIZE = 200;
-const MAX_POST_CUT_SCAN_PAGES = 20;
 
 export interface DurableRecoveryBuildInput {
 	readonly messages: readonly Message[];
@@ -39,6 +34,7 @@ export interface DurableRecoveryBuildInput {
 	readonly historyPointer: string;
 	readonly historyAvailable?: boolean;
 	readonly hostKind?: PosthorseHostKind;
+	readonly roamInputHelpers?: RoamInputHelpers | undefined;
 	readonly maxChars?: number;
 }
 
@@ -58,81 +54,6 @@ function messageText(
 function isSyntheticWrapperText(text: string): boolean {
 	const trimmed = text.trimStart();
 	return trimmed.startsWith(AUTO_HANDOFF_PREFIX) || stripDurableSummaryEnvelope(trimmed).wrapped;
-}
-
-function isRoamDrawnData(data: unknown): data is Readonly<Record<string, unknown>> {
-	return isRecord(data) && data.harness === "drawn";
-}
-
-function isRoamInputEntry(entry: EntryRecord): boolean {
-	return entry.kind === ROAM_INPUT_ENTRY_KIND || isRoamDrawnData(entry.data);
-}
-
-function roamInputAuthorKind(entry: EntryRecord): string | undefined {
-	if (!isRoamInputEntry(entry) || !isRecord(entry.data) || !isRecord(entry.data.author)) {
-		return undefined;
-	}
-	return typeof entry.data.author.kind === "string" ? entry.data.author.kind : undefined;
-}
-
-function roamMentionExpansionBlocks(entry: EntryRecord): number {
-	if (
-		entry.kind !== ROAM_INPUT_ENTRY_KIND ||
-		!isRecord(entry.data) ||
-		!Array.isArray(entry.data.mentions)
-	) {
-		return 0;
-	}
-	let total = 0;
-	for (const mention of entry.data.mentions) {
-		if (
-			isRecord(mention) &&
-			typeof mention.blocks === "number" &&
-			Number.isInteger(mention.blocks) &&
-			mention.blocks > 0
-		) {
-			total += mention.blocks;
-		}
-	}
-	return total;
-}
-
-function extractRoamSaidText(message: Message, entry: EntryRecord): string {
-	if (message.role !== "user") {
-		return "";
-	}
-	if (typeof message.content === "string") {
-		return message.content.trim();
-	}
-	const parts = message.content;
-	if (entry.kind === ROAM_INPUT_ENTRY_KIND) {
-		const start = isRecord(entry.data) && isRecord(entry.data.chat) ? 2 : 1;
-		const expansions = roamMentionExpansionBlocks(entry);
-		const end = Math.max(start, parts.length - expansions);
-		return messageText(parts.slice(start, end)).trim();
-	}
-	if (isRoamDrawnData(entry.data)) {
-		return messageText(parts.slice(1)).trim();
-	}
-	return messageText(parts).trim();
-}
-
-function parseRoamSenderTag(
-	text: string,
-): { readonly kind: string; readonly rest: string } | undefined {
-	const match = ROAM_SENDER_TAG_RE.exec(text);
-	if (match?.[1] === undefined) {
-		return undefined;
-	}
-	return { kind: match[1], rest: text.slice(match[0].length).trim() };
-}
-
-function filterRoamSenderTagText(text: string): string | undefined {
-	const sender = parseRoamSenderTag(text);
-	if (sender === undefined) {
-		return text;
-	}
-	return sender.kind === "person" ? sender.rest : undefined;
 }
 
 function syntheticMessageKey(timestamp: number, text: string): string {
@@ -203,41 +124,33 @@ function resolveOwnerInputText(
 	message: Message,
 	rawText: string,
 	matched: MatchedEntry | undefined,
+	roam: RoamInputHelpers | undefined,
 	roamMode: boolean,
-	parseRoamTags: boolean,
 ): string | undefined {
 	if (matched === undefined) {
-		if (!parseRoamTags) {
-			return rawText;
-		}
-		if (isSyntheticWrapperText(rawText)) {
-			return undefined;
-		}
-		return filterRoamSenderTagText(rawText);
-	}
-	const { entry, replaced } = matched;
-	if (entry.kind === "pi.compaction" || entry.kind === "pi.reset") {
-		return undefined;
-	}
-	if (isRoamInputEntry(entry)) {
-		if (roamInputAuthorKind(entry) !== "person") {
-			return undefined;
-		}
-		return replaced ? filterRoamSenderTagText(rawText) : extractRoamSaidText(message, entry);
-	}
-	if (entry.kind === "pi.user") {
 		return roamMode ? undefined : rawText;
 	}
-	return undefined;
+	const { entry, replaced } = matched;
+	if (roam === undefined) {
+		return !roamMode && entry.kind === "pi.user" ? rawText : undefined;
+	}
+	const author = roam.drawnInput(entry)?.author ?? roam.inputAuthor(entry);
+	if (author?.kind !== "person" || message.role !== "user") {
+		return undefined;
+	}
+	// Context edits replace the original envelope, but not its author's identity.
+	return replaced || typeof message.content === "string"
+		? rawText
+		: messageText(roam.saidParts(message.content, entry)).trim();
 }
 
 function clipInputPreview(text: string): string {
 	const normalized = text.replaceAll("\n", " ");
 	const marker = " … middle omitted … ";
-	if (normalized.length <= MAX_INPUT_PREVIEW_CHARS) {
+	if (normalized.length <= MAX_RECOVERY_RECORD_CHARS) {
 		return normalized;
 	}
-	const budget = Math.max(0, MAX_INPUT_PREVIEW_CHARS - marker.length);
+	const budget = Math.max(0, MAX_RECOVERY_RECORD_CHARS - marker.length);
 	const headLen = Math.ceil(budget / 2);
 	const tailLen = budget - headLen;
 	return `${normalized.slice(0, headLen)}${marker}${normalized.slice(normalized.length - tailLen)}`;
@@ -247,11 +160,10 @@ function extractOwnerInputs(
 	messages: readonly Message[],
 	entries: readonly EntryRecord[],
 	postCutEntries: readonly EntryRecord[],
-	hostKind?: PosthorseHostKind,
+	hostKind: PosthorseHostKind | undefined,
+	roam: RoamInputHelpers | undefined,
 ): readonly string[] {
-	const useEnvelopeFallback = entries.length === 0;
-	const parseRoamTags = hostKind === "roam";
-	const roamMode = parseRoamTags || entries.some(isRoamInputEntry);
+	const roamMode = roam !== undefined || hostKind === "roam";
 	const entryQueues = collectEntryUserQueues(entries, postCutEntries);
 	const inputs: string[] = [];
 	for (const message of messages) {
@@ -262,14 +174,7 @@ function extractOwnerInputs(
 		if (rawText.length === 0) {
 			continue;
 		}
-		if (useEnvelopeFallback) {
-			if (isSyntheticWrapperText(rawText)) {
-				continue;
-			}
-			const ownerText = parseRoamTags ? filterRoamSenderTagText(rawText) : rawText;
-			if (ownerText !== undefined && ownerText.length > 0) {
-				inputs.push(clipInputPreview(ownerText));
-			}
+		if (entries.length === 0 && isSyntheticWrapperText(rawText)) {
 			continue;
 		}
 		const key = syntheticMessageKey(message.timestamp, rawText);
@@ -278,7 +183,7 @@ function extractOwnerInputs(
 		if (queue !== undefined && queue.length === 0) {
 			entryQueues.delete(key);
 		}
-		const ownerText = resolveOwnerInputText(message, rawText, matched, roamMode, parseRoamTags);
+		const ownerText = resolveOwnerInputText(message, rawText, matched, roam, roamMode);
 		if (ownerText === undefined || ownerText.length === 0) {
 			continue;
 		}
@@ -320,7 +225,7 @@ function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): rea
 	});
 	const lines: string[] = [];
 	let usedChars = 0;
-	for (let index = 0; index < sorted.length && index < MAX_NOTE_POINTERS; index++) {
+	for (let index = 0; index < sorted.length; index++) {
 		const entry = sorted[index];
 		if (entry === undefined) {
 			continue;
@@ -330,7 +235,7 @@ function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): rea
 		const moreLine = `- (+${formatCount(remainingCount)} more note(s))`;
 		const separator = lines.length > 0 ? 1 : 0;
 		const reserveMore = index + 1 < sorted.length ? 1 + moreLine.length : 0;
-		if (usedChars + separator + line.length + reserveMore > MAX_NOTES_PREVIEW_CHARS) {
+		if (usedChars + separator + line.length + reserveMore > MAX_RECOVERY_RECORD_CHARS) {
 			break;
 		}
 		lines.push(line);
@@ -388,7 +293,7 @@ function fitInputsWithinBudget(
  * Never requests a provider summary and skips prior synthetic compaction/reset wrappers.
  */
 export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): string {
-	const maxChars = input.maxChars ?? DURABLE_RECOVERY_MAX_CHARS;
+	const maxChars = input.maxChars ?? MAX_AUTOMATIC_HANDOFF_CHARS;
 	const notesLine =
 		input.notesToolName === undefined
 			? "- Task notes: unavailable in this composition"
@@ -410,6 +315,7 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 		input.entries,
 		input.postCutEntries ?? [],
 		input.hostKind,
+		input.roamInputHelpers,
 	);
 	return fitInputsWithinBudget(header, inputs, maxChars, input.historyAvailable ?? true);
 }
@@ -489,7 +395,7 @@ async function loadPostCutEditEntries(
 	try {
 		const edits: EntryRecord[] = [];
 		let cursor: Parameters<HookApi["entries"]>[2];
-		for (let pageIndex = 0; pageIndex < MAX_POST_CUT_SCAN_PAGES; pageIndex++) {
+		for (;;) {
 			const page = await api.entries(
 				{ order: "ascending", minEntryId: firstKept },
 				POST_CUT_SCAN_PAGE_SIZE,
@@ -518,6 +424,7 @@ async function resolveRecoverySummary(
 	docs: PosthorseDurableNoteDocs,
 	negotiated: NegotiatedPosthorseComposition,
 	context: PosthorseContext,
+	roamInputHelpers: RoamInputHelpers | undefined,
 ): Promise<string> {
 	const memoKey = `posthorse:rollover:${String(compaction.firstKept)}:${compaction.reason}`;
 	const existing = await api.memo<string>(memoKey, context);
@@ -546,6 +453,7 @@ async function resolveRecoverySummary(
 		historyPointer: historyInfo.pointer,
 		historyAvailable: historyInfo.available,
 		hostKind: negotiated.hostKind,
+		roamInputHelpers,
 	});
 	return api.memo<string>(memoKey, candidate, context);
 }
@@ -555,6 +463,7 @@ export function createBeforeCompactHook(
 	primitives: PosthorseDurablePrimitives,
 	docs: PosthorseDurableNoteDocs,
 	negotiated: NegotiatedPosthorseComposition,
+	roamInputHelpers?: RoamInputHelpers,
 ): HookRegistration {
 	return primitives.hook(primitives.CompactionTask, {
 		async beforeCompact(compaction, api, context) {
@@ -568,6 +477,7 @@ export function createBeforeCompactHook(
 					docs,
 					negotiated,
 					context,
+					roamInputHelpers,
 				);
 				return { kind: "summary", summary };
 			} catch {

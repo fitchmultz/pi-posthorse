@@ -1,5 +1,6 @@
 import {
 	isRecord,
+	MAX_RECOVERY_RECORD_CHARS,
 	presentText,
 	unknownArray,
 	type EntryLike,
@@ -10,12 +11,7 @@ import { contextEdits, delegationPatch } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import { isChildReport, trackChildReport, type ChildReport } from "./recovery-reports.ts";
-import {
-	formatRecord,
-	MAX_RECOVERY_RECORD_CHARS,
-	recoveryRecord,
-	type RecoveryRecord,
-} from "./recovery-records.ts";
+import { formatRecord, recoveryRecord, type RecoveryRecord } from "./recovery-records.ts";
 
 /** One input's room as a share of the whole record: 4,000 of the 20,000 characters a record may have. */
 const RECORD_SHARE = 5;

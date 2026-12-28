@@ -1,0 +1,1986 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+	calculateContextTokens,
+	estimateMessageTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
+import {
+	createModels,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import {
+	AgentDoc,
+	CompactionEntry,
+	CompactionTask,
+	Harness,
+	MemoryStorage,
+	ResetEntry,
+	createRegistry,
+	defineDoc,
+	defineDocFamily,
+	defineExtension,
+	defineTool,
+	hook,
+	section,
+	type CompactionHooks,
+	type CompactionSettings,
+	type Conversation,
+	type Cursor,
+	type EntryRecord,
+	type Extension,
+	type HarnessSettings,
+	type Storage,
+	type StorageWrite,
+	type TaskId,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+	AUTO_HANDOFF_PREFIX,
+	MAX_NOTE_BYTES,
+	DURABLE_SUMMARY_PREFIX,
+	DURABLE_SUMMARY_SUFFIX,
+	stripDurableSummaryEnvelope,
+} from "../../src/core-contracts.ts";
+import {
+	buildDurableRecoveryRecord,
+	createDefaultPeerCapabilities,
+	createPosthorseDurableExtension,
+	type NoteBodyState,
+	type NotesIndexState,
+	type PosthorseDurableOptions,
+	type PosthorsePeerCapabilitiesV1,
+} from "../../src/durable/index.ts";
+import { createDurableNoteDocs } from "../../src/durable/notes.ts";
+import { activeContextUsage } from "../../src/durable/core.ts";
+import { createBeforeCompactHook } from "../../src/durable/recovery.ts";
+import { negotiatePosthorseComposition } from "../../src/peer-contract.ts";
+
+function makeModels(contextWindow = 4_000) {
+	const faux = fauxProvider({
+		provider: "faux",
+		models: [{ id: "faux-1", contextWindow, maxTokens: 512 }],
+	});
+	const models = createModels();
+	models.setProvider(faux.provider);
+	return { faux, models };
+}
+
+function makeHarness(
+	storage: Storage,
+	extensions: readonly Extension[],
+	models: ReturnType<typeof createModels>,
+	compaction: CompactionSettings = {},
+	extraSettings: Omit<HarnessSettings, "compaction"> = {},
+) {
+	const registry = createRegistry();
+	for (const ext of extensions) {
+		registry.install(ext);
+	}
+	const settings: HarnessSettings = { ...extraSettings, compaction };
+	return Harness.open(storage, { models, registry, settings }, BACKGROUND_CONTEXT);
+}
+
+async function allEntries(conversation: Conversation): Promise<readonly EntryRecord[]> {
+	const result: EntryRecord[] = [];
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await conversation.entries(
+			{ order: "ascending" },
+			200,
+			cursor,
+			BACKGROUND_CONTEXT,
+		);
+		result.push(...page.items);
+		if (page.next === undefined) {
+			return result;
+		}
+		cursor = page.next;
+	}
+}
+
+function toolResultText(
+	entries: readonly EntryRecord[],
+	toolName: string,
+	callId?: string,
+): string {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		for (const message of entry?.model ?? []) {
+			if (
+				message.role === "toolResult" &&
+				message.toolName === toolName &&
+				(callId === undefined || message.toolCallId === callId)
+			) {
+				return message.content
+					.flatMap((part) => (part.type === "text" ? [part.text] : []))
+					.join("\n");
+			}
+		}
+	}
+	throw new Error(`No tool result found for ${toolName}`);
+}
+
+function toolResultError(
+	entries: readonly EntryRecord[],
+	toolName: string,
+	callId?: string,
+): boolean {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		for (const message of entry?.model ?? []) {
+			if (
+				message.role === "toolResult" &&
+				message.toolName === toolName &&
+				(callId === undefined || message.toolCallId === callId)
+			) {
+				return message.isError;
+			}
+		}
+	}
+	throw new Error(`No tool result found for ${toolName}`);
+}
+
+function makeExtension(options: PosthorseDurableOptions = {}) {
+	return createPosthorseDurableExtension(options);
+}
+
+await test("blocking threshold and overflow rollovers use zero LLM summary calls, while manual compact summarizes natively", async () => {
+	const { faux, models } = makeModels(1_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 120,
+		backgroundTokens: 0,
+	});
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+
+		const bigA = `First owner goal: ship durable support. ${"alpha ".repeat(140)}`;
+		const bigB = `Second owner detail: preserve edits. ${"beta ".repeat(140)}`;
+		faux.setResponses([
+			fauxAssistantMessage("ack one"),
+			fauxAssistantMessage("ack two"),
+			fauxAssistantMessage("after rollover"),
+		]);
+		const s1 = await root.submit({ type: "input", content: bigA }, BACKGROUND_CONTEXT);
+		await s1.wait(BACKGROUND_CONTEXT);
+		const s2 = await root.submit({ type: "input", content: bigB }, BACKGROUND_CONTEXT);
+		await s2.wait(BACKGROUND_CONTEXT);
+
+		const s3 = await root.submit(
+			{ type: "input", content: "continue now" },
+			BACKGROUND_CONTEXT,
+		);
+		await s3.wait(BACKGROUND_CONTEXT);
+
+		const entriesAfterThreshold = await allEntries(root);
+		const autoCompactions = entriesAfterThreshold.filter(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(autoCompactions.length >= 1, "expected threshold compaction");
+		const autoSummaryText =
+			autoCompactions[0]?.model?.[0]?.role === "user" &&
+			Array.isArray(autoCompactions[0].model[0].content)
+				? autoCompactions[0].model[0].content
+						.flatMap((part) => (part.type === "text" ? [part.text] : []))
+						.join("")
+				: "";
+		assert.ok(autoSummaryText.includes(AUTO_HANDOFF_PREFIX));
+		// Zero extra LLM summarization calls: exactly 3 assistant responses were issued.
+		assert.equal(faux.state.callCount, 3);
+
+		// Overflow compaction also avoids LLM summarization (use a large context window
+		// so threshold compaction does not preempt the provider overflow response).
+		const overflowSetup = makeModels(16_000);
+		const overflowHarness = await makeHarness(
+			new MemoryStorage(),
+			[makeExtension()],
+			overflowSetup.models,
+			{ enabled: true, reserveTokens: 200, keepRecentTokens: 80, backgroundTokens: 0 },
+		);
+		try {
+			const overflowRoot = await overflowHarness.root(BACKGROUND_CONTEXT);
+			await overflowRoot.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			overflowSetup.faux.setResponses([
+				fauxAssistantMessage("seed before overflow"),
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "prompt is too long: 20000 tokens > 16000 maximum",
+				}),
+				fauxAssistantMessage("recovered from overflow"),
+			]);
+			const overflowSeed = await overflowRoot.submit(
+				{ type: "input", content: "Overflow seed message" },
+				BACKGROUND_CONTEXT,
+			);
+			await overflowSeed.wait(BACKGROUND_CONTEXT);
+			const overflowSub = await overflowRoot.submit(
+				{ type: "input", content: "Overflow trigger message" },
+				BACKGROUND_CONTEXT,
+			);
+			await overflowSub.wait(BACKGROUND_CONTEXT);
+			const entriesAfterOverflow = await allEntries(overflowRoot);
+			const overflowEntry = entriesAfterOverflow.find(
+				(entry) => CompactionEntry.is(entry) && entry.data.reason === "overflow",
+			);
+			assert.ok(overflowEntry !== undefined, "expected overflow compaction");
+			assert.ok(JSON.stringify(overflowEntry.model).includes(AUTO_HANDOFF_PREFIX));
+			assert.equal(overflowSetup.faux.state.callCount, 3);
+		} finally {
+			await overflowHarness.close(BACKGROUND_CONTEXT);
+		}
+
+		// Manual compact() is unclaimed when compactionMode is "automatic" and calls the model once.
+		const beforeManualCalls = faux.state.callCount;
+		faux.setResponses([fauxAssistantMessage("native manual summary")]);
+		const manualTaskId = await root.compact("summarize briefly", BACKGROUND_CONTEXT);
+		await harness.waitForTask(manualTaskId, BACKGROUND_CONTEXT);
+		assert.equal(faux.state.callCount, beforeManualCalls + 1);
+		const entriesAfterManual = await allEntries(root);
+		const manual = entriesAfterManual.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "manual",
+		);
+		assert.ok(manual !== undefined);
+		const manualText = JSON.stringify(manual.model);
+		assert.ok(manualText.includes("native manual summary"));
+		assert.equal(manualText.includes(AUTO_HANDOFF_PREFIX), false);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("background compaction uses Posthorse recovery and no-cut history completes cleanly", async () => {
+	const { faux, models } = makeModels(1_800);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 120,
+		backgroundTokens: 600,
+	});
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+
+		// Too little history to cut: manual compact completes without adding a compaction entry.
+		const noCutTask = await root.compact(undefined, BACKGROUND_CONTEXT);
+		const noCutResult = await harness.waitForTask(noCutTask, BACKGROUND_CONTEXT);
+		assert.equal(noCutResult.state.outcome.status, "completed");
+		assert.deepEqual(noCutResult.state.outcome.result, {});
+
+		// Crossing background threshold (1,000) without crossing blocking threshold (1,600)
+		// triggers a background compaction (owner === undefined, background === true)
+		// with zero LLM summarization calls.
+		const beforeBgCalls = faux.state.callCount;
+		faux.setResponses([
+			fauxAssistantMessage("bg seed ack"),
+			fauxAssistantMessage("bg trigger ack"),
+		]);
+		const bgSub1 = await root.submit(
+			{ type: "input", content: `Background seed ${"epsilon ".repeat(65)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await bgSub1.wait(BACKGROUND_CONTEXT);
+		const bgSub2 = await root.submit(
+			{ type: "input", content: `Background trigger ${"zeta ".repeat(110)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await bgSub2.wait(BACKGROUND_CONTEXT);
+		// Wait for all background compaction tasks to finish and place their write submissions.
+		for (let attempt = 0; attempt < 20; attempt++) {
+			const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+			const bgTasks = inspection.tasks.filter(
+				(task) => task.record.kind === CompactionTask.definition.name,
+			);
+			for (const task of bgTasks) {
+				await harness.waitForTask(task.record.id, BACKGROUND_CONTEXT);
+			}
+			await harness.waitForIdle(BACKGROUND_CONTEXT);
+			const candidateEntries = await allEntries(root);
+			if (
+				candidateEntries.some(
+					(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+				)
+			) {
+				break;
+			}
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 25);
+			});
+		}
+		const entries = await allEntries(root);
+		const bgCompaction = entries.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(bgCompaction !== undefined, "expected background threshold compaction entry");
+		assert.ok(JSON.stringify(bgCompaction.model).includes(AUTO_HANDOFF_PREFIX));
+		assert.ok(bgCompaction.byTaskId !== undefined, "expected compaction task attribution");
+		const backgroundTask = await harness.getTask(bgCompaction.byTaskId, BACKGROUND_CONTEXT);
+		assert.ok(backgroundTask !== undefined, "expected background threshold CompactionTask");
+		assert.equal(backgroundTask.kind, CompactionTask.definition.name);
+		assert.equal(backgroundTask.owner, undefined);
+		assert.equal(backgroundTask.background, true);
+		assert.equal(backgroundTask.state.status, "terminal");
+		assert.equal(faux.state.callCount, beforeBgCalls + 2);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("buildDurableRecoveryRecord respects ContextEdit omissions, reset provenance, and user-quoted prefixes", async () => {
+	const { models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const resetTimestamp = 1_000;
+		const userTimestamp = 2_000;
+		const entries = await root.commit(async (tx) => {
+			const e1 = await tx.appendEntry(root.id, {
+				kind: ResetEntry.kind,
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "shared text" }],
+						timestamp: resetTimestamp,
+					},
+				],
+			});
+			const e2 = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				edits: [{ target: e1.id, action: "omit" }],
+			});
+			const e3 = await tx.appendEntry(root.id, {
+				kind: ResetEntry.kind,
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "fresh reset wrapper" }],
+						timestamp: 3_000,
+					},
+				],
+			});
+			const e4 = await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				model: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `${DURABLE_SUMMARY_PREFIX}old summary${DURABLE_SUMMARY_SUFFIX}`,
+							},
+						],
+						timestamp: 500,
+					},
+				],
+				data: { reason: "manual" },
+			});
+			return [e1, e2, e3, e4];
+		}, BACKGROUND_CONTEXT);
+		const quotedPrefix = `${AUTO_HANDOFF_PREFIX} User pasted this heading with a correction.`;
+		const summary = buildDurableRecoveryRecord({
+			entries,
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: `${DURABLE_SUMMARY_PREFIX}old summary${DURABLE_SUMMARY_SUFFIX}`,
+						},
+					],
+					timestamp: 500,
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: "shared text" }],
+					timestamp: userTimestamp,
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: "fresh reset wrapper" }],
+					timestamp: 3_000,
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: quotedPrefix }],
+					timestamp: 4_000,
+				},
+			],
+			notesIndex: { entries: [{ path: "task.md", updatedAt: 10, bytes: 42, version: 1 }] },
+			notesToolName: "notes",
+			historyPointer: "use history (search/read) to inspect earlier entries",
+		});
+		assert.ok(summary.startsWith(AUTO_HANDOFF_PREFIX));
+		assert.ok(
+			summary.includes("shared text"),
+			"surviving user message with same text must be kept",
+		);
+		assert.ok(
+			summary.includes("User pasted this heading with a correction."),
+			"real user message quoting AUTO_HANDOFF_PREFIX must never be dropped",
+		);
+		assert.equal(summary.includes("fresh reset wrapper"), false);
+		assert.equal(summary.includes("old summary"), false);
+		assert.ok(summary.includes("task.md"));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+function isCompactionPlacementBatch(writes: readonly StorageWrite[]): boolean {
+	return writes.some(
+		(write) =>
+			(write.type === "entry" && write.value.kind === CompactionEntry.kind) ||
+			(write.type === "submission" &&
+				write.value.type === "write" &&
+				write.value.requestId?.startsWith("compaction:") === true),
+	);
+}
+
+function wrapStorageCrashOnPlacement(inner: Storage, shouldCrash: () => boolean): Storage {
+	return new Proxy(inner, {
+		get(target, property, receiver) {
+			if (property === "commit") {
+				const commit: Storage["commit"] = (batches, receive, context) => {
+					if (
+						shouldCrash() &&
+						batches.some((batch) => isCompactionPlacementBatch(batch))
+					) {
+						return Promise.reject(
+							new Error("simulated crash before compaction placement"),
+						);
+					}
+					return target.commit(batches, receive, context);
+				};
+				return commit;
+			}
+			const value: unknown = Reflect.get(target, property, receiver);
+			if (typeof value === "function") {
+				return (...args: readonly unknown[]): unknown => Reflect.apply(value, target, args);
+			}
+			return value;
+		},
+	});
+}
+
+await test("beforeCompact memoization resumes the exact same taskId across SQLite crash and reopen", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "posthorse-memo-"));
+	const dbPath = join(tempDir, "memo.sqlite");
+	const { faux, models } = makeModels(16_000);
+	const peer = {
+		...createDefaultPeerCapabilities("durable"),
+		compaction: { mode: "all" as const },
+	};
+	const notesIndexDoc = defineDoc<NotesIndexState>({
+		kind: "posthorse.notes.index",
+		version: 1,
+		scope: "conversation",
+		history: "rewindable",
+		fork: "asOf",
+		initial: () => ({ entries: [] }),
+		checkpointWhen: (_value, ops) => ops.length >= 16,
+	});
+	const hookCallsByTask = new Map<TaskId, number>();
+	let sawMemoOnRerun = false;
+	let crashNextPlacement = true;
+	const observerExt = defineExtension({
+		name: "memo-observer",
+		hooks: [
+			hook(CompactionTask, {
+				async beforeCompact(compaction, api, context) {
+					const count = (hookCallsByTask.get(api.taskId) ?? 0) + 1;
+					hookCallsByTask.set(api.taskId, count);
+					if (count >= 2) {
+						const memoKey = `posthorse:rollover:${String(compaction.firstKept)}:${compaction.reason}`;
+						const winner = await api.memo<string>(memoKey, context);
+						sawMemoOnRerun = typeof winner === "string";
+					}
+					return;
+				},
+			}),
+		],
+	});
+
+	let innerStorage = await openNodeSqliteStorage(dbPath);
+	const crashedStorage = wrapStorageCrashOnPlacement(innerStorage, () => crashNextPlacement);
+	let harness = await makeHarness(
+		crashedStorage,
+		[observerExt, makeExtension({ peer })],
+		models,
+		{ enabled: true, reserveTokens: 200, keepRecentTokens: 80, backgroundTokens: 0 },
+	);
+	let compactTaskId: TaskId | undefined;
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "v1.md", content: "before crash" },
+						{ id: "w1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("first reply"),
+		]);
+		const s1 = await root.submit(
+			{ type: "input", content: "Initial goal" },
+			BACKGROUND_CONTEXT,
+		);
+		await s1.wait(BACKGROUND_CONTEXT);
+
+		// Run 1: Posthorse commits memo to SQLite, then placement commit crashes the Session.
+		compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+		await harness.closed;
+		const firstTaskRecord = await (async () => {
+			innerStorage = await openNodeSqliteStorage(dbPath);
+			return innerStorage.task(compactTaskId, BACKGROUND_CONTEXT);
+		})();
+		assert.ok(firstTaskRecord !== undefined);
+		assert.equal(firstTaskRecord.state.status, "running");
+		const memoEntries = firstTaskRecord.memos ?? {};
+		const firstMemoKey = Object.keys(memoEntries).find((key) =>
+			key.startsWith("posthorse:rollover:"),
+		);
+		assert.ok(firstMemoKey !== undefined, "expected memo persisted in SQLite before crash");
+		const firstSummary = memoEntries[firstMemoKey];
+		assert.equal(typeof firstSummary, "string");
+		assert.ok(typeof firstSummary === "string" && firstSummary.includes("v1.md"));
+
+		// Reopen the SAME SQLite file, mutate live notes BEFORE resuming the crashed task!
+		crashNextPlacement = false;
+		harness = await makeHarness(innerStorage, [observerExt, makeExtension({ peer })], models, {
+			enabled: true,
+			reserveTokens: 200,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+		});
+		const reopenedRoot = await harness.root(BACKGROUND_CONTEXT);
+		await reopenedRoot.commit(async (tx) => {
+			const idx = await tx.doc(notesIndexDoc, reopenedRoot.id);
+			idx.entries.push({
+				path: "v2-after-crash.md",
+				updatedAt: 999_999,
+				bytes: 20,
+				version: 1,
+			});
+		}, BACKGROUND_CONTEXT);
+		harness.resume();
+		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
+		await harness.waitForIdle(BACKGROUND_CONTEXT);
+
+		assert.ok(
+			(hookCallsByTask.get(compactTaskId) ?? 0) >= 2,
+			`expected same taskId ${compactTaskId} to run beforeCompact >= 2 times, got ${String(hookCallsByTask.get(compactTaskId))}`,
+		);
+		assert.equal(sawMemoOnRerun, true);
+		const entries = await allEntries(reopenedRoot);
+		const compactions = entries.filter((entry) => CompactionEntry.is(entry));
+		assert.equal(compactions.length, 1);
+		const placedText =
+			compactions[0]?.model?.[0]?.role === "user" &&
+			Array.isArray(compactions[0].model[0].content)
+				? compactions[0].model[0].content
+						.flatMap((part) => (part.type === "text" ? [part.text] : []))
+						.join("")
+				: "";
+		assert.equal(stripDurableSummaryEnvelope(placedText).body, firstSummary);
+		assert.equal(placedText.includes("v2-after-crash.md"), false);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
+		await innerStorage.close(BACKGROUND_CONTEXT).catch(() => undefined);
+		await rm(tempDir, { recursive: true, force: true });
+	}
+});
+
+await test("durable notes enforce validation, caps, exact-once idempotency past 130 mutations, fork isolation, and SQLite persistence", async () => {
+	const tempDir = await mkdtemp(join(tmpdir(), "posthorse-durable-"));
+	const dbPath = join(tempDir, "session.sqlite");
+	const { faux, models } = makeModels(16_000);
+	let storage = await openNodeSqliteStorage(dbPath);
+	let harness = await makeHarness(storage, [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+
+		// Write, append with explicit idempotencyKey, reject traversal, reject oversize.
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "task.md", content: "goal: verify" },
+						{ id: "c1" },
+					),
+					fauxToolCall(
+						"notes",
+						{
+							op: "append",
+							path: "task.md",
+							content: "step 1",
+							idempotencyKey: "once-key",
+						},
+						{ id: "c2" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "../escape.md", content: "no" },
+						{ id: "c3" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "big.md", content: "x".repeat(MAX_NOTE_BYTES + 1) },
+						{ id: "c4" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "__proto__", content: "proto-safe" },
+						{ id: "proto-w" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "constructor", content: "ctor-safe" },
+						{ id: "ctor-w" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				[
+					fauxToolCall("notes", { op: "read", path: "__proto__" }, { id: "proto-r" }),
+					fauxToolCall("notes", { op: "list", limit: 10 }, { id: "proto-l" }),
+					fauxToolCall("notes", { op: "search", query: "ctor-safe" }, { id: "ctor-s" }),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "__proto__", content: "" },
+						{ id: "proto-d" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("initial notes done"),
+		]);
+		const first = await root.submit(
+			{ type: "input", content: "setup notes" },
+			BACKGROUND_CONTEXT,
+		);
+		await first.wait(BACKGROUND_CONTEXT);
+
+		let entries = await allEntries(root);
+		assert.equal(toolResultError(entries, "notes", "c1"), false);
+		assert.equal(toolResultError(entries, "notes", "c2"), false);
+		const initialReceipt = toolResultText(entries, "notes", "c2");
+		assert.equal(toolResultError(entries, "notes", "c3"), true);
+		assert.equal(toolResultError(entries, "notes", "c4"), true);
+		assert.equal(toolResultError(entries, "notes", "proto-w"), false);
+		assert.equal(toolResultError(entries, "notes", "ctor-w"), false);
+		assert.ok(toolResultText(entries, "notes", "proto-r").includes("proto-safe"));
+		assert.ok(toolResultText(entries, "notes", "proto-l").includes("__proto__"));
+		assert.ok(toolResultText(entries, "notes", "ctor-s").includes("constructor"));
+		assert.ok(toolResultText(entries, "notes", "proto-d").includes("Deleted __proto__"));
+
+		// Perform >130 distinct note mutations, then replay "once-key" to prove ZERO eviction!
+		const mutationCalls = Array.from({ length: 132 }, (_, index) =>
+			fauxToolCall(
+				"notes",
+				{ op: "write", path: `many/n-${index}.md`, content: `value-${index}` },
+				{ id: `m-${index}` },
+			),
+		);
+		// Batch in chunks so each assistant message stays clean.
+		for (let offset = 0; offset < mutationCalls.length; offset += 22) {
+			faux.setResponses([
+				fauxAssistantMessage(mutationCalls.slice(offset, offset + 22), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(`batch ${offset} done`),
+			]);
+			const batch = await root.submit(
+				{ type: "input", content: `batch ${offset}` },
+				BACKGROUND_CONTEXT,
+			);
+			await batch.wait(BACKGROUND_CONTEXT);
+		}
+		entries = await allEntries(root);
+		for (let index = 0; index < mutationCalls.length; index++) {
+			assert.equal(
+				toolResultError(entries, "notes", `m-${index}`),
+				false,
+				`mutation m-${index} must succeed`,
+			);
+			assert.ok(
+				toolResultText(entries, "notes", `m-${index}`).includes(`Wrote many/n-${index}.md`),
+				`mutation m-${index} must record write receipt`,
+			);
+		}
+
+		// Replay the exact same idempotencyKey after 132 mutations, verify reusing it
+		// for a different mutation fails with isError and leaves the second note untouched,
+		// and read back task.md!
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{
+							op: "append",
+							path: "task.md",
+							content: "step 1",
+							idempotencyKey: "once-key",
+						},
+						{ id: "replay-1" },
+					),
+					fauxToolCall(
+						"notes",
+						{
+							op: "write",
+							path: "other.md",
+							content: "should-not-write",
+							idempotencyKey: "once-key",
+						},
+						{ id: "conflict-1" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "read", path: "other.md" },
+						{ id: "conflict-read" },
+					),
+					fauxToolCall("notes", { op: "read", path: "task.md" }, { id: "read-1" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("replayed"),
+		]);
+		const replay = await root.submit(
+			{ type: "input", content: "replay check" },
+			BACKGROUND_CONTEXT,
+		);
+		await replay.wait(BACKGROUND_CONTEXT);
+		entries = await allEntries(root);
+		assert.equal(toolResultError(entries, "notes", "replay-1"), false);
+		assert.equal(toolResultText(entries, "notes", "replay-1"), initialReceipt);
+		assert.equal(toolResultError(entries, "notes", "conflict-1"), true);
+		assert.ok(
+			toolResultText(entries, "notes", "conflict-1").includes("Idempotency key"),
+			`expected conflict message, got: ${toolResultText(entries, "notes", "conflict-1")}`,
+		);
+		assert.equal(toolResultError(entries, "notes", "conflict-read"), true);
+		const body = toolResultText(entries, "notes", "read-1");
+		const occurrences = body.split("step 1").length - 1;
+		assert.equal(
+			occurrences,
+			1,
+			`Expected exact-once append after 132 mutations, got: ${body}`,
+		);
+
+		// Fork isolation: modifying task.md on fork must NOT mutate parent.
+		const forkAt = entries.at(-1)?.id;
+		assert.ok(forkAt !== undefined);
+		const fork = await root.fork(
+			forkAt,
+			{ ownership: { kind: "ownerless" } },
+			BACKGROUND_CONTEXT,
+		);
+		// Verify fork inherits parent's pre-fork note via `fork: "asOf"` before mutating it.
+		faux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("notes", { op: "read", path: "task.md" }, { id: "f-pre" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("fork pre-read"),
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "task.md", content: "forked state" },
+						{ id: "f1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("fork wrote"),
+		]);
+		const forkPreRead = await fork.submit(
+			{ type: "input", content: "read inherited note" },
+			BACKGROUND_CONTEXT,
+		);
+		await forkPreRead.wait(BACKGROUND_CONTEXT);
+		const preForkText = toolResultText(await allEntries(fork), "notes", "f-pre");
+		assert.equal(preForkText, body);
+		const forkRun = await fork.submit(
+			{ type: "input", content: "edit fork" },
+			BACKGROUND_CONTEXT,
+		);
+		await forkRun.wait(BACKGROUND_CONTEXT);
+
+		// Reopen SQLite across restart and verify parent kept original note and fork kept forked note.
+		await harness.close(BACKGROUND_CONTEXT);
+		storage = await openNodeSqliteStorage(dbPath);
+		harness = await makeHarness(storage, [makeExtension()], models);
+		const reopenedRoot = await harness.root(BACKGROUND_CONTEXT);
+		const reopenedFork = await harness.conversation(fork.id, BACKGROUND_CONTEXT);
+		assert.ok(reopenedFork !== undefined);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("notes", { op: "read", path: "task.md" }, { id: "pr" }),
+					fauxToolCall("notes", { op: "search", query: "GOAL" }, { id: "ps" }),
+					fauxToolCall("notes", { op: "list", path: "many", limit: 3 }, { id: "pl" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("parent checked"),
+			fauxAssistantMessage(
+				[fauxToolCall("notes", { op: "read", path: "task.md" }, { id: "fr" })],
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("fork checked"),
+		]);
+		const pCheck = await reopenedRoot.submit(
+			{ type: "input", content: "check parent" },
+			BACKGROUND_CONTEXT,
+		);
+		await pCheck.wait(BACKGROUND_CONTEXT);
+		const fCheck = await reopenedFork.submit(
+			{ type: "input", content: "check fork" },
+			BACKGROUND_CONTEXT,
+		);
+		await fCheck.wait(BACKGROUND_CONTEXT);
+
+		const parentEntries = await allEntries(reopenedRoot);
+		const forkEntries = await allEntries(reopenedFork);
+		assert.ok(toolResultText(parentEntries, "notes", "pr").includes("goal: verify"));
+		assert.ok(toolResultText(parentEntries, "notes", "ps").includes("task.md"));
+		assert.ok(toolResultText(parentEntries, "notes", "pl").includes("many/n-"));
+		assert.ok(toolResultText(forkEntries, "notes", "fr").includes("forked state"));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+		await rm(tempDir, { recursive: true, force: true });
+	}
+});
+
+await test("new_context appends ResetEntry, rejects nested calls, and history fallback works", async () => {
+	const { faux, models } = makeModels(16_000);
+	const nestedCaller = defineExtension({
+		name: "nested-caller",
+		tools: [
+			defineTool({
+				name: "call_nested",
+				description: "Calls another tool nested.",
+				parameters: {
+					type: "object",
+					properties: { target: { type: "string" } },
+					required: ["target"],
+				},
+				async execute(rawArgs, api, context) {
+					const target =
+						typeof rawArgs === "object" &&
+						rawArgs !== null &&
+						"target" in rawArgs &&
+						typeof rawArgs.target === "string"
+							? rawArgs.target
+							: "";
+					const result = await api.executeTool(
+						target,
+						{ handoff: "forbidden nested reset" },
+						context,
+					);
+					return {
+						output: [{ type: "text", text: JSON.stringify(result) }],
+						isError: result.isError,
+					};
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension(), nestedCaller], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("call_nested", { target: "new_context" }, { id: "n1" })],
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("nested rejected"),
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"new_context",
+						{ handoff: "Continue with milestone B" },
+						{ id: "r1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("after reset"),
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"history",
+						{ op: "search", query: "unique-alpha-token" },
+						{ id: "h1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("found history"),
+		]);
+		const first = await root.submit(
+			{ type: "input", content: "Remember unique-alpha-token" },
+			BACKGROUND_CONTEXT,
+		);
+		await first.wait(BACKGROUND_CONTEXT);
+		const second = await root.submit(
+			{ type: "input", content: "reset now" },
+			BACKGROUND_CONTEXT,
+		);
+		await second.wait(BACKGROUND_CONTEXT);
+		const third = await root.submit(
+			{ type: "input", content: "search history" },
+			BACKGROUND_CONTEXT,
+		);
+		await third.wait(BACKGROUND_CONTEXT);
+
+		const entries = await allEntries(root);
+		assert.equal(toolResultError(entries, "call_nested", "n1"), true);
+		assert.ok(entries.some((entry) => ResetEntry.is(entry)));
+		assert.ok(toolResultText(entries, "history", "h1").includes("unique-alpha-token"));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("peer capability negotiation suppresses delegated tools regardless of load order", async () => {
+	const peer: PosthorsePeerCapabilitiesV1 = {
+		...createDefaultPeerCapabilities("durable"),
+		history: {
+			owner: "host",
+			toolNames: ["peer_history_search", "peer_history_read"],
+		},
+		handoff: {
+			owner: "host",
+			toolName: "peer_handoff",
+			mode: "direct",
+		},
+	};
+	const stubPeerTool = (name: string): ToolRegistration =>
+		defineTool({
+			name,
+			description: `Peer tool ${name}`,
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				return { output: [{ type: "text", text: "ok" }] };
+			},
+		});
+	const peerExtension = defineExtension({
+		name: "peer-host",
+		tools: [
+			stubPeerTool("peer_history_search"),
+			stubPeerTool("peer_history_read"),
+			stubPeerTool("peer_handoff"),
+		],
+	});
+	const { models } = makeModels(8_000);
+	for (const order of [
+		[makeExtension({ peer }), peerExtension],
+		[peerExtension, makeExtension({ peer })],
+	] as const) {
+		const harness = await makeHarness(new MemoryStorage(), order, models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			const agent = await root.agent(BACKGROUND_CONTEXT);
+			const toolNames = new Set(agent.tools.map((tool) => tool.name));
+			assert.equal(toolNames.has("history"), false);
+			assert.equal(toolNames.has("new_context"), false);
+			assert.equal(toolNames.has("notes"), true);
+			assert.equal(toolNames.has("get_context_remaining"), true);
+			assert.equal(toolNames.has("peer_handoff"), true);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
+});
+
+await test("buildDurableRecoveryRecord caps active note preview so long note paths never crowd out recent user intent", () => {
+	const longNotes = Array.from({ length: 20 }, (_, index) => ({
+		path: `deep/${"segment-".repeat(30)}note-${index}.md`,
+		updatedAt: 100 - index,
+		bytes: 128,
+		version: 1,
+	}));
+	const correction = "CRITICAL USER CORRECTION: keep the existing public export signature.";
+	const summary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [
+			{
+				role: "user",
+				content: [{ type: "text", text: correction }],
+				timestamp: 1_000,
+			},
+		],
+		notesIndex: { entries: longNotes },
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+	});
+	assert.ok(summary.startsWith(AUTO_HANDOFF_PREFIX));
+	assert.ok(
+		summary.includes("more note(s)"),
+		`expected (+N more) truncation line, got:\n${summary}`,
+	);
+	assert.ok(
+		summary.includes(correction),
+		"recent user correction must survive note preview capping",
+	);
+});
+
+await test("live Harness editContext omit removes the omitted user input from placed compaction recovery", async () => {
+	const { faux, models } = makeModels(16_000);
+	const basePeer = createDefaultPeerCapabilities("durable");
+	const peer = {
+		...basePeer,
+		compaction: { ...basePeer.compaction, mode: "all" as const },
+	};
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension({ peer })], models, {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 60,
+		backgroundTokens: 0,
+	});
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage("ack secret"),
+			fauxAssistantMessage("ack goal"),
+			fauxAssistantMessage("ack latest"),
+		]);
+		const s1 = await root.submit(
+			{ type: "input", content: `SECRET_OMITTED_TOKEN_987 ${"old turn ".repeat(500)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await s1.wait(BACKGROUND_CONTEXT);
+		const s2 = await root.submit(
+			{ type: "input", content: "SURVIVING_OWNER_GOAL_123" },
+			BACKGROUND_CONTEXT,
+		);
+		await s2.wait(BACKGROUND_CONTEXT);
+		const s3 = await root.submit(
+			{ type: "input", content: `LATEST_STEP_456 ${"keep ".repeat(140)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await s3.wait(BACKGROUND_CONTEXT);
+
+		const beforeEntries = await allEntries(root);
+		const omittedUserEntry = beforeEntries.find((entry) =>
+			JSON.stringify(entry.model ?? []).includes("SECRET_OMITTED_TOKEN_987"),
+		);
+		assert.ok(omittedUserEntry !== undefined, "expected user entry with secret token");
+		const usage = () =>
+			root.commit(
+				(tx) =>
+					activeContextUsage(tx, root.id, {
+						calculateContextTokens,
+						estimateMessageTokens,
+					}),
+				BACKGROUND_CONTEXT,
+			);
+		const beforeOmit = await usage();
+		const omitSub = await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "pi.user",
+					edits: [{ target: omittedUserEntry.id, action: "omit" }],
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		await omitSub.wait(BACKGROUND_CONTEXT);
+		const afterOmit = await usage();
+		assert.ok(beforeOmit !== undefined && afterOmit !== undefined && afterOmit < beforeOmit);
+
+		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
+		const afterEntries = await allEntries(root);
+		const compaction = afterEntries.find((entry) => CompactionEntry.is(entry));
+		assert.ok(compaction !== undefined, "expected placed CompactionEntry");
+		const placedText = JSON.stringify(compaction.model ?? []);
+		assert.ok(placedText.includes(AUTO_HANDOFF_PREFIX));
+		assert.equal(
+			placedText.includes("SECRET_OMITTED_TOKEN_987"),
+			false,
+			`omitted user input leaked into compaction recovery:\n${placedText}`,
+		);
+		assert.ok(
+			placedText.includes("SURVIVING_OWNER_GOAL_123"),
+			`surviving user input missing from compaction recovery:\n${placedText}`,
+		);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("incompatible PosthorseNotesIndexDoc version and unrecoverable beforeCompact errors never invoke Durable's native LLM summarizer", async () => {
+	const { faux, models } = makeModels(1_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models, {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 120,
+		backgroundTokens: 0,
+	});
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+
+		// Store an incompatible v2 PosthorseNotesIndexDoc so v1 snapshot/snapshotAsOf throws.
+		const futureIndexDoc = defineDoc<{ entries: { path: string }[]; schema: "v2" }>({
+			kind: "posthorse.notes.index",
+			version: 2,
+			scope: "conversation",
+			history: "rewindable",
+			fork: "asOf",
+			initial: () => ({ entries: [], schema: "v2" }),
+			checkpointWhen: () => true,
+		});
+		await root.commit(async (tx) => {
+			const idx = await tx.doc(futureIndexDoc, root.id);
+			idx.entries.push({ path: "future.md" });
+		}, BACKGROUND_CONTEXT);
+
+		faux.setResponses([
+			fauxAssistantMessage("ack one"),
+			fauxAssistantMessage("ack two"),
+			fauxAssistantMessage("after zero-llm rollover"),
+		]);
+		const s1 = await root.submit(
+			{ type: "input", content: `Owner goal one. ${"alpha ".repeat(140)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await s1.wait(BACKGROUND_CONTEXT);
+		const s2 = await root.submit(
+			{ type: "input", content: `Owner goal two. ${"beta ".repeat(140)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await s2.wait(BACKGROUND_CONTEXT);
+		const s3 = await root.submit(
+			{ type: "input", content: "continue after incompatible index" },
+			BACKGROUND_CONTEXT,
+		);
+		await s3.wait(BACKGROUND_CONTEXT);
+
+		const entries = await allEntries(root);
+		const thresholdCompaction = entries.find(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+		);
+		assert.ok(thresholdCompaction !== undefined, "expected automatic threshold compaction");
+		const compactionText = JSON.stringify(thresholdCompaction.model);
+		assert.ok(compactionText.includes(AUTO_HANDOFF_PREFIX));
+		assert.ok(compactionText.includes("Owner goal one."));
+		// Exactly 3 normal turn replies, ZERO native LLM summarizer calls.
+		assert.equal(faux.state.callCount, 3);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+
+	// Unrecoverable error inside beforeCompact must return { kind: "decline" }, never undefined.
+	const negotiated = negotiatePosthorseComposition(createDefaultPeerCapabilities("durable"));
+	const primitives = {
+		calculateContextTokens,
+		estimateMessageTokens,
+		defineExtension,
+		defineTool,
+		section,
+		hook,
+		CompactionTask,
+		defineDoc,
+		defineDocFamily,
+		AgentDoc,
+	};
+	const docs = createDurableNoteDocs(primitives);
+	const hookReg = createBeforeCompactHook(primitives, docs, negotiated);
+	function hasBeforeCompact(
+		handlers: object,
+	): handlers is Pick<CompactionHooks, "beforeCompact"> {
+		return "beforeCompact" in handlers && typeof handlers.beforeCompact === "function";
+	}
+	if (!hasBeforeCompact(hookReg.handlers)) {
+		throw new Error("expected beforeCompact handler");
+	}
+	const capturedBeforeCompact = hookReg.handlers.beforeCompact;
+
+	let declineDecision: Awaited<ReturnType<CompactionHooks["beforeCompact"]>> | undefined;
+	const declineProbe = defineExtension({
+		name: "decline-probe",
+		hooks: [
+			hook(CompactionTask, {
+				async beforeCompact(compaction, api, context) {
+					const failingApi = {
+						...api,
+						memo: () => Promise.reject(new Error("memo store offline")),
+					};
+					declineDecision = await capturedBeforeCompact(compaction, failingApi, context);
+					return declineDecision;
+				},
+			}),
+		],
+	});
+	const declineModels = makeModels(1_000);
+	const declineHarness = await makeHarness(
+		new MemoryStorage(),
+		[declineProbe],
+		declineModels.models,
+		{ enabled: true, reserveTokens: 200, keepRecentTokens: 120, backgroundTokens: 0 },
+	);
+	try {
+		const root = await declineHarness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		declineModels.faux.setResponses([
+			fauxAssistantMessage("ack one"),
+			fauxAssistantMessage("ack two"),
+			fauxAssistantMessage("ack three"),
+		]);
+		const d1 = await root.submit(
+			{ type: "input", content: `Decline seed one. ${"gamma ".repeat(320)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await d1.wait(BACKGROUND_CONTEXT);
+		const d2 = await root.submit(
+			{ type: "input", content: `Decline seed two. ${"delta ".repeat(320)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await d2.wait(BACKGROUND_CONTEXT);
+		const d3 = await root.submit(
+			{ type: "input", content: "trigger decline" },
+			BACKGROUND_CONTEXT,
+		);
+		await d3.wait(BACKGROUND_CONTEXT);
+		assert.deepEqual(declineDecision, { kind: "decline" });
+		// Zero native LLM summarizer calls even on unrecoverable beforeCompact error!
+		assert.equal(declineModels.faux.state.callCount, 3);
+	} finally {
+		await declineHarness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("notes append without idempotencyKey never collides when two turns reuse provider toolCallId 'call_0'", async () => {
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "append", path: "log.md", content: "turn one entry" },
+						{ id: "call_0" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("turn 1 done"),
+		]);
+		const t1 = await root.submit(
+			{ type: "input", content: "first append" },
+			BACKGROUND_CONTEXT,
+		);
+		await t1.wait(BACKGROUND_CONTEXT);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "append", path: "log.md", content: "turn two entry" },
+						{ id: "call_0" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				[fauxToolCall("notes", { op: "read", path: "log.md" }, { id: "read_log" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("turn 2 done"),
+		]);
+		const t2 = await root.submit(
+			{ type: "input", content: "second append" },
+			BACKGROUND_CONTEXT,
+		);
+		await t2.wait(BACKGROUND_CONTEXT);
+
+		const entries = await allEntries(root);
+		const callZeroResults = entries
+			.flatMap((entry) => entry.model ?? [])
+			.filter(
+				(message) =>
+					message.role === "toolResult" &&
+					message.toolName === "notes" &&
+					message.toolCallId === "call_0",
+			);
+		assert.equal(callZeroResults.length, 2);
+		for (const result of callZeroResults) {
+			if (result.role === "toolResult") {
+				assert.equal(result.isError, false, JSON.stringify(result.content));
+			}
+		}
+		const content = toolResultText(entries, "notes", "read_log");
+		assert.ok(content.includes("turn one entry"), content);
+		assert.ok(content.includes("turn two entry"), content);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("notes search reads only through the first matching body beyond the requested page", async (t) => {
+	const storage = new MemoryStorage();
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(
+		storage,
+		[makeExtension()],
+		models,
+		{},
+		{ documentRetentionMs: 0 },
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		const writes = Array.from({ length: 10 }, (_, index) =>
+			fauxToolCall(
+				"notes",
+				{ op: "write", path: `${index}.md`, content: "shared-marker" },
+				{ id: `seed-${index}` },
+			),
+		);
+		faux.setResponses([
+			fauxAssistantMessage(writes, { stopReason: "toolUse" }),
+			fauxAssistantMessage("seeded"),
+		]);
+		const seed = await root.submit({ type: "input", content: "seed" }, BACKGROUND_CONTEXT);
+		await seed.wait(BACKGROUND_CONTEXT);
+
+		const reads = t.mock.method(storage, "findDocument");
+		for (const offset of [0, 1, 9]) {
+			reads.mock.resetCalls();
+			const id = `search-${offset}`;
+			const search = fauxToolCall(
+				"notes",
+				{ op: "search", query: "shared-marker", offset, limit: 1 },
+				{ id },
+			);
+			faux.setResponses([
+				fauxAssistantMessage([search], { stopReason: "toolUse" }),
+				fauxAssistantMessage("searched"),
+			]);
+			const turn = await root.submit({ type: "input", content: id }, BACKGROUND_CONTEXT);
+			await turn.wait(BACKGROUND_CONTEXT);
+			const bodies = reads.mock.calls.filter(
+				(call) => call.arguments[0].kind === "posthorse.notes.body",
+			);
+			assert.equal(bodies.length, Math.min(10, offset + 2));
+			const page = toolResultText(await allEntries(root), "notes", id);
+			assert.equal(page.match(/shared-marker/gu)?.length, 1);
+			if (offset === 9) {
+				assert.doesNotMatch(page, /offset=/u);
+			} else {
+				assert.ok(page.includes(`Pass offset=${offset + 1} to continue.`), page);
+			}
+		}
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("notes search reads index and candidate bodies inside one atomic consistent snapshot across a concurrent multi-note swap", async () => {
+	const innerStorage = new MemoryStorage();
+	let armedForSearch = false;
+	let swapTriggered = false;
+	let triggerSwap: (() => void) | undefined;
+
+	const storage = new Proxy(innerStorage, {
+		get(target, property, receiver) {
+			if (property === "findDocument") {
+				const findDocument: Storage["findDocument"] = async (address, at, context) => {
+					const found = await target.findDocument(address, at, context);
+					if (
+						armedForSearch &&
+						!swapTriggered &&
+						address.kind === "posthorse.notes.body"
+					) {
+						// Synchronously enqueue the atomic V1->V2 swap on the Session line while
+						// the first note body read is in flight. Non-atomic snapshot loops finish
+						// this read, let the queued swap commit, and then read V2 for the second
+						// note; a single-transaction search holds the Session line across both reads.
+						swapTriggered = true;
+						triggerSwap?.();
+					}
+					return found;
+				};
+				return findDocument;
+			}
+			const value: unknown = Reflect.get(target, property, receiver);
+			if (typeof value === "function") {
+				return (...args: readonly unknown[]): unknown => Reflect.apply(value, target, args);
+			}
+			return value;
+		},
+	});
+
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(
+		storage,
+		[makeExtension()],
+		models,
+		{},
+		{ documentRetentionMs: 0 },
+	);
+	const indexDoc = defineDoc<NotesIndexState>({
+		kind: "posthorse.notes.index",
+		version: 1,
+		scope: "conversation",
+		history: "rewindable",
+		fork: "asOf",
+		initial: () => ({ entries: [] }),
+		checkpointWhen: (_value, ops) => ops.length >= 16,
+	});
+	const bodyDoc = defineDocFamily<NoteBodyState, string>({
+		kind: "posthorse.notes.body",
+		version: 1,
+		scope: "conversation",
+		history: "rewindable",
+		fork: "asOf",
+		family: true,
+		initial: () => ({ exists: false, content: "", bytes: 0, updatedAt: 0, version: 0 }),
+		checkpointWhen: (_value, ops) => ops.length >= 16,
+	});
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "a.md", content: "STATE_V1 shared-marker" },
+						{ id: "seed-a" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "b.md", content: "STATE_V1 shared-marker" },
+						{ id: "seed-b" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("seeded"),
+		]);
+		const seed = await root.submit({ type: "input", content: "seed pair" }, BACKGROUND_CONTEXT);
+		await seed.wait(BACKGROUND_CONTEXT);
+
+		let swapPromise: Promise<void> | undefined;
+		triggerSwap = () => {
+			swapPromise = root.commit(async (tx) => {
+				const idx = await tx.doc(indexDoc, root.id);
+				const a = await tx.doc(bodyDoc, root.id, "a.md", "a.md");
+				const b = await tx.doc(bodyDoc, root.id, "b.md", "b.md");
+				a.content = "STATE_V2 shared-marker";
+				a.version += 1;
+				a.updatedAt += 100;
+				b.content = "STATE_V2 shared-marker";
+				b.version += 1;
+				b.updatedAt += 100;
+				for (const entry of idx.entries) {
+					if (entry.path === "a.md") {
+						idx.entries[idx.entries.indexOf(entry)] = {
+							...entry,
+							version: a.version,
+							updatedAt: a.updatedAt,
+						};
+					} else if (entry.path === "b.md") {
+						idx.entries[idx.entries.indexOf(entry)] = {
+							...entry,
+							version: b.version,
+							updatedAt: b.updatedAt,
+						};
+					}
+				}
+			}, BACKGROUND_CONTEXT);
+		};
+
+		armedForSearch = true;
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "search", query: "shared-marker" },
+						{ id: "search-atomic" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("searched"),
+		]);
+		const searchTurn = await root.submit(
+			{ type: "input", content: "search during swap" },
+			BACKGROUND_CONTEXT,
+		);
+		await searchTurn.wait(BACKGROUND_CONTEXT);
+		assert.equal(swapTriggered, true, "expected concurrent swap to fire mid-search");
+		assert.ok(swapPromise !== undefined);
+		await swapPromise;
+
+		const entriesAfterFirst = await allEntries(root);
+		const firstSearch = toolResultText(entriesAfterFirst, "notes", "search-atomic");
+		assert.ok(firstSearch.includes("a.md"), firstSearch);
+		assert.ok(firstSearch.includes("b.md"), firstSearch);
+		const hasV1 = firstSearch.includes("STATE_V1");
+		const hasV2 = firstSearch.includes("STATE_V2");
+		assert.notEqual(
+			hasV1,
+			hasV2,
+			`Expected atomic snapshot (all V1 or all V2), got torn mixture:\n${firstSearch}`,
+		);
+
+		// Confirm subsequent search observes the committed V2 swap for both notes.
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "search", query: "shared-marker" },
+						{ id: "search-after" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("searched after"),
+		]);
+		const afterTurn = await root.submit(
+			{ type: "input", content: "search after swap" },
+			BACKGROUND_CONTEXT,
+		);
+		await afterTurn.wait(BACKGROUND_CONTEXT);
+		const secondSearch = toolResultText(await allEntries(root), "notes", "search-after");
+		assert.equal(secondSearch.includes("STATE_V1"), false, secondSearch);
+		assert.ok(secondSearch.includes("a.md") && secondSearch.includes("STATE_V2"), secondSearch);
+		assert.ok(secondSearch.includes("b.md") && secondSearch.includes("STATE_V2"), secondSearch);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("get_context_remaining and prompt guidance honor compaction.modelOverrides and compaction.enabled === false", async () => {
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	const seenPosthorseSections: string[] = [];
+	const capturePromptSection = (context: TranscriptContext): void => {
+		for (const message of context.messages) {
+			if (
+				message.role === "system" &&
+				"sections" in message &&
+				typeof message.sections.posthorse === "string"
+			) {
+				seenPosthorseSections.push(message.sections.posthorse);
+			}
+		}
+	};
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				compaction: {
+					enabled: true,
+					reserveTokens: 1_000,
+					modelOverrides: {
+						"faux/faux-1": { reserveTokens: 3_000 },
+					},
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		faux.setResponses([
+			(context) => {
+				capturePromptSection(context);
+				return fauxAssistantMessage(
+					[fauxToolCall("get_context_remaining", {}, { id: "ctx-override" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("override checked"),
+		]);
+		const overrideTurn = await root.submit(
+			{ type: "input", content: "check override budget" },
+			BACKGROUND_CONTEXT,
+		);
+		await overrideTurn.wait(BACKGROUND_CONTEXT);
+
+		const overrideEntries = await allEntries(root);
+		const overrideText = toolResultText(
+			overrideEntries,
+			"get_context_remaining",
+			"ctx-override",
+		);
+		const call = overrideEntries
+			.flatMap((entry) => entry.model ?? [])
+			.find((message) => message.role === "assistant" && message.stopReason === "toolUse");
+		assert.ok(call?.role === "assistant");
+		const used = call.usage.totalTokens;
+		assert.ok(used > 0 && used < 13_000);
+		assert.ok(
+			overrideText.includes(`Active context usage: ${used.toLocaleString("en-US")} tokens`),
+			overrideText,
+		);
+		assert.ok(
+			overrideText.includes(`Remaining tokens: ${(16_000 - used).toLocaleString("en-US")}`),
+			overrideText,
+		);
+		assert.ok(
+			overrideText.includes(
+				`Remaining until rollover: ${(13_000 - used).toLocaleString("en-US")} tokens`,
+			),
+			overrideText,
+		);
+		assert.ok(overrideText.includes("Context capacity: 16,000 tokens"), overrideText);
+		assert.ok(overrideText.includes("Rollover line: 13,000 tokens"), overrideText);
+		assert.ok(overrideText.includes("Reserve: 3,000 tokens"), overrideText);
+		assert.equal(overrideText.includes("Automatic rollover: disabled"), false, overrideText);
+		assert.equal(
+			seenPosthorseSections.at(-1)?.includes("Automatic context rollover preserves"),
+			true,
+			seenPosthorseSections.at(-1),
+		);
+
+		// Now disable automatic compaction on the conversation.
+		await root.configure(
+			{
+				compaction: {
+					enabled: false,
+					reserveTokens: 3_000,
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		seenPosthorseSections.length = 0;
+		faux.setResponses([
+			(context) => {
+				capturePromptSection(context);
+				return fauxAssistantMessage(
+					[fauxToolCall("get_context_remaining", {}, { id: "ctx-disabled" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("disabled checked"),
+		]);
+		const disabledTurn = await root.submit(
+			{ type: "input", content: "check disabled budget" },
+			BACKGROUND_CONTEXT,
+		);
+		await disabledTurn.wait(BACKGROUND_CONTEXT);
+
+		const disabledText = toolResultText(
+			await allEntries(root),
+			"get_context_remaining",
+			"ctx-disabled",
+		);
+		assert.ok(disabledText.includes("Context capacity: 16,000 tokens"), disabledText);
+		assert.ok(disabledText.includes("Automatic rollover: disabled"), disabledText);
+		assert.equal(disabledText.includes("Rollover line:"), false, disabledText);
+		assert.equal(disabledText.includes("Remaining until rollover:"), false, disabledText);
+		assert.match(disabledText, /Active context usage: [\d,]+ tokens/u);
+		assert.equal(disabledText.includes("Reserve:"), false, disabledText);
+		const disabledGuidance = seenPosthorseSections.at(-1) ?? "";
+		assert.ok(disabledGuidance.includes("disabled"), disabledGuidance);
+		assert.equal(
+			disabledGuidance.includes("Automatic context rollover preserves"),
+			false,
+			disabledGuidance,
+		);
+		assert.equal(disabledGuidance.includes("Rollover line"), false, disabledGuidance);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("get_context_remaining and prompt guidance follow Durable harness-wide compaction.enabled === false and harness modelOverrides precedence", async () => {
+	// Case 1: Harness-wide compaction.enabled === false (conversation compaction unset).
+	const disabledCompaction: CompactionSettings = { enabled: false, reserveTokens: 3_000 };
+	const disabledSetup = makeModels(16_000);
+	const disabledHarness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction: disabledCompaction })],
+		disabledSetup.models,
+		disabledCompaction,
+	);
+	const disabledSections: string[] = [];
+	try {
+		const root = await disabledHarness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		disabledSetup.faux.setResponses([
+			(context: TranscriptContext) => {
+				for (const message of context.messages) {
+					if (
+						message.role === "system" &&
+						"sections" in message &&
+						typeof message.sections.posthorse === "string"
+					) {
+						disabledSections.push(message.sections.posthorse);
+					}
+				}
+				return fauxAssistantMessage(
+					[fauxToolCall("get_context_remaining", {}, { id: "h-disabled" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("harness disabled checked"),
+		]);
+		const sub = await root.submit(
+			{ type: "input", content: "check harness disabled" },
+			BACKGROUND_CONTEXT,
+		);
+		await sub.wait(BACKGROUND_CONTEXT);
+
+		const remainingText = toolResultText(
+			await allEntries(root),
+			"get_context_remaining",
+			"h-disabled",
+		);
+		assert.ok(remainingText.includes("Context capacity: 16,000 tokens"), remainingText);
+		assert.ok(remainingText.includes("Automatic rollover: disabled"), remainingText);
+		assert.equal(remainingText.includes("Rollover line:"), false, remainingText);
+		assert.equal(remainingText.includes("Reserve:"), false, remainingText);
+		const guidance = disabledSections.at(-1) ?? "";
+		assert.ok(guidance.includes("disabled"), guidance);
+		assert.equal(guidance.includes("Automatic context rollover preserves"), false, guidance);
+	} finally {
+		await disabledHarness.close(BACKGROUND_CONTEXT);
+	}
+
+	// Case 2: Harness modelOverrides (3,000) beats conversation general reserveTokens (1,000)
+	// on a 16,000-token model -> Rollover line: 13,000 tokens.
+	const overrideCompaction: CompactionSettings = {
+		enabled: true,
+		reserveTokens: 4_000,
+		modelOverrides: {
+			"faux/faux-1": { reserveTokens: 3_000 },
+		},
+	};
+	const overrideSetup = makeModels(16_000);
+	const overrideHarness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ compaction: () => overrideCompaction })],
+		overrideSetup.models,
+		overrideCompaction,
+	);
+	try {
+		const root = await overrideHarness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				compaction: { reserveTokens: 1_000 },
+			},
+			BACKGROUND_CONTEXT,
+		);
+		overrideSetup.faux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("get_context_remaining", {}, { id: "h-override" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("harness override checked"),
+		]);
+		const sub = await root.submit(
+			{ type: "input", content: "check harness model override precedence" },
+			BACKGROUND_CONTEXT,
+		);
+		await sub.wait(BACKGROUND_CONTEXT);
+
+		const remainingText = toolResultText(
+			await allEntries(root),
+			"get_context_remaining",
+			"h-override",
+		);
+		assert.ok(remainingText.includes("Context capacity: 16,000 tokens"), remainingText);
+		assert.ok(remainingText.includes("Rollover line: 13,000 tokens"), remainingText);
+		assert.ok(remainingText.includes("Reserve: 3,000 tokens"), remainingText);
+		assert.equal(remainingText.includes("Automatic rollover: disabled"), false, remainingText);
+	} finally {
+		await overrideHarness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("modelTools: [] without a script executor suppresses notes, history, new_context, and get_context_remaining from both guidance and recovery", async () => {
+	const { faux, models } = makeModels(16_000);
+	const peer = {
+		...createDefaultPeerCapabilities("durable"),
+		compaction: { mode: "all" as const },
+	};
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension({ peer })], models, {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 60,
+		backgroundTokens: 0,
+	});
+	const renderedSections: string[] = [];
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				modelTools: [],
+			},
+			BACKGROUND_CONTEXT,
+		);
+		const agent = await root.agent(BACKGROUND_CONTEXT);
+		assert.equal(agent.tools.length, 0);
+		assert.ok(
+			agent.callable.some((tool) => tool.name === "notes"),
+			"expected notes to remain in agent.callable when modelTools is empty",
+		);
+
+		faux.setResponses([
+			(context: TranscriptContext) => {
+				for (const message of context.messages) {
+					if (
+						message.role === "system" &&
+						"sections" in message &&
+						typeof message.sections.posthorse === "string"
+					) {
+						renderedSections.push(message.sections.posthorse);
+					}
+				}
+				return fauxAssistantMessage("ack 1");
+			},
+			fauxAssistantMessage("ack 2"),
+		]);
+		const s1 = await root.submit(
+			{ type: "input", content: "First owner input with no tools" },
+			BACKGROUND_CONTEXT,
+		);
+		await s1.wait(BACKGROUND_CONTEXT);
+		const s2 = await root.submit(
+			{ type: "input", content: `Second input ${"tail ".repeat(140)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await s2.wait(BACKGROUND_CONTEXT);
+
+		const guidance = renderedSections.at(-1) ?? "";
+		assert.ok(guidance.includes("Automatic context rollover preserves"), guidance);
+		assert.equal(guidance.includes("Task notes:"), false, guidance);
+		assert.equal(guidance.includes("History:"), false, guidance);
+		assert.equal(guidance.includes("new_context"), false, guidance);
+		assert.equal(guidance.includes("get_context_remaining"), false, guidance);
+
+		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
+		const entries = await allEntries(root);
+		const compaction = entries.find((entry) => CompactionEntry.is(entry));
+		assert.ok(compaction !== undefined, "expected compaction entry");
+		const recoveryText = JSON.stringify(compaction.model ?? []);
+		assert.ok(recoveryText.includes(AUTO_HANDOFF_PREFIX), recoveryText);
+		assert.ok(
+			recoveryText.includes("- Task notes: unavailable in this composition"),
+			recoveryText,
+		);
+		assert.ok(
+			recoveryText.includes(
+				"- Earlier conversation: no history tool is available in this conversation",
+			),
+			recoveryText,
+		);
+		assert.equal(recoveryText.includes("use notes"), false, recoveryText);
+		assert.equal(recoveryText.includes("use history"), false, recoveryText);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("standalone durable recovery preserves owner messages starting with literal <sender> XML", async () => {
+	const literal = '<sender kind="plugin" id="p"/> keep this literal owner text';
+	const { models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		const unrelated = await root.commit(
+			(tx) =>
+				tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [{ role: "user", content: "earlier unrelated input", timestamp: 500 }],
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		const summary = buildDurableRecoveryRecord({
+			entries: [unrelated],
+			messages: [
+				{ role: "user", content: [{ type: "text", text: literal }], timestamp: 1_000 },
+			],
+			notesIndex: undefined,
+			historyPointer: "use history (search/read) to inspect earlier entries",
+			hostKind: "durable",
+		});
+		assert.ok(summary.includes(literal), summary);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
