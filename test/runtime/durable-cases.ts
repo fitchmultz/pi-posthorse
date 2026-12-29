@@ -3657,6 +3657,215 @@ await test("beforeRequest companion recovery scans incrementally from lastScanne
 			false,
 			"delta scan must detect new context edit and omit edited entry",
 		);
+
+		// User pasting AUTO_HANDOFF_PREFIX in a normal message must NOT suppress companion recovery:
+		// detection must come solely from the compaction head entry itself.
+		const spoofedMessages: Message[] = [
+			...requestMessages.slice(0, 3),
+			{
+				role: "user",
+				content: [{ type: "text", text: `User quote: ${AUTO_HANDOFF_PREFIX}` }],
+				timestamp: 7_000,
+			},
+		];
+		let spoofedResult: { readonly messages: readonly Message[] } | undefined;
+		onLiveHook = async (liveApi) => {
+			if (spoofedResult === undefined) {
+				spoofedResult = await beforeRequestHandler(
+					{ messages: spoofedMessages },
+					liveApi,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("turn 4 done")]);
+		const t4 = await root.submit(
+			{ type: "input", content: "trigger spoof check" },
+			BACKGROUND_CONTEXT,
+		);
+		await t4.wait(BACKGROUND_CONTEXT);
+		assert.ok(
+			spoofedResult !== undefined,
+			"user-pasted AUTO_HANDOFF_PREFIX must not suppress recovery",
+		);
+		assert.equal(spoofedResult.messages.length, spoofedMessages.length + 1);
+		assert.ok(JSON.stringify(spoofedResult.messages[3]?.content).includes(AUTO_HANDOFF_PREFIX));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("beforeRequest caches consumed soft-reminder state so later generations stop at lastScannedEntryId in O(1)", async () => {
+	const { faux, models } = makeModels(16_000);
+	const softReminder = createPosthorseSoftReminder({ threshold: 0.9 });
+	const policy = {
+		enabled: true,
+		reserveTokens: 2_000,
+		keepRecentTokens: 80,
+		backgroundTokens: 0,
+		pruneSearchTools: true,
+		providerSummary: "off",
+		softReminder,
+	} as const;
+	const extension = makeExtension({ models });
+	const beforeRequestReg = extension.hooks?.find(
+		(entry) => entry.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestReg);
+	if (!hasBeforeRequest(beforeRequestReg.handlers)) {
+		throw new Error("expected beforeRequest handler");
+	}
+	const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+
+	let lastTaskId: TaskId | undefined;
+	let onLiveHook:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spy = defineExtension({
+		name: "reminder-cache-spy",
+		tools: extension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					lastTaskId = api.taskId;
+					await onLiveHook?.(api);
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [spy], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([fauxAssistantMessage("initial")]);
+		const init = await root.submit({ type: "input", content: "init" }, BACKGROUND_CONTEXT);
+		await init.wait(BACKGROUND_CONTEXT);
+		assert.ok(lastTaskId !== undefined);
+
+		// Commit the soft-reminder entry, a completed assistant response consuming it, and 150 filler entries.
+		const reminder = softReminder.hook({
+			conversationId: root.id,
+			taskId: lastTaskId,
+			tokens: 13_000,
+			threshold: 12_600,
+			contextWindow: 16_000,
+		});
+		const reminderEntry = await root.commit(async (tx) => {
+			Object.assign(await tx.doc(AgentDoc, root.id), { softReminderKey: reminder.key });
+			const rem = await tx.appendEntry(root.id, reminder.entry);
+			await tx.appendEntry(root.id, {
+				kind: "pi.assistant",
+				model: [fauxAssistantMessage("consumed reminder")],
+			});
+			for (let index = 0; index < 150; index++) {
+				await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: `post-reminder filler ${index}` }],
+							timestamp: 3_000 + index,
+						},
+					],
+				});
+			}
+			return rem;
+		}, BACKGROUND_CONTEXT);
+
+		const plainMessages: Message[] = [
+			{ role: "system", content: "", timestamp: 4_000 },
+			{ role: "user", content: [{ type: "text", text: "ordinary turn" }], timestamp: 4_000 },
+		];
+
+		const runInstrumented = async (
+			liveApi: Parameters<CompactionHooks["beforeCompact"]>[1],
+		) => {
+			let entriesCalls = 0;
+			const seenIds: number[] = [];
+			const pinnedApi = {
+				...liveApi,
+				policy,
+				async entries(
+					filter: Parameters<typeof liveApi.entries>[0],
+					limit: Parameters<typeof liveApi.entries>[1],
+					cursor: Parameters<typeof liveApi.entries>[2],
+					ctx: Parameters<typeof liveApi.entries>[3],
+				) {
+					entriesCalls += 1;
+					const page = await liveApi.entries(filter, limit, cursor, ctx);
+					for (const item of page.items) {
+						seenIds.push(item.id);
+					}
+					return page;
+				},
+			};
+			const result = await beforeRequestHandler(
+				{ messages: plainMessages },
+				pinnedApi,
+				BACKGROUND_CONTEXT,
+			);
+			return { result, entriesCalls, seenIds };
+		};
+
+		// Cold call 1: walks back across >1 page to reminderEntry, sees completed assistant, caches consumed state.
+		let coldScan: Awaited<ReturnType<typeof runInstrumented>> | undefined;
+		onLiveHook = async (liveApi) => {
+			if (coldScan === undefined) {
+				coldScan = await runInstrumented(liveApi);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("cold done")]);
+		const t1 = await root.submit({ type: "input", content: "cold" }, BACKGROUND_CONTEXT);
+		await t1.wait(BACKGROUND_CONTEXT);
+		assert.ok(coldScan !== undefined);
+		assert.equal(coldScan.result, undefined);
+		assert.ok(
+			coldScan.entriesCalls >= 2,
+			`expected multi-page cold scan, got ${coldScan.entriesCalls}`,
+		);
+		assert.ok(coldScan.seenIds.includes(reminderEntry.id));
+
+		// Append 2 ordinary entries; warm call 2 must stop at lastScannedEntryId in 1 small page without reaching reminderEntry.
+		const tipBeforeWarm = (await allEntries(root)).at(-1)?.id ?? 0;
+		await root.commit(async (tx) => {
+			for (let index = 0; index < 2; index++) {
+				await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: `after consumed ${index}` }],
+							timestamp: 5_000 + index,
+						},
+					],
+				});
+			}
+		}, BACKGROUND_CONTEXT);
+
+		let warmScan: Awaited<ReturnType<typeof runInstrumented>> | undefined;
+		onLiveHook = async (liveApi) => {
+			if (warmScan === undefined) {
+				warmScan = await runInstrumented(liveApi);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("warm done")]);
+		const t2 = await root.submit({ type: "input", content: "warm" }, BACKGROUND_CONTEXT);
+		await t2.wait(BACKGROUND_CONTEXT);
+		assert.ok(warmScan !== undefined);
+		assert.equal(warmScan.result, undefined);
+		assert.equal(
+			warmScan.entriesCalls,
+			1,
+			"consumed reminder check must take strictly 1 delta page",
+		);
+		const minSeen = Math.min(...warmScan.seenIds);
+		assert.ok(
+			minSeen > reminderEntry.id && minSeen >= tipBeforeWarm - 16,
+			`consumed reminder delta scan must not re-walk to reminderEntry (minSeen=${minSeen}, reminder=${reminderEntry.id}, tipBefore=${tipBeforeWarm})`,
+		);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}

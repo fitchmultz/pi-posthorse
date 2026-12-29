@@ -55,6 +55,11 @@ type CachedProviderRecovery = {
 	readonly timestamp: number;
 };
 
+type ConsumedReminderState = {
+	readonly key: string;
+	readonly lastScannedEntryId: EntryId;
+};
+
 type ConversationRecoveryState =
 	| {
 			readonly kind: "inject";
@@ -117,7 +122,7 @@ function hasLeadingCompactionSummaryMessage(messages: readonly Message[]): boole
 
 function needsCompanionRecovery(messages: readonly Message[]): boolean {
 	const first = messages[0];
-	if (first?.role !== "system" || hasUserText(messages, AUTO_HANDOFF_PREFIX)) {
+	if (first?.role !== "system") {
 		return false;
 	}
 	return (
@@ -330,11 +335,7 @@ function countNonSystemMessages(
 	return count;
 }
 
-function storeCachedRecovery(
-	cache: Map<string, ConversationRecoveryState>,
-	key: string,
-	value: ConversationRecoveryState,
-): void {
+function storeLru<V>(cache: Map<string, V>, key: string, value: V): void {
 	cache.delete(key);
 	cache.set(key, value);
 	if (cache.size > MAX_CACHED_RECOVERIES) {
@@ -463,27 +464,68 @@ function reminderEntryText(entry: EntryRecord): string {
 	return text !== undefined && text.trim() !== "" ? text : POSTHORSE_SOFT_REMINDER_TEXT;
 }
 
+type PendingReminderScan =
+	| { readonly pending: true; readonly text: string }
+	| { readonly pending: false; readonly tipId: EntryId | undefined };
+
+async function scanReminderDeltaSince(
+	api: HookApi,
+	lastScannedEntryId: EntryId,
+	context: PosthorseContext,
+): Promise<DeltaScanResult> {
+	let tipId: EntryId | undefined;
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await api.entries({ order: "descending" }, DELTA_PAGE_SIZE, cursor, context);
+		if (page.items.length === 0) {
+			return tipId === undefined ? { kind: "rescan" } : { kind: "unchanged", tipId };
+		}
+		for (const entry of page.items) {
+			if (tipId === undefined) {
+				tipId = entry.id;
+				if (tipId < lastScannedEntryId) {
+					return { kind: "rescan" };
+				}
+			}
+			if (entry.id <= lastScannedEntryId) {
+				return { kind: "unchanged", tipId };
+			}
+			if (entry.kind === POSTHORSE_REMINDER_ENTRY_KIND || entry.head !== undefined) {
+				return { kind: "rescan" };
+			}
+		}
+		if (page.next === undefined) {
+			return { kind: "rescan" };
+		}
+		cursor = page.next;
+	}
+}
+
 async function pendingSoftReminderText(
 	api: HookApi,
 	context: PosthorseContext,
-): Promise<string | undefined> {
+): Promise<PendingReminderScan> {
 	let sawCompletedAssistant = false;
+	let tipId: EntryId | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
 		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
 		for (const entry of page.items) {
+			tipId ??= entry.id;
 			if (entry.kind === POSTHORSE_REMINDER_ENTRY_KIND) {
-				return sawCompletedAssistant ? undefined : reminderEntryText(entry);
+				return sawCompletedAssistant
+					? { pending: false, tipId }
+					: { pending: true, text: reminderEntryText(entry) };
 			}
 			if (entry.head !== undefined) {
-				return POSTHORSE_SOFT_REMINDER_TEXT;
+				return { pending: true, text: POSTHORSE_SOFT_REMINDER_TEXT };
 			}
 			if (hasCompletedAssistant(entry)) {
 				sawCompletedAssistant = true;
 			}
 		}
 		if (page.next === undefined) {
-			return POSTHORSE_SOFT_REMINDER_TEXT;
+			return { pending: true, text: POSTHORSE_SOFT_REMINDER_TEXT };
 		}
 		cursor = page.next;
 	}
@@ -494,6 +536,7 @@ type ProviderRecoveryEnv = {
 	readonly negotiated: NegotiatedPosthorseComposition;
 	readonly roamInputHelpers: RoamInputHelpers | undefined;
 	readonly cache: Map<string, ConversationRecoveryState>;
+	readonly consumedReminders: Map<string, ConsumedReminderState>;
 };
 
 function spliceCompanionRecovery(
@@ -521,7 +564,7 @@ async function resolveIncrementalCacheHit(
 	if (delta.kind === "rescan") {
 		return undefined;
 	}
-	storeCachedRecovery(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
+	storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
 	if (cached.kind === "skip") {
 		return messages;
 	}
@@ -579,7 +622,7 @@ async function attachCompanionRecovery(
 	}
 	const { head, postHeadEditEntries, tipId } = latest;
 	if (!isInterceptableCompactionHead(head, env.negotiated)) {
-		storeCachedRecovery(env.cache, convKey, {
+		storeLru(env.cache, convKey, {
 			kind: "skip",
 			headId: head.id,
 			lastScannedEntryId: tipId,
@@ -596,7 +639,7 @@ async function attachCompanionRecovery(
 		cached.headId === head.id &&
 		cached.editFingerprint === editFingerprint
 	) {
-		storeCachedRecovery(env.cache, convKey, { ...cached, lastScannedEntryId: tipId });
+		storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: tipId });
 		return spliceCompanionRecovery(messages, cached);
 	}
 	const built = await buildCachedProviderRecovery(
@@ -609,7 +652,7 @@ async function attachCompanionRecovery(
 		context,
 	);
 	if (built.cacheable) {
-		storeCachedRecovery(env.cache, convKey, {
+		storeLru(env.cache, convKey, {
 			kind: "inject",
 			headId: head.id,
 			editFingerprint,
@@ -626,6 +669,7 @@ async function attachSoftReminder(
 	messages: readonly Message[],
 	primitives: PosthorseDurablePrimitives,
 	api: HookApi,
+	consumedReminders: Map<string, ConsumedReminderState>,
 	loadComposition: () => Promise<RecoveryComposition | undefined>,
 	context: PosthorseContext,
 ): Promise<readonly Message[]> {
@@ -637,6 +681,15 @@ async function attachSoftReminder(
 	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
 		return messages;
 	}
+	const convKey = String(api.conversationId);
+	const consumed = consumedReminders.get(convKey);
+	if (consumed !== undefined && consumed.key === key) {
+		const delta = await scanReminderDeltaSince(api, consumed.lastScannedEntryId, context);
+		if (delta.kind === "unchanged") {
+			storeLru(consumedReminders, convKey, { key, lastScannedEntryId: delta.tipId });
+			return messages;
+		}
+	}
 	const composition = await loadComposition();
 	if (
 		composition === undefined ||
@@ -647,15 +700,19 @@ async function attachSoftReminder(
 	) {
 		return messages;
 	}
-	const reminder = await pendingSoftReminderText(api, context);
-	if (reminder === undefined) {
+	const scan = await pendingSoftReminderText(api, context);
+	if (!scan.pending) {
+		if (scan.tipId !== undefined) {
+			storeLru(consumedReminders, convKey, { key, lastScannedEntryId: scan.tipId });
+		}
 		return messages;
 	}
+	consumedReminders.delete(convKey);
 	return [
 		...messages,
 		{
 			role: "user",
-			content: [{ type: "text", text: reminder }],
+			content: [{ type: "text", text: scan.text }],
 			timestamp: api.now(),
 		},
 	];
@@ -681,6 +738,7 @@ export function createBeforeRequestHook(
 		negotiated,
 		roamInputHelpers,
 		cache: new Map<string, ConversationRecoveryState>(),
+		consumedReminders: new Map<string, ConsumedReminderState>(),
 	};
 	return primitives.hook(primitives.GenerationTask, {
 		async beforeRequest({ messages }, api, context) {
@@ -730,6 +788,7 @@ export function createBeforeRequestHook(
 					updated,
 					primitives,
 					api,
+					recoveryEnv.consumedReminders,
 					loadComposition,
 					context,
 				);
