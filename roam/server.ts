@@ -1,5 +1,6 @@
 import {
 	allow,
+	bool,
 	checkValue,
 	constant,
 	defineFacet,
@@ -30,34 +31,40 @@ import { DEFAULT_SOFT_REMINDER_THRESHOLD } from "../src/durable/reminder.ts";
 import {
 	applySettingsPatch,
 	Compaction,
-	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
+	type FileFallbackValue,
 	type HostDefaultsValue,
 	mergeCompactionSettings,
+	normalizeSettingsState,
 	PosthorseFileSettings,
 	PosthorseSettingsKind,
-	PosthorseSettingsStateSchema,
 	SETTINGS_FIELDS,
 	settingsChanges,
 	settingsFields,
+	StoredPosthorseSettingsStateSchema,
 } from "./own.ts";
 import { posthorse } from "./plugin.ts";
 
-const fileSchema = obj({ compaction: opt(Compaction) });
+const fileSchema = obj({
+	compaction: opt(Compaction),
+	proactiveNewContext: opt(bool()),
+});
 const posthorseConfigFile = defineConfigFile({
 	name: "posthorse.json",
 	format: "jsonc",
 	schema: fileSchema,
-	display: { "/compaction": "value" },
+	display: { "/compaction": "value", "/proactiveNewContext": "value" },
 	reporters: [],
 });
 
-function compactionLayer(layer: LayerRead<Static<typeof fileSchema>>): CompactionValue | undefined {
+function fileLayer(
+	layer: LayerRead<Static<typeof fileSchema>>,
+): Static<typeof fileSchema> | undefined {
 	switch (layer.kind) {
 		case "read":
-			return layer.value.compaction;
+			return layer.value;
 		case "unreadable":
-			return layer.held?.value.compaction;
+			return layer.held?.value;
 		case "absent":
 			return undefined;
 	}
@@ -66,14 +73,18 @@ function compactionLayer(layer: LayerRead<Static<typeof fileSchema>>): Compactio
 function mergeFileLayers(layers: {
 	readonly pi: LayerRead<Static<typeof fileSchema>>;
 	readonly admin: LayerRead<Static<typeof fileSchema>>;
-}): CompactionValue {
+}): FileFallbackValue {
+	const pi = fileLayer(layers.pi);
+	const admin = fileLayer(layers.admin);
+	const proactiveNewContext = admin?.proactiveNewContext ?? pi?.proactiveNewContext;
 	return {
-		...compactionLayer(layers.pi),
-		...compactionLayer(layers.admin),
+		...pi?.compaction,
+		...admin?.compaction,
+		...(proactiveNewContext === undefined ? {} : { proactiveNewContext }),
 	};
 }
 
-const Stored = obj({ value: PosthorseSettingsStateSchema });
+const Stored = obj({ value: StoredPosthorseSettingsStateSchema });
 const Configurations = posthorse.document("configuration", {
 	version: 1,
 	schema: Stored,
@@ -100,7 +111,7 @@ function matchesSchema<S extends Schema>(schema: S, value: unknown): value is St
 
 function lockedCompactionFrom(
 	fields: ReadonlyMap<string, { readonly kind: string; readonly value?: unknown }>,
-): CompactionValue {
+): FileFallbackValue {
 	const read = <K extends keyof typeof settingsFields>(
 		key: K,
 	): Static<(typeof settingsFields)[K]> | null => {
@@ -109,19 +120,24 @@ function lockedCompactionFrom(
 			? entry.value
 			: null;
 	};
-	return mergeCompactionSettings(
-		{},
-		{
-			enabled: read("enabled"),
-			reserveTokens: read("reserveTokens"),
-			keepRecentTokens: read("keepRecentTokens"),
-			backgroundTokens: read("backgroundTokens"),
-			providerSummary: read("providerSummary"),
-			softReminderThreshold: read("softReminderThreshold"),
-			softReminderBandMaxTokens: read("softReminderBandMaxTokens"),
-			softReminderBandFraction: read("softReminderBandFraction"),
-		},
-	);
+	const proactiveNewContext = read("proactiveNewContext");
+	return {
+		...mergeCompactionSettings(
+			{},
+			{
+				enabled: read("enabled"),
+				proactiveNewContext,
+				reserveTokens: read("reserveTokens"),
+				keepRecentTokens: read("keepRecentTokens"),
+				backgroundTokens: read("backgroundTokens"),
+				providerSummary: read("providerSummary"),
+				softReminderThreshold: read("softReminderThreshold"),
+				softReminderBandMaxTokens: read("softReminderBandMaxTokens"),
+				softReminderBandFraction: read("softReminderBandFraction"),
+			},
+		),
+		...(proactiveNewContext === null ? {} : { proactiveNewContext }),
+	};
 }
 
 function hostDefaults(): HostDefaultsValue {
@@ -192,10 +208,11 @@ export default defineFacet((host, self) => {
 			set: ({ thing, patch }, ctx) =>
 				storeSelf.tx(async (tx) => {
 					const draft = await tx.draft(configurations, thing);
-					const next = applySettingsPatch(draft.value, patch);
+					const current = normalizeSettingsState(draft.value);
+					const next = applySettingsPatch(current, patch);
 					const edits = SETTINGS_FIELDS.map((field) => ({
 						field,
-						from: draft.value[field],
+						from: current[field],
 						to: next[field],
 					}));
 					tx.check(() =>
@@ -217,10 +234,14 @@ export default defineFacet((host, self) => {
 			const stored = store.configurations.at(thing);
 			const fileState = thingSelf.follow(configFile(thingSelf, posthorseConfigFile).attach);
 			function field<K extends keyof typeof settingsFields>(key: K) {
-				return thingSelf.derive([stored], ([{ value }]) => value[key]);
+				return thingSelf.derive(
+					[stored],
+					([{ value }]) => normalizeSettingsState(value)[key],
+				);
 			}
 			return {
 				enabled: () => field("enabled"),
+				proactiveNewContext: () => field("proactiveNewContext"),
 				reserveTokens: () => field("reserveTokens"),
 				keepRecentTokens: () => field("keepRecentTokens"),
 				backgroundTokens: () => field("backgroundTokens"),
@@ -245,10 +266,10 @@ export default defineFacet((host, self) => {
 				fields: settingsFields,
 				read: async (thing, ctx) => {
 					const store = await ctx.get(SettingsStore, {});
-					return (
-						(await store.configurations.get(thing, ctx))?.value ??
-						DEFAULT_POSTHORSE_SETTINGS
-					);
+					const saved = (await store.configurations.get(thing, ctx))?.value;
+					return saved === undefined
+						? DEFAULT_POSTHORSE_SETTINGS
+						: normalizeSettingsState(saved);
 				},
 				apply: async (thing, patch, ctx) => {
 					await (await ctx.get(SettingsStore, {})).set({ thing, patch }, ctx);

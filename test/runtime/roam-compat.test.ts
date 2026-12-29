@@ -11,7 +11,8 @@ import {
 	fauxProvider,
 	fauxToolCall,
 } from "@earendil-works/pi-ai";
-import { AUTO_HANDOFF_PREFIX } from "../../src/core-contracts.ts";
+import { AUTO_HANDOFF_PREFIX, EMPTY_HANDOFF } from "../../src/core-contracts.ts";
+import type { FileFallbackValue } from "../../roam/own.ts";
 import { POSTHORSE_REMINDER_ENTRY_KIND } from "../../src/durable/reminder.ts";
 import type { MessageData, Schema, Static } from "@earendil-works/pi-roam/v1";
 import type {
@@ -203,10 +204,49 @@ async function buildRoamWeb(roam: Roam, dir: string) {
 	return evaluateFacet(web, { hostPackages, plugin });
 }
 
+async function assertContextCommandsDeclared(
+	roam: Roam,
+	host: ReturnType<Roam["api"]["createHost"]>,
+	language: ReturnType<Roam["api"]["createLanguage"]>,
+	german: ReturnType<Roam["api"]["createLanguage"]>,
+	ctx: typeof BACKGROUND_CONTEXT,
+): Promise<void> {
+	const { api } = roam;
+	const { Commands } =
+		await import("../../node_modules/@earendil-works/pi-roam/dist/src/api/v1/web/commands.js");
+	const declaredCommands = (await host.registry(Commands, ctx)).value;
+	const newContextCmd = declaredCommands.get("posthorse.new-context")?.value;
+	const rolloverCmd = declaredCommands.get("posthorse.rollover")?.value;
+	assert.ok(newContextCmd !== undefined && rolloverCmd !== undefined);
+	assert.ok(newContextCmd.searchTerms !== undefined && rolloverCmd.searchTerms !== undefined);
+	assert.equal(api.renderMessage(newContextCmd.title, language), "New context…");
+	assert.equal(api.renderMessage(newContextCmd.title, german), "Neuer Kontext…");
+	assert.deepEqual(
+		newContextCmd.searchTerms.map((term) => api.renderMessage(term, language)),
+		["/new-context", "Fresh context", "Reset context"],
+	);
+	assert.deepEqual(
+		newContextCmd.searchTerms.map((term) => api.renderMessage(term, german)),
+		["/new-context", "Frischer Kontext", "Kontext zurücksetzen"],
+	);
+	assert.equal(api.renderMessage(rolloverCmd.title, language), "Roll over context…");
+	assert.equal(api.renderMessage(rolloverCmd.title, german), "Kontext wechseln…");
+	assert.deepEqual(
+		rolloverCmd.searchTerms.map((term) => api.renderMessage(term, language)),
+		["/rollover", "Rollover"],
+	);
+	assert.deepEqual(
+		rolloverCmd.searchTerms.map((term) => api.renderMessage(term, german)),
+		["/rollover", "Rollover"],
+	);
+}
+
 await test("Chord builds the worker and web facets, and renders registered transcript cards, Notes, and Settings", async (roam) => {
 	const { api } = roam;
 	const { defineFacet } = await import("@earendil-works/chord");
 	const web = await import("@earendil-works/pi-roam/v1/web");
+	const { Commands, composeCommands } =
+		await import("../../node_modules/@earendil-works/pi-roam/dist/src/api/v1/web/commands.js");
 	const { EntryRenderers, ToolCards, SessionParts, SessionSideProvider } =
 		await import("@earendil-works/pi-roam/v1/web/transcript");
 	const { ThingPages } =
@@ -228,6 +268,10 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				{
 					name: "pi.things",
 					facet: defineFacet((registry, self) => {
+						registry.serve(Commands, {
+							compose: (table, context) =>
+								composeCommands(table, (conflict) => context.report(conflict)),
+						});
 						registry.serve(ThingPages, {
 							compose: (table, context) =>
 								api.collectedByKey(
@@ -401,7 +445,9 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		);
 		assert.ok(pane?.slot === "side");
 		assert.equal(pane.keepMounted, true);
+		assert.equal(typeof pane.commands, "function");
 		assert.equal(render(pane.title), "Notes");
+		await assertContextCommandsDeclared(roam, host, language, german, ctx);
 		assert.deepEqual(pane.pieceOf({ path: "design/ideas.md" }), ["design", "ideas.md"]);
 		assert.deepEqual(pane.pieceOf({ conversation: "1", path: "design/ideas.md" }), [
 			".posthorse-notes-1",
@@ -420,6 +466,24 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		const session = id;
 		const conversation: unknown = "1";
 		assertRoamValue(roam, roam.harness.ConversationKey, conversation);
+		assert.ok(pane.commands !== undefined);
+		assert.equal(
+			renderToStaticMarkup(
+				createElement(
+					HostProvider,
+					{ host },
+					createElement(pane.commands, {
+						session,
+						conversation,
+						side: {
+							area: "test",
+							open: () => undefined,
+						},
+					}),
+				),
+			),
+			"",
+		);
 		const index = renderToStaticMarkup(
 			createElement(
 				HostProvider,
@@ -1049,6 +1113,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 					blocked: false,
 					prefill: {
 						enabled: false,
+						proactiveNewContext: true,
 						reserveTokens: 48_000,
 						providerSummary: "auto",
 						softReminderBandMaxTokens: 32_000,
@@ -1062,7 +1127,28 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			editableMakeHtml,
 			/data-posthorse-setting="enabled"[^>]*data-editable="true"/u,
 		);
+		assert.match(
+			editableMakeHtml,
+			/data-posthorse-setting="proactiveNewContext"[^>]*data-editable="true"/u,
+		);
+		assert.match(editableMakeHtml, /Proactive fresh context/u);
 		assert.match(editableMakeHtml, /data-value="disabled">Disabled/u);
+		assert.match(editableMakeHtml, /data-value="enabled">Enabled/u);
+		activeLanguage.set(german);
+		const germanMakeHtml = renderToStaticMarkup(
+			createElement(
+				HostProvider,
+				{ host },
+				createElement(MakeComponent, {
+					workspace: fakeWorkspace,
+					blocked: false,
+					prefill: { proactiveNewContext: true },
+					onState: () => undefined,
+				}),
+			),
+		);
+		assert.match(germanMakeHtml, /Proaktiver Kontextwechsel/u);
+		activeLanguage.set(language);
 		assert.match(editableMakeHtml, /data-value="auto">Chosen by the model/u);
 		assert.match(editableMakeHtml, /Summary at rollover/u);
 		assert.match(editableMakeHtml, /Reminder window limit \(tokens\)/u);
@@ -2331,9 +2417,36 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		DEFAULT_POSTHORSE_SETTINGS,
 		formatPosthorseNumericInput,
 		mergeCompactionSettings,
+		normalizeSettingsState,
 		parsePosthorseNumericInput,
 		PosthorseSettingsStateSchema,
+		resolveProactiveNewContext,
+		StoredPosthorseSettingsStateSchema,
 	} = await import("../../roam/own.ts");
+
+	// Legacy persisted documents without proactiveNewContext remain valid and normalize to null.
+	const { proactiveNewContext: _omittedProactive, ...legacyStored } = DEFAULT_POSTHORSE_SETTINGS;
+	assert.equal(roam.api.checkValue(StoredPosthorseSettingsStateSchema, legacyStored), undefined);
+	assert.deepEqual(normalizeSettingsState(legacyStored), DEFAULT_POSTHORSE_SETTINGS);
+	assert.equal(resolveProactiveNewContext({}, DEFAULT_POSTHORSE_SETTINGS), false);
+	assert.equal(
+		resolveProactiveNewContext({ proactiveNewContext: true }, DEFAULT_POSTHORSE_SETTINGS),
+		true,
+	);
+	assert.equal(
+		resolveProactiveNewContext(
+			{ proactiveNewContext: true },
+			applySettingsPatch(DEFAULT_POSTHORSE_SETTINGS, { proactiveNewContext: false }),
+		),
+		false,
+	);
+	const fileFallbackWithProactive: FileFallbackValue = {
+		enabled: true,
+		proactiveNewContext: true,
+	};
+	assert.deepEqual(mergeCompactionSettings(fileFallbackWithProactive, undefined), {
+		enabled: true,
+	});
 
 	// All-null overrides preserve file fallback untouched.
 	const fileFallback = {
@@ -3126,5 +3239,398 @@ await test("worker thingHarness ready() stays pending while policy fallback is h
 		assert.deepEqual(server.errors, []);
 	} finally {
 		await teardownRoamTest(undefined, server, bounded, tempRoot);
+	}
+});
+
+await test("PosthorseContextControl runs /new-context and /rollover without LLM calls while leaving /compact native", async (roam) => {
+	const { builtInPlugin, TEST_MODEL_PROVIDER, testHarness, testServer } = roam.testing;
+	const { CompactionEntry, ResetEntry } = roam.durable;
+	const { PosthorseContextControl } = await import("../../roam/own.ts");
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-ctx-cmd-"));
+	const pluginCopy = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext(60_000);
+	const ctx = bounded.context;
+	let server: TestServer | undefined;
+	let harness: TestHarness | undefined;
+	try {
+		await stagePluginCopy(pluginCopy);
+		server = await testServer({ plugins: [pluginCopy, TEST_MODEL_PROVIDER] }, ctx);
+		harness = await testHarness(
+			server,
+			{
+				plugins: [
+					pluginCopy,
+					builtInPlugin("context"),
+					builtInPlugin("providers"),
+					builtInPlugin("mentions"),
+				],
+			},
+			ctx,
+		);
+		const open = await harness.harness(ctx);
+		const root = await open.durable.root(ctx);
+		const origin = {
+			session: harness.session,
+			conversation: roam.harness.conversationKey(root.id),
+		};
+		const controlRef = await harness.host.get(PosthorseContextControl, origin, ctx);
+		const control = roam.api.withTicks(controlRef, "configure");
+		assert.ok(control !== undefined, "expected configure tick on PosthorseContextControl");
+
+		// 1. Fresh conversation: newContext reports already-fresh without writing a reset; rollover refuses.
+		assert.equal(await control.newContext({}, ctx), "already-fresh");
+		const initialEntries = (await root.entries({ order: "ascending" }, 100, undefined, ctx))
+			.items;
+		assert.equal(
+			initialEntries.some((entry) => ResetEntry.is(entry)),
+			false,
+		);
+		await assert.rejects(() => control.rollover({}, ctx), /context is already fresh/iu);
+
+		// 2. Build a multi-turn conversation with an active task note so rollover has an earlier cut.
+		await root.configure(
+			{
+				compaction: {
+					enabled: true,
+					reserveTokens: 16_384,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+			ctx,
+		);
+		let modelCalls = 0;
+		harness.respond([
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(
+					[
+						fauxToolCall(
+							"notes",
+							{ op: "write", path: "plan.md", content: "Ship Roam context commands" },
+							{ id: "n1" },
+						),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(`Saved plan note. ${"detail ".repeat(120)}`);
+			},
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(`Second turn done. ${"recent ".repeat(120)}`);
+			},
+		]);
+		await harness.ask("First turn: save plan.md with the goal", ctx);
+		await harness.ask("Second turn: continue working on tests", ctx);
+		await root.waitForIdle(ctx);
+		assert.equal(modelCalls, 3);
+
+		// 3. Manual /rollover produces Posthorse's zero-LLM recovery record and preserves the recent tail.
+		assert.equal(await control.rollover({}, ctx), "rolled-over");
+		assert.equal(modelCalls, 3, "rollover must not invoke the model");
+		const entriesAfterRollover = (
+			await root.entries({ order: "ascending" }, 200, undefined, ctx)
+		).items;
+		const manualRollover = entriesAfterRollover.findLast(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "manual",
+		);
+		assert.ok(manualRollover !== undefined, "expected manual compaction entry from rollover");
+		const rolloverText = JSON.stringify(manualRollover.model);
+		assert.ok(rolloverText.includes(AUTO_HANDOFF_PREFIX));
+		assert.ok(rolloverText.includes("plan.md"));
+		assert.ok(rolloverText.includes("First turn: save plan.md with the goal"));
+		const contextAfterRollover = await root.context(ctx);
+		assert.ok(
+			contextAfterRollover.messages.some(
+				(message) =>
+					message.role === "assistant" &&
+					JSON.stringify(message.content).includes("Second turn done."),
+			),
+			"rollover must keep recent tail messages",
+		);
+
+		// 4. Repeating /rollover immediately with no new messages after the checkpoint refuses cleanly.
+		await assert.rejects(
+			() => control.rollover({}, ctx),
+			/no new messages follow the last checkpoint/iu,
+		);
+
+		// 5. Ordinary /compact stays native and still calls the model summarizer.
+		harness.respond([
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(`Third turn output. ${"extra ".repeat(120)}`);
+			},
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage("Native manual summary preserved");
+			},
+		]);
+		await harness.ask("Third turn before native compact", ctx);
+		await root.waitForIdle(ctx);
+		const compactTask = await root.compact("Keep decisions", ctx);
+		await open.durable.waitForTask(compactTask, ctx);
+		assert.equal(modelCalls, 5, "ordinary /compact must still invoke native summarization");
+		const entriesAfterCompact = (
+			await root.entries({ order: "ascending" }, 200, undefined, ctx)
+		).items;
+		const nativeCompact = entriesAfterCompact.findLast(
+			(entry) => CompactionEntry.is(entry) && entry.data.reason === "manual",
+		);
+		assert.ok(nativeCompact !== undefined);
+		const nativeCompactText = JSON.stringify(nativeCompact.model);
+		assert.ok(nativeCompactText.includes("Native manual summary preserved"));
+		assert.equal(nativeCompactText.includes(AUTO_HANDOFF_PREFIX), false);
+
+		// 6. /new-context with active task notes writes pi.reset carrying EMPTY_HANDOFF + note pointer.
+		assert.equal(await control.newContext({}, ctx), "reset");
+		assert.equal(modelCalls, 5, "newContext must not invoke the model");
+		const contextAfterReset = await root.context(ctx);
+		assert.equal(contextAfterReset.head?.kind, ResetEntry.kind);
+		const nonSystemAfterReset = contextAfterReset.messages.filter(
+			(message) => message.role !== "system",
+		);
+		assert.equal(nonSystemAfterReset.length, 1);
+		const resetHandoffText = JSON.stringify(nonSystemAfterReset[0]);
+		assert.ok(resetHandoffText.includes(EMPTY_HANDOFF));
+		assert.ok(resetHandoffText.includes("plan.md"));
+		assert.equal(await control.newContext({}, ctx), "already-fresh");
+
+		// 7. Unsupported usable budget: /rollover declines without falling back to native LLM summarization.
+		await root.configure(
+			{
+				compaction: {
+					enabled: true,
+					reserveTokens: 120_000,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+			ctx,
+		);
+		harness.respond([
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(
+					[
+						fauxToolCall(
+							"notes",
+							{ op: "write", path: "plan.md", content: "" },
+							{ id: "n-clear" },
+						),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(`Cleared plan note. ${"body ".repeat(140)}`);
+			},
+			() => {
+				modelCalls += 1;
+				return fauxAssistantMessage(`Another turn. ${"body ".repeat(140)}`);
+			},
+		]);
+		await harness.ask("Clear plan.md", ctx);
+		await harness.ask("Second turn under unsupported budget", ctx);
+		await root.waitForIdle(ctx);
+		const callsBeforeUnsupportedRollover = modelCalls;
+		await assert.rejects(
+			() => control.rollover({}, ctx),
+			/not supported for this model budget/iu,
+		);
+		assert.equal(
+			modelCalls,
+			callsBeforeUnsupportedRollover,
+			"unsupported rollover must never delegate to native LLM summarization",
+		);
+
+		// 8. /new-context with no active task notes writes a plain pi.reset with no user handoff message.
+		assert.equal(await control.newContext({}, ctx), "reset");
+		const contextAfterPlainReset = await root.context(ctx);
+		assert.equal(contextAfterPlainReset.head?.kind, ResetEntry.kind);
+		assert.deepEqual(
+			contextAfterPlainReset.messages.filter((message) => message.role !== "system"),
+			[],
+		);
+		assert.deepEqual(harness.errors, []);
+		assert.deepEqual(server.errors, []);
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
+await test("proactiveNewContext opt-in exposes new_context live without disturbing pi.context default", async (roam) => {
+	const { builtInPlugin, ids, owner, TEST_MODEL_PROVIDER, testHarness, testServer, within } =
+		roam.testing;
+	const { OneThing, ServerRuntime, Things } = await import("@earendil-works/pi-roam/v1/server");
+	const { HarnessPlugins } = await import("@earendil-works/pi-roam/v1/worker/harness");
+	const { ResetEntry } = roam.durable;
+	const { PosthorseSettingsKind } = await import("../../roam/own.ts");
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-proactive-"));
+	const pluginCopy = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext(60_000);
+	const ctx = bounded.context;
+	let server: TestServer | undefined;
+	let harness: TestHarness | undefined;
+	try {
+		await stagePluginCopy(pluginCopy);
+		server = await testServer({ plugins: [pluginCopy, TEST_MODEL_PROVIDER] }, ctx);
+		const principal = await owner(server, ctx);
+		const seed = await server.host.root(async (rootCtx) => {
+			const one = await rootCtx.get(OneThing, { kind: PosthorseSettingsKind.name });
+			const id = await roam.api.until(
+				one.thing,
+				(value) => value !== "",
+				within("Posthorse settings seed", rootCtx),
+			);
+			const workspace = await (await rootCtx.get(Things, {})).pi({}, rootCtx);
+			return {
+				workspace,
+				thing: ids.thing(id, PosthorseSettingsKind),
+			};
+		}, ctx);
+		harness = await testHarness(
+			server,
+			{
+				plugins: [
+					pluginCopy,
+					builtInPlugin("context"),
+					builtInPlugin("providers"),
+					builtInPlugin("mentions"),
+				],
+			},
+			ctx,
+		);
+
+		const open = await harness.harness(ctx);
+		const root = await open.durable.root(ctx);
+		await harness.held(seed.thing, (held) => held.granted.has("read"), ctx);
+
+		// Default (off): pi.context's handoff stays active and new_context is not registered.
+		const defaultAgent = await root.agent(ctx);
+		const defaultTools = new Set(defaultAgent.tools.map((tool) => tool.name));
+		assert.equal(defaultTools.has("handoff"), true);
+		assert.equal(defaultTools.has("new_context"), false);
+
+		harness.respond([fauxAssistantMessage("default check")]);
+		await harness.ask("Check default guidance", ctx);
+		const defaultSection = harness.sections().get("posthorse") ?? "";
+		assert.match(defaultSection, /handoff is only when the person asks for a fresh context/u);
+		assert.doesNotMatch(defaultSection, /new_context is an optional clean reset/u);
+
+		// Opt in live via PosthorseSettingsKind: new_context appears without restarting the worker.
+		await server.host.root(
+			async (rootCtx) => {
+				const edit = roam.api.withTicks(
+					await rootCtx.get(PosthorseSettingsKind.contract, seed),
+					"edit",
+				);
+				assert.ok(edit);
+				await edit.configure({ proactiveNewContext: true }, rootCtx);
+			},
+			ctx,
+			{ principal },
+		);
+		const pluginsRegistry = await harness.host.registry(HarnessPlugins, ctx);
+		await roam.api.until(
+			pluginsRegistry,
+			(plugins) =>
+				plugins
+					.get("posthorse")
+					?.value.tools?.some((tool) => tool.name === "new_context") === true,
+			ctx,
+		);
+		const enabledAgent = await root.agent(ctx);
+		const enabledTools = new Set(enabledAgent.tools.map((tool) => tool.name));
+		assert.equal(enabledTools.has("new_context"), true);
+		assert.equal(enabledTools.has("handoff"), true, "pi.context handoff remains untouched");
+
+		harness.respond([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"new_context",
+						{ handoff: "Continue with proactive reset state" },
+						{ id: "nc1" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("continued in fresh window"),
+		]);
+		const settled = await harness.ask("Use proactive new_context", ctx);
+		assert.equal(settled.status, "done");
+		const enabledSection = harness.sections().get("posthorse") ?? "";
+		assert.match(enabledSection, /new_context is an optional clean reset/u);
+		const contextAfterToolReset = await root.context(ctx);
+		assert.equal(contextAfterToolReset.head?.kind, ResetEntry.kind);
+		assert.ok(
+			JSON.stringify(contextAfterToolReset.messages).includes(
+				"Continue with proactive reset state",
+			),
+		);
+
+		// posthorse.json fallback also works when PosthorseSettings leaves proactiveNewContext unset,
+		// and explicit false on PosthorseSettings overrides posthorse.json live.
+		await writeFile(
+			join(server.dataDir, "posthorse.json"),
+			JSON.stringify({ proactiveNewContext: true }),
+		);
+		const { config } = (await server.host.registry(ServerRuntime, ctx)).value;
+		await config.check(ctx);
+		await server.host.root(
+			async (rootCtx) => {
+				const edit = roam.api.withTicks(
+					await rootCtx.get(PosthorseSettingsKind.contract, seed),
+					"edit",
+				);
+				assert.ok(edit);
+				await edit.configure({ proactiveNewContext: null }, rootCtx);
+			},
+			ctx,
+			{ principal },
+		);
+		assert.equal(
+			(await root.agent(ctx)).tools.some((tool) => tool.name === "new_context"),
+			true,
+			"file fallback should keep proactiveNewContext enabled while override is null",
+		);
+		await server.host.root(
+			async (rootCtx) => {
+				const edit = roam.api.withTicks(
+					await rootCtx.get(PosthorseSettingsKind.contract, seed),
+					"edit",
+				);
+				assert.ok(edit);
+				await edit.configure({ proactiveNewContext: false }, rootCtx);
+			},
+			ctx,
+			{ principal },
+		);
+		await roam.api.until(
+			pluginsRegistry,
+			(plugins) =>
+				plugins
+					.get("posthorse")
+					?.value.tools?.some((tool) => tool.name === "new_context") !== true,
+			ctx,
+		);
+		const disabledAgent = await root.agent(ctx);
+		assert.equal(
+			disabledAgent.tools.some((tool) => tool.name === "new_context"),
+			false,
+		);
+		assert.equal(
+			disabledAgent.tools.some((tool) => tool.name === "handoff"),
+			true,
+		);
+		assert.deepEqual(harness.errors, []);
+		assert.deepEqual(server.errors, []);
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
 	}
 });

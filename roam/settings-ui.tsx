@@ -21,8 +21,8 @@ import { type ReactElement, useEffect, useMemo, useState } from "react";
 import { messages } from "./messages.ts";
 import {
 	applySettingsPatch,
-	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
+	type FileFallbackValue,
 	formatPosthorseNumericInput,
 	hasAnySettingsOverride,
 	type HostDefaultsValue,
@@ -48,7 +48,7 @@ type ValidationKey = NumericValidationKey;
 type SettingsMakeProps = MakeProps<InputOf<typeof PosthorseSettingsKind>>;
 type OverriddenValues = {
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue | undefined;
+	readonly fileFallback: FileFallbackValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 };
 
@@ -114,7 +114,7 @@ function enabledValueOf(choice: EnabledChoice): boolean | null {
 
 function numericFallbackOf(
 	field: NumericField,
-	fallback: CompactionValue | undefined,
+	fallback: FileFallbackValue | undefined,
 ): number | undefined {
 	if (fallback === undefined) {
 		return undefined;
@@ -167,7 +167,7 @@ function isTokenField(field: NumericField): boolean {
 }
 
 function hasFileFallback(
-	fallback: CompactionValue | undefined,
+	fallback: FileFallbackValue | undefined,
 	hostDefaults: HostDefaultsValue | undefined,
 ): boolean {
 	if (fallback === undefined) {
@@ -179,6 +179,7 @@ function hasFileFallback(
 		hostDefaults === undefined || hostDefaults.softReminderThreshold !== undefined;
 	return (
 		fallback.enabled !== undefined ||
+		fallback.proactiveNewContext !== undefined ||
 		fallback.reserveTokens !== undefined ||
 		fallback.keepRecentTokens !== undefined ||
 		fallback.backgroundTokens !== undefined ||
@@ -314,7 +315,7 @@ function RolloverSection({
 	onPatch,
 }: {
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue | undefined;
+	readonly fileFallback: FileFallbackValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly pending: boolean;
 	readonly error?: string | undefined;
@@ -342,6 +343,25 @@ function RolloverSection({
 			{ value: "disabled" as const, label: t("disabled") },
 		];
 	}, [fileFallback, hostDefaults, t]);
+
+	const proactiveNewContextOptions = useMemo(() => {
+		let defaultLabel: string;
+		if (fileFallback === undefined) {
+			defaultLabel = t("defaultOption");
+		} else if (fileFallback.proactiveNewContext !== undefined) {
+			defaultLabel = t(
+				"defaultFileOption",
+				t(fileFallback.proactiveNewContext ? "enabled" : "disabled"),
+			);
+		} else {
+			defaultLabel = t("defaultHostValueOption", t("disabled"));
+		}
+		return [
+			{ value: "default" as const, label: defaultLabel },
+			{ value: "enabled" as const, label: t("enabled") },
+			{ value: "disabled" as const, label: t("disabled") },
+		];
+	}, [fileFallback, t]);
 
 	const summaryUnsupported =
 		hostDefaults !== undefined && hostDefaults.providerSummary === undefined;
@@ -425,6 +445,25 @@ function RolloverSection({
 								},
 							})}
 				/>
+				<PickRow<EnabledChoice>
+					data={{ "data-posthorse-setting": "proactiveNewContext" }}
+					description={t("proactiveNewContextDescription")}
+					label={t("proactiveNewContext")}
+					options={proactiveNewContextOptions}
+					pending={pending}
+					presentation="dropdown"
+					value={enabledChoiceOf(values.proactiveNewContext)}
+					{...(onPatch === undefined
+						? {}
+						: {
+								onPick: (choice) => {
+									onPatch(
+										{ proactiveNewContext: enabledValueOf(choice) },
+										"rollover",
+									);
+								},
+							})}
+				/>
 			</RowList>
 			{error === undefined ? null : <ErrorLine text={error} />}
 		</>
@@ -451,7 +490,7 @@ function NumericGroupSection({
 	readonly heading: string;
 	readonly fields: readonly NumericField[];
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue | undefined;
+	readonly fileFallback: FileFallbackValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
 	readonly unsupported?: boolean;
@@ -491,7 +530,7 @@ function NumericGroupSection({
 
 function hasIncompleteBand(
 	values: PosthorseSettingsState,
-	fileFallback: CompactionValue | undefined,
+	fileFallback: FileFallbackValue | undefined,
 ): boolean {
 	const effectiveBandMax =
 		values.softReminderBandMaxTokens ?? fileFallback?.softReminder?.band?.maxTokens;
@@ -515,7 +554,7 @@ function SettingsFields({
 	onResetAll,
 }: {
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue | undefined;
+	readonly fileFallback: FileFallbackValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
 	readonly error?: string | undefined;
@@ -646,6 +685,7 @@ export function PosthorseSettingsView({
 	} = held.data;
 	const values: PosthorseSettingsState = {
 		enabled: held.data.enabled,
+		proactiveNewContext: held.data.proactiveNewContext,
 		reserveTokens,
 		keepRecentTokens,
 		backgroundTokens,
@@ -875,6 +915,7 @@ function FromOverridden({
 		(data): OverriddenValues => ({
 			values: {
 				enabled: data.enabled,
+				proactiveNewContext: data.proactiveNewContext,
 				reserveTokens: data.reserveTokens,
 				keepRecentTokens: data.keepRecentTokens,
 				backgroundTokens: data.backgroundTokens,

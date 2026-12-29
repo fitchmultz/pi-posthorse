@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import {
 	AUTO_HANDOFF_PREFIX,
+	EMPTY_HANDOFF,
 	MAX_AUTOMATIC_HANDOFF_CHARS,
 	MAX_RECOVERY_RECORD_CHARS,
 	automaticHandoffCap,
@@ -67,6 +68,7 @@ export type DurableBeforeCompactOptions = {
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly models?: Models | (() => Models);
 	readonly compaction?: PosthorseDurableOptions["compaction"];
+	readonly claimManualRollover?: PosthorseDurableOptions["claimManualRollover"];
 };
 
 export type RecoveryComposition = {
@@ -296,6 +298,20 @@ function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): rea
 		lines.push(`- (+${pluralCount(sorted.length - lines.length, "more note")})`);
 	}
 	return lines;
+}
+
+/**
+ * Build a bounded clean-reset handoff carrying active task-note pointers, or `undefined`
+ * when no notes exist so the host can write a plain reset entry.
+ */
+export function buildFreshContextHandoff(
+	notesIndex: Readonly<NotesIndexState> | undefined,
+): string | undefined {
+	const noteLines = formatNoteLines(notesIndex);
+	if (noteLines.length === 0) {
+		return undefined;
+	}
+	return `${EMPTY_HANDOFF}\n\nActive task notes:\n${noteLines.join("\n")}`;
 }
 
 function omissionLineFor(count: number, historyAvailable: boolean): string {
@@ -815,6 +831,16 @@ export function hostProviderSummaryRequest(
 	return isProviderSummaryRequest(request) ? request : undefined;
 }
 
+function isClaimedManualRollover(
+	compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
+	api: HookApi,
+	options: DurableBeforeCompactOptions | undefined,
+): boolean {
+	return (
+		compaction.reason === "manual" && options?.claimManualRollover?.(compaction, api) === true
+	);
+}
+
 /** Register a memoized, zero-model-call `CompactionTask.beforeCompact` hook. */
 export function createBeforeCompactHook(
 	primitives: PosthorseDurablePrimitives,
@@ -825,9 +851,11 @@ export function createBeforeCompactHook(
 ): HookRegistration {
 	return primitives.hook(primitives.CompactionTask, {
 		async beforeCompact(compaction, api, context) {
+			const claimedManual = isClaimedManualRollover(compaction, api, options);
 			if (
-				!shouldInterceptCompaction(compaction.reason, negotiated) ||
-				hostProviderSummaryRequest(compaction) !== undefined
+				!claimedManual &&
+				(!shouldInterceptCompaction(compaction.reason, negotiated) ||
+					hostProviderSummaryRequest(compaction) !== undefined)
 			) {
 				return;
 			}
@@ -850,7 +878,7 @@ export function createBeforeCompactHook(
 			}
 			context.abortSignal?.throwIfAborted();
 			if (composition?.budget.state === "unsupported") {
-				return;
+				return claimedManual ? { kind: "decline" } : undefined;
 			}
 			try {
 				const summary = await resolveRecoverySummary(

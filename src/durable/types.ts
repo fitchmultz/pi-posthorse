@@ -100,6 +100,14 @@ export interface RoamInputHelpers {
 	readonly saidParts: <P>(parts: readonly P[], entry: EntryRecord) => readonly P[];
 }
 
+export type ManualRolloverClaim = (
+	compaction: {
+		readonly reason: "manual" | "threshold" | "overflow";
+		readonly instructions?: string;
+	},
+	api: { readonly conversationId: number },
+) => boolean;
+
 /** Configuration for constructing the Durable-native Posthorse extension. */
 export interface PosthorseDurableOptions {
 	readonly roamInputHelpers?: RoamInputHelpers;
@@ -113,6 +121,12 @@ export interface PosthorseDurableOptions {
 	 * `createPosthorseSoftReminder()` on the host's own compaction settings.
 	 */
 	readonly compaction?: CompactionSettings | (() => CompactionSettings | undefined);
+	/**
+	 * Optional one-shot claim predicate for manual rollover commands.
+	 * Returning `true` intercepts that manual compaction with Posthorse's deterministic
+	 * recovery record without requesting a provider summary or delegating to native summarization.
+	 */
+	readonly claimManualRollover?: ManualRolloverClaim;
 }
 
 /** Durable document value for one indexed conversation note entry. */

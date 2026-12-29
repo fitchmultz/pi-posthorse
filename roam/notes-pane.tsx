@@ -27,7 +27,7 @@ type NotesView = {
 	readonly conversation?: ConversationKey;
 	readonly path?: string;
 };
-type NotesRoute = NotesView | undefined;
+export type NotesRoute = NotesView | undefined;
 type PaneProps = SidePartProps<NotesRoute>;
 export const notesPane: SidePartToken<NotesRoute> = { part: posthorse.id("notes") };
 

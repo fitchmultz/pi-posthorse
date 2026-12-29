@@ -133,6 +133,9 @@ export const messages = posthorse.messages({
 		groupReminders: "Task-note reminders",
 		enabledDescription:
 			"Turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.",
+		proactiveNewContext: "Proactive fresh context",
+		proactiveNewContextDescription:
+			"Lets the agent call new_context on its own for a clean reset. Off by default so Roam’s handoff tool stays user-requested only.",
 		providerSummaryDescription:
 			"Ask the model for a summary when starting a fresh context, if your version of Pi supports it. This can add an extra model call.",
 		providerSummaryUnsupportedDescription:
@@ -182,6 +185,35 @@ export const messages = posthorse.messages({
 			"Enter a number greater than 0 and less than 1, or leave blank for default.",
 		invalidBandFraction:
 			"Enter a number greater than 0 and up to 1, or leave blank for default.",
+		newContextCommand: "New context…",
+		newContextSearchSlash: "/new-context",
+		newContextSearchFresh: "Fresh context",
+		newContextSearchReset: "Reset context",
+		newContextTitle: "Follow-up message for the fresh context (optional)",
+		newContextTitleNoSend: "Start a fresh context window",
+		newContextNow: "Start fresh context",
+		newContextHint: "Clears earlier messages from context while keeping notes and history",
+		newContextWith: (text: string) => `Start fresh context and send: ${text}`,
+		rolloverCommand: "Roll over context…",
+		rolloverSearchSlash: "/rollover",
+		rolloverSearchRollover: "Rollover",
+		rolloverTitle: "Follow-up message after rollover (optional)",
+		rolloverTitleNoSend: "Roll over into a fresh context window",
+		rolloverNow: "Roll over now",
+		rolloverHint: "Keeps recent messages and a recovery record without summarizing",
+		rolloverWith: (text: string) => `Roll over and send: ${text}`,
+		contextAlreadyFresh: "Context is already fresh.",
+		contextOpInProgress:
+			"A context reset or rollover is already in progress. Wait for it to finish, then try again.",
+		contextOpBusy: "Wait for the current turn or compaction to finish, then try again.",
+		contextClosing: "Context actions aren’t available while this session is closing.",
+		rolloverNoModel: "Select a model before rolling over context.",
+		rolloverNoNewMessages:
+			"No new messages follow the last checkpoint. Send a message first, then roll over again.",
+		nothingToRollover:
+			"Nothing to roll over yet. Send more messages or lower the retained tail budget.",
+		rolloverUnsupported: "Rollover isn’t supported for this model’s usable context budget.",
+		rolloverFailed: (error: string) => `Rollover failed: ${error}`,
 	},
 	de: {
 		notes: "Notizen",
@@ -308,6 +340,9 @@ export const messages = posthorse.messages({
 		groupReminders: "Erinnerungen an Aufgabennotizen",
 		enabledDescription:
 			"Schaltet den automatischen Kontextwechsel und die Erinnerungen an Aufgabennotizen ein oder aus. Die manuelle Komprimierung bleibt unverändert.",
+		proactiveNewContext: "Proaktiver Kontextwechsel",
+		proactiveNewContextDescription:
+			"Erlaubt dem Agenten, selbstständig über new_context einen frischen Kontext zu starten. Standardmäßig deaktiviert, damit Roams Übergabewerkzeug nur auf Anfrage ausgelöst wird.",
 		providerSummaryDescription:
 			"Wenn deine Pi-Version diese Funktion unterstützt, kannst du beim Kontextwechsel eine Zusammenfassung anfordern. Dafür kann eine zusätzliche Anfrage an das Modell nötig sein.",
 		providerSummaryUnsupportedDescription:
@@ -360,5 +395,39 @@ export const messages = posthorse.messages({
 			"Gib eine Zahl größer als 0 und kleiner als 1 ein oder lasse das Feld für den Standard leer.",
 		invalidBandFraction:
 			"Gib eine Zahl größer als 0 und höchstens 1 ein oder lasse das Feld für den Standard leer.",
+		newContextCommand: "Neuer Kontext…",
+		newContextSearchSlash: "/new-context",
+		newContextSearchFresh: "Frischer Kontext",
+		newContextSearchReset: "Kontext zurücksetzen",
+		newContextTitle: "Nachricht für den neuen Kontext (optional)",
+		newContextTitleNoSend: "Neuen Kontext starten",
+		newContextNow: "Neuen Kontext starten",
+		newContextHint:
+			"Leert frühere Nachrichten aus dem Kontext und behält Notizen sowie Verlauf",
+		newContextWith: (text: string) => `Neuen Kontext starten und senden: ${text}`,
+		rolloverCommand: "Kontext wechseln…",
+		rolloverSearchSlash: "/rollover",
+		rolloverSearchRollover: "Rollover",
+		rolloverTitle: "Nachricht nach dem Kontextwechsel (optional)",
+		rolloverTitleNoSend: "In ein neues Kontextfenster wechseln",
+		rolloverNow: "Jetzt wechseln",
+		rolloverHint:
+			"Behält aktuelle Nachrichten und einen Wiederherstellungseintrag ohne Zusammenfassung",
+		rolloverWith: (text: string) => `Wechseln und senden: ${text}`,
+		contextAlreadyFresh: "Der Kontext ist bereits frisch.",
+		contextOpInProgress:
+			"Ein Kontextwechsel läuft bereits. Warte, bis er abgeschlossen ist, und versuche es erneut.",
+		contextOpBusy:
+			"Warte, bis der aktuelle Durchgang oder die Komprimierung abgeschlossen ist, und versuche es erneut.",
+		contextClosing:
+			"Kontextaktionen sind nicht verfügbar, während diese Sitzung geschlossen wird.",
+		rolloverNoModel: "Wähle ein Modell, bevor du den Kontext wechselst.",
+		rolloverNoNewMessages:
+			"Seit dem letzten Kontrollpunkt gibt es keine neuen Nachrichten. Sende zuerst eine Nachricht und wechsle dann erneut.",
+		nothingToRollover:
+			"Es gibt noch nichts zum Übernehmen. Sende weitere Nachrichten oder verringere das Budget für den behaltenen Verlauf.",
+		rolloverUnsupported:
+			"Der Kontextwechsel wird für das nutzbare Budget dieses Modells nicht unterstützt.",
+		rolloverFailed: (error: string) => `Kontextwechsel fehlgeschlagen: ${error}`,
 	},
 });
