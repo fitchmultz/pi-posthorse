@@ -2579,6 +2579,13 @@ await test("worker thingHarness ready() stays pending while policy fallback is h
 	const workspaceId = ids.workspace("hold-test");
 	const agentThingId = ids.thing("hold-agent", AgentKind);
 	let objects: Parameters<NonNullable<ThingHarness["part"]>>[1] | undefined;
+	let setCompaction:
+		| ((next: {
+				readonly enabled?: boolean;
+				readonly reserveTokens?: number;
+				readonly backgroundTokens?: number;
+		  }) => void)
+		| undefined;
 	let setFallback:
 		| ((
 				next:
@@ -2647,6 +2654,7 @@ await test("worker thingHarness ready() stays pending while policy fallback is h
 									const compactionState = own.writable<{
 										readonly enabled?: boolean;
 										readonly reserveTokens?: number;
+										readonly backgroundTokens?: number;
 									}>({});
 									const fallbackState = own.writable<
 										| { readonly kind: "hold" }
@@ -2657,7 +2665,13 @@ await test("worker thingHarness ready() stays pending while policy fallback is h
 													readonly reserveTokens?: number;
 												};
 										  }
-									>({ kind: "hold" });
+									>({
+										kind: "apply",
+										compaction: { enabled: true, reserveTokens: 24_000 },
+									});
+									setCompaction = (next) => {
+										compactionState.set(next);
+									};
 									setFallback = (next) => {
 										fallbackState.set(next);
 									};
@@ -2685,9 +2699,29 @@ await test("worker thingHarness ready() stays pending while policy fallback is h
 		assert.ok(entry?.part);
 		assert.ok(objects);
 
+		// Establish an active compaction setting before entering a policy hold.
 		const settings = await server.host.registry(HarnessSettings, ctx);
-		const applied = entry.part([], objects);
-		const ready = applied.ready;
+		await api.until(
+			settings,
+			(value) =>
+				value.compaction?.enabled === true && value.compaction.reserveTokens === 24_000,
+			ctx,
+		);
+		const initial = entry.part([], objects);
+		assert.ok(initial.ready);
+		await initial.ready(ctx);
+
+		// Enter a policy hold and synchronize on the worker receiving the hold state.
+		assert.ok(setFallback);
+		setFallback({ kind: "hold" });
+		await server.host.root(async (rootCtx) => {
+			const fileRef = await rootCtx.get(PosthorseFileSettings, {});
+			await api.until(fileRef.fallback, (value) => value.kind === "hold", rootCtx);
+		}, ctx);
+
+		// Re-apply an empty holding while policy fallback is held.
+		const withdrawn = entry.part([], objects);
+		const ready = withdrawn.ready;
 		assert.ok(ready);
 
 		let readySettled = false;
@@ -2695,23 +2729,34 @@ await test("worker thingHarness ready() stays pending while policy fallback is h
 			await ready(ctx);
 			readySettled = true;
 		})();
-		await new Promise<void>((done) => {
-			setTimeout(done, 40);
-		});
+
+		// Synchronize through a real Chord watch barrier on PosthorseFileSettings (no fixed timer).
+		assert.ok(setCompaction);
+		setCompaction({ backgroundTokens: 4_000 });
+		await server.host.root(async (rootCtx) => {
+			const fileRef = await rootCtx.get(PosthorseFileSettings, {});
+			await api.until(
+				fileRef.compaction,
+				(value) => value.backgroundTokens === 4_000,
+				rootCtx,
+			);
+		}, ctx);
 		assert.equal(
 			readySettled,
 			false,
 			"ready() must remain pending while policy fallback is held",
 		);
+		assert.equal(settings.value.compaction?.enabled, true);
+		assert.equal(settings.value.compaction.reserveTokens, 24_000);
 
-		assert.ok(setFallback);
+		// Release the hold and verify ready() resolves with the settled locked compaction policy.
 		setFallback({
 			kind: "apply",
 			compaction: { enabled: false, reserveTokens: 50_000 },
 		});
 		await readyPromise;
 		assert.equal(readySettled, true);
-		assert.equal(settings.value.compaction?.enabled, false);
+		assert.equal(settings.value.compaction.enabled, false);
 		assert.equal(settings.value.compaction.reserveTokens, 50_000);
 		assert.deepEqual(server.errors, []);
 	} finally {
