@@ -16,16 +16,19 @@ import {
 	checkLocks,
 	ConfigFiles,
 	configFile,
+	DEFAULT_COMPACTION_POLICY,
 	defineConfigFile,
 	type LayerRead,
 	policySnapshot,
 	thingServer,
 } from "@earendil-works/pi-roam/v1/server";
+import { DEFAULT_SOFT_REMINDER_THRESHOLD } from "../src/durable/reminder.ts";
 import {
 	applySettingsPatch,
 	Compaction,
 	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
+	type HostDefaultsValue,
 	PosthorseFileSettings,
 	PosthorseSettingsKind,
 	PosthorseSettingsStateSchema,
@@ -85,6 +88,21 @@ const SettingsStore = posthorse.local("configuration", {
 	},
 });
 const WRITTEN: Applied = { kind: "written" };
+
+function hostDefaults(): HostDefaultsValue {
+	const summary: unknown = Reflect.get(DEFAULT_COMPACTION_POLICY, "providerSummary");
+	return {
+		enabled: DEFAULT_COMPACTION_POLICY.enabled,
+		reserveTokens: DEFAULT_COMPACTION_POLICY.reserveTokens,
+		keepRecentTokens: DEFAULT_COMPACTION_POLICY.keepRecentTokens,
+		backgroundTokens: DEFAULT_COMPACTION_POLICY.backgroundTokens,
+		...(summary === "off" || summary === "auto" || summary === "prefix" || summary === "window"
+			? { providerSummary: summary }
+			: {}),
+		softReminderThreshold: DEFAULT_SOFT_REMINDER_THRESHOLD,
+	};
+}
+const HOST_DEFAULTS: HostDefaultsValue = hostDefaults();
 
 export default defineFacet((host, self) => {
 	self.contribute(ConfigFiles, [posthorseConfigFile]);
@@ -153,6 +171,7 @@ export default defineFacet((host, self) => {
 				softReminderBandFraction: () => field("softReminderBandFraction"),
 				fileFallback: () =>
 					thingSelf.derive([fileState], ([{ layers }]) => mergeFileLayers(layers)),
+				hostDefaults: () => constant(HOST_DEFAULTS),
 				configure: (patch, ctx) => store.set({ thing, patch }, ctx),
 			};
 		},

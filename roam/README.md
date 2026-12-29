@@ -14,10 +14,10 @@ Settings fields:
 
 - **Automatic rollover** (`enabled`): turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.
 - **Provider summary** (`providerSummary`): `off`, `prefix`, `window`, or `auto` on hosts that support provider summaries. `auto` lets the model choose; a provider summary can make an extra model request. Hosts without provider-summary support ignore it.
-- **Reply reserve** (`reserveTokens`): room kept free for the reply. The usable budget is the context window minus this reserve.
-- **Retained tail** (`keepRecentTokens`): recent context kept verbatim after rollover.
+- **Reply reserve** (`reserveTokens`): room kept free for the reply. The usable budget is the context window minus this reserve. Durable defaults it to 16,384 when omitted.
+- **Retained tail** (`keepRecentTokens`): recent context kept verbatim after rollover. Durable defaults it to 20,000 when omitted.
 - **Background compaction lead** (`backgroundTokens`): starts background compaction that far before rollover. Durable defaults it to 32,768 when omitted; `0` turns it off. Background compaction can roll over before the usable budget is full.
-- **Reminder threshold** (`softReminderThreshold`): sets when the task-note reminder fires as a fraction of the usable budget (between 0 and 1).
+- **Reminder threshold** (`softReminderThreshold`): sets when the task-note reminder fires as a fraction of the usable budget (between 0 and 1; defaults to 0.9).
 - **Reminder band cap and fraction** (`softReminderBandMaxTokens`, `softReminderBandFraction`): optional upper bound (in tokens) and share of usable budget for the reminder band before rollover. Set both fields to activate a reminder band.
 
 ### File fallback (`posthorse.json`)

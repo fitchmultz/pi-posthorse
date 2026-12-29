@@ -2122,6 +2122,20 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 				assert.ok(read);
 				assert.equal(read.enabled.value, null);
 				assert.equal(read.reserveTokens.value, null);
+				assert.equal(read.hostDefaults.value.enabled, true);
+				assert.equal(
+					read.hostDefaults.value.reserveTokens,
+					roam.durable.DEFAULT_COMPACTION_POLICY.reserveTokens,
+				);
+				assert.equal(
+					read.hostDefaults.value.keepRecentTokens,
+					roam.durable.DEFAULT_COMPACTION_POLICY.keepRecentTokens,
+				);
+				assert.equal(
+					read.hostDefaults.value.backgroundTokens,
+					roam.durable.DEFAULT_COMPACTION_POLICY.backgroundTokens,
+				);
+				assert.equal(read.hostDefaults.value.softReminderThreshold, 0.9);
 				await roam.api.until(
 					read.fileFallback,
 					(value) => value.reserveTokens === 64_000,

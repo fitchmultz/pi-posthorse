@@ -46,6 +46,16 @@ export const Compaction = obj({
 });
 export type CompactionValue = Static<typeof Compaction>;
 
+export const HostDefaults = obj({
+	enabled: bool(),
+	reserveTokens: tokens,
+	keepRecentTokens: tokens,
+	backgroundTokens: tokens,
+	providerSummary: opt(providerSummarySchema),
+	softReminderThreshold: threshold,
+});
+export type HostDefaultsValue = Static<typeof HostDefaults>;
+
 export const PosthorseFileSettings = posthorse.remote("file-settings", {
 	version: 1,
 	params: {},
@@ -101,7 +111,7 @@ export const SETTINGS_FIELDS = [
 	"softReminderBandFraction",
 ] as const;
 
-export const SETTINGS_READ = [...SETTINGS_FIELDS, "fileFallback"] as const;
+export const SETTINGS_READ = [...SETTINGS_FIELDS, "fileFallback", "hostDefaults"] as const;
 
 export const PosthorseSettingsKind = posthorse.thing("settings", {
 	version: 1,
@@ -111,6 +121,7 @@ export const PosthorseSettingsKind = posthorse.thing("settings", {
 	state: {
 		...settingsFields,
 		fileFallback: Compaction,
+		hostDefaults: HostDefaults,
 	},
 	methods: { configure: method(settingsChanges) },
 	ticks: {

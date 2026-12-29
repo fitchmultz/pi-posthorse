@@ -24,6 +24,7 @@ import {
 	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
 	hasAnySettingsOverride,
+	type HostDefaultsValue,
 	type NumericValidationKey,
 	parsePosthorseNumericInput,
 	type PosthorseNumericField,
@@ -47,11 +48,13 @@ type SettingsMakeProps = MakeProps<InputOf<typeof PosthorseSettingsKind>>;
 type OverriddenValues = {
 	readonly values: PosthorseSettingsState;
 	readonly fileFallback: CompactionValue | undefined;
+	readonly hostDefaults: HostDefaultsValue | undefined;
 };
 
 const DEFAULT_START: OverriddenValues = {
 	values: DEFAULT_POSTHORSE_SETTINGS,
 	fileFallback: undefined,
+	hostDefaults: undefined,
 };
 
 const NUMERIC_GROUPS: Readonly<Record<NumericField, SettingsGroup>> = {
@@ -131,6 +134,28 @@ function numericFallbackOf(
 	}
 }
 
+function hostNumericDefaultOf(
+	field: NumericField,
+	defaults: HostDefaultsValue | undefined,
+): number | undefined {
+	if (defaults === undefined) {
+		return undefined;
+	}
+	switch (field) {
+		case "reserveTokens":
+			return defaults.reserveTokens;
+		case "keepRecentTokens":
+			return defaults.keepRecentTokens;
+		case "backgroundTokens":
+			return defaults.backgroundTokens;
+		case "softReminderThreshold":
+			return defaults.softReminderThreshold;
+		case "softReminderBandMaxTokens":
+		case "softReminderBandFraction":
+			return undefined;
+	}
+}
+
 function isTokenField(field: NumericField): boolean {
 	return (
 		field === "reserveTokens" ||
@@ -164,6 +189,7 @@ function NumericSettingRow({
 	value,
 	draft,
 	fallback,
+	hostDefault,
 	fallbackKnown,
 	pending,
 	mode,
@@ -174,6 +200,7 @@ function NumericSettingRow({
 	readonly value: number | null;
 	readonly draft: string | undefined;
 	readonly fallback: number | undefined;
+	readonly hostDefault: number | undefined;
 	readonly fallbackKnown: boolean;
 	readonly pending: boolean;
 	readonly mode: "readonly" | "live" | "make";
@@ -193,11 +220,8 @@ function NumericSettingRow({
 		if (fallback !== undefined) {
 			return t("fromFileValue", formatMetric(fallback));
 		}
-		if (field === "backgroundTokens") {
-			return t("hostDefaultValue", formatNumber(32_768));
-		}
-		if (field === "softReminderThreshold") {
-			return t("hostDefaultValue", "0.9");
+		if (hostDefault !== undefined) {
+			return t("hostDefaultValue", formatMetric(hostDefault));
 		}
 		if (field === "softReminderBandMaxTokens" || field === "softReminderBandFraction") {
 			return t("unset");
@@ -264,12 +288,14 @@ function NumericSettingRow({
 function RolloverSection({
 	values,
 	fileFallback,
+	hostDefaults,
 	pending,
 	error,
 	onPatch,
 }: {
 	readonly values: PosthorseSettingsState;
 	readonly fileFallback: CompactionValue | undefined;
+	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly pending: boolean;
 	readonly error?: string | undefined;
 	readonly onPatch?: (patch: PosthorseSettingsPatch, group: SettingsGroup) => void;
@@ -280,29 +306,39 @@ function RolloverSection({
 		let defaultLabel: string;
 		if (fileFallback === undefined) {
 			defaultLabel = t("defaultOption");
-		} else if (fileFallback.enabled === undefined) {
-			defaultLabel = t("defaultEnabledHostOption");
-		} else {
+		} else if (fileFallback.enabled !== undefined) {
 			defaultLabel = t("defaultFileOption", t(fileFallback.enabled ? "enabled" : "disabled"));
+		} else if (hostDefaults !== undefined) {
+			defaultLabel = t(
+				"defaultHostValueOption",
+				t(hostDefaults.enabled ? "enabled" : "disabled"),
+			);
+		} else {
+			defaultLabel = t("defaultHostOption");
 		}
 		return [
 			{ value: "default" as const, label: defaultLabel },
 			{ value: "enabled" as const, label: t("enabled") },
 			{ value: "disabled" as const, label: t("disabled") },
 		];
-	}, [fileFallback, t]);
+	}, [fileFallback, hostDefaults, t]);
 
 	const summaryOptions = useMemo(() => {
 		let defaultLabel: string;
 		if (fileFallback === undefined) {
 			defaultLabel = t("defaultOption");
-		} else if (fileFallback.providerSummary === undefined) {
-			defaultLabel = t("defaultHostOption");
-		} else {
+		} else if (fileFallback.providerSummary !== undefined) {
 			defaultLabel = t(
 				"defaultFileOption",
 				t(SUMMARY_MESSAGE_KEYS[fileFallback.providerSummary]),
 			);
+		} else if (hostDefaults?.providerSummary !== undefined) {
+			defaultLabel = t(
+				"defaultHostValueOption",
+				t(SUMMARY_MESSAGE_KEYS[hostDefaults.providerSummary]),
+			);
+		} else {
+			defaultLabel = t("defaultHostOption");
 		}
 		return [
 			{ value: "default" as const, label: defaultLabel },
@@ -311,7 +347,7 @@ function RolloverSection({
 				label: t(SUMMARY_MESSAGE_KEYS[option]),
 			})),
 		];
-	}, [fileFallback, t]);
+	}, [fileFallback, hostDefaults, t]);
 
 	return (
 		<>
@@ -364,6 +400,7 @@ function NumericGroupSection({
 	fields,
 	values,
 	fileFallback,
+	hostDefaults,
 	drafts,
 	pending,
 	mode,
@@ -377,6 +414,7 @@ function NumericGroupSection({
 	readonly fields: readonly NumericField[];
 	readonly values: PosthorseSettingsState;
 	readonly fileFallback: CompactionValue | undefined;
+	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
 	readonly pending: boolean;
 	readonly mode: "readonly" | "live" | "make";
@@ -395,6 +433,7 @@ function NumericGroupSection({
 						fallback={numericFallbackOf(field, fileFallback)}
 						fallbackKnown={fileFallback !== undefined}
 						field={field}
+						hostDefault={hostNumericDefaultOf(field, hostDefaults)}
 						key={field}
 						mode={mode}
 						pending={pending}
@@ -424,6 +463,7 @@ function hasIncompleteBand(
 function SettingsFields({
 	values,
 	fileFallback,
+	hostDefaults,
 	drafts,
 	error,
 	errorGroup,
@@ -436,6 +476,7 @@ function SettingsFields({
 }: {
 	readonly values: PosthorseSettingsState;
 	readonly fileFallback: CompactionValue | undefined;
+	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
 	readonly error?: string | undefined;
 	readonly errorGroup?: SettingsGroup | undefined;
@@ -476,6 +517,7 @@ function SettingsFields({
 			<RolloverSection
 				error={groupError("rollover")}
 				fileFallback={fileFallback}
+				hostDefaults={hostDefaults}
 				pending={pending}
 				values={values}
 				{...(onPatch === undefined ? {} : { onPatch })}
@@ -488,6 +530,7 @@ function SettingsFields({
 				fileFallback={fileFallback}
 				group="budgets"
 				heading={t("groupBudgets")}
+				hostDefaults={hostDefaults}
 				mode={mode}
 				pending={pending}
 				values={values}
@@ -501,6 +544,7 @@ function SettingsFields({
 				fileFallback={fileFallback}
 				group="reminders"
 				heading={t("groupReminders")}
+				hostDefaults={hostDefaults}
 				mode={mode}
 				note={incompleteBandNote}
 				pending={pending}
@@ -606,6 +650,7 @@ export function PosthorseSettingsView({
 			error={activeError}
 			errorGroup={activeGroup}
 			fileFallback={held.data.fileFallback}
+			hostDefaults={held.data.hostDefaults}
 			mode={edit === undefined ? "readonly" : "live"}
 			pending={action.pending}
 			values={values}
@@ -688,6 +733,7 @@ function MakeForm({
 			error={checked.ok ? undefined : t(checked.key)}
 			errorGroup={checked.ok ? undefined : checked.group}
 			fileFallback={start.fileFallback}
+			hostDefaults={start.hostDefaults}
 			mode={blocked ? "readonly" : "make"}
 			pending={blocked}
 			values={checked.ok ? checked.input : values}
@@ -726,6 +772,7 @@ function FromOverridden({
 				softReminderBandFraction: data.softReminderBandFraction,
 			},
 			fileFallback: data.fileFallback,
+			hostDefaults: data.hostDefaults,
 		}),
 		DEFAULT_START,
 	);
