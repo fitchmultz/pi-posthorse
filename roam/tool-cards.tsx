@@ -1,13 +1,12 @@
-import { Meter } from "@earendil-works/elanor-react";
-import { formatNumber } from "@earendil-works/pi-roam/v1";
-import { useMessages } from "@earendil-works/pi-roam/v1/web";
+import { FileCard, Meter } from "@earendil-works/elanor-react";
+import { HistoryIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
 import type {
 	CardCall,
 	Label,
 	ToolCall,
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { NOTE_RECEIPT } from "../src/core-contracts.ts";
+import { NOTE_RECEIPT, isRecord } from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
 import { NotePath, NoteText, isConversationKey } from "./notes-pane.tsx";
 import styles from "./posthorse.module.css";
@@ -167,30 +166,43 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	);
 }
 
-function readOffset(call: CardCall): number {
-	const offset = call.args.kind === "object" ? call.args.value.offset : undefined;
-	return typeof offset === "number" ? offset : 0;
+function readPage(body: string, details: ToolCall["details"]) {
+	if (!isRecord(details) || !isRecord(details.page)) {
+		return;
+	}
+	const { offset, end, total } = details.page;
+	if (
+		typeof offset !== "number" ||
+		typeof end !== "number" ||
+		typeof total !== "number" ||
+		!Number.isSafeInteger(offset) ||
+		!Number.isSafeInteger(end) ||
+		!Number.isSafeInteger(total) ||
+		offset < 0 ||
+		end < offset ||
+		total < end ||
+		body.length < end - offset
+	) {
+		return;
+	}
+	return { text: body.slice(0, end - offset), start: offset + 1, end, total };
 }
 
-function ReadPage({ output, path, offset }: { output: string; path: string; offset: number }) {
+function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 	const { t } = useMessages(messages);
-	const page = output.slice(output.indexOf("\n") + 1);
-	const footer =
-		/\n\[Showing chars ([\d,]+)-([\d,]+) of ([\d,]+)\. Pass offset=\d+ to continue\.\]$/u.exec(
-			page,
-		);
-	const [, start, end, total] = footer ?? [];
-	let caption: string | undefined;
-	if (start !== undefined && end !== undefined && total !== undefined) {
-		const first = count(start);
-		caption = t("partial", count(end) > first ? formatNumber(first + 1) : start, end, total);
-	} else if (offset > 0 && page.length > 0) {
-		caption = t("tail", offset + 1, offset + page.length);
-	}
+	const newline = call.output.indexOf("\n");
+	const body = newline < 0 ? "" : call.output.slice(newline + 1);
+	const page = readPage(body, call.details);
 	return (
 		<>
-			<NoteText text={page.slice(0, footer?.index)} path={path} />
-			{caption !== undefined && <footer className={styles.meta}>{caption}</footer>}
+			<NoteText text={page?.text ?? body} path={path} />
+			{page !== undefined &&
+				page.text !== "" &&
+				(page.start > 1 || page.end < page.total) && (
+					<footer className={styles.meta}>
+						{t("pageRange", page.start, page.end, page.total)}
+					</footer>
+				)}
 		</>
 	);
 }
@@ -302,7 +314,7 @@ function SavedNoteDetail({ call, op }: { call: ToolCall; op: string | undefined 
 				</span>
 			</div>
 			{op === "read" ? (
-				<ReadPage output={call.output} path={path} offset={readOffset(call)} />
+				<NoteReadPage call={call} path={path} />
 			) : (
 				text !== undefined && !cleared && <NoteText text={text} path={path} />
 			)}
@@ -339,6 +351,116 @@ export const notesCard: ToolCard = {
 			call={{ ...call, output: call.error ?? call.output ?? "", images: [], diagnostics: [] }}
 		/>
 	),
+};
+
+function NewContextDetail({ call }: { call: ToolCall }) {
+	const { t } = useMessages(messages);
+	if (call.status !== "done" || call.args.kind !== "object") {
+		return <PlainOutput call={call} />;
+	}
+	const handoff = argument(call, "handoff")?.trim() ?? "";
+	return (
+		<FileCard.Root data-selectable="">
+			<FileCard.Icon>
+				<HistoryIcon />
+			</FileCard.Icon>
+			<FileCard.Title>{t("handoffHeading")}</FileCard.Title>
+			{handoff !== "" ? (
+				<FileCard.Media showMoreLabel={t("showMore")} showLessLabel={t("showLess")}>
+					<div className={styles.plain}>{handoff}</div>
+				</FileCard.Media>
+			) : (
+				<FileCard.Description>{t("noHandoff")}</FileCard.Description>
+			)}
+		</FileCard.Root>
+	);
+}
+
+export const newContextCard: ToolCard = {
+	describe: () => ({ kind: "agent", verb: messages.message("requestedContext") }),
+	running: () => ({ kind: "agent", verb: messages.message("requestingContext") }),
+	summary: (n, place) => ({ message: messages.message("contextRequests", n, place), count: n }),
+	input: () => null,
+	detail: NewContextDetail,
+};
+
+function historyLabel(call: CardCall, running: boolean): Label {
+	switch (argument(call, "op")) {
+		case "search": {
+			const query = argument(call, "query")?.trim() ?? "";
+			return {
+				kind: "search",
+				verb: messages.message(running ? "searchingHistory" : "searchedHistory", query),
+				...(query === "" ? {} : { object: query }),
+			};
+		}
+		case "read": {
+			const id = argument(call, "id")?.trim().replace(/^#/u, "") ?? "";
+			const object = id === "" ? "" : `#${id}`;
+			return {
+				kind: "read",
+				verb: messages.message(running ? "readingHistory" : "readHistory", object),
+				...(object === "" ? {} : { object }),
+			};
+		}
+		case undefined:
+		default:
+			return {
+				kind: "tool",
+				verb: messages.message(running ? "usingHistory" : "usedHistory"),
+			};
+	}
+}
+
+function historyReadPage(call: ToolCall) {
+	if (call.status !== "done" || argument(call, "op") !== "read") {
+		return;
+	}
+	const header = /^Entry #\d+ \[[^\n]+\](?:\n|$)/u.exec(call.output)?.[0];
+	if (header === undefined) {
+		return;
+	}
+	const page = readPage(call.output.slice(header.length), call.details);
+	return page === undefined ? undefined : { ...page, header: header.trimEnd() };
+}
+
+function HistoryDetail({ call }: { call: ToolCall }) {
+	const page = historyReadPage(call);
+	if (page === undefined) {
+		return <PlainOutput call={call} />;
+	}
+	return (
+		<div className={styles.detail} data-selectable="">
+			<header className={styles.meta}>{page.header}</header>
+			<PlainOutput call={{ ...call, output: page.text }} />
+		</div>
+	);
+}
+
+export const historyCard: ToolCard = {
+	describe: (call) => historyLabel(call, false),
+	running: (call) => historyLabel(call, true),
+	summary: (n, place) => ({ message: messages.message("historyChecks", n, place), count: n }),
+	description(call) {
+		if (call.status !== "done") {
+			return;
+		}
+		if (argument(call, "op") === "search") {
+			if (/^No (?:history entries match |matches at offset )/u.test(call.output)) {
+				return messages.message("historyMatches", 0);
+			}
+			const matches = call.output.match(/^- #\d+ \[/gmu)?.length;
+			if (matches !== undefined) {
+				return messages.message("historyMatches", matches);
+			}
+		}
+		const page = historyReadPage(call);
+		return page !== undefined && page.text !== ""
+			? messages.message("pageRange", page.start, page.end, page.total)
+			: undefined;
+	},
+	input: () => null,
+	detail: HistoryDetail,
 };
 
 function budget(output: string) {

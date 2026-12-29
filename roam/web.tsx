@@ -13,7 +13,7 @@ import { PosthorseSettingsKind, SETTINGS_READ } from "./own.ts";
 import { posthorse } from "./plugin.ts";
 import styles from "./posthorse.module.css";
 import { PosthorseSettingsMake, PosthorseSettingsView } from "./settings-ui.tsx";
-import { budgetCard, notesCard } from "./tool-cards.tsx";
+import { budgetCard, historyCard, newContextCard, notesCard } from "./tool-cards.tsx";
 
 function reminderText(data: unknown): string | undefined {
 	if (!isRecord(data) || typeof data.text !== "string") {
@@ -55,6 +55,8 @@ export default defineFacet((_host, self) => {
 	});
 	toolCard(self, "notes", notesCard);
 	toolCard(self, "get_context_remaining", budgetCard);
+	toolCard(self, "new_context", newContextCard);
+	toolCard(self, "history", historyCard);
 	self.contribute(SessionParts, [
 		sidePart({
 			token: notesPane,

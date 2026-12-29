@@ -4,5 +4,6 @@
 	"title": "Posthorse",
 	"icon": "description",
 	"description": "Keep task notes, check context usage, and pick up where you left off after rollover.",
+	"requires": ["pi.harness", "pi.transcript"],
 	"default": "on"
 }

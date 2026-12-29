@@ -1,6 +1,7 @@
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import { formatCount } from "../core-contracts.ts";
 import { codePointBoundary } from "../text-boundaries.ts";
+import type { PageRange } from "../ui/display.ts";
 import type { NoteIndexEntry } from "./types.ts";
 
 const SNIPPET_RADIUS_CHARS = 80;
@@ -13,10 +14,30 @@ export class ToolValidationError extends Error {
 	}
 }
 
-export function textResult(text: string, isError = false): ToolExecutionResult {
+export function textResult(text: string, isError = false): ToolExecutionResult<never> {
 	return isError
 		? { output: [{ type: "text", text }], isError: true }
 		: { output: [{ type: "text", text }] };
+}
+
+export type ReadPageDetails = {
+	readonly page: PageRange;
+};
+
+/** Display character positions inclusively, while continuations use a zero-based offset. */
+export function readPageResult(
+	header: string,
+	content: string,
+	offset: number,
+	end: number,
+): ToolExecutionResult<ReadPageDetails> {
+	const range = `Showing chars ${formatCount(offset + 1)}-${formatCount(end)} of ${formatCount(content.length)}`;
+	const continuation = end < content.length ? `; continue with offset ${end}` : "";
+	const footer = offset > 0 || continuation !== "" ? `\n[${range}${continuation}]` : "";
+	return {
+		output: [{ type: "text", text: `${header}${content.slice(offset, end)}${footer}` }],
+		details: { page: { offset, end, total: content.length } },
+	};
 }
 
 export function parseNonNegativeInt(value: unknown, name: string, fallback: number): number {

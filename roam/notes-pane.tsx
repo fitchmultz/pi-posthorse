@@ -11,8 +11,8 @@ import {
 	ArrowBackIcon,
 	CheckIcon,
 	DescriptionIcon,
-	plugin,
 	type RouteShape,
+	type SidePartToken,
 	useHeld,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
@@ -20,6 +20,7 @@ import { type SidePartProps, useSessionSide } from "@earendil-works/pi-roam/v1/w
 import { type ReactElement, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
 import { PosthorseNotes } from "./contract.ts";
 import { messages } from "./messages.ts";
+import { posthorse } from "./plugin.ts";
 import styles from "./posthorse.module.css";
 
 type NotesView = {
@@ -28,7 +29,7 @@ type NotesView = {
 };
 type NotesRoute = NotesView | undefined;
 type PaneProps = SidePartProps<NotesRoute>;
-export const notesPane = plugin("posthorse").sidePart<NotesRoute>("notes");
+export const notesPane: SidePartToken<NotesRoute> = { part: posthorse.id("notes") };
 
 const CONVERSATION_MARKER = ".posthorse-notes-";
 

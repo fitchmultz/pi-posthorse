@@ -68,17 +68,25 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 			tokens(text.length) + toolTokens(message.toolsAdded) + toolTokens(message.toolsRemoved)
 		);
 	}
-	if (typeof message.content === "string") {
-		return tokens(message.content.length);
+	if (message.role === "user" || message.role === "toolResult") {
+		const { content } = message;
+		if (typeof content === "string") {
+			return tokens(content.length);
+		}
+		// Stock Durable budgets every attachment like an image, even without media metadata.
+		return tokens(
+			content.reduce(
+				(chars, block) =>
+					chars + (block.type === "text" ? block.text.length : ESTIMATED_IMAGE_CHARS),
+				0,
+			),
+		);
 	}
 	let chars = 0;
 	for (const block of message.content) {
 		switch (block.type) {
 			case "text":
 				chars += block.text.length;
-				break;
-			case "image":
-				chars += ESTIMATED_IMAGE_CHARS;
 				break;
 			case "thinking":
 				chars += block.thinking.length;
@@ -119,6 +127,7 @@ export function createRoamPosthorse(worker: typeof piRoamWorker): {
 } {
 	const primitives = {
 		calculateContextTokens,
+		// On Fitch Pi the worker also exposes the model-aware content and replay estimators.
 		...hostContextPrimitives(worker, estimateMessageTokens),
 		defineExtension: worker.defineExtension,
 		defineTool: worker.defineTool,
