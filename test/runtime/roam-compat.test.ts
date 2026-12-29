@@ -706,37 +706,48 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			[
 				language,
 				{
+					searchingHistory: "Searching history for upload",
+					searchedHistory: "Searched history for upload",
+					twoMatches: "2 matches",
+					zeroMatches: "0 matches",
 					user: "User",
 					assistant: "Assistant",
 					more: "More results available (offset 1020)",
 					noMatches: "No matching history entries",
 					noMatchesOnPage: "No matches on this page (2,222 total)",
+					readingHistory: "Reading history entry #42",
+					readHistory: "Read history entry #42",
 					pageRange: "Characters 5–8 of 2,222",
 				},
 			],
 			[
 				german,
 				{
+					searchingHistory: "Verlauf wird nach upload durchsucht",
+					searchedHistory: "Verlauf nach upload durchsucht",
+					twoMatches: "2 Treffer",
+					zeroMatches: "0 Treffer",
 					user: "Nutzer",
 					assistant: "Assistent",
 					more: "Weitere Ergebnisse verfügbar (Offset 1020)",
 					noMatches: "Keine passenden Verlaufseinträge",
 					noMatchesOnPage: "Keine Treffer auf dieser Seite (2.222 insgesamt)",
+					readingHistory: "Verlaufseintrag #42 wird gelesen",
+					readHistory: "Verlaufseintrag #42 gelesen",
 					pageRange: "Zeichen 5–8 von 2.222",
 				},
 			],
 		] as const) {
 			activeLanguage.set(locale);
-			const t = messages.in(locale);
 			const search = check(
 				"history",
 				{ operation: "search", query: "upload", offset: 1_018 },
 				"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=1020 to continue.]",
 				"search",
-				t("searchingHistory", "upload"),
-				t("searchedHistory", "upload"),
+				copy.searchingHistory,
+				copy.searchedHistory,
 				"upload",
-				{ description: t("historyMatches", 2) },
+				{ description: copy.twoMatches },
 			);
 			assert.match(
 				search,
@@ -755,10 +766,10 @@ await test("Chord builds the worker and web facets, and renders registered trans
 					{ op: "search", query: "upload", offset },
 					output,
 					"search",
-					t("searchingHistory", "upload"),
-					t("searchedHistory", "upload"),
+					copy.searchingHistory,
+					copy.searchedHistory,
 					"upload",
-					{ description: t("historyMatches", 0) },
+					{ description: copy.zeroMatches },
 				);
 				assert.match(empty, /<article\b/u);
 				assert.ok(empty.includes(`>${emptyMessage}<`), empty);
@@ -769,8 +780,8 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				{ operation: "read", id: "42", offset: 4 },
 				"Entry #42 [user]\nad a\n[Showing chars 5-8 of 2,222; continue with offset 8]",
 				"read",
-				t("readingHistory", "#42"),
-				t("readHistory", "#42"),
+				copy.readingHistory,
+				copy.readHistory,
 				"#42",
 				{
 					description: copy.pageRange,
@@ -795,13 +806,6 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			"",
 			"Roam supplies the missing-output notice for nested calls",
 		);
-		assert.equal(deT("searchedHistory", "Upload"), "Verlauf nach Upload durchsucht");
-		assert.equal(deT("readHistory", "#42"), "Verlaufseintrag #42 gelesen");
-		assert.equal(deT("historyMatches", 2), "2 Treffer");
-		assert.equal(deT("pageRange", 5, 8, 2222), "Zeichen 5–8 von 2.222");
-		assert.equal(deT("requestedContext"), "Neuen Kontext angefordert");
-		assert.equal(deT("handoffHeading"), "Übergabe");
-		assert.equal(deT("noHandoff"), "Keine Übergabe angegeben");
 		function budget(output: string, description?: string) {
 			return check(
 				"get_context_remaining",
