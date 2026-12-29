@@ -1957,6 +1957,7 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		parsePosthorseNumericInput,
 		PosthorseSettingsStateSchema,
 	} = await import("../../roam/own.ts");
+	const { compactionApplied } = await import("../../roam/worker.ts");
 
 	// All-null overrides preserve file fallback untouched.
 	const fileFallback = {
@@ -2093,6 +2094,42 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		ok: false,
 		key: "invalidPositiveInt",
 	});
+
+	// Readiness comparison works structurally even when a host composes HarnessSettings.compaction into a fresh object.
+	const hook = () => ({ key: "k", entry: { kind: "posthorse.reminder", data: {} } });
+	const expectedCompaction = {
+		enabled: true,
+		reserveTokens: 48_000,
+		providerSummary: "auto",
+		softReminder: { threshold: 0.85, band: { maxTokens: 32_000, fraction: 0.1 }, hook },
+	};
+	assert.equal(
+		compactionApplied(
+			{
+				...expectedCompaction,
+				softReminder: {
+					...expectedCompaction.softReminder,
+					band: { ...expectedCompaction.softReminder.band },
+				},
+			},
+			expectedCompaction,
+		),
+		true,
+	);
+	assert.equal(
+		compactionApplied({ ...expectedCompaction, reserveTokens: 64_000 }, expectedCompaction),
+		false,
+	);
+	assert.equal(
+		compactionApplied(
+			{
+				...expectedCompaction,
+				softReminder: { ...expectedCompaction.softReminder, threshold: 0.9 },
+			},
+			expectedCompaction,
+		),
+		false,
+	);
 });
 
 await test("PosthorseSettingsKind overrides posthorse.json live, supports workspace overrides, persists across restart, and obeys pi.json policy locks", async (roam) => {

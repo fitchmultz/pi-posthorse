@@ -14,7 +14,7 @@ import {
 	SessionHarness,
 	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
+import { ESTIMATED_IMAGE_CHARS, isRecord } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { hostContextPrimitives, supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
@@ -93,6 +93,49 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 const supportsAuto = supportsAutoProviderSummary(piRoamWorker);
 // The installed host's declarations may predate reminders or automatic summary selection.
 type SharedCompaction = Omit<CompactionValue, "providerSummary" | "softReminder">;
+
+function sameSoftReminder(a: unknown, b: unknown): boolean {
+	if (a === b) {
+		return true;
+	}
+	if (!isRecord(a) || !isRecord(b)) {
+		return false;
+	}
+	const aBand = isRecord(a.band) ? a.band : undefined;
+	const bBand = isRecord(b.band) ? b.band : undefined;
+	return (
+		a.threshold === b.threshold &&
+		a.hook === b.hook &&
+		aBand?.maxTokens === bBand?.maxTokens &&
+		aBand?.fraction === bBand?.fraction
+	);
+}
+
+const COMPACTION_SCALAR_KEYS = [
+	"enabled",
+	"reserveTokens",
+	"keepRecentTokens",
+	"backgroundTokens",
+	"providerSummary",
+] as const;
+
+/**
+ * Compare Posthorse's contributed compaction fields structurally: hosts that compose
+ * `HarnessSettings.compaction` by subfields return a fresh object instead of keeping identity.
+ */
+export function compactionApplied(actual: unknown, expected: unknown): boolean {
+	if (actual === expected) {
+		return true;
+	}
+	const actualObj = isRecord(actual) ? actual : undefined;
+	const expectedObj = isRecord(expected) ? expected : undefined;
+	for (const key of COMPACTION_SCALAR_KEYS) {
+		if (actualObj?.[key] !== expectedObj?.[key]) {
+			return false;
+		}
+	}
+	return sameSoftReminder(actualObj?.softReminder, expectedObj?.softReminder);
+}
 
 function harnessSettings({ providerSummary, softReminder, ...base }: CompactionValue) {
 	if (!("providerSummary" in piRoamWorker.DEFAULT_COMPACTION_POLICY)) {
@@ -207,7 +250,8 @@ export default defineFacet((host) => {
 					await until(published, (current) => current >= version, ctx);
 					await until(
 						settings,
-						(value) => value.compaction === contribution.value.compaction,
+						(value) =>
+							compactionApplied(value.compaction, contribution.value.compaction),
 						ctx,
 					);
 				},
