@@ -1092,7 +1092,8 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 			BACKGROUND_CONTEXT,
 		);
 
-		// Write, append with explicit idempotencyKey, reject traversal, reject oversize.
+		// Write, then append with explicit idempotencyKey in the next turn so write deterministically
+		// precedes append; reject traversal and oversize concurrently on distinct paths.
 		faux.setResponses([
 			fauxAssistantMessage(
 				[
@@ -1100,16 +1101,6 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 						"notes",
 						{ op: "write", path: "task.md", content: "goal: verify" },
 						{ id: "c1" },
-					),
-					fauxToolCall(
-						"notes",
-						{
-							op: "append",
-							path: "task.md",
-							content: "step 1",
-							idempotencyKey: "once-key",
-						},
-						{ id: "c2" },
 					),
 					fauxToolCall(
 						"notes",
@@ -1136,9 +1127,24 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 			),
 			fauxAssistantMessage(
 				[
+					fauxToolCall(
+						"notes",
+						{
+							op: "append",
+							path: "task.md",
+							content: "step 1",
+							idempotencyKey: "once-key",
+						},
+						{ id: "c2" },
+					),
 					fauxToolCall("notes", { op: "read", path: "__proto__" }, { id: "proto-r" }),
 					fauxToolCall("notes", { op: "list", limit: 10 }, { id: "proto-l" }),
 					fauxToolCall("notes", { op: "search", query: "ctor-safe" }, { id: "ctor-s" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				[
 					fauxToolCall(
 						"notes",
 						{ op: "write", path: "__proto__", content: "" },
@@ -1205,7 +1211,7 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 
 		// Replay the exact same idempotencyKey after 132 mutations, verify reusing it
 		// for a different mutation fails with isError and leaves the second note untouched,
-		// and read back task.md!
+		// and read back task.md and other.md in the next step after replay/conflict finish!
 		faux.setResponses([
 			fauxAssistantMessage(
 				[
@@ -1229,6 +1235,11 @@ await test("durable notes enforce validation, caps, exact-once idempotency past 
 						},
 						{ id: "conflict-1" },
 					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				[
 					fauxToolCall(
 						"notes",
 						{ op: "read", path: "other.md" },
