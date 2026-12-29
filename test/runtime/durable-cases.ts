@@ -70,6 +70,7 @@ import { createDurableNoteDocs } from "../../src/durable/notes.ts";
 import { hostSoftReminderConfigured } from "../../src/durable/reminder.ts";
 import { activeContextUsage } from "../../src/durable/core.ts";
 import {
+	durableBudget,
 	effectiveProviderSummary,
 	hostCompactionPolicy,
 	hostContextPrimitives,
@@ -2596,12 +2597,22 @@ await test("standalone durable recovery preserves owner messages starting with l
 	}
 });
 
+await test("durableBudget treats missing, non-positive, and non-finite context windows as unknown", () => {
+	const compaction = { enabled: true, reserveTokens: 2_000 };
+	for (const contextWindow of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+		const budget = durableBudget(compaction, contextWindow);
+		assert.equal(budget.state, "unknown");
+		assert.equal(budget.contextWindow, undefined);
+		assert.equal(budget.rolloverLine, undefined);
+	}
+});
+
 await test("prompt guidance stays conditional when the active context window is unknown", async () => {
-	const { faux, models } = makeModels(16_000);
+	const { faux, models } = makeModels(0);
 	const compaction: CompactionSettings = { enabled: true, reserveTokens: 2_000 };
 	const harness = await makeHarness(
 		new MemoryStorage(),
-		[makeExtension({ compaction })],
+		[makeExtension({ compaction, models })],
 		models,
 		compaction,
 	);
