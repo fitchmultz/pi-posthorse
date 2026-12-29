@@ -6,7 +6,7 @@ When a long task fills [Pi](https://pi.dev)’s context window, Posthorse starts
 
 ## Install and try it
 
-Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later and Node.js 26.13.1+. Run in your shell:
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later on Node.js 26.13.1+ (tested and supported). Node.js 24 installs are not blocked, but Node 24 has no support guarantee and zero CI testing. Run in your shell:
 
 ```sh
 pi install npm:pi-posthorse
@@ -39,7 +39,7 @@ On Fitch Pi, an automatic rollover can trigger an extra paid request for a [prov
 
 Notes are plaintext, usually in `.pi/notes/`. Linked worktrees share notes; forks get private copies. Retrieved content goes to your model provider. See [storage and privacy](https://github.com/fitchmultz/pi-posthorse/blob/main/docs/reference.md#data-and-privacy) before committing notes or updating a Git-installed package.
 
-macOS and Linux are tested on Node 26. Android/Termux and Windows support is best-effort; please file an issue or PR for bugs.
+macOS and Linux are tested and supported on Node 26.13.1+; Node 24 installs are allowed but untested with no support guarantee. Android/Termux and Windows support is best-effort; please file an issue or PR for bugs.
 
 ## More docs
 
