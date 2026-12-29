@@ -14,7 +14,7 @@ import {
 	SessionHarness,
 	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
+import { ESTIMATED_IMAGE_CHARS, isRecord, unknownArray } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { hostContextPrimitives, supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
@@ -47,8 +47,67 @@ const calculateContextTokens: PosthorseDurablePrimitives["calculateContextTokens
 		? usage.totalTokens
 		: usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 
+const CHARS_PER_TOKEN = 3.5;
+const AUDIO_TOKENS_PER_SECOND = 32;
+const DOCUMENT_TOKENS_PER_PAGE = 560;
+
 function tokens(chars: number): number {
-	return Math.ceil(chars / 3.5);
+	return Math.ceil(chars / CHARS_PER_TOKEN);
+}
+
+function positiveHint(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function videoChars(duration: unknown, options: Readonly<Record<string, unknown>>): number {
+	const end = Math.min(
+		positiveHint(duration) ?? Infinity,
+		positiveHint(options.endSec) ?? Infinity,
+	);
+	const seconds = end - (positiveHint(options.startSec) ?? 0);
+	if (!Number.isFinite(seconds) || seconds <= 0) {
+		return ESTIMATED_IMAGE_CHARS;
+	}
+	const layers = unknownArray(options.layers);
+	const fps = Math.min(positiveHint(options.fps) ?? 1, 24);
+	const frames = layers === undefined || layers.includes("frames") ? Math.ceil(seconds * fps) : 0;
+	const audio =
+		layers === undefined || layers.includes("audio")
+			? Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND)
+			: 0;
+	const transcript = layers?.includes("transcript") === true ? Math.ceil(seconds * 4) : 0;
+	const frameTokens = options.resolution === "low" ? 66 : 258;
+	return (frames * frameTokens + audio + transcript) * CHARS_PER_TOKEN;
+}
+
+// Match Fitch Roam's transcript meter for known media hints without loading attachment bytes.
+function mediaChars(part: unknown): number {
+	if (!isRecord(part)) {
+		return ESTIMATED_IMAGE_CHARS;
+	}
+	const options = isRecord(part.options) ? part.options : {};
+	switch (part.type) {
+		case "audio": {
+			const seconds = positiveHint(part.durationSec);
+			return seconds === undefined
+				? ESTIMATED_IMAGE_CHARS
+				: Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND) * CHARS_PER_TOKEN;
+		}
+		case "video":
+			return videoChars(part.durationSec, options);
+		case "document": {
+			const end = Math.min(
+				positiveHint(part.pageCount) ?? Infinity,
+				positiveHint(options.endPage) ?? Infinity,
+			);
+			const pages = end - (positiveHint(options.startPage) ?? 1) + 1;
+			return Number.isFinite(pages) && pages > 0
+				? pages * DOCUMENT_TOKENS_PER_PAGE * CHARS_PER_TOKEN
+				: (positiveHint(part.size) ?? ESTIMATED_IMAGE_CHARS);
+		}
+		default:
+			return ESTIMATED_IMAGE_CHARS;
+	}
 }
 
 function toolTokens(tools: readonly unknown[] | undefined): number {
@@ -73,11 +132,10 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 		if (typeof content === "string") {
 			return tokens(content.length);
 		}
-		// Stock Durable budgets every attachment like an image, even without media metadata.
 		return tokens(
 			content.reduce(
 				(chars, block) =>
-					chars + (block.type === "text" ? block.text.length : ESTIMATED_IMAGE_CHARS),
+					chars + (block.type === "text" ? block.text.length : mediaChars(block)),
 				0,
 			),
 		);

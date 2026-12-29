@@ -1161,6 +1161,7 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 	const { Harness, MemoryStorage, ResetEntry, createRegistry, defineExtension, wrapTool } =
 		roam.durable;
 	const ctx = BACKGROUND_CONTEXT;
+	const pdfWithoutPageCount = Buffer.from("%PDF-1.7\n%%EOF\n".padEnd(7_000));
 	const faux = fauxProvider({
 		models: [{ id: "gemini-3-pro-preview", contextWindow: 100_000 }],
 	});
@@ -1206,7 +1207,8 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 													data: Buffer.from(
 														"\0\0\0\x10ftypisom\0\0\0\0",
 													).toString("base64"),
-													durationSec: 60,
+													durationSec: 90,
+													options: { startSec: 15, endSec: 75 },
 												},
 												{
 													type: "document",
@@ -1214,7 +1216,20 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 													data: Buffer.from("%PDF-1.7\n%%EOF\n").toString(
 														"base64",
 													),
-													pageCount: 20,
+													pageCount: 30,
+													options: { startPage: 4, endPage: 23 },
+												},
+												{
+													type: "document",
+													mimeType: "application/pdf",
+													filename: "legacy.pdf",
+													data: pdfWithoutPageCount.toString("base64"),
+													size: pdfWithoutPageCount.length,
+												},
+												{
+													type: "audio",
+													mimeType: "audio/mpeg",
+													data: Buffer.from("ID3").toString("base64"),
 												},
 											],
 										},
@@ -1249,7 +1264,7 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 		const output = result.content
 			.map((part) => (part.type === "text" ? part.text : ""))
 			.join("");
-		const expected = Reflect.has(worker, "estimateContentTokens") ? "31,000" : "4,115";
+		const expected = Reflect.has(worker, "estimateContentTokens") ? "33,400" : "33,892";
 		assert.ok(output.split("\n").includes(`Active context usage: ${expected} tokens`), output);
 	} finally {
 		await harness.close(ctx);
