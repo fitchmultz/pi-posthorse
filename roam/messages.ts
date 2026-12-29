@@ -213,6 +213,9 @@ export const messages = posthorse.messages({
 		nothingToRollover:
 			"Nothing to roll over yet. Send more messages or lower the retained tail budget.",
 		rolloverUnsupported: "Rollover isn’t supported for this model’s usable context budget.",
+		rolloverAborted: "Context rollover was cancelled before finishing.",
+		rolloverAbortedFollowUpNotSent:
+			"Context rollover was cancelled before finishing; your message was not sent.",
 		rolloverFailed: (error: string) => `Rollover failed: ${error}`,
 	},
 	de: {
@@ -428,6 +431,9 @@ export const messages = posthorse.messages({
 			"Es gibt noch nichts zum Übernehmen. Sende weitere Nachrichten oder verringere das Budget für den behaltenen Verlauf.",
 		rolloverUnsupported:
 			"Der Kontextwechsel wird für das nutzbare Budget dieses Modells nicht unterstützt.",
+		rolloverAborted: "Der Kontextwechsel wurde abgebrochen, bevor er abgeschlossen war.",
+		rolloverAbortedFollowUpNotSent:
+			"Der Kontextwechsel wurde abgebrochen, bevor er abgeschlossen war; deine Nachricht wurde nicht gesendet.",
 		rolloverFailed: (error: string) => `Kontextwechsel fehlgeschlagen: ${error}`,
 	},
 });

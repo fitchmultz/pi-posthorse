@@ -3634,3 +3634,305 @@ await test("proactiveNewContext opt-in exposes new_context live without disturbi
 		await teardownRoamTest(harness, server, bounded, tempRoot);
 	}
 });
+
+await test("runManualRollover keeps claim tokens alive until aborted task terminates on snapshot failure or RPC cancel", async () => {
+	const { CompactionEntry, Harness, MemoryStorage, createRegistry } =
+		await import("@earendil-works/pi-durable");
+	const workerApi = await import("@earendil-works/pi-roam/v1/worker");
+	const { createRoamPosthorse, runManualRollover } = await import("../../roam/worker.ts");
+	const pendingOps = new Set<number>();
+	const pendingTokens = new Map<string, { readonly conversationId: number; claimed: boolean }>();
+	const claimManualRollover = (
+		compaction: {
+			readonly reason: "manual" | "overflow" | "threshold";
+			readonly instructions?: string;
+		},
+		ctx: { readonly conversationId: number },
+	): boolean => {
+		if (compaction.reason !== "manual" || compaction.instructions === undefined) {
+			return false;
+		}
+		const pending = pendingTokens.get(compaction.instructions);
+		if (pending === undefined || pending.conversationId !== ctx.conversationId) {
+			return false;
+		}
+		pending.claimed = true;
+		return true;
+	};
+	const { createExtension } = createRoamPosthorse(workerApi);
+	const extension = createExtension(
+		{
+			enabled: true,
+			reserveTokens: 16_384,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+		},
+		{ claimManualRollover },
+	);
+
+	let modelCalls = 0;
+	const seenPrompts: string[] = [];
+	const faux = fauxProvider({
+		provider: "faux",
+		models: [{ id: "faux-1", contextWindow: 128_000, maxTokens: 4_096 }],
+	});
+	faux.setResponses([
+		(context) => {
+			modelCalls += 1;
+			seenPrompts.push(JSON.stringify(context.messages));
+			return fauxAssistantMessage("First detailed reply ".repeat(40));
+		},
+		(context) => {
+			modelCalls += 1;
+			seenPrompts.push(JSON.stringify(context.messages));
+			return fauxAssistantMessage("Second detailed reply ".repeat(40));
+		},
+		(context) => {
+			modelCalls += 1;
+			seenPrompts.push(JSON.stringify(context.messages));
+			return fauxAssistantMessage("UNEXPECTED_NATIVE_SUMMARY");
+		},
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+
+	const registry = createRegistry();
+	registry.install(extension);
+	const harness = await Harness.open(
+		new MemoryStorage(),
+		{
+			registry,
+			models,
+			settings: {
+				compaction: {
+					enabled: true,
+					reserveTokens: 16_384,
+					keepRecentTokens: 80,
+					backgroundTokens: 0,
+				},
+			},
+		},
+		BACKGROUND_CONTEXT,
+	);
+	const waitForCleanup = async (): Promise<void> => {
+		for (let attempt = 0; attempt < 200; attempt += 1) {
+			if (pendingOps.size === 0 && pendingTokens.size === 0) {
+				return;
+			}
+			await new Promise<void>((done) => {
+				setTimeout(done, 10);
+			});
+		}
+		assert.fail("timed out waiting for manual rollover cleanup to release state");
+	};
+	const wrapSnapshot = (
+		onSnapshot: (callNumber: number) => Error | null,
+	): Parameters<typeof runManualRollover>[0] => {
+		let calls = 0;
+		return {
+			closing: false,
+			ready: async () => undefined,
+			durable: {
+				snapshot: (doc, key, ctx) => {
+					calls += 1;
+					const err = onSnapshot(calls);
+					if (err !== null) {
+						return Promise.reject(err);
+					}
+					return harness.snapshot(doc, key, ctx);
+				},
+				abortTask: (taskId, ctx) => harness.abortTask(taskId, ctx),
+				waitForTask: (taskId, ctx) => harness.waitForTask(taskId, ctx),
+			},
+		};
+	};
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT, {
+			agent: { model: { provider: "faux", modelId: "faux-1" } },
+		});
+		const first = await root.submit(
+			{ type: "input", content: "First task turn ".repeat(30) },
+			BACKGROUND_CONTEXT,
+		);
+		await first.wait(BACKGROUND_CONTEXT);
+		const second = await root.submit(
+			{ type: "input", content: "Second task turn ".repeat(30) },
+			BACKGROUND_CONTEXT,
+		);
+		await second.wait(BACKGROUND_CONTEXT);
+		await root.waitForIdle(BACKGROUND_CONTEXT);
+		assert.equal(modelCalls, 2);
+
+		// Case 1: LiveDoc snapshot fails immediately after conversation.compact() returns a task ID.
+		const failingOpen = wrapSnapshot((calls) =>
+			calls === 2 ? new Error("injected LiveDoc snapshot failure") : null,
+		);
+		await assert.rejects(
+			() =>
+				runManualRollover(failingOpen, root, pendingOps, pendingTokens, BACKGROUND_CONTEXT),
+			/injected LiveDoc snapshot failure/u,
+		);
+		await waitForCleanup();
+		await root.waitForIdle(BACKGROUND_CONTEXT);
+		assert.equal(
+			modelCalls,
+			2,
+			"early exit after compact() must never drop the claim token and trigger native LLM summarization",
+		);
+		assert.equal(
+			seenPrompts.some((prompt) => prompt.includes("posthorse:rollover:")),
+			false,
+		);
+
+		// Case 2: Caller cancels the RPC context right after conversation.compact() returns a task ID.
+		const abortController = new AbortController();
+		const cancelCtx = withAbortSignal(abortController.signal, BACKGROUND_CONTEXT);
+		const cancellingOpen = wrapSnapshot((calls) => {
+			if (calls === 2) {
+				abortController.abort(new Error("caller cancelled rollover RPC"));
+			}
+			return null;
+		});
+		await assert.rejects(
+			() => runManualRollover(cancellingOpen, root, pendingOps, pendingTokens, cancelCtx),
+			/cancelled|abort/iu,
+		);
+		await waitForCleanup();
+		await root.waitForIdle(BACKGROUND_CONTEXT);
+		assert.equal(modelCalls, 2);
+
+		// Recovery check: subsequent manual rollover succeeds with zero LLM calls once cleanup finishes.
+		const viewBeforeHealthy = await root.context(BACKGROUND_CONTEXT);
+		if (viewBeforeHealthy.head?.kind !== CompactionEntry.kind) {
+			const outcome = await runManualRollover(
+				{
+					closing: false,
+					durable: harness,
+					ready: async () => undefined,
+				},
+				root,
+				pendingOps,
+				pendingTokens,
+				BACKGROUND_CONTEXT,
+			);
+			assert.equal(outcome, "rolled-over");
+		}
+		assert.equal(modelCalls, 2);
+		assert.equal(pendingOps.size, 0);
+		assert.equal(pendingTokens.size, 0);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("handleRolloverResult reports aborted rollovers as localized failures and withholds follow-ups", async (roam) => {
+	const { handleNewContextResult, handleRolloverResult } =
+		await import("../../roam/context-command-actions.ts");
+	const { messages } = await import("../../roam/messages.ts");
+	const translationErrors: unknown[] = [];
+	const host = roam.api.createHost({ onError: (error) => translationErrors.push(error) });
+	try {
+		await host.load(
+			[
+				{ name: "translations", facet: roam.api.translationsFacet() },
+				{
+					name: "posthorse-messages-test",
+					facet: {
+						setup: (_host, self) => {
+							self.contribute(roam.api.Translations, messages.translations);
+						},
+					},
+				},
+			],
+			BACKGROUND_CONTEXT,
+		);
+		const translations = (await host.registry(roam.api.Translations, BACKGROUND_CONTEXT)).value;
+		const en = roam.api.createLanguage("en", translations, (error) =>
+			translationErrors.push(error),
+		);
+		const de = roam.api.createLanguage("de", translations, (error) =>
+			translationErrors.push(error),
+		);
+		const translate = (language: ReturnType<Roam["api"]["createLanguage"]>) => {
+			return (
+				key: "contextAlreadyFresh" | "rolloverAborted" | "rolloverAbortedFollowUpNotSent",
+			) => roam.api.renderMessage(messages.message(key), language);
+		};
+
+		const sent: string[] = [];
+		const sendFollowUp = async (text: string) => {
+			sent.push(text);
+			return { kind: "done" as const, value: text };
+		};
+
+		assert.deepEqual(
+			await handleRolloverResult(
+				{ kind: "done", value: "aborted" },
+				{ followUp: "", sendFollowUp, t: translate(en) },
+			),
+			{
+				kind: "failed",
+				error: "Context rollover was cancelled before finishing.",
+			},
+		);
+		assert.deepEqual(
+			await handleRolloverResult(
+				{ kind: "done", value: "aborted" },
+				{ followUp: "Continue the PR", sendFollowUp, t: translate(en) },
+			),
+			{
+				kind: "failed",
+				error: "Context rollover was cancelled before finishing; your message was not sent.",
+			},
+		);
+		assert.deepEqual(
+			await handleRolloverResult(
+				{ kind: "done", value: "aborted" },
+				{ followUp: "", sendFollowUp, t: translate(de) },
+			),
+			{
+				kind: "failed",
+				error: "Der Kontextwechsel wurde abgebrochen, bevor er abgeschlossen war.",
+			},
+		);
+		assert.deepEqual(
+			await handleRolloverResult(
+				{ kind: "done", value: "aborted" },
+				{ followUp: "Mach weiter", sendFollowUp, t: translate(de) },
+			),
+			{
+				kind: "failed",
+				error: "Der Kontextwechsel wurde abgebrochen, bevor er abgeschlossen war; deine Nachricht wurde nicht gesendet.",
+			},
+		);
+		assert.deepEqual(sent, []);
+
+		assert.deepEqual(
+			await handleRolloverResult(
+				{ kind: "done", value: "rolled-over" },
+				{ followUp: "Continue after rollover", sendFollowUp, t: translate(en) },
+			),
+			{ kind: "done", value: "Continue after rollover" },
+		);
+		assert.deepEqual(sent, ["Continue after rollover"]);
+
+		assert.deepEqual(
+			await handleNewContextResult(
+				{ kind: "done", value: "already-fresh" },
+				{ followUp: "", sendFollowUp, t: translate(en) },
+			),
+			{ kind: "failed", error: "Context is already fresh." },
+		);
+		assert.deepEqual(
+			await handleNewContextResult(
+				{ kind: "done", value: "already-fresh" },
+				{ followUp: "Start fresh task", sendFollowUp, t: translate(en) },
+			),
+			{ kind: "done", value: "Start fresh task" },
+		);
+		assert.deepEqual(sent, ["Continue after rollover", "Start fresh task"]);
+		assert.deepEqual(translationErrors, []);
+	} finally {
+		await host.close(BACKGROUND_CONTEXT);
+	}
+});

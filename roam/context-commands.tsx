@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web/commands";
 import type { SideCommandsProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { type ReactElement, useCallback } from "react";
+import { handleNewContextResult, handleRolloverResult } from "./context-command-actions.ts";
 import { messages } from "./messages.ts";
 import type { NotesRoute } from "./notes-pane.tsx";
 import { PosthorseContextControl } from "./own.ts";
@@ -109,27 +110,15 @@ export function PosthorseSessionCommands({
 	const contextAction = useAction(configure);
 	const sendAction = useAction(sender);
 
-	const triggerNewContext = useCallback(
-		async (followUp: string): Promise<Result<unknown>> => {
-			if (configure === undefined) {
-				return { kind: "busy" };
-			}
-			const result = await contextAction.overlap((ctx) => configure.newContext({}, ctx));
-			if (result.kind !== "done") {
-				return result;
-			}
-			if (followUp === "") {
-				return result.value === "already-fresh"
-					? { kind: "failed", error: t("contextAlreadyFresh") }
-					: result;
-			}
+	const sendFollowUp = useCallback(
+		(text: string): Promise<Result<unknown>> => {
 			if (sender === undefined) {
-				return result;
+				return Promise.resolve({ kind: "busy" });
 			}
 			return sendAction.overlap((ctx) =>
 				sender.submit(
 					{
-						parts: [followUp],
+						parts: [text],
 						whenBusy: "followUp",
 						requestId: uuidv7(),
 					},
@@ -137,7 +126,22 @@ export function PosthorseSessionCommands({
 				),
 			);
 		},
-		[configure, contextAction, sender, sendAction, t],
+		[sendAction, sender],
+	);
+
+	const triggerNewContext = useCallback(
+		async (followUp: string): Promise<Result<unknown>> => {
+			if (configure === undefined) {
+				return { kind: "busy" };
+			}
+			const result = await contextAction.overlap((ctx) => configure.newContext({}, ctx));
+			return handleNewContextResult(result, {
+				followUp,
+				sendFollowUp: sender === undefined ? undefined : sendFollowUp,
+				t,
+			});
+		},
+		[configure, contextAction, sendFollowUp, sender, t],
 	);
 
 	const triggerRollover = useCallback(
@@ -146,24 +150,13 @@ export function PosthorseSessionCommands({
 				return { kind: "busy" };
 			}
 			const result = await contextAction.overlap((ctx) => configure.rollover({}, ctx));
-			if (result.kind !== "done" || result.value !== "rolled-over") {
-				return result;
-			}
-			if (followUp === "" || sender === undefined) {
-				return result;
-			}
-			return sendAction.overlap((ctx) =>
-				sender.submit(
-					{
-						parts: [followUp],
-						whenBusy: "followUp",
-						requestId: uuidv7(),
-					},
-					ctx,
-				),
-			);
+			return handleRolloverResult(result, {
+				followUp,
+				sendFollowUp: sender === undefined ? undefined : sendFollowUp,
+				t,
+			});
 		},
-		[configure, contextAction, sender, sendAction],
+		[configure, contextAction, sendFollowUp, sender, t],
 	);
 
 	const canSend = sender !== undefined;

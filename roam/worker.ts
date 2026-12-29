@@ -1,4 +1,5 @@
 import {
+	BACKGROUND_CONTEXT,
 	type Context,
 	contribute,
 	defineFacet,
@@ -200,7 +201,7 @@ function harnessSettings({ providerSummary, softReminder, ...base }: CompactionV
 
 type WorkerContextView = Awaited<ReturnType<Conversation["context"]>>;
 
-type PendingManualRollover = {
+export type PendingManualRollover = {
 	readonly conversationId: number;
 	claimed: boolean;
 };
@@ -255,8 +256,30 @@ function hasMessagesAfterCheckpoint(view: WorkerContextView): boolean {
 	return false;
 }
 
+async function snapshotLiveDoc(
+	durable: OpenHarness["durable"],
+	id: Conversation["id"],
+	ctx: Context,
+) {
+	return durable.snapshot(LiveDoc, id, ctx);
+}
+
+export type ManualRolloverDurable = Pick<OpenHarness["durable"], "abortTask" | "waitForTask"> & {
+	readonly snapshot: (
+		doc: typeof LiveDoc,
+		id: Conversation["id"],
+		ctx: Context,
+	) => ReturnType<typeof snapshotLiveDoc>;
+};
+
+export type ManualRolloverOpen = {
+	readonly closing: boolean;
+	readonly durable: ManualRolloverDurable;
+	readonly ready: OpenHarness["ready"];
+};
+
 async function assertConversationIdle(
-	open: OpenHarness,
+	open: Pick<ManualRolloverOpen, "durable">,
 	conversation: Conversation,
 	ctx: Context,
 ): Promise<void> {
@@ -305,8 +328,70 @@ async function runManualNewContext(
 	}
 }
 
-async function runManualRollover(
-	open: OpenHarness,
+type CompactionTaskId = Awaited<ReturnType<Conversation["compact"]>>;
+
+async function waitForCompactionTask(
+	durable: ManualRolloverDurable,
+	task: CompactionTaskId,
+	ctx: Context,
+) {
+	return durable.waitForTask(task, ctx);
+}
+
+type CompactionTaskOutcome = Awaited<ReturnType<typeof waitForCompactionTask>>["state"]["outcome"];
+
+async function stopUnsettledRolloverTask(
+	durable: ManualRolloverDurable,
+	task: CompactionTaskId,
+	release: () => void,
+): Promise<void> {
+	try {
+		await durable.abortTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
+		await durable.waitForTask(task, BACKGROUND_CONTEXT);
+	} catch {
+		// Durable or the worker shut down before the scheduled rollover task settled.
+	} finally {
+		release();
+	}
+}
+
+function interpretManualRolloverOutcome(
+	outcome: CompactionTaskOutcome,
+	entry: PendingManualRollover,
+): RolloverOutcomeValue {
+	switch (outcome.status) {
+		case "completed":
+			if (outcome.result.entryId === undefined && outcome.result.submissionId === undefined) {
+				if (entry.claimed) {
+					throw invalid(
+						"args",
+						"posthorse: rollover is not supported for this model budget",
+						{
+							message: messages.message("rolloverUnsupported"),
+						},
+					);
+				}
+				throw invalid("args", "posthorse: nothing to roll over yet", {
+					message: messages.message("nothingToRollover"),
+				});
+			}
+			return "rolled-over";
+		case "aborted":
+			return "aborted";
+		case "failed":
+		case "faulted":
+			throw invalid("args", `posthorse: rollover failed: ${outcome.error.message}`, {
+				message: messages.message("rolloverFailed", outcome.error.message),
+			});
+		case "orphaned":
+			throw invalid("args", `posthorse: rollover failed: ${outcome.reason}`, {
+				message: messages.message("rolloverFailed", outcome.reason),
+			});
+	}
+}
+
+export async function runManualRollover(
+	open: ManualRolloverOpen,
 	conversation: Conversation,
 	pendingOps: Set<number>,
 	pendingTokens: Map<string, PendingManualRollover>,
@@ -320,6 +405,12 @@ async function runManualRollover(
 	pendingOps.add(conversation.id);
 	const token = `posthorse:rollover:${crypto.randomUUID()}`;
 	const entry: PendingManualRollover = { conversationId: conversation.id, claimed: false };
+	let scheduledTask: Awaited<ReturnType<Conversation["compact"]>> | undefined;
+	let taskSettled = false;
+	const release = (): void => {
+		pendingTokens.delete(token);
+		pendingOps.delete(conversation.id);
+	};
 	try {
 		await open.ready(ctx);
 		if (open.closing) {
@@ -345,55 +436,34 @@ async function runManualRollover(
 				message: messages.message("rolloverNoNewMessages"),
 			});
 		}
+		ctx.abortSignal?.throwIfAborted();
 		pendingTokens.set(token, entry);
-		const task = await conversation.compact(token, ctx);
+		const task = await conversation.compact(token, BACKGROUND_CONTEXT);
+		scheduledTask = task;
 		const live = await open.durable.snapshot(LiveDoc, conversation.id, ctx);
 		if (
 			live?.compactions?.some(
 				({ trigger, taskId }) => trigger === "manual" && taskId < task,
 			) === true
 		) {
-			await open.durable.abortTask(task, ctx);
+			await open.durable.abortTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
+			await open.durable.waitForTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
+			taskSettled = true;
 			throw invalid("args", "posthorse: wait for the current turn or compaction to finish", {
 				message: messages.message("contextOpBusy"),
 			});
 		}
-		const { outcome } = (await open.durable.waitForTask(task, ctx)).state;
-		switch (outcome.status) {
-			case "completed":
-				if (
-					outcome.result.entryId === undefined &&
-					outcome.result.submissionId === undefined
-				) {
-					if (entry.claimed) {
-						throw invalid(
-							"args",
-							"posthorse: rollover is not supported for this model budget",
-							{
-								message: messages.message("rolloverUnsupported"),
-							},
-						);
-					}
-					throw invalid("args", "posthorse: nothing to roll over yet", {
-						message: messages.message("nothingToRollover"),
-					});
-				}
-				return "rolled-over";
-			case "aborted":
-				return "aborted";
-			case "failed":
-			case "faulted":
-				throw invalid("args", `posthorse: rollover failed: ${outcome.error.message}`, {
-					message: messages.message("rolloverFailed", outcome.error.message),
-				});
-			case "orphaned":
-				throw invalid("args", `posthorse: rollover failed: ${outcome.reason}`, {
-					message: messages.message("rolloverFailed", outcome.reason),
-				});
-		}
+		const { outcome } = (await waitForCompactionTask(open.durable, task, ctx)).state;
+		taskSettled = true;
+		return interpretManualRolloverOutcome(outcome, entry);
 	} finally {
-		pendingTokens.delete(token);
-		pendingOps.delete(conversation.id);
+		if (scheduledTask === undefined || taskSettled) {
+			release();
+		} else {
+			void stopUnsettledRolloverTask(open.durable, scheduledTask, release).catch(
+				() => undefined,
+			);
+		}
 	}
 }
 
