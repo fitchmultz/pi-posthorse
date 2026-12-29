@@ -3409,6 +3409,259 @@ await test("beforeRequest preserves Posthorse recovery record alongside provider
 	}
 });
 
+await test("beforeRequest companion recovery scans incrementally from lastScannedEntryId without rereading earlier pages", async () => {
+	const { faux, models } = makeModels(16_000);
+	const compaction: CompactionSettings = {
+		enabled: true,
+		reserveTokens: 2_000,
+		keepRecentTokens: 80,
+		backgroundTokens: 0,
+	};
+	const extension = makeExtension({ compaction, models });
+	const beforeRequestReg = extension.hooks?.find(
+		(entry) => entry.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestReg);
+	if (!hasBeforeRequest(beforeRequestReg.handlers)) {
+		throw new Error("expected beforeRequest handler");
+	}
+	const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+
+	let onLiveHook:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spy = defineExtension({
+		name: "incremental-scan-spy",
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					await onLiveHook?.(api);
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [spy], models, compaction);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		const compactedUser = await root.commit(async (tx) => {
+			return tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "INCREMENTAL_COMPACTED_GOAL" }],
+						timestamp: 1_000,
+					},
+				],
+			});
+		}, BACKGROUND_CONTEXT);
+		const keptTail = await root.commit(async (tx) => {
+			return tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "INCREMENTAL_KEPT_TAIL" }],
+						timestamp: 1_500,
+					},
+				],
+			});
+		}, BACKGROUND_CONTEXT);
+		const headEntry = await root.commit(async (tx) => {
+			return tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: keptTail.id,
+				model: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `${DURABLE_SUMMARY_PREFIX}Native fallback summary${DURABLE_SUMMARY_SUFFIX}`,
+							},
+						],
+						timestamp: 2_000,
+					},
+				],
+				data: { reason: "threshold" },
+			});
+		}, BACKGROUND_CONTEXT);
+
+		// Append 150 post-compaction entries (> 128 SCAN_PAGE_SIZE) so a full scan requires >= 2 pages.
+		await root.commit(async (tx) => {
+			for (let index = 0; index < 150; index++) {
+				await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: `post-compaction filler ${index}` }],
+							timestamp: 2_100 + index,
+						},
+					],
+				});
+			}
+		}, BACKGROUND_CONTEXT);
+
+		const requestMessages: Message[] = [
+			{ role: "system", content: "", timestamp: 2_000 },
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: `${DURABLE_SUMMARY_PREFIX}Native fallback summary${DURABLE_SUMMARY_SUFFIX}`,
+					},
+				],
+				timestamp: 2_000,
+			},
+			{
+				role: "user",
+				content: [{ type: "text", text: "INCREMENTAL_KEPT_TAIL" }],
+				timestamp: 1_500,
+			},
+			{
+				role: "user",
+				content: [{ type: "text", text: "LATEST_REQUEST_TURN" }],
+				timestamp: 5_000,
+			},
+		];
+
+		const runInstrumented = async (
+			liveApi: Parameters<CompactionHooks["beforeCompact"]>[1],
+		) => {
+			let entriesCalls = 0;
+			const seenIds: number[] = [];
+			const wrappedApi = {
+				...liveApi,
+				async entries(
+					filter: Parameters<typeof liveApi.entries>[0],
+					limit: Parameters<typeof liveApi.entries>[1],
+					cursor: Parameters<typeof liveApi.entries>[2],
+					ctx: Parameters<typeof liveApi.entries>[3],
+				) {
+					entriesCalls += 1;
+					const page = await liveApi.entries(filter, limit, cursor, ctx);
+					for (const item of page.items) {
+						seenIds.push(item.id);
+					}
+					return page;
+				},
+			};
+			const result = await beforeRequestHandler(
+				{ messages: requestMessages },
+				wrappedApi,
+				BACKGROUND_CONTEXT,
+			);
+			return { result, entriesCalls, seenIds };
+		};
+
+		// Cold call 1: scans full multi-page prefix back to headEntry.
+		let call1Result: Awaited<ReturnType<typeof runInstrumented>> | undefined;
+		onLiveHook = async (liveApi) => {
+			if (call1Result === undefined) {
+				call1Result = await runInstrumented(liveApi);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("turn 1 done")]);
+		const t1 = await root.submit(
+			{ type: "input", content: "trigger cold" },
+			BACKGROUND_CONTEXT,
+		);
+		await t1.wait(BACKGROUND_CONTEXT);
+		assert.ok(call1Result !== undefined);
+		assert.ok(
+			call1Result.entriesCalls >= 2,
+			`expected multi-page cold scan, got ${call1Result.entriesCalls}`,
+		);
+		assert.ok(call1Result.seenIds.includes(headEntry.id));
+		const coldCompanion = call1Result.result?.messages[3];
+		assert.ok(JSON.stringify(coldCompanion?.content).includes("INCREMENTAL_COMPACTED_GOAL"));
+
+		// Append 2 ordinary entries (no head, no edits); warm call 2 must stop at lastScannedEntryId in 1 small page.
+		const tipBeforeCall2 = (await allEntries(root)).at(-1)?.id ?? 0;
+		await root.commit(async (tx) => {
+			for (let index = 0; index < 2; index++) {
+				await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: `delta entry ${index}` }],
+							timestamp: 6_000 + index,
+						},
+					],
+				});
+			}
+		}, BACKGROUND_CONTEXT);
+
+		let call2Result: Awaited<ReturnType<typeof runInstrumented>> | undefined;
+		onLiveHook = async (liveApi) => {
+			if (call2Result === undefined) {
+				call2Result = await runInstrumented(liveApi);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("turn 2 done")]);
+		const t2 = await root.submit(
+			{ type: "input", content: "trigger warm" },
+			BACKGROUND_CONTEXT,
+		);
+		await t2.wait(BACKGROUND_CONTEXT);
+		assert.ok(call2Result !== undefined);
+		assert.equal(
+			call2Result.entriesCalls,
+			1,
+			"warm delta check must issue exactly 1 entries page",
+		);
+		const minSeenWarm = Math.min(...call2Result.seenIds);
+		assert.ok(
+			minSeenWarm > headEntry.id && minSeenWarm >= tipBeforeCall2 - 16,
+			`warm delta scan must stop at lastScannedEntryId without rereading earlier pages (minSeen=${minSeenWarm}, head=${headEntry.id}, tipBefore=${tipBeforeCall2})`,
+		);
+		assert.deepEqual(call2Result.result?.messages[3], coldCompanion);
+
+		// Append a context edit omitting compactedUser; call 3 must detect it in the delta and rebuild.
+		const editSub = await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "pi.user",
+					edits: [{ target: compactedUser.id, action: "omit" }],
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		await editSub.wait(BACKGROUND_CONTEXT);
+
+		let call3Result: Awaited<ReturnType<typeof runInstrumented>> | undefined;
+		onLiveHook = async (liveApi) => {
+			if (call3Result === undefined) {
+				call3Result = await runInstrumented(liveApi);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("turn 3 done")]);
+		const t3 = await root.submit(
+			{ type: "input", content: "trigger edit" },
+			BACKGROUND_CONTEXT,
+		);
+		await t3.wait(BACKGROUND_CONTEXT);
+		assert.ok(call3Result !== undefined);
+		const afterEditCompanion = call3Result.result?.messages[3];
+		assert.ok(JSON.stringify(afterEditCompanion?.content).includes(AUTO_HANDOFF_PREFIX));
+		assert.equal(
+			JSON.stringify(afterEditCompanion?.content).includes("INCREMENTAL_COMPACTED_GOAL"),
+			false,
+			"delta scan must detect new context edit and omit edited entry",
+		);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
 await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and scope, and preserves errors under tight budgets", () => {
 	const messages: DurableMessage[] = [
 		{

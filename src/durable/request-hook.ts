@@ -42,6 +42,7 @@ import type {
 } from "./types.ts";
 
 const SCAN_PAGE_SIZE = 128;
+const DELTA_PAGE_SIZE = 16;
 const MAX_CACHED_RECOVERIES = 64;
 const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
 const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
@@ -53,6 +54,22 @@ type CachedProviderRecovery = {
 	readonly retainedNonSystemCount: number;
 	readonly timestamp: number;
 };
+
+type ConversationRecoveryState =
+	| {
+			readonly kind: "inject";
+			readonly headId: EntryId;
+			readonly editFingerprint: string;
+			readonly summary: string;
+			readonly retainedNonSystemCount: number;
+			readonly timestamp: number;
+			readonly lastScannedEntryId: EntryId;
+	  }
+	| {
+			readonly kind: "skip";
+			readonly headId: EntryId;
+			readonly lastScannedEntryId: EntryId;
+	  };
 
 function messageText(content: string | readonly unknown[]): string {
 	if (typeof content === "string") {
@@ -122,6 +139,7 @@ function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overf
 type LatestHeadScan = {
 	readonly head: EntryRecord;
 	readonly postHeadEditEntries: readonly EntryRecord[];
+	readonly tipId: EntryId;
 };
 
 async function findLatestHeadMarker(
@@ -129,12 +147,18 @@ async function findLatestHeadMarker(
 	context: PosthorseContext,
 ): Promise<LatestHeadScan | undefined> {
 	const postHeadEditEntries: EntryRecord[] = [];
+	let tipId: EntryId | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
 		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
 		for (const entry of page.items) {
+			tipId ??= entry.id;
 			if (entry.head !== undefined) {
-				return { head: entry, postHeadEditEntries: postHeadEditEntries.reverse() };
+				return {
+					head: entry,
+					postHeadEditEntries: postHeadEditEntries.reverse(),
+					tipId,
+				};
 			}
 			if (entry.edits !== undefined && entry.edits.length > 0) {
 				postHeadEditEntries.push(entry);
@@ -142,6 +166,50 @@ async function findLatestHeadMarker(
 		}
 		if (page.next === undefined) {
 			return undefined;
+		}
+		cursor = page.next;
+	}
+}
+
+type DeltaScanResult =
+	| { readonly kind: "unchanged"; readonly tipId: EntryId }
+	| { readonly kind: "rescan" };
+
+function hasHeadAffectingEdit(entry: EntryRecord, headId: EntryId): boolean {
+	return entry.edits?.some((edit) => edit.target <= headId) === true;
+}
+
+async function scanDeltaSince(
+	api: HookApi,
+	cached: ConversationRecoveryState,
+	context: PosthorseContext,
+): Promise<DeltaScanResult> {
+	let tipId: EntryId | undefined;
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await api.entries({ order: "descending" }, DELTA_PAGE_SIZE, cursor, context);
+		if (page.items.length === 0) {
+			return tipId === undefined ? { kind: "rescan" } : { kind: "unchanged", tipId };
+		}
+		for (const entry of page.items) {
+			if (tipId === undefined) {
+				tipId = entry.id;
+				if (tipId < cached.lastScannedEntryId) {
+					return { kind: "rescan" };
+				}
+			}
+			if (entry.id <= cached.lastScannedEntryId) {
+				return { kind: "unchanged", tipId };
+			}
+			if (entry.head !== undefined) {
+				return { kind: "rescan" };
+			}
+			if (cached.kind === "inject" && hasHeadAffectingEdit(entry, cached.headId)) {
+				return { kind: "rescan" };
+			}
+		}
+		if (page.next === undefined) {
+			return { kind: "rescan" };
 		}
 		cursor = page.next;
 	}
@@ -263,9 +331,9 @@ function countNonSystemMessages(
 }
 
 function storeCachedRecovery(
-	cache: Map<string, CachedProviderRecovery>,
+	cache: Map<string, ConversationRecoveryState>,
 	key: string,
-	value: CachedProviderRecovery,
+	value: ConversationRecoveryState,
 ): void {
 	cache.delete(key);
 	cache.set(key, value);
@@ -425,8 +493,58 @@ type ProviderRecoveryEnv = {
 	readonly docs: PosthorseDurableNoteDocs;
 	readonly negotiated: NegotiatedPosthorseComposition;
 	readonly roamInputHelpers: RoamInputHelpers | undefined;
-	readonly cache: Map<string, CachedProviderRecovery>;
+	readonly cache: Map<string, ConversationRecoveryState>;
 };
+
+function spliceCompanionRecovery(
+	messages: readonly Message[],
+	recovery: CachedProviderRecovery,
+): readonly Message[] {
+	const insertAt = recoveryInsertionIndex(messages, recovery.retainedNonSystemCount);
+	return messages.toSpliced(insertAt, 0, {
+		role: "user",
+		content: [{ type: "text", text: recovery.summary }],
+		timestamp: recovery.timestamp,
+	});
+}
+
+async function resolveIncrementalCacheHit(
+	messages: readonly Message[],
+	api: HookApi,
+	env: ProviderRecoveryEnv,
+	convKey: string,
+	cached: ConversationRecoveryState,
+	loadComposition: () => Promise<RecoveryComposition | undefined>,
+	context: PosthorseContext,
+): Promise<readonly Message[] | undefined> {
+	const delta = await scanDeltaSince(api, cached, context);
+	if (delta.kind === "rescan") {
+		return undefined;
+	}
+	storeCachedRecovery(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
+	if (cached.kind === "skip") {
+		return messages;
+	}
+	const composition = await loadComposition();
+	if (composition === undefined || composition.budget.state === "unsupported") {
+		return messages;
+	}
+	return spliceCompanionRecovery(messages, cached);
+}
+
+function isInterceptableCompactionHead(
+	head: EntryRecord,
+	negotiated: NegotiatedPosthorseComposition,
+): head is EntryRecord & { readonly head: EntryId } {
+	if (head.head === undefined || head.kind !== "pi.compaction") {
+		return false;
+	}
+	const reason = compactionReasonOf(head);
+	if (reason === undefined || !shouldInterceptCompaction(reason, negotiated)) {
+		return false;
+	}
+	return head.model === undefined || !hasUserText(head.model, AUTO_HANDOFF_PREFIX);
+}
 
 async function attachCompanionRecovery(
 	messages: readonly Message[],
@@ -438,19 +556,34 @@ async function attachCompanionRecovery(
 	if (!needsCompanionRecovery(messages)) {
 		return messages;
 	}
+	const convKey = String(api.conversationId);
+	const cached = env.cache.get(convKey);
+	if (cached !== undefined) {
+		const hit = await resolveIncrementalCacheHit(
+			messages,
+			api,
+			env,
+			convKey,
+			cached,
+			loadComposition,
+			context,
+		);
+		if (hit !== undefined) {
+			return hit;
+		}
+	}
 	const latest = await findLatestHeadMarker(api, context);
 	if (latest === undefined) {
+		env.cache.delete(convKey);
 		return messages;
 	}
-	const { head, postHeadEditEntries } = latest;
-	if (head.head === undefined || head.kind !== "pi.compaction") {
-		return messages;
-	}
-	const reason = compactionReasonOf(head);
-	if (reason === undefined || !shouldInterceptCompaction(reason, env.negotiated)) {
-		return messages;
-	}
-	if (head.model !== undefined && hasUserText(head.model, AUTO_HANDOFF_PREFIX)) {
+	const { head, postHeadEditEntries, tipId } = latest;
+	if (!isInterceptableCompactionHead(head, env.negotiated)) {
+		storeCachedRecovery(env.cache, convKey, {
+			kind: "skip",
+			headId: head.id,
+			lastScannedEntryId: tipId,
+		});
 		return messages;
 	}
 	const composition = await loadComposition();
@@ -458,29 +591,35 @@ async function attachCompanionRecovery(
 		return messages;
 	}
 	const editFingerprint = activeHeadEditFingerprint(postHeadEditEntries, head.id);
-	const cacheKey = `${String(api.conversationId)}:${String(head.id)}:${editFingerprint}`;
-	let cached = env.cache.get(cacheKey);
-	if (cached === undefined) {
-		const built = await buildCachedProviderRecovery(
-			{ ...head, head: head.head },
-			api,
-			env.docs,
-			env.negotiated,
-			composition,
-			env.roamInputHelpers,
-			context,
-		);
-		cached = built.entry;
-		if (built.cacheable) {
-			storeCachedRecovery(env.cache, cacheKey, cached);
-		}
+	if (
+		cached?.kind === "inject" &&
+		cached.headId === head.id &&
+		cached.editFingerprint === editFingerprint
+	) {
+		storeCachedRecovery(env.cache, convKey, { ...cached, lastScannedEntryId: tipId });
+		return spliceCompanionRecovery(messages, cached);
 	}
-	const insertAt = recoveryInsertionIndex(messages, cached.retainedNonSystemCount);
-	return messages.toSpliced(insertAt, 0, {
-		role: "user",
-		content: [{ type: "text", text: cached.summary }],
-		timestamp: cached.timestamp,
-	});
+	const built = await buildCachedProviderRecovery(
+		head,
+		api,
+		env.docs,
+		env.negotiated,
+		composition,
+		env.roamInputHelpers,
+		context,
+	);
+	if (built.cacheable) {
+		storeCachedRecovery(env.cache, convKey, {
+			kind: "inject",
+			headId: head.id,
+			editFingerprint,
+			...built.entry,
+			lastScannedEntryId: tipId,
+		});
+	} else {
+		env.cache.delete(convKey);
+	}
+	return spliceCompanionRecovery(messages, built.entry);
 }
 
 async function attachSoftReminder(
@@ -541,7 +680,7 @@ export function createBeforeRequestHook(
 		docs,
 		negotiated,
 		roamInputHelpers,
-		cache: new Map<string, CachedProviderRecovery>(),
+		cache: new Map<string, ConversationRecoveryState>(),
 	};
 	return primitives.hook(primitives.GenerationTask, {
 		async beforeRequest({ messages }, api, context) {
