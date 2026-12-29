@@ -375,13 +375,20 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.equal(api.renderMessage(settingsPage.title, german), "Posthorse-Einstellungen");
 		const enT = messages.in(language);
 		const deT = messages.in(german);
-		assert.equal(enT("hostDefaultTokens", 16_384), "Host default (16,384)");
-		assert.equal(deT("hostDefaultTokens", 16_384), "Host-Standard (16.384)");
-		assert.equal(enT("fromFileTokens", 64_000), "posthorse.json: 64,000");
-		assert.equal(deT("fromFileTokens", 64_000), "posthorse.json: 64.000");
-		assert.equal(enT("hostDefaultFraction", 0.9), "Host default (0.9)");
-		assert.equal(deT("hostDefaultFraction", 0.9), "Host-Standard (0,9)");
-		assert.equal(deT("fromFileFraction", 0.85), "posthorse.json: 0,85");
+		assert.equal(deT("uses", 2, "later"), "Aufgabennotizen 2-mal verwendet");
+		assert.equal(deT("checks", 2, "later"), "Kontextbudget 2-mal geprüft");
+		assert.equal(enT("hostDefaultTokens", 16_384), "Built-in default (16,384)");
+		assert.equal(deT("hostDefaultTokens", 16_384), "Voreinstellung (16.384)");
+		assert.equal(enT("defaultFileOption", "Enabled"), "Default (settings file: Enabled)");
+		assert.equal(
+			deT("defaultFileOption", "Aktiviert"),
+			"Standard (Einstellungsdatei: Aktiviert)",
+		);
+		assert.equal(enT("fromFileTokens", 64_000), "Settings file: 64,000");
+		assert.equal(deT("fromFileTokens", 64_000), "Einstellungsdatei: 64.000");
+		assert.equal(enT("hostDefaultFraction", 0.9), "Built-in default (0.9)");
+		assert.equal(deT("hostDefaultFraction", 0.9), "Voreinstellung (0,9)");
+		assert.equal(deT("fromFileFraction", 0.85), "Einstellungsdatei: 0,85");
 		assert.equal(deT("fraction", 0.85), "0,85");
 		const enEntry = messages.translations.find((entry) => entry.locale === "en");
 		const deEntry = messages.translations.find((entry) => entry.locale === "de");
@@ -648,7 +655,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.match(enabled, /Usable budget<\/dt><dd>190,000 tokens<\/dd>/u);
 		assert.match(enabled, /Used<\/dt><dd>56,000 tokens<\/dd>/u);
 		assert.match(enabled, /Remaining budget<\/dt><dd>134,000 tokens<\/dd>/u);
-		assert.match(enabled, /Provider summary<\/dt><dd>Chosen by the model<\/dd>/u);
+		assert.match(enabled, /Summary at rollover<\/dt><dd>Chosen by the model<\/dd>/u);
 		assert.match(enabled, /Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
 		assert.equal((enabled.match(/<dt\b/g) ?? []).length, 5);
 		assert.doesNotMatch(
@@ -715,16 +722,16 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.match(full, /Used<\/dt><dd>32,768 tokens<\/dd>/u);
 		assert.match(full, /Remaining budget<\/dt><dd>0 tokens<\/dd>/u);
 		assert.match(full, /Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
-		assert.match(full, /Provider summary.*Whole context window/su);
+		assert.match(full, /Summary at rollover<\/dt><dd>Everything in the current context<\/dd>/u);
 		assert.ok(full.includes('data-semantic="negative"'), full);
 		assert.match(
 			budget("Provider summary: auto"),
-			/Provider summary<\/dt><dd>Chosen by the model<\/dd>/u,
+			/Summary at rollover<\/dt><dd>Chosen by the model<\/dd>/u,
 		);
 		assert.doesNotMatch(budget("Provider summary: auto"), /<dd>auto<\/dd>/u);
 		assert.match(
 			budget("Provider summary: prefix"),
-			/Provider summary<\/dt><dd>Retained reply prefix<\/dd>/u,
+			/Summary at rollover<\/dt><dd>Before the first reply carried over<\/dd>/u,
 		);
 		assert.doesNotMatch(full, /Session total/u);
 		const scriptList = check(
@@ -878,9 +885,11 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		);
 		assert.match(editableMakeHtml, /data-value="disabled">Disabled/u);
 		assert.match(editableMakeHtml, /data-value="auto">Chosen by the model/u);
+		assert.match(editableMakeHtml, /Summary at rollover/u);
+		assert.match(editableMakeHtml, /Reminder window limit \(tokens\)/u);
 		assert.match(editableMakeHtml, /value="48000"/u);
 		assert.match(editableMakeHtml, /placeholder="Default"/u);
-		assert.doesNotMatch(editableMakeHtml, /Host default/u);
+		assert.doesNotMatch(editableMakeHtml, /Built-in default|posthorse\.json/u);
 		assert.match(editableMakeHtml, /data-posthorse-incomplete-band=""/u);
 		assert.doesNotMatch(editableMakeHtml, /<style\b|\sstyle=/iu);
 
@@ -906,7 +915,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.match(readOnlyMakeHtml, /data-value="default">Default<\/span>/u);
 		assert.match(readOnlyMakeHtml, /data-readonly="true"/u);
 		assert.match(readOnlyMakeHtml, /48,000 tokens/u);
-		assert.doesNotMatch(readOnlyMakeHtml, /Host default/u);
+		assert.doesNotMatch(readOnlyMakeHtml, /Built-in default|posthorse\.json/u);
 		assert.doesNotMatch(readOnlyMakeHtml, /data-posthorse-save=/u);
 		assert.doesNotMatch(readOnlyMakeHtml, /data-posthorse-reset-all=/u);
 		assert.doesNotMatch(readOnlyMakeHtml, /<style\b|\sstyle=/iu);

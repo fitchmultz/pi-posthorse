@@ -63,11 +63,11 @@ export const messages = posthorse.messages({
 		used: "Used",
 		remainingBudget: "Remaining budget",
 		automatic: "Automatic rollover",
-		providerSummary: "Provider summary",
+		providerSummary: "Summary at rollover",
 		providerSummaryOff: "Off",
 		providerSummaryAuto: "Chosen by the model",
-		providerSummaryPrefix: "Retained reply prefix",
-		providerSummaryWindow: "Whole context window",
+		providerSummaryPrefix: "Before the first reply carried over",
+		providerSummaryWindow: "Everything in the current context",
 		enabled: "Enabled",
 		disabled: "Disabled",
 		unsupported: "Unsupported",
@@ -89,24 +89,24 @@ export const messages = posthorse.messages({
 		tickRead: "Read",
 		tickEdit: "Edit",
 		settingsHelp:
-			"These settings apply to sessions in this workspace and its subfolders. A closer workspace’s settings take precedence. Blank fields fall back to posthorse.json and then host defaults.",
+			"These settings apply to sessions in this workspace and its subfolders. A subfolder’s own settings take precedence. Blank fields and default choices use values from the settings file when available, or the built-in defaults.",
 		settingsHelpWithFile:
-			"These settings apply to sessions in this workspace and its subfolders. A closer workspace’s settings take precedence. Blank fields use the active posthorse.json fallbacks shown below, then host defaults.",
+			"These settings apply to sessions in this workspace and its subfolders. A subfolder’s own settings take precedence. Blank fields and default choices use the settings file values shown below. Where the file has no value, the built-in default applies.",
 		groupRollover: "Rollover",
 		groupBudgets: "Token budgets",
 		groupReminders: "Task-note reminders",
 		enabledDescription:
 			"Turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.",
 		providerSummaryDescription:
-			"Optional summary requested on rollover on hosts that support provider summaries. Hosts without support ignore it.",
+			"Ask the model for a summary when starting a fresh context, if your version of Pi supports it. This can add an extra model call.",
 		providerSummaryUnsupportedDescription:
-			"Not supported on this host. Values saved here take effect on hosts with provider-summary support.",
-		providerSummaryAutoUnsupported: "Chosen by the model (unsupported on this host)",
+			"This version of Pi doesn’t support summaries at rollover. Saved settings take effect in versions that do.",
+		providerSummaryAutoUnsupported: "Chosen by the model (not available here)",
 		defaultOption: "Default",
-		defaultHostOption: "Default (Host default)",
-		defaultUnsupportedOption: "Default (Not supported on this host)",
-		defaultHostValueOption: (value: string) => `Default (Host default: ${value})`,
-		defaultFileOption: (value: string) => `Default (posthorse.json: ${value})`,
+		defaultHostOption: "Built-in default",
+		defaultUnsupportedOption: "Default (not available here)",
+		defaultHostValueOption: (value: string) => `Built-in default (${value})`,
+		defaultFileOption: (value: string) => `Default (settings file: ${value})`,
 		reserveTokens: "Reply reserve (tokens)",
 		reserveTokensDescription:
 			"Room kept free for the reply. Usable budget is the context window minus this reserve.",
@@ -117,27 +117,27 @@ export const messages = posthorse.messages({
 			"Starts background compaction this many tokens before rollover. Use 0 to disable.",
 		softReminderThreshold: "Reminder threshold",
 		softReminderThresholdDescription:
-			"Fraction of the usable budget where the task-note reminder fires (between 0 and 1).",
-		softReminderBandMaxTokens: "Reminder band cap (tokens)",
+			"Share of the usable budget that must be used before the reminder can appear (greater than 0 and less than 1). Applies when no reminder window is set.",
+		softReminderBandMaxTokens: "Reminder window limit (tokens)",
 		softReminderBandMaxTokensDescription:
-			"Maximum width of the reminder band before rollover. Requires reminder band fraction.",
-		softReminderBandFraction: "Reminder band fraction",
+			"The most tokens that can remain before rollover when the reminder appears. Set the budget share too.",
+		softReminderBandFraction: "Reminder window (share of budget)",
 		softReminderBandFractionDescription:
-			"Share of the usable budget for the reminder band (greater than 0, up to 1). Requires reminder band cap.",
+			"The share of the usable budget that can remain before rollover when the reminder appears (greater than 0 and up to 1). Set the token limit too.",
 		incompleteBandNote:
-			"Set both reminder band cap and reminder band fraction to activate a reminder band.",
+			"Set both the token limit and the budget share to control how early the reminder can appear before rollover.",
 		remindersUnsupportedNote:
-			"This host ignores task-note reminder settings. Values saved here take effect on hosts with soft-reminder support.",
-		hostDefault: "Host default",
-		hostDefaultTokens: (count: number) => `Host default (${formatNumber(count)})`,
+			"This version of Pi doesn’t support task-note reminders. Saved settings take effect in versions that do.",
+		hostDefault: "Built-in default",
+		hostDefaultTokens: (count: number) => `Built-in default (${formatNumber(count)})`,
 		hostDefaultFraction: (value: number) =>
-			`Host default (${formatNumber(value, { maximumFractionDigits: 10 })})`,
-		fromFileTokens: (count: number) => `posthorse.json: ${formatNumber(count)}`,
+			`Built-in default (${formatNumber(value, { maximumFractionDigits: 10 })})`,
+		fromFileTokens: (count: number) => `Settings file: ${formatNumber(count)}`,
 		fromFileFraction: (value: number) =>
-			`posthorse.json: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
+			`Settings file: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
 		fraction: (value: number) => formatNumber(value, { maximumFractionDigits: 10 }),
 		unset: "Unset",
-		notSupportedOnHost: "Not supported on this host",
+		notSupportedOnHost: "Not available here",
 		save: "Save",
 		resetAll: "Reset all overrides to defaults",
 		invalidNonNegativeInt: "Enter a whole number 0 or greater, or leave blank for default.",
@@ -193,8 +193,10 @@ export const messages = posthorse.messages({
 		opWrite: "Schreiben",
 		opAppend: "Anhängen",
 		queryInput: (query: string) => `Suche: ${query}`,
-		uses: (count: number, place: "first" | "later") =>
-			`${place === "first" ? "Aufgabennotizen" : "aufgabennotizen"} ${count === 1 ? "verwendet" : `${formatNumber(count)}-mal verwendet`}`,
+		uses: (count: number) =>
+			count === 1
+				? "Aufgabennotizen verwendet"
+				: `Aufgabennotizen ${formatNumber(count)}-mal verwendet`,
 		saveReceipt: "Gespeichert",
 		clearReceipt: "Geleert",
 		appendReceipt: "Angehängt",
@@ -202,17 +204,17 @@ export const messages = posthorse.messages({
 			`v${formatNumber(version)} · ${formatNumber(bytes)} ${bytes === 1 ? "Byte" : "Bytes"}`,
 		checking: "Kontextbudget wird geprüft",
 		checked: "Kontextbudget geprüft",
-		checks: (n: number, place: "first" | "later") =>
-			`${place === "first" ? "Kontextbudget" : "kontextbudget"} ${n === 1 ? "geprüft" : `${formatNumber(n)}-mal geprüft`}`,
+		checks: (n: number) =>
+			n === 1 ? "Kontextbudget geprüft" : `Kontextbudget ${formatNumber(n)}-mal geprüft`,
 		usableBudget: "Nutzbares Budget",
 		used: "Verwendet",
 		remainingBudget: "Verbleibendes Budget",
 		automatic: "Automatischer Wechsel",
-		providerSummary: "Anbieter-Zusammenfassung",
+		providerSummary: "Zusammenfassung beim Kontextwechsel",
 		providerSummaryOff: "Aus",
 		providerSummaryAuto: "Vom Modell gewählt",
-		providerSummaryPrefix: "Behaltener Antwort-Präfix",
-		providerSummaryWindow: "Gesamtes Kontextfenster",
+		providerSummaryPrefix: "Alles vor der ersten Antwort, die erhalten bleibt",
+		providerSummaryWindow: "Alles im aktuellen Kontext",
 		enabled: "Aktiviert",
 		disabled: "Deaktiviert",
 		unsupported: "Nicht unterstützt",
@@ -234,24 +236,24 @@ export const messages = posthorse.messages({
 		tickRead: "Lesen",
 		tickEdit: "Bearbeiten",
 		settingsHelp:
-			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Einstellungen in näheren Arbeitsbereichen haben Vorrang. Leere Felder fallen auf posthorse.json und danach auf Host-Standardwerte zurück.",
+			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Eigene Einstellungen eines Unterordners haben dort Vorrang. Wenn du ein Feld leer lässt oder die Standardoption wählst, gilt der Wert aus der Einstellungsdatei. Steht dort kein Wert, gilt die Voreinstellung.",
 		settingsHelpWithFile:
-			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Einstellungen in näheren Arbeitsbereichen haben Vorrang. Leere Felder nutzen die unten gezeigten Rückfallwerte aus posthorse.json und danach Host-Standardwerte.",
+			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Eigene Einstellungen eines Unterordners haben dort Vorrang. Wenn du ein Feld leer lässt oder die Standardoption wählst, gilt der unten angezeigte Wert aus der Einstellungsdatei. Steht dort kein Wert, gilt die Voreinstellung.",
 		groupRollover: "Kontextwechsel",
 		groupBudgets: "Token-Budgets",
-		groupReminders: "Hinweise für Aufgabennotizen",
+		groupReminders: "Erinnerungen an Aufgabennotizen",
 		enabledDescription:
-			"Schaltet automatischen Kontextwechsel und Hinweise für Aufgabennotizen ein oder aus. Manuelle Komprimierung bleibt unverändert.",
+			"Schaltet den automatischen Kontextwechsel und die Erinnerungen an Aufgabennotizen ein oder aus. Die manuelle Komprimierung bleibt unverändert.",
 		providerSummaryDescription:
-			"Optionale Zusammenfassung beim Kontextwechsel auf Hosts mit Unterstützung für Anbieter-Zusammenfassungen. Nicht unterstützte Hosts ignorieren diese Einstellung.",
+			"Wenn deine Pi-Version diese Funktion unterstützt, kannst du beim Kontextwechsel eine Zusammenfassung anfordern. Dafür kann eine zusätzliche Anfrage an das Modell nötig sein.",
 		providerSummaryUnsupportedDescription:
-			"Auf diesem Host nicht unterstützt. Hier gespeicherte Werte greifen auf Hosts mit Unterstützung für Anbieter-Zusammenfassungen.",
-		providerSummaryAutoUnsupported: "Vom Modell gewählt (auf diesem Host nicht unterstützt)",
+			"Diese Pi-Version unterstützt keine Zusammenfassungen beim Kontextwechsel. Gespeicherte Einstellungen gelten in Versionen, die das unterstützen.",
+		providerSummaryAutoUnsupported: "Vom Modell gewählt (hier nicht verfügbar)",
 		defaultOption: "Standard",
-		defaultHostOption: "Standard (Host-Standard)",
-		defaultUnsupportedOption: "Standard (Auf diesem Host nicht unterstützt)",
-		defaultHostValueOption: (value: string) => `Standard (Host-Standard: ${value})`,
-		defaultFileOption: (value: string) => `Standard (posthorse.json: ${value})`,
+		defaultHostOption: "Voreinstellung",
+		defaultUnsupportedOption: "Standard (hier nicht verfügbar)",
+		defaultHostValueOption: (value: string) => `Voreinstellung (${value})`,
+		defaultFileOption: (value: string) => `Standard (Einstellungsdatei: ${value})`,
 		reserveTokens: "Antwort-Reserve (Tokens)",
 		reserveTokensDescription:
 			"Platz, der für die Antwort freigehalten wird. Das nutzbare Budget ist das Kontextfenster minus diese Reserve.",
@@ -261,29 +263,29 @@ export const messages = posthorse.messages({
 		backgroundTokens: "Vorlauf für Hintergrundkomprimierung (Tokens)",
 		backgroundTokensDescription:
 			"Startet die Hintergrundkomprimierung so viele Tokens vor dem Wechsel. Mit 0 deaktivieren.",
-		softReminderThreshold: "Hinweisschwelle",
+		softReminderThreshold: "Erinnerung ab (Budgetanteil)",
 		softReminderThresholdDescription:
-			"Anteil des nutzbaren Budgets, ab dem der Hinweis zur Aufgabennotiz erscheint (zwischen 0 und 1).",
-		softReminderBandMaxTokens: "Obergrenze des Hinweisbands (Tokens)",
+			"Anteil des nutzbaren Budgets, der verbraucht sein muss, bevor die Erinnerung erscheinen kann (größer als 0 und kleiner als 1). Gilt, wenn kein Abstand zum Kontextwechsel festgelegt ist.",
+		softReminderBandMaxTokens: "Maximaler Abstand zum Wechsel (Token)",
 		softReminderBandMaxTokensDescription:
-			"Maximale Breite des Hinweisbands vor dem Wechsel. Erfordert einen Hinweisband-Anteil.",
-		softReminderBandFraction: "Anteil des Hinweisbands",
+			"So viele Token dürfen höchstens bis zum Kontextwechsel übrig sein, wenn die Erinnerung erscheint. Gib auch den Budgetanteil an.",
+		softReminderBandFraction: "Abstand zum Wechsel (Budgetanteil)",
 		softReminderBandFractionDescription:
-			"Anteil des nutzbaren Budgets für das Hinweisband (größer als 0, bis 1). Erfordert eine Obergrenze.",
+			"Anteil des nutzbaren Budgets, der bis zum Kontextwechsel noch übrig sein darf, wenn die Erinnerung erscheint (größer als 0 und höchstens 1). Lege auch das Tokenlimit fest.",
 		incompleteBandNote:
-			"Lege sowohl die Obergrenze als auch den Anteil fest, um das Hinweisband zu aktivieren.",
+			"Lege das Tokenlimit und den Budgetanteil fest, um zu bestimmen, wie früh die Erinnerung vor dem Kontextwechsel erscheinen kann.",
 		remindersUnsupportedNote:
-			"Dieser Host ignoriert Einstellungen für Aufgabennotiz-Hinweise. Hier gespeicherte Werte greifen auf Hosts mit Unterstützung für weiche Hinweise.",
-		hostDefault: "Host-Standard",
-		hostDefaultTokens: (count: number) => `Host-Standard (${formatNumber(count)})`,
+			"Diese Pi-Version unterstützt keine Erinnerungen an Aufgabennotizen. Gespeicherte Einstellungen gelten in Versionen, die das unterstützen.",
+		hostDefault: "Voreinstellung",
+		hostDefaultTokens: (count: number) => `Voreinstellung (${formatNumber(count)})`,
 		hostDefaultFraction: (value: number) =>
-			`Host-Standard (${formatNumber(value, { maximumFractionDigits: 10 })})`,
-		fromFileTokens: (count: number) => `posthorse.json: ${formatNumber(count)}`,
+			`Voreinstellung (${formatNumber(value, { maximumFractionDigits: 10 })})`,
+		fromFileTokens: (count: number) => `Einstellungsdatei: ${formatNumber(count)}`,
 		fromFileFraction: (value: number) =>
-			`posthorse.json: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
+			`Einstellungsdatei: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
 		fraction: (value: number) => formatNumber(value, { maximumFractionDigits: 10 }),
 		unset: "Nicht festgelegt",
-		notSupportedOnHost: "Auf diesem Host nicht unterstützt",
+		notSupportedOnHost: "Hier nicht verfügbar",
 		save: "Speichern",
 		resetAll: "Alle Überschreibungen auf Standard zurücksetzen",
 		invalidNonNegativeInt:
