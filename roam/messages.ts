@@ -132,6 +132,7 @@ export const messages = posthorse.messages({
 			`posthorse.json: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
 		fraction: (value: number) => formatNumber(value, { maximumFractionDigits: 10 }),
 		unset: "Unset",
+		notSupportedOnHost: "Not supported on this host",
 		save: "Save",
 		resetAll: "Reset all overrides to defaults",
 		invalidNonNegativeInt: "Enter a whole number 0 or greater, or leave blank for default.",
@@ -272,6 +273,7 @@ export const messages = posthorse.messages({
 			`posthorse.json: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
 		fraction: (value: number) => formatNumber(value, { maximumFractionDigits: 10 }),
 		unset: "Nicht festgelegt",
+		notSupportedOnHost: "Auf diesem Host nicht unterstützt",
 		save: "Speichern",
 		resetAll: "Alle Überschreibungen auf Standard zurücksetzen",
 		invalidNonNegativeInt:

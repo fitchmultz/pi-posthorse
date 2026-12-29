@@ -1,5 +1,6 @@
 import {
 	allow,
+	checkValue,
 	constant,
 	defineFacet,
 	deny,
@@ -8,6 +9,7 @@ import {
 	method,
 	obj,
 	opt,
+	type Schema,
 	type Static,
 	str,
 } from "@earendil-works/pi-roam/v1";
@@ -31,6 +33,7 @@ import {
 	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
 	type HostDefaultsValue,
+	mergeCompactionSettings,
 	PosthorseFileSettings,
 	PosthorseSettingsKind,
 	PosthorseSettingsStateSchema,
@@ -91,6 +94,36 @@ const SettingsStore = posthorse.local("configuration", {
 });
 const WRITTEN: Applied = { kind: "written" };
 
+function matchesSchema<S extends Schema>(schema: S, value: unknown): value is Static<S> {
+	return checkValue(schema, value) === undefined;
+}
+
+function lockedCompactionFrom(
+	fields: ReadonlyMap<string, { readonly kind: string; readonly value?: unknown }>,
+): CompactionValue {
+	const read = <K extends keyof typeof settingsFields>(
+		key: K,
+	): Static<(typeof settingsFields)[K]> | null => {
+		const entry = fields.get(key);
+		return entry?.kind === "value" && matchesSchema(settingsFields[key], entry.value)
+			? entry.value
+			: null;
+	};
+	return mergeCompactionSettings(
+		{},
+		{
+			enabled: read("enabled"),
+			reserveTokens: read("reserveTokens"),
+			keepRecentTokens: read("keepRecentTokens"),
+			backgroundTokens: read("backgroundTokens"),
+			providerSummary: read("providerSummary"),
+			softReminderThreshold: read("softReminderThreshold"),
+			softReminderBandMaxTokens: read("softReminderBandMaxTokens"),
+			softReminderBandFraction: read("softReminderBandFraction"),
+		},
+	);
+}
+
 function hostDefaults(): HostDefaultsValue {
 	const supportsReminders = "providerSummary" in DEFAULT_COMPACTION_POLICY;
 	const summary: unknown = Reflect.get(DEFAULT_COMPACTION_POLICY, "providerSummary");
@@ -116,17 +149,30 @@ export default defineFacet((host, self) => {
 		(_params, _principal, _admitted, own) => {
 			const state = own.follow(configFile(own, posthorseConfigFile).attach);
 			const policy = policySnapshot(own);
-			return {
-				compaction: own.derive([state], ([{ layers }]) => mergeFileLayers(layers)),
-				allowFileFallback: async () => {
-					const now = policy.value;
-					return (
-						now !== undefined &&
-						!now.gates.has(PosthorseSettingsKind.name) &&
-						!now.locked.has(PosthorseSettingsKind.name)
-					);
-				},
-			};
+			const compaction = own.derive([state], ([{ layers }]) => mergeFileLayers(layers));
+			const fallback = own.derive([compaction, policy], ([fileCompaction, now]) => {
+				if (now === undefined) {
+					return { kind: "hold" as const };
+				}
+				const gate = now.gates.get(PosthorseSettingsKind.name);
+				if (gate !== undefined) {
+					return gate.kind === "applying"
+						? { kind: "hold" as const }
+						: {
+								kind: "apply" as const,
+								compaction: lockedCompactionFrom(gate.fields),
+							};
+				}
+				const locked = now.locked.get(PosthorseSettingsKind.name);
+				if (locked !== undefined) {
+					return {
+						kind: "apply" as const,
+						compaction: lockedCompactionFrom(locked.fields),
+					};
+				}
+				return { kind: "apply" as const, compaction: fileCompaction };
+			});
+			return { compaction, fallback };
 		},
 		{
 			admit: (_params, principal) =>

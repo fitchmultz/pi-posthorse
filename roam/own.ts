@@ -3,6 +3,7 @@ import {
 	bool,
 	editor,
 	int,
+	lit,
 	method,
 	nul,
 	num,
@@ -58,14 +59,20 @@ export const HostDefaults = obj({
 });
 export type HostDefaultsValue = Static<typeof HostDefaults>;
 
+export const FallbackCompaction = union([
+	obj({ kind: lit("hold") }),
+	obj({ kind: lit("apply"), compaction: Compaction }),
+]);
+export type FallbackCompactionValue = Static<typeof FallbackCompaction>;
+
 export const PosthorseFileSettings = posthorse.remote("file-settings", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
-	state: { compaction: Compaction },
-	methods: {
-		allowFileFallback: method(obj({}), bool()),
+	state: {
+		compaction: Compaction,
+		fallback: FallbackCompaction,
 	},
 });
 

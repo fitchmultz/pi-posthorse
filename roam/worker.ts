@@ -31,6 +31,7 @@ import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
 import { PosthorseNotes } from "./contract.ts";
 import {
 	type CompactionValue,
+	type FallbackCompactionValue,
 	mergeCompactionSettings,
 	PosthorseFileSettings,
 	PosthorseSettingsKind,
@@ -154,50 +155,49 @@ export default defineFacet((host) => {
 	contribute(host, posthorse.id("policy"), (part) => {
 		const fileConfig = part.get(PosthorseFileSettings, {});
 		let fileFallback: CompactionValue = {};
+		let noThingFallback: FallbackCompactionValue = { kind: "hold" };
 		let thingSettings: PosthorseSettingsState | undefined;
 		let targetVersion = 0;
 		// The hook is a worker-local function, not part of the JSON sent over Chord.
 		const initial = harnessSettings(mergeCompactionSettings(fileFallback, thingSettings));
 		const wanted = part.writable<{
 			readonly version: number;
-			readonly fileFallback: CompactionValue;
-			readonly thingSettings: PosthorseSettingsState | undefined;
-		}>({ version: 0, fileFallback, thingSettings });
+			readonly settings?: { readonly compaction?: SharedCompaction };
+		}>({ version: 0, settings: initial });
 		const contribution = part.writable<{ readonly compaction?: SharedCompaction }>(initial);
 		const published = part.writable(0);
 		part.contribute(HarnessSettings, contribution);
 
 		const enqueue = (): number => {
 			targetVersion += 1;
-			wanted.set({
-				version: targetVersion,
-				fileFallback,
-				thingSettings,
-			});
+			if (thingSettings !== undefined) {
+				wanted.set({
+					version: targetVersion,
+					settings: harnessSettings(mergeCompactionSettings(fileFallback, thingSettings)),
+				});
+			} else if (noThingFallback.kind === "apply") {
+				wanted.set({
+					version: targetVersion,
+					settings: harnessSettings(noThingFallback.compaction),
+				});
+			} else {
+				wanted.set({ version: targetVersion });
+			}
 			return targetVersion;
 		};
 
-		part.on(wanted, async ({ value }, ctx) => {
-			if (value.thingSettings !== undefined) {
-				contribution.set(
-					harnessSettings(
-						mergeCompactionSettings(value.fileFallback, value.thingSettings),
-					),
-				);
-				published.set(value.version);
-				return;
-			}
-			// Never leak posthorse.json over a gated or locked PosthorseSettingsKind policy.
-			if (value.version > 0) {
-				const allow = await fileConfig.allowFileFallback({}, ctx);
-				if (allow && value.version === targetVersion) {
-					contribution.set(harnessSettings(value.fileFallback));
-				}
+		part.on(wanted, ({ value }) => {
+			if (value.settings !== undefined) {
+				contribution.set(value.settings);
 			}
 			published.set(value.version);
 		});
 		part.on(fileConfig.compaction, ({ value }) => {
 			fileFallback = value;
+			enqueue();
+		});
+		part.on(fileConfig.fallback, ({ value }) => {
+			noThingFallback = value;
 			enqueue();
 		});
 

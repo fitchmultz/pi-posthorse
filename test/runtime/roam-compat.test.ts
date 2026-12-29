@@ -2474,6 +2474,89 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 			});
 		}, ctx);
 
+		// Settled lock with Global seed unreadable (role: none) clears a withdrawn workspace override
+		// and applies the locked policy without leaking posthorse.json.
+		await rm(join(server.dataDir, "pi.json"), { force: true });
+		await roam.api.until(
+			await server.host.registry(PolicySnapshots, ctx),
+			(now) => now?.locked.has(PosthorseSettingsKind.name) !== true,
+			within("Posthorse policy unlocked", ctx),
+		);
+		const lockedWorkspace = harness.workspace;
+		const lockedSessionId = harness.session;
+		const { thing: overrideThing } = await server.host.root(
+			async (rootCtx) =>
+				makeThing(
+					await rootCtx.get(Things, {}),
+					PosthorseSettingsKind,
+					{
+						workspace: lockedWorkspace,
+						name: "Withdrawn Override",
+						input: { enabled: true, reserveTokens: 24_000 },
+						by: { kind: "person", person: principal.person },
+					},
+					rootCtx,
+				),
+			ctx,
+		);
+		await harness.held(
+			overrideThing,
+			(held) => held.granted.has("read"),
+			within("override thing active before lock", ctx),
+		);
+		await roam.api.until(
+			lockedSettings,
+			(value) =>
+				value.compaction?.enabled === true && value.compaction.reserveTokens === 24_000,
+			within("workspace override applied before lock", ctx),
+		);
+		await server.host.root(
+			async (rootCtx) => {
+				const share = roam.api.withTicks(
+					await rootCtx.get(roam.api.Workspace, { workspace: seed.workspace }),
+					"share",
+				);
+				assert.ok(share);
+				await share.setRole(
+					{
+						thing: seed.thing,
+						party: { kind: "agent", session: lockedSessionId },
+						role: "none",
+					},
+					rootCtx,
+				);
+			},
+			ctx,
+			{ principal },
+		);
+		const lockOnly = {
+			[PosthorseSettingsKind.name]: {
+				value: { enabled: false, reserveTokens: 50_000 },
+				lock: true,
+			},
+		};
+		await writeFile(join(server.dataDir, "pi.json"), JSON.stringify({ kinds: lockOnly }), {
+			mode: 0o600,
+		});
+		await roam.api.until(
+			await server.host.registry(PolicySnapshots, ctx),
+			(now) => now?.locked.has(PosthorseSettingsKind.name) === true,
+			within("Posthorse policy re-locked", ctx),
+		);
+		const lockedHolding = await harness.host.registry(HeldThings, ctx);
+		await roam.api.until(
+			lockedHolding,
+			(value) => (value?.things.get(PosthorseSettingsKind.name)?.length ?? 0) === 0,
+			within("withdrawn override and unreadable seed", ctx),
+		);
+		const enforced = await roam.api.until(
+			lockedSettings,
+			(value) =>
+				value.compaction?.enabled === false && value.compaction.reserveTokens === 50_000,
+			within("locked policy clears withdrawn override", ctx),
+		);
+		assert.equal(enforced.compaction?.keepRecentTokens, undefined);
+
 		assert.deepEqual(harness.errors, []);
 		assert.deepEqual(server.errors, []);
 	} finally {

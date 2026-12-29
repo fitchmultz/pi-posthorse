@@ -166,18 +166,26 @@ function isTokenField(field: NumericField): boolean {
 	);
 }
 
-function hasFileFallback(fallback: CompactionValue | undefined): boolean {
+function hasFileFallback(
+	fallback: CompactionValue | undefined,
+	hostDefaults: HostDefaultsValue | undefined,
+): boolean {
 	if (fallback === undefined) {
 		return false;
 	}
+	const summarySupported =
+		hostDefaults === undefined || hostDefaults.providerSummary !== undefined;
+	const remindersSupported =
+		hostDefaults === undefined || hostDefaults.softReminderThreshold !== undefined;
 	return (
 		fallback.enabled !== undefined ||
 		fallback.reserveTokens !== undefined ||
 		fallback.keepRecentTokens !== undefined ||
 		fallback.backgroundTokens !== undefined ||
-		fallback.providerSummary !== undefined ||
-		fallback.softReminder?.threshold !== undefined ||
-		fallback.softReminder?.band !== undefined
+		(summarySupported && fallback.providerSummary !== undefined) ||
+		(remindersSupported &&
+			(fallback.softReminder?.threshold !== undefined ||
+				fallback.softReminder?.band !== undefined))
 	);
 }
 
@@ -188,6 +196,7 @@ function NumericSettingRow({
 	fallback,
 	hostDefault,
 	fallbackKnown,
+	unsupported,
 	pending,
 	mode,
 	onDraft,
@@ -199,6 +208,7 @@ function NumericSettingRow({
 	readonly fallback: number | undefined;
 	readonly hostDefault: number | undefined;
 	readonly fallbackKnown: boolean;
+	readonly unsupported: boolean;
 	readonly pending: boolean;
 	readonly mode: "readonly" | "live" | "make";
 	readonly onDraft?: (field: NumericField, text: string) => void;
@@ -212,6 +222,9 @@ function NumericSettingRow({
 	const fallbackDisplay = (): string => {
 		if (!fallbackKnown) {
 			return t("defaultOption");
+		}
+		if (unsupported) {
+			return t("notSupportedOnHost");
 		}
 		if (fallback !== undefined) {
 			return tokens ? t("fromFileTokens", fallback) : t("fromFileFraction", fallback);
@@ -251,8 +264,8 @@ function NumericSettingRow({
 	}
 
 	const committedText = formatPosthorseNumericInput(value);
-	const shownText = draft ?? committedText;
 	const dirty = draft !== undefined && draft.trim() !== committedText;
+	const shownText = dirty ? draft : committedText;
 	const canSave = dirty && !pending;
 	return (
 		<InputRow
@@ -341,18 +354,19 @@ function RolloverSection({
 		let defaultLabel: string;
 		if (fileFallback === undefined) {
 			defaultLabel = t("defaultOption");
+		} else if (summaryUnsupported) {
+			defaultLabel = t("defaultUnsupportedOption");
 		} else if (fileFallback.providerSummary !== undefined) {
-			defaultLabel = t(
-				"defaultFileOption",
-				t(SUMMARY_MESSAGE_KEYS[fileFallback.providerSummary]),
-			);
+			const fileLabel =
+				fileFallback.providerSummary === "auto" && autoUnsupported
+					? t("providerSummaryAutoUnsupported")
+					: t(SUMMARY_MESSAGE_KEYS[fileFallback.providerSummary]);
+			defaultLabel = t("defaultFileOption", fileLabel);
 		} else if (hostDefaults?.providerSummary !== undefined) {
 			defaultLabel = t(
 				"defaultHostValueOption",
 				t(SUMMARY_MESSAGE_KEYS[hostDefaults.providerSummary]),
 			);
-		} else if (summaryUnsupported) {
-			defaultLabel = t("defaultUnsupportedOption");
 		} else {
 			defaultLabel = t("defaultHostOption");
 		}
@@ -425,6 +439,7 @@ function NumericGroupSection({
 	fileFallback,
 	hostDefaults,
 	drafts,
+	unsupported = false,
 	pending,
 	mode,
 	note,
@@ -439,6 +454,7 @@ function NumericGroupSection({
 	readonly fileFallback: CompactionValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
+	readonly unsupported?: boolean;
 	readonly pending: boolean;
 	readonly mode: "readonly" | "live" | "make";
 	readonly note?: ReactElement | null;
@@ -460,6 +476,7 @@ function NumericGroupSection({
 						key={field}
 						mode={mode}
 						pending={pending}
+						unsupported={unsupported}
 						value={values[field]}
 						{...(onDraft === undefined ? {} : { onDraft })}
 						{...(onCommitField === undefined ? {} : { onCommit: onCommitField })}
@@ -544,7 +561,7 @@ function SettingsFields({
 			data-posthorse-settings=""
 			gap="xxSmall"
 		>
-			{hasFileFallback(fileFallback) ? (
+			{hasFileFallback(fileFallback, hostDefaults) ? (
 				<RowNote data={{ "data-posthorse-file-fallback": "" }}>
 					{t("settingsHelpWithFile")}
 				</RowNote>
@@ -586,6 +603,7 @@ function SettingsFields({
 				mode={mode}
 				note={reminderNote}
 				pending={pending}
+				unsupported={remindersUnsupported}
 				values={values}
 				{...numericHandlers}
 			/>
@@ -701,7 +719,7 @@ export function PosthorseSettingsView({
 						onDraft: (field, text) => {
 							const committed = formatPosthorseNumericInput(values[field]);
 							setDrafts((current) => {
-								if (text === committed) {
+								if (text.trim() === committed) {
 									if (!Object.hasOwn(current, field)) {
 										return current;
 									}
