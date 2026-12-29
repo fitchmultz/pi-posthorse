@@ -4514,6 +4514,7 @@ await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and 
 			role: "assistant",
 			content: [
 				...manyFilesCalls,
+				fauxToolCall("bash", { command: "true" }, { id: "mf-short-ok" }),
 				fauxToolCall(
 					"bash",
 					{ command: "npm test -- checkout.test.ts" },
@@ -4542,6 +4543,14 @@ await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and 
 			isError: false,
 			timestamp: 702 + idx,
 		})),
+		{
+			role: "toolResult",
+			toolCallId: "mf-short-ok",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 729,
+		},
 		{
 			role: "toolResult",
 			toolCallId: "mf-fail",

@@ -36,6 +36,7 @@ export type DurableRichContext = {
 	readonly hasFiles: boolean;
 	readonly hasOutcomes: boolean;
 	readonly packWorkingSet: (maxChars: number) => string | undefined;
+	readonly packErrorOutcomes: (maxChars: number) => string | undefined;
 	readonly packToolOutcomes: (maxChars: number) => string | undefined;
 	readonly touchedFiles: number;
 	readonly editedFiles: number;
@@ -445,6 +446,11 @@ export function analyzeDurableRichContext(
 		hasFiles: state.files.size > 0,
 		hasOutcomes: state.outcomes.length > 0,
 		packWorkingSet: (maxChars) => packWorkingSet(state.files, maxChars),
+		packErrorOutcomes: (maxChars) =>
+			packOutcomes(
+				state.outcomes.filter((item) => item.priority <= 1),
+				maxChars,
+			),
 		packToolOutcomes: (maxChars) => packOutcomes(state.outcomes, maxChars),
 		touchedFiles,
 		editedFiles,
