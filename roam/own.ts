@@ -11,10 +11,13 @@ import {
 	oneOf,
 	opt,
 	Server,
+	Session,
+	SessionId,
 	type Static,
 	union,
 	viewer,
 } from "@earendil-works/pi-roam/v1";
+import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { messages } from "./messages.ts";
 import { posthorse } from "./plugin.ts";
 
@@ -28,7 +31,7 @@ export const PROVIDER_SUMMARIES = ["off", "auto", "prefix", "window"] as const;
 export type ProviderSummaryMode = (typeof PROVIDER_SUMMARIES)[number];
 const providerSummarySchema = oneOf(...PROVIDER_SUMMARIES);
 
-export const Compaction = obj({
+const compactionFields = {
 	enabled: opt(bool()),
 	reserveTokens: opt(tokens),
 	keepRecentTokens: opt(tokens),
@@ -45,8 +48,16 @@ export const Compaction = obj({
 			),
 		}),
 	),
-});
+};
+
+export const Compaction = obj(compactionFields);
 export type CompactionValue = Static<typeof Compaction>;
+
+export const FileFallback = obj({
+	...compactionFields,
+	proactiveNewContext: opt(bool()),
+});
+export type FileFallbackValue = Static<typeof FileFallback>;
 
 export const HostDefaults = obj({
 	enabled: bool(),
@@ -61,7 +72,7 @@ export type HostDefaultsValue = Static<typeof HostDefaults>;
 
 export const FallbackCompaction = union([
 	obj({ kind: lit("hold") }),
-	obj({ kind: lit("apply"), compaction: Compaction }),
+	obj({ kind: lit("apply"), compaction: FileFallback }),
 ]);
 export type FallbackCompactionValue = Static<typeof FallbackCompaction>;
 
@@ -71,13 +82,34 @@ export const PosthorseFileSettings = posthorse.remote("file-settings", {
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: {
-		compaction: Compaction,
+		compaction: FileFallback,
 		fallback: FallbackCompaction,
+	},
+});
+
+export const NewContextOutcome = oneOf("reset", "already-fresh");
+export type NewContextOutcomeValue = Static<typeof NewContextOutcome>;
+
+export const RolloverOutcome = oneOf("rolled-over", "aborted");
+export type RolloverOutcomeValue = Static<typeof RolloverOutcome>;
+
+export const PosthorseContextControl = posthorse.remote("context-control", {
+	version: 1,
+	params: { session: SessionId, conversation: ConversationKey },
+	hostAddress: ({ session }) => Session({ session }),
+	admission: obj({}),
+	methods: {
+		newContext: method(obj({}), NewContextOutcome),
+		rollover: method(obj({}), RolloverOutcome),
+	},
+	ticks: {
+		configure: { gives: ["newContext", "rollover"] },
 	},
 });
 
 export const settingsFields = {
 	enabled: union([bool(), nul()]),
+	proactiveNewContext: union([bool(), nul()]),
 	reserveTokens: union([tokens, nul()]),
 	keepRecentTokens: union([tokens, nul()]),
 	backgroundTokens: union([tokens, nul()]),
@@ -89,8 +121,16 @@ export const settingsFields = {
 export const PosthorseSettingsStateSchema = obj(settingsFields);
 export type PosthorseSettingsState = Static<typeof PosthorseSettingsStateSchema>;
 
+/** Stored document schema keeps newly added fields optional for backwards compatibility. */
+export const StoredPosthorseSettingsStateSchema = obj({
+	...settingsFields,
+	proactiveNewContext: opt(settingsFields.proactiveNewContext),
+});
+export type StoredPosthorseSettingsState = Static<typeof StoredPosthorseSettingsStateSchema>;
+
 export const DEFAULT_POSTHORSE_SETTINGS: PosthorseSettingsState = {
 	enabled: null,
+	proactiveNewContext: null,
 	reserveTokens: null,
 	keepRecentTokens: null,
 	backgroundTokens: null,
@@ -102,6 +142,7 @@ export const DEFAULT_POSTHORSE_SETTINGS: PosthorseSettingsState = {
 
 export const settingsChanges = obj({
 	enabled: opt(settingsFields.enabled),
+	proactiveNewContext: opt(settingsFields.proactiveNewContext),
 	reserveTokens: opt(settingsFields.reserveTokens),
 	keepRecentTokens: opt(settingsFields.keepRecentTokens),
 	backgroundTokens: opt(settingsFields.backgroundTokens),
@@ -114,6 +155,7 @@ export type PosthorseSettingsPatch = Static<typeof settingsChanges>;
 
 export const SETTINGS_FIELDS = [
 	"enabled",
+	"proactiveNewContext",
 	"reserveTokens",
 	"keepRecentTokens",
 	"backgroundTokens",
@@ -132,7 +174,7 @@ export const PosthorseSettingsKind = posthorse.thing("settings", {
 	override: true,
 	state: {
 		...settingsFields,
-		fileFallback: Compaction,
+		fileFallback: FileFallback,
 		hostDefaults: HostDefaults,
 	},
 	methods: { configure: method(settingsChanges) },
@@ -153,35 +195,51 @@ export const PosthorseSettingsKind = posthorse.thing("settings", {
 	seed: { name: "Posthorse settings", input: {} },
 });
 
-export function applySettingsPatch(
-	current: PosthorseSettingsState,
-	patch: PosthorseSettingsPatch,
+export function normalizeSettingsState(
+	stored: StoredPosthorseSettingsState,
 ): PosthorseSettingsState {
 	return {
-		enabled: patch.enabled === undefined ? current.enabled : patch.enabled,
+		...stored,
+		proactiveNewContext: stored.proactiveNewContext ?? null,
+	};
+}
+
+export function applySettingsPatch(
+	current: StoredPosthorseSettingsState,
+	patch: PosthorseSettingsPatch,
+): PosthorseSettingsState {
+	const normalized = normalizeSettingsState(current);
+	return {
+		enabled: patch.enabled === undefined ? normalized.enabled : patch.enabled,
+		proactiveNewContext:
+			patch.proactiveNewContext === undefined
+				? normalized.proactiveNewContext
+				: patch.proactiveNewContext,
 		reserveTokens:
-			patch.reserveTokens === undefined ? current.reserveTokens : patch.reserveTokens,
+			patch.reserveTokens === undefined ? normalized.reserveTokens : patch.reserveTokens,
 		keepRecentTokens:
 			patch.keepRecentTokens === undefined
-				? current.keepRecentTokens
+				? normalized.keepRecentTokens
 				: patch.keepRecentTokens,
 		backgroundTokens:
 			patch.backgroundTokens === undefined
-				? current.backgroundTokens
+				? normalized.backgroundTokens
 				: patch.backgroundTokens,
 		providerSummary:
-			patch.providerSummary === undefined ? current.providerSummary : patch.providerSummary,
+			patch.providerSummary === undefined
+				? normalized.providerSummary
+				: patch.providerSummary,
 		softReminderThreshold:
 			patch.softReminderThreshold === undefined
-				? current.softReminderThreshold
+				? normalized.softReminderThreshold
 				: patch.softReminderThreshold,
 		softReminderBandMaxTokens:
 			patch.softReminderBandMaxTokens === undefined
-				? current.softReminderBandMaxTokens
+				? normalized.softReminderBandMaxTokens
 				: patch.softReminderBandMaxTokens,
 		softReminderBandFraction:
 			patch.softReminderBandFraction === undefined
-				? current.softReminderBandFraction
+				? normalized.softReminderBandFraction
 				: patch.softReminderBandFraction,
 	};
 }
@@ -294,19 +352,30 @@ function mergeSoftReminder(
 	};
 }
 
+export function resolveProactiveNewContext(
+	fallback: FileFallbackValue,
+	override: PosthorseSettingsState | undefined,
+): boolean {
+	return override?.proactiveNewContext ?? fallback.proactiveNewContext ?? false;
+}
+
+function mergeDefined<T>(override: T | null | undefined, fallback: T | undefined): T | undefined {
+	return override ?? fallback;
+}
+
 export function mergeCompactionSettings(
 	fallback: CompactionValue,
 	override: PosthorseSettingsState | undefined,
 ): CompactionValue {
-	if (override === undefined) {
-		return fallback;
-	}
-	const enabled = override.enabled ?? fallback.enabled;
-	const reserveTokens = override.reserveTokens ?? fallback.reserveTokens;
-	const keepRecentTokens = override.keepRecentTokens ?? fallback.keepRecentTokens;
-	const backgroundTokens = override.backgroundTokens ?? fallback.backgroundTokens;
-	const providerSummary = override.providerSummary ?? fallback.providerSummary;
-	const softReminder = mergeSoftReminder(fallback.softReminder, override);
+	const enabled = mergeDefined(override?.enabled, fallback.enabled);
+	const reserveTokens = mergeDefined(override?.reserveTokens, fallback.reserveTokens);
+	const keepRecentTokens = mergeDefined(override?.keepRecentTokens, fallback.keepRecentTokens);
+	const backgroundTokens = mergeDefined(override?.backgroundTokens, fallback.backgroundTokens);
+	const providerSummary = mergeDefined(override?.providerSummary, fallback.providerSummary);
+	const softReminder =
+		override === undefined
+			? fallback.softReminder
+			: mergeSoftReminder(fallback.softReminder, override);
 	return {
 		...(enabled === undefined ? {} : { enabled }),
 		...(reserveTokens === undefined ? {} : { reserveTokens }),

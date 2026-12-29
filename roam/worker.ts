@@ -1,4 +1,12 @@
-import { contribute, defineFacet, until, withTicks } from "@earendil-works/pi-roam/v1";
+import {
+	BACKGROUND_CONTEXT,
+	type Context,
+	contribute,
+	defineFacet,
+	invalid,
+	until,
+	withTicks,
+} from "@earendil-works/pi-roam/v1";
 import {
 	conversationId,
 	drawnInput,
@@ -6,6 +14,7 @@ import {
 	saidParts,
 } from "@earendil-works/pi-roam/v1/harness";
 import * as piRoamWorker from "@earendil-works/pi-roam/v1/worker";
+import { type Conversation, LiveDoc } from "@earendil-works/pi-roam/v1/worker";
 import {
 	againWhen,
 	HarnessPlugins,
@@ -18,8 +27,10 @@ import { ESTIMATED_IMAGE_CHARS, isRecord, unknownArray } from "../src/core-contr
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { hostContextPrimitives, supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
+import { buildFreshContextHandoff } from "../src/durable/recovery.ts";
 import { createPosthorseSoftReminder } from "../src/durable/reminder.ts";
 import type {
+	ManualRolloverClaim,
 	NoteBodyState,
 	NotesIndexState,
 	PosthorseDurableNoteDocs,
@@ -27,15 +38,24 @@ import type {
 	PosthorseDurablePrimitives,
 	PosthorseExtension,
 } from "../src/durable/types.ts";
-import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
+import {
+	createDefaultPeerCapabilities,
+	type PosthorsePeerCapabilitiesV1,
+} from "../src/peer-contract.ts";
 import { PosthorseNotes } from "./contract.ts";
+import { messages } from "./messages.ts";
 import {
 	type CompactionValue,
 	type FallbackCompactionValue,
+	type FileFallbackValue,
 	mergeCompactionSettings,
+	type NewContextOutcomeValue,
+	PosthorseContextControl,
 	PosthorseFileSettings,
 	PosthorseSettingsKind,
 	type PosthorseSettingsState,
+	resolveProactiveNewContext,
+	type RolloverOutcomeValue,
 	SETTINGS_FIELDS,
 } from "./own.ts";
 import { posthorse } from "./plugin.ts";
@@ -179,9 +199,278 @@ function harnessSettings({ providerSummary, softReminder, ...base }: CompactionV
 	};
 }
 
+type WorkerContextView = Awaited<ReturnType<Conversation["context"]>>;
+
+export type PendingManualRollover = {
+	readonly conversationId: number;
+	claimed: boolean;
+};
+
+export type RoamPosthorseExtensionOptions = {
+	readonly proactiveNewContext?: boolean;
+	readonly claimManualRollover?: ManualRolloverClaim;
+};
+
+function roamPeerCapabilities(proactiveNewContext: boolean): PosthorsePeerCapabilitiesV1 {
+	const base = createDefaultPeerCapabilities("roam");
+	if (!proactiveNewContext) {
+		return base;
+	}
+	const { handoff: _handoff, ...rest } = base;
+	return rest;
+}
+
+function hasNonSystemMessage(messagesList: readonly { readonly role: string }[]): boolean {
+	return messagesList.some((message) => message.role !== "system");
+}
+
+function isContextAlreadyFresh(view: WorkerContextView): boolean {
+	if (!hasNonSystemMessage(view.messages)) {
+		return true;
+	}
+	if (view.head?.kind !== "pi.reset") {
+		return false;
+	}
+	return view.contributions
+		.slice(1)
+		.every((entryMessages) => !hasNonSystemMessage(entryMessages));
+}
+
+function hasMessagesAfterCheckpoint(view: WorkerContextView): boolean {
+	const headId = view.head?.id;
+	if (headId === undefined) {
+		return hasNonSystemMessage(view.messages);
+	}
+	for (let index = 1; index < view.entries.length; index++) {
+		const entry = view.entries[index];
+		const entryMessages = view.contributions[index];
+		if (
+			entry !== undefined &&
+			entry.id > headId &&
+			entryMessages !== undefined &&
+			hasNonSystemMessage(entryMessages)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+async function snapshotLiveDoc(
+	durable: OpenHarness["durable"],
+	id: Conversation["id"],
+	ctx: Context,
+) {
+	return durable.snapshot(LiveDoc, id, ctx);
+}
+
+export type ManualRolloverDurable = Pick<OpenHarness["durable"], "abortTask" | "waitForTask"> & {
+	readonly snapshot: (
+		doc: typeof LiveDoc,
+		id: Conversation["id"],
+		ctx: Context,
+	) => ReturnType<typeof snapshotLiveDoc>;
+};
+
+export type ManualRolloverOpen = {
+	readonly closing: boolean;
+	readonly durable: ManualRolloverDurable;
+	readonly ready: OpenHarness["ready"];
+};
+
+async function assertConversationIdle(
+	open: Pick<ManualRolloverOpen, "durable">,
+	conversation: Conversation,
+	ctx: Context,
+): Promise<void> {
+	let live = await open.durable.snapshot(LiveDoc, conversation.id, ctx);
+	if (live?.run?.afterRun !== undefined) {
+		await conversation.waitForIdle(ctx);
+		live = await open.durable.snapshot(LiveDoc, conversation.id, ctx);
+	}
+	if (live?.run !== undefined || (live?.compactions?.length ?? 0) > 0) {
+		throw invalid("args", "posthorse: wait for the current turn or compaction to finish", {
+			message: messages.message("contextOpBusy"),
+		});
+	}
+}
+
+async function runManualNewContext(
+	open: OpenHarness,
+	conversation: Conversation,
+	docs: PosthorseDurableNoteDocs,
+	pendingOps: Set<number>,
+	ctx: Context,
+): Promise<NewContextOutcomeValue> {
+	if (pendingOps.has(conversation.id)) {
+		throw invalid("args", "posthorse: a context reset or rollover is already in progress", {
+			message: messages.message("contextOpInProgress"),
+		});
+	}
+	pendingOps.add(conversation.id);
+	try {
+		await open.ready(ctx);
+		if (open.closing) {
+			throw invalid("args", "posthorse: this session is closing", {
+				message: messages.message("contextClosing"),
+			});
+		}
+		await assertConversationIdle(open, conversation, ctx);
+		const view = await conversation.context(ctx);
+		if (isContextAlreadyFresh(view)) {
+			return "already-fresh";
+		}
+		const notesIndex = await open.durable.snapshot(docs.index, conversation.id, ctx);
+		await conversation.reset(buildFreshContextHandoff(notesIndex), ctx);
+		return "reset";
+	} finally {
+		pendingOps.delete(conversation.id);
+	}
+}
+
+type CompactionTaskId = Awaited<ReturnType<Conversation["compact"]>>;
+
+async function waitForCompactionTask(
+	durable: ManualRolloverDurable,
+	task: CompactionTaskId,
+	ctx: Context,
+) {
+	return durable.waitForTask(task, ctx);
+}
+
+type CompactionTaskOutcome = Awaited<ReturnType<typeof waitForCompactionTask>>["state"]["outcome"];
+
+async function stopUnsettledRolloverTask(
+	durable: ManualRolloverDurable,
+	task: CompactionTaskId,
+	release: () => void,
+): Promise<void> {
+	try {
+		await durable.abortTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
+		await durable.waitForTask(task, BACKGROUND_CONTEXT);
+	} catch {
+		// Durable or the worker shut down before the scheduled rollover task settled.
+	} finally {
+		release();
+	}
+}
+
+function interpretManualRolloverOutcome(
+	outcome: CompactionTaskOutcome,
+	entry: PendingManualRollover,
+): RolloverOutcomeValue {
+	switch (outcome.status) {
+		case "completed":
+			if (outcome.result.entryId === undefined && outcome.result.submissionId === undefined) {
+				if (entry.claimed) {
+					throw invalid(
+						"args",
+						"posthorse: rollover is not supported for this model budget",
+						{
+							message: messages.message("rolloverUnsupported"),
+						},
+					);
+				}
+				throw invalid("args", "posthorse: nothing to roll over yet", {
+					message: messages.message("nothingToRollover"),
+				});
+			}
+			return "rolled-over";
+		case "aborted":
+			return "aborted";
+		case "failed":
+		case "faulted":
+			throw invalid("args", `posthorse: rollover failed: ${outcome.error.message}`, {
+				message: messages.message("rolloverFailed", outcome.error.message),
+			});
+		case "orphaned":
+			throw invalid("args", `posthorse: rollover failed: ${outcome.reason}`, {
+				message: messages.message("rolloverFailed", outcome.reason),
+			});
+	}
+}
+
+export async function runManualRollover(
+	open: ManualRolloverOpen,
+	conversation: Conversation,
+	pendingOps: Set<number>,
+	pendingTokens: Map<string, PendingManualRollover>,
+	ctx: Context,
+): Promise<RolloverOutcomeValue> {
+	if (pendingOps.has(conversation.id)) {
+		throw invalid("args", "posthorse: a context reset or rollover is already in progress", {
+			message: messages.message("contextOpInProgress"),
+		});
+	}
+	pendingOps.add(conversation.id);
+	const token = `posthorse:rollover:${crypto.randomUUID()}`;
+	const entry: PendingManualRollover = { conversationId: conversation.id, claimed: false };
+	let scheduledTask: Awaited<ReturnType<Conversation["compact"]>> | undefined;
+	let taskSettled = false;
+	const release = (): void => {
+		pendingTokens.delete(token);
+		pendingOps.delete(conversation.id);
+	};
+	try {
+		await open.ready(ctx);
+		if (open.closing) {
+			throw invalid("args", "posthorse: this session is closing", {
+				message: messages.message("contextClosing"),
+			});
+		}
+		await assertConversationIdle(open, conversation, ctx);
+		const agent = await conversation.agent(ctx);
+		if (agent.model === undefined) {
+			throw invalid("args", "posthorse: select a model before rolling over context", {
+				message: messages.message("rolloverNoModel"),
+			});
+		}
+		const view = await conversation.context(ctx);
+		if (isContextAlreadyFresh(view)) {
+			throw invalid("args", "posthorse: context is already fresh", {
+				message: messages.message("contextAlreadyFresh"),
+			});
+		}
+		if (view.head !== undefined && !hasMessagesAfterCheckpoint(view)) {
+			throw invalid("args", "posthorse: no new messages follow the last checkpoint", {
+				message: messages.message("rolloverNoNewMessages"),
+			});
+		}
+		ctx.abortSignal?.throwIfAborted();
+		pendingTokens.set(token, entry);
+		const task = await conversation.compact(token, BACKGROUND_CONTEXT);
+		scheduledTask = task;
+		const live = await open.durable.snapshot(LiveDoc, conversation.id, ctx);
+		if (
+			live?.compactions?.some(
+				({ trigger, taskId }) => trigger === "manual" && taskId < task,
+			) === true
+		) {
+			await open.durable.abortTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
+			await open.durable.waitForTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
+			taskSettled = true;
+			throw invalid("args", "posthorse: wait for the current turn or compaction to finish", {
+				message: messages.message("contextOpBusy"),
+			});
+		}
+		const { outcome } = (await waitForCompactionTask(open.durable, task, ctx)).state;
+		taskSettled = true;
+		return interpretManualRolloverOutcome(outcome, entry);
+	} finally {
+		if (scheduledTask === undefined || taskSettled) {
+			release();
+		} else {
+			void stopUnsettledRolloverTask(open.durable, scheduledTask, release).catch(
+				() => undefined,
+			);
+		}
+	}
+}
+
 export function createRoamPosthorse(worker: typeof piRoamWorker): {
 	readonly createExtension: (
 		compaction?: PosthorseDurableOptions["compaction"],
+		options?: RoamPosthorseExtensionOptions,
 	) => PosthorseExtension;
 	readonly docs: PosthorseDurableNoteDocs;
 } {
@@ -205,26 +494,75 @@ export function createRoamPosthorse(worker: typeof piRoamWorker): {
 	};
 	return {
 		docs: createDurableNoteDocs(primitives),
-		createExtension: (compaction) =>
+		createExtension: (compaction, options) =>
 			createPosthorseDurableExtensionWithPrimitives(primitives, {
 				extensionName: "posthorse",
-				peer: createDefaultPeerCapabilities("roam"),
+				peer: roamPeerCapabilities(options?.proactiveNewContext === true),
 				roamInputHelpers: { inputAuthor, drawnInput, saidParts },
 				...(compaction === undefined ? {} : { compaction }),
+				...(options?.claimManualRollover === undefined
+					? {}
+					: { claimManualRollover: options.claimManualRollover }),
 			}),
 	};
 }
 
 export default defineFacet((host) => {
 	const { createExtension, docs } = createRoamPosthorse(piRoamWorker);
+	const pendingOps = new Set<number>();
+	const pendingRolloverTokens = new Map<string, PendingManualRollover>();
+	const claimManualRollover: ManualRolloverClaim = (compaction, api) => {
+		if (compaction.reason !== "manual" || compaction.instructions === undefined) {
+			return false;
+		}
+		const pending = pendingRolloverTokens.get(compaction.instructions);
+		if (
+			pending === undefined ||
+			pending.claimed ||
+			pending.conversationId !== api.conversationId
+		) {
+			return false;
+		}
+		pending.claimed = true;
+		return true;
+	};
+
+	let desiredProactive = false;
+	let applyProactive: ((enabled: boolean) => void) | undefined;
+
 	// Install the tools and hooks immediately, even while the server config is connecting.
 	contribute(host, posthorse.id("worker"), (part) => {
 		const settings = part.registry(HarnessSettings);
-		part.contribute(HarnessPlugins, [createExtension(() => settings.value.compaction)]);
+		const readCompaction = () => settings.value.compaction;
+		const cached = new Map<boolean, PosthorseExtension>();
+		const extensionFor = (proactive: boolean): PosthorseExtension => {
+			const existing = cached.get(proactive);
+			if (existing !== undefined) {
+				return existing;
+			}
+			const created = createExtension(readCompaction, {
+				proactiveNewContext: proactive,
+				claimManualRollover,
+			});
+			cached.set(proactive, created);
+			return created;
+		};
+		let activeProactive = desiredProactive;
+		const plugins = part.writable<readonly PosthorseExtension[]>([
+			extensionFor(activeProactive),
+		]);
+		applyProactive = (enabled) => {
+			if (enabled === activeProactive) {
+				return;
+			}
+			activeProactive = enabled;
+			plugins.set([extensionFor(enabled)]);
+		};
+		part.contribute(HarnessPlugins, plugins);
 	});
 	contribute(host, posthorse.id("policy"), (part) => {
 		const fileConfig = part.get(PosthorseFileSettings, {});
-		let fileFallback: CompactionValue = {};
+		let fileFallback: FileFallbackValue = {};
 		let noThingFallback: FallbackCompactionValue = { kind: "hold" };
 		let thingSettings: PosthorseSettingsState | undefined;
 		let targetVersion = 0;
@@ -233,7 +571,8 @@ export default defineFacet((host) => {
 		const wanted = part.writable<{
 			readonly version: number;
 			readonly settings?: { readonly compaction?: SharedCompaction };
-		}>({ version: 0, settings: initial });
+			readonly proactiveNewContext?: boolean;
+		}>({ version: 0, settings: initial, proactiveNewContext: false });
 		const contribution = part.writable<{ readonly compaction?: SharedCompaction }>(initial);
 		const published = part.writable(0);
 		part.contribute(HarnessSettings, contribution);
@@ -244,11 +583,18 @@ export default defineFacet((host) => {
 				wanted.set({
 					version: targetVersion,
 					settings: harnessSettings(mergeCompactionSettings(fileFallback, thingSettings)),
+					proactiveNewContext: resolveProactiveNewContext(fileFallback, thingSettings),
 				});
 			} else if (noThingFallback.kind === "apply") {
 				wanted.set({
 					version: targetVersion,
-					settings: harnessSettings(noThingFallback.compaction),
+					settings: harnessSettings(
+						mergeCompactionSettings(noThingFallback.compaction, undefined),
+					),
+					proactiveNewContext: resolveProactiveNewContext(
+						noThingFallback.compaction,
+						undefined,
+					),
 				});
 			} else {
 				wanted.set({ version: targetVersion });
@@ -261,6 +607,10 @@ export default defineFacet((host) => {
 				return;
 			}
 			contribution.set(value.settings);
+			if (value.proactiveNewContext !== undefined) {
+				desiredProactive = value.proactiveNewContext;
+				applyProactive?.(value.proactiveNewContext);
+			}
 			published.set(value.version);
 		});
 		part.on(fileConfig.compaction, ({ value }) => {
@@ -280,6 +630,7 @@ export default defineFacet((host) => {
 					? undefined
 					: {
 							enabled: read.enabled.value,
+							proactiveNewContext: read.proactiveNewContext.value,
 							reserveTokens: read.reserveTokens.value,
 							keepRecentTokens: read.keepRecentTokens.value,
 							backgroundTokens: read.backgroundTokens.value,
@@ -303,6 +654,40 @@ export default defineFacet((host) => {
 			};
 		});
 	});
+
+	host.serve(
+		PosthorseContextControl,
+		({ conversation }, _principal, _admitted, object) => {
+			const harness = object.registry(SessionHarness);
+			const id = conversationId(conversation);
+			const openConversation = async (
+				ctx: Context,
+			): Promise<{ readonly open: OpenHarness; readonly found: Conversation }> => {
+				const open = await until(harness, (value) => value !== undefined, ctx);
+				if (open === undefined || open.closing) {
+					throw invalid("args", "posthorse: this session is closing", {
+						message: messages.message("contextClosing"),
+					});
+				}
+				const found = await open.durable.conversation(id, ctx);
+				if (found === undefined) {
+					throw invalid("args", `posthorse: no conversation ${conversation} here`);
+				}
+				return { open, found };
+			};
+			return {
+				newContext: async (_args, ctx) => {
+					const { open, found } = await openConversation(ctx);
+					return runManualNewContext(open, found, docs, pendingOps, ctx);
+				},
+				rollover: async (_args, ctx) => {
+					const { open, found } = await openConversation(ctx);
+					return runManualRollover(open, found, pendingOps, pendingRolloverTokens, ctx);
+				},
+			};
+		},
+		{ admit: piRoamWorker.admitBySessionAccess(PosthorseContextControl) },
+	);
 
 	host.serve(
 		PosthorseNotes,

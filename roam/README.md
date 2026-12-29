@@ -13,6 +13,7 @@ Open **Global Settings -> Tools and plugins -> Posthorse settings** to inspect a
 Settings fields:
 
 - **Automatic rollover** (`enabled`): turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.
+- **Proactive fresh context** (`proactiveNewContext`): lets the agent call `new_context` on its own for a clean reset. Off by default so Roam’s `handoff` tool stays user-requested only.
 - **Summary at rollover** (`providerSummary`): `off`, `prefix` (before the first reply carried over), `window` (everything in the current context), or `auto` (chosen by the model). Available in supported versions of Pi. A summary can add an extra model call.
 - **Reply reserve** (`reserveTokens`): room kept free for the reply. The usable budget is the context window minus this reserve. Durable defaults it to 16,384 when omitted.
 - **Retained tail** (`keepRecentTokens`): recent context kept verbatim after rollover. Durable defaults it to 20,000 when omitted.
@@ -26,6 +27,7 @@ Roam also reads an optional `posthorse.json` from the Pi’s config folder as a 
 
 ```json
 {
+  "proactiveNewContext": false,
   "compaction": {
     "enabled": true,
     "reserveTokens": 64000,
@@ -44,6 +46,13 @@ Roam also reads an optional `posthorse.json` from the Pi’s config folder as a 
 ```
 
 Omitted files or fields keep the built-in defaults. Official Pi 1.12 applies the token settings and `enabled` only.
+
+## Context commands
+
+Open the command menu (`Cmd+K` / `Ctrl+K`) inside a session to trigger Posthorse context actions (requires Configure access; optional follow-up text requires Send access):
+
+- **New context…** (search `/new-context`): starts a clean fresh context window while preserving active task-note pointers and full conversation history, with an optional follow-up message.
+- **Roll over context…** (search `/rollover`): runs Posthorse’s zero-LLM deterministic rollover (keeping recent messages and a bounded recovery record without summarizing or requesting a provider summary), with an optional follow-up message. Ordinary `/compact` stays native.
 
 ## Inspect rollover and notes
 

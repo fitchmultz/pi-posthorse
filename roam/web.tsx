@@ -7,6 +7,7 @@ import {
 	toolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { isRecord } from "../src/core-contracts.ts";
+import { PosthorseSessionCommands, registerContextCommands } from "./context-commands.tsx";
 import { messages } from "./messages.ts";
 import { NotesPane, notesPane, notesRoute } from "./notes-pane.tsx";
 import { PosthorseSettingsKind, SETTINGS_READ } from "./own.ts";
@@ -25,6 +26,7 @@ function reminderText(data: unknown): string | undefined {
 
 export default defineFacet((_host, self) => {
 	self.contribute(Translations, messages.translations);
+	registerContextCommands(self);
 	thingPage(self, PosthorseSettingsKind, {
 		title: messages.message("kindTitle"),
 		icon: DescriptionIcon,
@@ -65,6 +67,7 @@ export default defineFacet((_host, self) => {
 			component: NotesPane,
 			keepMounted: true,
 			route: notesRoute,
+			commands: PosthorseSessionCommands,
 		}),
 	]);
 });
