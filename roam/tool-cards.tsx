@@ -6,6 +6,7 @@ import type {
 	ToolCall,
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import type { ReactNode } from "react";
 import { NOTE_RECEIPT, isRecord } from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
 import { NotePath, NoteText, isConversationKey } from "./notes-pane.tsx";
@@ -412,29 +413,130 @@ function historyLabel(call: CardCall, running: boolean): Label {
 	}
 }
 
-function historyReadPage(call: ToolCall) {
-	if (call.status !== "done" || argument(call, "op") !== "read") {
+function historySearchPage(output: string) {
+	if (/^No history entries match "[\s\S]*"\.$/u.test(output)) {
+		return { hits: [], more: false };
+	}
+	const total = /^No matches at offset [\d,]+ \(([\d,]+) total\)\.$/u.exec(output)?.[1];
+	if (total !== undefined) {
+		return { hits: [], more: false, total: count(total) };
+	}
+	const lines = output.split("\n");
+	const more = /^\[More matches available\. Pass offset=\d+ to continue\.\]$/u.test(
+		lines.at(-1) ?? "",
+	);
+	if (more) {
+		lines.pop();
+	}
+	const hits = [];
+	for (const line of lines) {
+		const [, id, role, excerpt] = /^- (#\d+) \[([^\n]+?)\]: ([^\n]*)$/u.exec(line) ?? [];
+		if (id === undefined || role === undefined || excerpt === undefined) {
+			return;
+		}
+		hits.push({ id, role, excerpt });
+	}
+	return hits.length === 0 ? undefined : { hits, more };
+}
+
+function historyEntry(call: ToolCall) {
+	const header = /^(Entry #\d+ \[[^\n]+\])(?:\n|$)/u.exec(call.output);
+	if (header?.[1] === undefined) {
 		return;
 	}
-	const header = /^Entry #\d+ \[[^\n]+\](?:\n|$)/u.exec(call.output)?.[0];
-	if (header === undefined) {
-		return;
+	const body = call.output.slice(header[0].length);
+	const page = readPage(body, call.details);
+	return { header: header[1], text: page?.text ?? body, page };
+}
+
+function HistoryFileCard({ title, children }: { title: string; children: ReactNode }) {
+	const { t } = useMessages(messages);
+	return (
+		<FileCard.Root defaultExpanded data-selectable="">
+			<FileCard.Icon>
+				<HistoryIcon />
+			</FileCard.Icon>
+			<FileCard.Title>{title}</FileCard.Title>
+			<FileCard.Media showMoreLabel={t("showMore")} showLessLabel={t("showLess")}>
+				<div className={styles.detail}>{children}</div>
+			</FileCard.Media>
+		</FileCard.Root>
+	);
+}
+
+function HistorySearchDetail({ call }: { call: ToolCall }) {
+	const { t } = useMessages(messages);
+	const page = historySearchPage(call.output);
+	const title = t("historyResults");
+	if (page === undefined) {
+		return call.output === "" && call.diagnostics.length === 0 ? (
+			<HistoryFileCard title={title}>
+				<p className={styles.meta}>{t("resultNotKept")}</p>
+			</HistoryFileCard>
+		) : (
+			<PlainOutput call={call} />
+		);
 	}
-	const page = readPage(call.output.slice(header.length), call.details);
-	return page === undefined ? undefined : { ...page, header: header.trimEnd() };
+	return (
+		<HistoryFileCard title={title}>
+			{page.hits.length === 0 ? (
+				<p className={styles.meta}>
+					{page.total === undefined
+						? t("noHistoryMatches")
+						: t("noHistoryMatchesOnPage", page.total)}
+				</p>
+			) : (
+				<ul className={styles.rows}>
+					{page.hits.map(({ id, role, excerpt }) => (
+						<li key={id}>
+							<div className={styles.receipt}>
+								<span className={styles.path}>{id}</span>
+								<span className={styles.meta}>{t("historyRole", role)}</span>
+							</div>
+							<div className={styles.excerpt}>{excerpt}</div>
+						</li>
+					))}
+				</ul>
+			)}
+			{page.more && <footer className={styles.meta}>{t("more")}</footer>}
+		</HistoryFileCard>
+	);
+}
+
+function HistoryReadDetail({ call }: { call: ToolCall }) {
+	const { t } = useMessages(messages);
+	const entry = historyEntry(call);
+	if (entry === undefined) {
+		return <PlainOutput call={call} />;
+	}
+	const { header, text, page } = entry;
+	return (
+		<HistoryFileCard title={header}>
+			{text === "" ? (
+				<p className={styles.meta}>{t("emptyHistoryEntry")}</p>
+			) : (
+				<div className={styles.plain}>{text}</div>
+			)}
+			{page !== undefined && text !== "" && (page.start > 1 || page.end < page.total) && (
+				<footer className={styles.meta}>
+					{t("pageRange", page.start, page.end, page.total)}
+				</footer>
+			)}
+		</HistoryFileCard>
+	);
 }
 
 function HistoryDetail({ call }: { call: ToolCall }) {
-	const page = historyReadPage(call);
-	if (page === undefined) {
-		return <PlainOutput call={call} />;
+	if (call.status === "done") {
+		const op = argument(call, "op");
+		if (op === "search") {
+			return <HistorySearchDetail call={call} />;
+		}
+		if (op === "read") {
+			return <HistoryReadDetail call={call} />;
+		}
 	}
-	return (
-		<div className={styles.detail} data-selectable="">
-			<header className={styles.meta}>{page.header}</header>
-			<PlainOutput call={{ ...call, output: page.text }} />
-		</div>
-	);
+	return <PlainOutput call={call} />;
 }
 
 export const historyCard: ToolCard = {
@@ -445,16 +547,14 @@ export const historyCard: ToolCard = {
 		if (call.status !== "done") {
 			return;
 		}
-		if (argument(call, "op") === "search") {
-			if (/^No (?:history entries match |matches at offset )/u.test(call.output)) {
-				return messages.message("historyMatches", 0);
-			}
-			const matches = call.output.match(/^- #\d+ \[/gmu)?.length;
-			if (matches !== undefined) {
-				return messages.message("historyMatches", matches);
-			}
+		const op = argument(call, "op");
+		if (op === "search") {
+			const page = historySearchPage(call.output);
+			return page === undefined
+				? undefined
+				: messages.message("historyMatches", page.hits.length);
 		}
-		const page = historyReadPage(call);
+		const page = op === "read" ? historyEntry(call)?.page : undefined;
 		return page !== undefined && page.text !== ""
 			? messages.message("pageRange", page.start, page.end, page.total)
 			: undefined;

@@ -365,10 +365,11 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		const translations = (await host.registry(api.Translations, ctx)).value;
 		const language = api.createLanguage("en", translations, (error) => errors.push(error));
 		const german = api.createLanguage("de", translations, (error) => errors.push(error));
+		const activeLanguage = api.hostLanguage(host);
 		function render(message: MessageData | string | undefined) {
 			return message === undefined || typeof message === "string"
 				? message
-				: api.renderMessage(message, language);
+				: api.renderMessage(message, activeLanguage.read() ?? language);
 		}
 		assert.equal(render(settingsPage.title), "Posthorse settings");
 		assert.ok(settingsPage.title !== undefined);
@@ -684,42 +685,86 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			),
 			/No handoff provided/u,
 		);
-		const search = check(
-			"history",
-			{ op: "search", query: "upload" },
-			"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=2 to continue.]",
-			"search",
-			"Searching history for upload",
-			"Searched history for upload",
-			"upload",
-			{ description: "2 matches" },
-		);
-		assert.match(search, /#42 \[user\]: upload a new test file/u);
-		check(
-			"history",
-			{ op: "search", query: "missing" },
-			'No history entries match "missing".',
-			"search",
-			"Searching history for missing",
-			"Searched history for missing",
-			"missing",
-			{ description: "0 matches" },
-		);
-		const entry = check(
-			"history",
-			{ op: "read", id: "42", offset: 4 },
-			"Entry #42 [user]\nad a\n[Showing chars 5-8 of 22; continue with offset 8]",
-			"read",
-			"Reading history entry #42",
-			"Read history entry #42",
-			"#42",
-			{
-				description: "Characters 5–8 of 22",
-				details: { page: { offset: 4, end: 8, total: 22 } },
-			},
-		);
-		assert.match(entry, /<header[^>]*>Entry #42 \[user\]<\/header>.*>ad a<\/div>/su);
-		assert.doesNotMatch(entry, /continue with offset/u);
+		for (const [locale, copy] of [
+			[
+				language,
+				{
+					user: "User",
+					assistant: "Assistant",
+					more: "More results available",
+					noMatches: "No matching history entries",
+					noMatchesOnPage: "No matches on this page (2,222 total)",
+					pageRange: "Characters 5–8 of 2,222",
+				},
+			],
+			[
+				german,
+				{
+					user: "Nutzer",
+					assistant: "Assistent",
+					more: "Weitere Ergebnisse verfügbar",
+					noMatches: "Keine passenden Verlaufseinträge",
+					noMatchesOnPage: "Keine Treffer auf dieser Seite (2.222 insgesamt)",
+					pageRange: "Zeichen 5–8 von 2.222",
+				},
+			],
+		] as const) {
+			activeLanguage.set(locale);
+			const t = messages.in(locale);
+			const search = check(
+				"history",
+				{ op: "search", query: "upload" },
+				"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=2 to continue.]",
+				"search",
+				t("searchingHistory", "upload"),
+				t("searchedHistory", "upload"),
+				"upload",
+				{ description: t("historyMatches", 2) },
+			);
+			assert.match(
+				search,
+				/<article\b.*<ul\b.*<li\b.*#42.*upload a new test file.*<li\b.*#38.*upload succeeded/su,
+			);
+			assert.ok(search.includes(`>${copy.user}<`), search);
+			assert.ok(search.includes(`>${copy.assistant}<`), search);
+			assert.ok(search.includes(`>${copy.more}<`), search);
+			assert.doesNotMatch(search, /Pass offset=/u);
+			for (const [offset, output, emptyMessage] of [
+				[0, 'No history entries match "upload".', copy.noMatches],
+				[3_000, "No matches at offset 3,000 (2,222 total).", copy.noMatchesOnPage],
+			] as const) {
+				const empty = check(
+					"history",
+					{ op: "search", query: "upload", offset },
+					output,
+					"search",
+					t("searchingHistory", "upload"),
+					t("searchedHistory", "upload"),
+					"upload",
+					{ description: t("historyMatches", 0) },
+				);
+				assert.match(empty, /<article\b/u);
+				assert.ok(empty.includes(`>${emptyMessage}<`), empty);
+				assert.doesNotMatch(empty, /<ul\b|No history entries match|No matches at offset/u);
+			}
+			const entry = check(
+				"history",
+				{ op: "read", id: "42", offset: 4 },
+				"Entry #42 [user]\nad a\n[Showing chars 5-8 of 2,222; continue with offset 8]",
+				"read",
+				t("readingHistory", "#42"),
+				t("readHistory", "#42"),
+				"#42",
+				{
+					description: copy.pageRange,
+					details: { page: { offset: 4, end: 8, total: 2_222 } },
+				},
+			);
+			assert.match(entry, /<article\b.*>Entry #42 \[user\]<.*>ad a<\/div>/su);
+			assert.ok(entry.includes(`>${copy.pageRange}<`), entry);
+			assert.doesNotMatch(entry, /continue with offset/u);
+		}
+		activeLanguage.set(language);
 		assert.equal(deT("searchedHistory", "Upload"), "Verlauf nach Upload durchsucht");
 		assert.equal(deT("readHistory", "#42"), "Verlaufseintrag #42 gelesen");
 		assert.equal(deT("historyMatches", 2), "2 Treffer");

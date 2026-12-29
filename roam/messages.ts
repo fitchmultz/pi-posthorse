@@ -1,6 +1,15 @@
 import { formatNumber } from "@earendil-works/pi-roam/v1";
 import { posthorse } from "./plugin.ts";
 
+const historyRoles = new Map<string, { en: string; de: string }>([
+	["user", { en: "User", de: "Nutzer" }],
+	["assistant", { en: "Assistant", de: "Assistent" }],
+	["toolResult", { en: "Tool result", de: "Werkzeugergebnis" }],
+	["compaction", { en: "Compaction", de: "Komprimierung" }],
+	["reset", { en: "Context reset", de: "Kontextwechsel" }],
+	["system", { en: "System", de: "System" }],
+]);
+
 export const messages = posthorse.messages({
 	en: {
 		notes: "Notes",
@@ -78,6 +87,11 @@ export const messages = posthorse.messages({
 		readHistory: (id: string) =>
 			id === "" ? "Read history entry" : `Read history entry ${id}`,
 		historyMatches: (n: number) => `${formatNumber(n)} ${n === 1 ? "match" : "matches"}`,
+		historyResults: "History search results",
+		noHistoryMatches: "No matching history entries",
+		noHistoryMatchesOnPage: (n: number) => `No matches on this page (${formatNumber(n)} total)`,
+		historyRole: (role: string) => historyRoles.get(role)?.en ?? role,
+		emptyHistoryEntry: "No text in this entry",
 		usableBudget: "Usable budget",
 		used: "Used",
 		remainingBudget: "Remaining budget",
@@ -244,6 +258,12 @@ export const messages = posthorse.messages({
 		readHistory: (id: string) =>
 			id === "" ? "Verlaufseintrag gelesen" : `Verlaufseintrag ${id} gelesen`,
 		historyMatches: (n: number) => `${formatNumber(n)} Treffer`,
+		historyResults: "Treffer im Verlauf",
+		noHistoryMatches: "Keine passenden Verlaufseinträge",
+		noHistoryMatchesOnPage: (n: number) =>
+			`Keine Treffer auf dieser Seite (${formatNumber(n)} insgesamt)`,
+		historyRole: (role: string) => historyRoles.get(role)?.de ?? role,
+		emptyHistoryEntry: "Dieser Eintrag enthält keinen Text",
 		usableBudget: "Nutzbares Budget",
 		used: "Verwendet",
 		remainingBudget: "Verbleibendes Budget",
