@@ -5595,6 +5595,230 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 	}
 });
 
+await test("beforeRequest companion recovery reuses already-read edits and drops orphan toolResults after omitted toolCalls", async () => {
+	const { faux, models } = makeModels(16_000);
+	const compaction: CompactionSettings = {
+		enabled: true,
+		reserveTokens: 2_000,
+		keepRecentTokens: 80,
+		backgroundTokens: 0,
+	};
+	const extension = makeExtension({ compaction, models });
+	const beforeRequestReg = extension.hooks?.find(
+		(entry) => entry.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestReg && hasBeforeRequest(beforeRequestReg.handlers));
+	const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+	let onHook:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spy = defineExtension({
+		name: "orphan-and-no-ascending-spy",
+		tools: extension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					await onHook?.(api);
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [spy], models, compaction);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		const { omittedAssistantId, omittedSecretUserId } = await root.commit(async (tx) => {
+			const secretUser = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "POST_HEAD_OMITTED_SECRET_USER" }],
+						timestamp: 1_000,
+					},
+				],
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "SURVIVING_GOAL_AFTER_ORPHAN_DROP" }],
+						timestamp: 1_050,
+					},
+				],
+			});
+			const omittedAssistant = await tx.appendEntry(root.id, {
+				kind: "pi.assistant",
+				model: [
+					fauxAssistantMessage(
+						[
+							fauxToolCall("bash", { command: "secret-cmd" }, { id: "orph-err" }),
+							fauxToolCall("codemode", { code: "edit secret" }, { id: "orph-file" }),
+						],
+						{ stopReason: "toolUse" },
+					),
+				],
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.toolResult",
+				model: [
+					{
+						role: "toolResult",
+						toolCallId: "orph-err",
+						toolName: "bash",
+						content: [{ type: "text", text: "ORPHAN_SECRET_FAILURE: leak" }],
+						isError: true,
+						timestamp: 1_100,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "orph-file",
+						toolName: "codemode",
+						content: [{ type: "text", text: "ok" }],
+						isError: false,
+						details: {
+							calls: [
+								{
+									name: "edit",
+									status: "ok",
+									subject: { path: "src/orphan-secret-file.ts" },
+								},
+							],
+						},
+						timestamp: 1_101,
+					},
+				],
+			});
+			const kept = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "kept-tail" }],
+						timestamp: 1_500,
+					},
+				],
+			});
+			await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: kept.id,
+				model: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `${DURABLE_SUMMARY_PREFIX}Native fallback${DURABLE_SUMMARY_SUFFIX}`,
+							},
+						],
+						timestamp: 2_000,
+					},
+				],
+				data: { reason: "threshold" },
+			});
+			return {
+				omittedAssistantId: omittedAssistant.id,
+				omittedSecretUserId: secretUser.id,
+			};
+		}, BACKGROUND_CONTEXT);
+
+		// Append post-head ContextEdits omitting BOTH the assistant toolCall entry and the secret user entry.
+		const editSub = await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "pi.user",
+					edits: [
+						{ target: omittedAssistantId, action: "omit" },
+						{ target: omittedSecretUserId, action: "omit" },
+					],
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		await editSub.wait(BACKGROUND_CONTEXT);
+
+		let ascendingCalls = 0;
+		let result: { readonly messages: readonly Message[] } | undefined;
+		onHook = async (liveApi) => {
+			if (result !== undefined) {
+				return;
+			}
+			const wrappedApi = {
+				...liveApi,
+				entries(
+					filter: Parameters<typeof liveApi.entries>[0],
+					limit: Parameters<typeof liveApi.entries>[1],
+					cursor: Parameters<typeof liveApi.entries>[2],
+					ctx: Parameters<typeof liveApi.entries>[3],
+				) {
+					if (filter.order === "ascending") {
+						ascendingCalls += 1;
+						throw new Error("unexpected ascending post-cut scan");
+					}
+					return liveApi.entries(filter, limit, cursor, ctx);
+				},
+			};
+			result = await beforeRequestHandler(
+				{
+					messages: [
+						{ role: "system", content: "", timestamp: 2_000 },
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: `${DURABLE_SUMMARY_PREFIX}Native fallback${DURABLE_SUMMARY_SUFFIX}`,
+								},
+							],
+							timestamp: 2_000,
+						},
+						{
+							role: "user",
+							content: [{ type: "text", text: "kept-tail" }],
+							timestamp: 1_500,
+						},
+					],
+				},
+				wrappedApi,
+				BACKGROUND_CONTEXT,
+			);
+		};
+		faux.setResponses([fauxAssistantMessage("done")]);
+		const t = await root.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT);
+		await t.wait(BACKGROUND_CONTEXT);
+		assert.equal(
+			ascendingCalls,
+			0,
+			"companion builder must reuse already-read edits without an ascending post-cut scan",
+		);
+		assert.ok(result !== undefined);
+		const recoveryText = JSON.stringify(result.messages[3]?.content);
+		assert.ok(recoveryText.includes("SURVIVING_GOAL_AFTER_ORPHAN_DROP"), recoveryText);
+		assert.equal(
+			recoveryText.includes("POST_HEAD_OMITTED_SECRET_USER"),
+			false,
+			"post-head omit edit must apply from already-read entries",
+		);
+		assert.equal(
+			recoveryText.includes("ORPHAN_SECRET_FAILURE"),
+			false,
+			"orphan error toolResult whose assistant toolCall was omitted must be dropped",
+		);
+		assert.equal(
+			recoveryText.includes("src/orphan-secret-file.ts"),
+			false,
+			"orphan nested file touch whose assistant toolCall was omitted must be dropped",
+		);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
 await test("default Durable extension options resolve the host default compaction reserve", async () => {
 	const { faux, models } = makeModels(30_000);
 	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);

@@ -21,7 +21,6 @@ import {
 	buildDurableRecoveryRecord,
 	isAbortError,
 	loadNotesIndexSnapshot,
-	loadPostCutEditEntries,
 	resolveRecoveryComposition,
 	shouldInterceptCompaction,
 	type DurableBeforeCompactOptions,
@@ -262,7 +261,7 @@ function applyEntryContribution(
 	);
 }
 
-function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId, ContextEdit> {
+function orderedEditEntries(groups: readonly (readonly EntryRecord[])[]): readonly EntryRecord[] {
 	const byId = new Map<EntryId, EntryRecord>();
 	for (const group of groups) {
 		for (const entry of group) {
@@ -271,14 +270,73 @@ function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId,
 			}
 		}
 	}
-	const ordered = [...byId.values()].toSorted((left, right) => left.id - right.id);
+	return [...byId.values()].toSorted((left, right) => left.id - right.id);
+}
+
+function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId, ContextEdit> {
 	const edits = new Map<EntryId, ContextEdit>();
-	for (const entry of ordered) {
+	for (const entry of orderedEditEntries(groups)) {
 		for (const edit of entry.edits ?? []) {
 			edits.set(edit.target, edit);
 		}
 	}
 	return edits;
+}
+
+function assistantToolCallIds(
+	message: Extract<DurableMessage, { role: "assistant" }>,
+): readonly string[] {
+	if (!Array.isArray(message.content)) {
+		return [];
+	}
+	const ids: string[] = [];
+	for (const block of message.content) {
+		if (block.type === "toolCall" && block.id !== "") {
+			ids.push(block.id);
+		}
+	}
+	return ids;
+}
+
+/**
+ * Match Durable's `orderToolResults()` pairing semantics on compacted messages:
+ * drop orphan and duplicate `toolResult` messages (for example after an assistant
+ * `toolCall` entry is omitted by a `ContextEdit`) without fabricating missing-result errors.
+ */
+function pairCompactedToolResults(messages: readonly DurableMessage[]): readonly DurableMessage[] {
+	const paired: DurableMessage[] = [];
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (message === undefined || message.role === "toolResult") {
+			continue;
+		}
+		paired.push(message);
+		if (message.role !== "assistant") {
+			continue;
+		}
+		const callIds = assistantToolCallIds(message);
+		if (callIds.length === 0) {
+			continue;
+		}
+		const results = new Map<string, DurableMessage>();
+		for (
+			let next = index + 1;
+			next < messages.length && messages[next]?.role !== "assistant";
+			next++
+		) {
+			const candidate = messages[next];
+			if (candidate?.role === "toolResult" && !results.has(candidate.toolCallId)) {
+				results.set(candidate.toolCallId, candidate);
+			}
+		}
+		for (const callId of callIds) {
+			const matched = results.get(callId);
+			if (matched !== undefined) {
+				paired.push(matched);
+			}
+		}
+	}
+	return paired;
 }
 
 /**
@@ -461,52 +519,57 @@ function recoveryInsertionIndex(
 
 async function buildCachedProviderRecovery(
 	head: EntryRecord & { readonly head: EntryId },
+	postHeadEditEntries: readonly EntryRecord[],
 	api: HookApi,
-	docs: PosthorseDurableNoteDocs,
-	negotiated: NegotiatedPosthorseComposition,
+	env: ProviderRecoveryEnv,
 	composition: RecoveryComposition,
-	roamInputHelpers: RoamInputHelpers | undefined,
 	context: PosthorseContext,
-): Promise<{ readonly entry: CachedProviderRecovery; readonly cacheable: boolean }> {
-	const [window, postCut, notesIndex] = await Promise.all([
+): Promise<CachedProviderRecovery> {
+	const [window, notesIndex] = await Promise.all([
 		scanActiveCompactionWindow(api, head, context),
-		loadPostCutEditEntries(api, head.head, context),
-		composition.notesAvailable && negotiated.registerNotesTool
-			? loadNotesIndexSnapshot(api, docs, head.head, context)
+		composition.notesAvailable && env.negotiated.registerNotesTool
+			? loadNotesIndexSnapshot(api, env.docs, head.head, context)
 			: Promise.resolve(undefined),
 	]);
 	const { compacted: compactedEntries, retained: retainedEntries, editCarriers } = window;
-	const edits = collectEdits([compactedEntries, retainedEntries, editCarriers, postCut.entries]);
-	const allPostCutEdits = [...editCarriers, ...postCut.entries].toSorted(
-		(left, right) => left.id - right.id,
-	);
-	const compactedMessages = compactedEntries.flatMap((entry) =>
-		applyEntryContribution(entry, edits.get(entry.id)),
+	const editGroups = [
+		compactedEntries,
+		retainedEntries,
+		editCarriers,
+		[head],
+		postHeadEditEntries,
+	];
+	const edits = collectEdits(editGroups);
+	const postCutEdits = orderedEditEntries([
+		retainedEntries,
+		editCarriers,
+		[head],
+		postHeadEditEntries,
+	]);
+	const compactedMessages = pairCompactedToolResults(
+		compactedEntries.flatMap((entry) => applyEntryContribution(entry, edits.get(entry.id))),
 	);
 	const summary = buildDurableRecoveryRecord({
 		messages: compactedMessages,
 		entries: compactedEntries,
-		postCutEntries: allPostCutEdits,
+		postCutEntries: postCutEdits,
 		notesIndex,
 		...(composition.notesAvailable
 			? {
-					notesToolName: negotiated.notesToolName,
+					notesToolName: env.negotiated.notesToolName,
 					notesToolStatus: composition.notesToolStatus,
 				}
 			: {}),
 		historyPointer: composition.historyPointer,
 		historyAvailable: composition.historyAvailable,
-		hostKind: negotiated.hostKind,
-		roamInputHelpers,
+		hostKind: env.negotiated.hostKind,
+		roamInputHelpers: env.roamInputHelpers,
 		maxChars: automaticHandoffCap(composition.contextWindow),
 	});
 	return {
-		entry: {
-			summary,
-			retainedNonSystemCount: countNonSystemMessages(retainedEntries, edits),
-			timestamp: recoveryTimestamp(head, api.now()),
-		},
-		cacheable: postCut.verified,
+		summary,
+		retainedNonSystemCount: countNonSystemMessages(retainedEntries, edits),
+		timestamp: recoveryTimestamp(head, api.now()),
 	};
 }
 
@@ -758,28 +821,23 @@ async function attachCompanionRecovery(
 		storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: tipId });
 		return spliceCompanionRecovery(messages, cached);
 	}
-	const built = await buildCachedProviderRecovery(
+	const entry = await buildCachedProviderRecovery(
 		head,
+		postHeadEditEntries,
 		api,
-		env.docs,
-		env.negotiated,
+		env,
 		composition,
-		env.roamInputHelpers,
 		context,
 	);
-	if (built.cacheable) {
-		storeLru(env.cache, convKey, {
-			kind: "inject",
-			headId: head.id,
-			editFingerprint,
-			compositionFingerprint: compFingerprint,
-			...built.entry,
-			lastScannedEntryId: tipId,
-		});
-	} else {
-		env.cache.delete(convKey);
-	}
-	return spliceCompanionRecovery(messages, built.entry);
+	storeLru(env.cache, convKey, {
+		kind: "inject",
+		headId: head.id,
+		editFingerprint,
+		compositionFingerprint: compFingerprint,
+		...entry,
+		lastScannedEntryId: tipId,
+	});
+	return spliceCompanionRecovery(messages, entry);
 }
 
 async function attachSoftReminder(
