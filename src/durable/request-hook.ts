@@ -65,6 +65,7 @@ type ConversationRecoveryState =
 			readonly kind: "inject";
 			readonly headId: EntryId;
 			readonly editFingerprint: string;
+			readonly compositionFingerprint: string;
 			readonly summary: string;
 			readonly retainedNonSystemCount: number;
 			readonly timestamp: number;
@@ -551,6 +552,16 @@ function spliceCompanionRecovery(
 	});
 }
 
+function compositionFingerprint(composition: RecoveryComposition): string {
+	return [
+		composition.notesAvailable ? "1" : "0",
+		composition.notesToolStatus,
+		composition.historyAvailable ? "1" : "0",
+		composition.historyPointer,
+		String(automaticHandoffCap(composition.contextWindow)),
+	].join("\0");
+}
+
 async function resolveIncrementalCacheHit(
 	messages: readonly Message[],
 	api: HookApi,
@@ -564,14 +575,19 @@ async function resolveIncrementalCacheHit(
 	if (delta.kind === "rescan") {
 		return undefined;
 	}
-	storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
 	if (cached.kind === "skip") {
+		storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
 		return messages;
 	}
 	const composition = await loadComposition();
 	if (composition === undefined || composition.budget.state === "unsupported") {
+		storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
 		return messages;
 	}
+	if (compositionFingerprint(composition) !== cached.compositionFingerprint) {
+		return undefined;
+	}
+	storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
 	return spliceCompanionRecovery(messages, cached);
 }
 
@@ -643,10 +659,12 @@ async function attachCompanionRecovery(
 		return messages;
 	}
 	const editFingerprint = activeHeadEditFingerprint(postHeadEditEntries, head.id);
+	const compFingerprint = compositionFingerprint(composition);
 	if (
 		cached?.kind === "inject" &&
 		cached.headId === head.id &&
-		cached.editFingerprint === editFingerprint
+		cached.editFingerprint === editFingerprint &&
+		cached.compositionFingerprint === compFingerprint
 	) {
 		storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: tipId });
 		return spliceCompanionRecovery(messages, cached);
@@ -665,6 +683,7 @@ async function attachCompanionRecovery(
 			kind: "inject",
 			headId: head.id,
 			editFingerprint,
+			compositionFingerprint: compFingerprint,
 			...built.entry,
 			lastScannedEntryId: tipId,
 		});

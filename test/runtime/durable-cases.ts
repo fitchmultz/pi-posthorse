@@ -3690,6 +3690,41 @@ await test("beforeRequest companion recovery scans incrementally from lastScanne
 		);
 		assert.equal(spoofedResult.messages.length, spoofedMessages.length + 1);
 		assert.ok(JSON.stringify(spoofedResult.messages[3]?.content).includes(AUTO_HANDOFF_PREFIX));
+
+		// Toggling Notes/History availability mid-window under the same head.id must invalidate
+		// the cached recovery text via compositionFingerprint and re-render tool pointers cleanly.
+		let toggledResult: { readonly messages: readonly Message[] } | undefined;
+		onLiveHook = async (liveApi) => {
+			if (toggledResult === undefined) {
+				const withToolsApi = {
+					...liveApi,
+					async agent(ctx: Parameters<typeof liveApi.agent>[0]) {
+						const current = await liveApi.agent(ctx);
+						return { ...current, tools: extension.tools ?? [] };
+					},
+				};
+				toggledResult = await beforeRequestHandler(
+					{ messages: requestMessages },
+					withToolsApi,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("turn 5 done")]);
+		const t5 = await root.submit(
+			{ type: "input", content: "trigger composition toggle" },
+			BACKGROUND_CONTEXT,
+		);
+		await t5.wait(BACKGROUND_CONTEXT);
+		assert.ok(toggledResult !== undefined);
+		const beforeToggleText = JSON.stringify(spoofedResult.messages[3]?.content);
+		const afterToggleText = JSON.stringify(toggledResult.messages[3]?.content);
+		assert.ok(beforeToggleText.includes("unavailable in this composition"), beforeToggleText);
+		assert.ok(
+			afterToggleText.includes("use notes (list/read)") &&
+				afterToggleText.includes("use history (search/read)"),
+			`expected re-rendered recovery pointers after toggling Notes/History mid-window, got:\n${afterToggleText}`,
+		);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
