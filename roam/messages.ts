@@ -1,6 +1,15 @@
 import { formatNumber } from "@earendil-works/pi-roam/v1";
 import { posthorse } from "./plugin.ts";
 
+const historyRoles = new Map<string, { en: string; de: string }>([
+	["user", { en: "User", de: "Nutzer" }],
+	["assistant", { en: "Assistant", de: "Assistent" }],
+	["toolResult", { en: "Tool result", de: "Werkzeugergebnis" }],
+	["compaction", { en: "Compaction", de: "Komprimierung" }],
+	["reset", { en: "Context reset", de: "Kontextwechsel" }],
+	["system", { en: "System", de: "System" }],
+]);
+
 export const messages = posthorse.messages({
 	en: {
 		notes: "Notes",
@@ -10,8 +19,8 @@ export const messages = posthorse.messages({
 		noNotes: "No task notes yet",
 		noMatches: "No matching notes",
 		more: "More results available",
-		partial: (start: string, end: string, total: string) =>
-			`Partial read: characters ${start}–${end} of ${total}.`,
+		pageRange: (start: number, end: number, total: number) =>
+			`Characters ${formatNumber(start)}–${formatNumber(end)} of ${formatNumber(total)}`,
 		tail: (start: number, end: number) =>
 			`Partial read: characters ${formatNumber(start)}–${formatNumber(end)}.`,
 		loading: "Loading notes…",
@@ -59,6 +68,33 @@ export const messages = posthorse.messages({
 		checked: "Checked context budget",
 		checks: (n: number, place: "first" | "later") =>
 			`${place === "first" ? "Checked" : "checked"} context budget${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
+		requestingContext: "Requesting a fresh context",
+		requestedContext: "Requested a fresh context",
+		contextRequests: (n: number, place: "first" | "later") =>
+			`${place === "first" ? "Requested" : "requested"} a fresh context${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
+		handoffHeading: "Handoff",
+		noHandoff: "No handoff provided",
+		showMore: "Show more",
+		showLess: "Show less",
+		usingHistory: "Checking history",
+		usedHistory: "Checked history",
+		historyChecks: (n: number, place: "first" | "later") =>
+			`${place === "first" ? "Checked" : "checked"} history${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
+		searchingHistory: (query: string) =>
+			query === "" ? "Searching history" : `Searching history for ${query}`,
+		searchedHistory: (query: string) =>
+			query === "" ? "Searched history" : `Searched history for ${query}`,
+		readingHistory: (id: string) =>
+			id === "" ? "Reading history entry" : `Reading history entry ${id}`,
+		readHistory: (id: string) =>
+			id === "" ? "Read history entry" : `Read history entry ${id}`,
+		historyMatches: (n: number) => `${formatNumber(n)} ${n === 1 ? "match" : "matches"}`,
+		historyResults: "History search results",
+		moreHistoryMatches: (offset: string) => `More results available (offset ${offset})`,
+		noHistoryMatches: "No matching history entries",
+		noHistoryMatchesOnPage: (n: number) => `No matches on this page (${formatNumber(n)} total)`,
+		historyRole: (role: string) => historyRoles.get(role)?.en ?? role,
+		emptyHistoryEntry: "No text in this entry",
 		usableBudget: "Usable budget",
 		used: "Used",
 		remainingBudget: "Remaining budget",
@@ -155,8 +191,8 @@ export const messages = posthorse.messages({
 		noNotes: "Noch keine Aufgabennotizen",
 		noMatches: "Keine passenden Notizen",
 		more: "Weitere Ergebnisse verfügbar",
-		partial: (start: string, end: string, total: string) =>
-			`Teilweise gelesen: Zeichen ${start}–${end} von ${total}.`,
+		pageRange: (start: number, end: number, total: number) =>
+			`Zeichen ${formatNumber(start)}–${formatNumber(end)} von ${formatNumber(total)}`,
 		tail: (start: number, end: number) =>
 			`Teilweise gelesen: Zeichen ${formatNumber(start)}–${formatNumber(end)}.`,
 		loading: "Notizen werden geladen…",
@@ -204,8 +240,36 @@ export const messages = posthorse.messages({
 			`v${formatNumber(version)} · ${formatNumber(bytes)} ${bytes === 1 ? "Byte" : "Bytes"}`,
 		checking: "Kontextbudget wird geprüft",
 		checked: "Kontextbudget geprüft",
-		checks: (n: number) =>
+		checks: (n: number, _place: "first" | "later") =>
 			n === 1 ? "Kontextbudget geprüft" : `Kontextbudget ${formatNumber(n)}-mal geprüft`,
+		requestingContext: "Neuer Kontext wird angefordert",
+		requestedContext: "Neuen Kontext angefordert",
+		contextRequests: (n: number, place: "first" | "later") =>
+			`${place === "first" ? "Neuen" : "neuen"} Kontext${n === 1 ? "" : ` ${formatNumber(n)}-mal`} angefordert`,
+		handoffHeading: "Übergabe",
+		noHandoff: "Keine Übergabe angegeben",
+		showMore: "Mehr anzeigen",
+		showLess: "Weniger anzeigen",
+		usingHistory: "Verlauf wird geprüft",
+		usedHistory: "Verlauf geprüft",
+		historyChecks: (n: number, _place: "first" | "later") =>
+			`Verlauf${n === 1 ? "" : ` ${formatNumber(n)}-mal`} geprüft`,
+		searchingHistory: (query: string) =>
+			query === "" ? "Verlauf wird durchsucht" : `Verlauf wird nach ${query} durchsucht`,
+		searchedHistory: (query: string) =>
+			query === "" ? "Verlauf durchsucht" : `Verlauf nach ${query} durchsucht`,
+		readingHistory: (id: string) =>
+			id === "" ? "Verlaufseintrag wird gelesen" : `Verlaufseintrag ${id} wird gelesen`,
+		readHistory: (id: string) =>
+			id === "" ? "Verlaufseintrag gelesen" : `Verlaufseintrag ${id} gelesen`,
+		historyMatches: (n: number) => `${formatNumber(n)} Treffer`,
+		historyResults: "Treffer im Verlauf",
+		moreHistoryMatches: (offset: string) => `Weitere Ergebnisse verfügbar (Offset ${offset})`,
+		noHistoryMatches: "Keine passenden Verlaufseinträge",
+		noHistoryMatchesOnPage: (n: number) =>
+			`Keine Treffer auf dieser Seite (${formatNumber(n)} insgesamt)`,
+		historyRole: (role: string) => historyRoles.get(role)?.de ?? role,
+		emptyHistoryEntry: "Dieser Eintrag enthält keinen Text",
 		usableBudget: "Nutzbares Budget",
 		used: "Verwendet",
 		remainingBudget: "Verbleibendes Budget",

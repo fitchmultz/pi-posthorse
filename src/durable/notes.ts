@@ -14,12 +14,14 @@ import {
 } from "../core-contracts.ts";
 import { codePointBoundary, lowerCaseIndexOf, pageEnd } from "../text-boundaries.ts";
 import {
+	type ReadPageDetails,
 	ToolValidationError,
 	buildSnippet,
 	compareNoteIndexEntries,
 	formatBytes,
 	parseNonNegativeInt,
 	parsePositiveInt,
+	readPageResult,
 	textResult,
 } from "./tool-support.ts";
 import type {
@@ -37,6 +39,7 @@ const DEFAULT_MAX_NOTE_BYTES = MAX_NOTE_BYTES;
 const encoder = new TextEncoder();
 
 type NotesOp = "list" | "read" | "search" | "write" | "append";
+type NotesDetails = { readonly conversation: string } & Partial<ReadPageDetails>;
 
 type ParsedNotesArgs = {
 	readonly op: NotesOp;
@@ -168,7 +171,7 @@ function replayReceiptResult(
 	path: string,
 	content: string,
 	contentDigest: string,
-): ToolExecutionResult {
+): ToolExecutionResult<never> {
 	const sameContent =
 		prior.contentDigest !== undefined
 			? prior.contentDigest === contentDigest
@@ -241,7 +244,7 @@ async function handleList(
 	args: ParsedNotesArgs,
 	api: ToolExecutionApi,
 	context: PosthorseContext,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult<never>> {
 	const prefix = parseListPrefix(args.path);
 	const index = await api.snapshot(docs.index, api.conversationId, context);
 	const matching = sortedIndexedNotes(index).filter(
@@ -274,7 +277,7 @@ async function handleRead(
 	args: ParsedNotesArgs,
 	api: ToolExecutionApi,
 	context: PosthorseContext,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult<ReadPageDetails>> {
 	const path = requireValidPath(args.path, "read");
 	const body = await api.snapshot(docs.body, api.conversationId, path, context);
 	if (body === undefined || !body.exists) {
@@ -288,13 +291,8 @@ async function handleRead(
 		);
 	}
 	const end = pageEnd(content, offset, offset + args.limit);
-	const slice = content.slice(offset, end);
 	const header = `${NOTE_RECEIPT.file}${path} (v${body.version}, ${formatBytes(body.bytes)})\n`;
-	const footer =
-		end < content.length
-			? `\n[Showing chars ${formatCount(offset)}-${formatCount(end)} of ${formatCount(content.length)}. Pass offset=${end} to continue.]`
-			: "";
-	return textResult(`${header}${slice}${footer}`);
+	return readPageResult(header, content, offset, end);
 }
 
 async function handleSearch(
@@ -302,7 +300,7 @@ async function handleSearch(
 	args: ParsedNotesArgs,
 	api: ToolExecutionApi,
 	context: PosthorseContext,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult<never>> {
 	const query = presentText(args.query);
 	if (query === undefined) {
 		throw new ToolValidationError('"search" requires a non-empty "query".');
@@ -360,7 +358,7 @@ async function handleWrite(
 	api: ToolExecutionApi,
 	context: PosthorseContext,
 	maxNoteBytes: number,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult<never>> {
 	const path = requireValidPath(args.path, "write");
 	if (args.content === undefined) {
 		throw new ToolValidationError(
@@ -431,7 +429,7 @@ async function handleAppend(
 	api: ToolExecutionApi,
 	context: PosthorseContext,
 	maxNoteBytes: number,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult<never>> {
 	const path = requireValidPath(args.path, "append");
 	if (args.content === undefined || args.content.length === 0) {
 		throw new ToolValidationError('"append" requires non-empty "content".');
@@ -536,7 +534,7 @@ export function createDurableNotesTool(
 	options: { readonly direct: boolean; readonly maxNoteBytes?: number },
 ): PosthorseToolRegistration {
 	const maxNoteBytes = options.maxNoteBytes ?? DEFAULT_MAX_NOTE_BYTES;
-	const base = primitives.defineTool<typeof NOTES_PARAMETERS, { conversation: string }>({
+	const base = primitives.defineTool<typeof NOTES_PARAMETERS, NotesDetails>({
 		name: toolName,
 		description:
 			"Durable conversation-scoped task notes; forks inherit isolated as-of copies. " +
@@ -545,7 +543,8 @@ export function createDurableNotesTool(
 		parameters: NOTES_PARAMETERS,
 		replay: "safe",
 		subject({ op, path, query }: Pick<ParsedNotesArgs, "op" | "path" | "query">, outcome) {
-			const target = { op, ...outcome?.details };
+			const conversation = outcome?.details?.conversation;
+			const target = { op, ...(conversation === undefined ? {} : { conversation }) };
 			const subject = {
 				...target,
 				...(path === undefined ? {} : { path }),
@@ -555,7 +554,7 @@ export function createDurableNotesTool(
 			return JSON.stringify(subject).length <= 1_024 ? subject : target;
 		},
 		async execute(rawArgs, api, context) {
-			let result: ToolExecutionResult;
+			let result: ToolExecutionResult<ReadPageDetails>;
 			try {
 				const args = parseNotesArgs(rawArgs);
 				switch (args.op) {
@@ -581,7 +580,10 @@ export function createDurableNotesTool(
 				}
 				result = textResult(error.message, true);
 			}
-			return { ...result, details: { conversation: String(api.conversationId) } };
+			return {
+				...result,
+				details: { ...result.details, conversation: String(api.conversationId) },
+			};
 		},
 	});
 	return options.direct ? { ...base, direct: true } : base;

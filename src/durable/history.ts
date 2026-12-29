@@ -24,6 +24,7 @@ import {
 	buildSnippet,
 	parseNonNegativeInt,
 	parsePositiveInt,
+	readPageResult,
 	textResult,
 } from "./tool-support.ts";
 import type {
@@ -334,12 +335,7 @@ async function handleRead(
 		);
 	}
 	const end = pageEnd(text, offset, offset + args.limit);
-	const slice = text.slice(offset, end);
-	const footer =
-		end < text.length
-			? `\n[Showing chars ${formatCount(offset)}-${formatCount(end)} of ${formatCount(text.length)}. Pass offset=${end} to continue.]`
-			: "";
-	return textResult(`${header}${slice}${footer}`);
+	return readPageResult(header, text, offset, end);
 }
 
 const HISTORY_PARAMETERS = {

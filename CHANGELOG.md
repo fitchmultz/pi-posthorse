@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Roam counts audio, video, and document attachments in context usage and shows handoff and history details for Posthorse tool calls.
+- Paginated note and history reads use the same character ranges in Roam and Durable while keeping continuation offsets unchanged.
+
 ## 0.10.114 - 2026-12-29
 
 <!-- npm-release:unreleased:start -->

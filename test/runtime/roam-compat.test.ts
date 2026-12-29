@@ -365,10 +365,11 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		const translations = (await host.registry(api.Translations, ctx)).value;
 		const language = api.createLanguage("en", translations, (error) => errors.push(error));
 		const german = api.createLanguage("de", translations, (error) => errors.push(error));
+		const activeLanguage = api.hostLanguage(host);
 		function render(message: MessageData | string | undefined) {
 			return message === undefined || typeof message === "string"
 				? message
-				: api.renderMessage(message, language);
+				: api.renderMessage(message, activeLanguage.read() ?? language);
 		}
 		assert.equal(render(settingsPage.title), "Posthorse settings");
 		assert.ok(settingsPage.title !== undefined);
@@ -408,7 +409,12 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			"ideas.md",
 		]);
 		assert.deepEqual(pane.pieceOf({ conversation: "1" }), [".posthorse-notes-1"]);
-		assert.deepEqual([...cards.keys()].toSorted(), ["get_context_remaining", "notes"]);
+		assert.deepEqual([...cards.keys()].toSorted(), [
+			"get_context_remaining",
+			"history",
+			"new_context",
+			"notes",
+		]);
 		const id: unknown = "12345678-1234-4234-8234-123456789012";
 		assertRoamValue(roam, api.SessionId, id);
 		const session = id;
@@ -459,6 +465,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			running: string,
 			done: string,
 			target?: string,
+			receipt?: { description?: string; details?: ToolCall["details"] },
 		) {
 			const card = cards.get(name)?.value.card;
 			assert.ok(card);
@@ -471,15 +478,16 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				output,
 				images: [],
 				diagnostics: [],
+				...(receipt?.details === undefined ? {} : { details: receipt.details }),
 			};
 			assert.equal(card.running?.(call).kind, kind);
 			assert.equal(render(card.running(call).verb), running);
 			assert.equal(card.describe?.(call).kind, kind);
 			assert.equal(render(card.describe(call).verb), done);
-			if (name === "notes") {
+			if (name === "notes" || name === "history") {
 				assert.equal(card.running(call).object, target);
 				assert.equal(card.describe(call).object, target);
-				assert.equal(card.description?.(call), undefined);
+				assert.equal(render(card.description?.(call)), receipt?.description);
 			} else {
 				assert.equal(render(card.description?.(call)), target);
 			}
@@ -539,24 +547,62 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			check(
 				"notes",
 				{ op: "read", path },
-				"File: task.md (v3, 13 bytes)\nPlan\n[Showing chars 0-4 of 13. Pass offset=4 to continue.]",
+				"File: task.md (v3, 13 bytes)\nPlan\n[Showing chars 1-4 of 13; continue with offset 4]",
 				"read",
 				"Reading task note",
 				"Read task note",
 				path,
+				{ details: { page: { offset: 0, end: 4, total: 13 } } },
 			),
-			/v3 · 13 bytes.*Plan.*Partial read: characters 1–4 of 13\.<\/footer>/su,
+			/v3 · 13 bytes.*Plan.*Characters 1–4 of 13<\/footer>/su,
 		);
-		const tail = check(
+		const quotedFooter = "[Showing chars 1-4 of 13; continue with offset 4]";
+		const quotedBody = `Plan\n${quotedFooter}`;
+		for (const [offset, details] of [
+			[0, undefined],
+			[0, { page: { offset: 0, end: quotedBody.length, total: quotedBody.length } }],
+			[9, undefined],
+		] as const) {
+			const html = check(
+				"notes",
+				{ op: "read", path, offset },
+				`File: task.md (v3, ${offset + quotedBody.length} bytes)\n${quotedBody}`,
+				"read",
+				"Reading task note",
+				"Read task note",
+				path,
+				{ details },
+			);
+			assert.ok(html.replace(/<[^>]+>/gu, "").includes(quotedFooter), html);
+			if (offset > 0) {
+				assert.match(html, /<footer[^>]*>Partial read: characters 10–63\.<\/footer>/u);
+			} else {
+				assert.doesNotMatch(html, /<footer\b/u);
+			}
+		}
+		const legacyReceipt = "[Showing chars 4-8 of 13. Pass offset=8 to continue.]";
+		const legacyPage = check(
 			"notes",
-			{ op: "read", path, offset: 9 },
-			"File: task.md (v3, 13 bytes)\nDone",
+			{ op: "read", path, offset: 4 },
+			`File: task.md (v3, 13 bytes)\nPlan\n${legacyReceipt}`,
 			"read",
 			"Reading task note",
 			"Read task note",
 			path,
 		);
-		assert.match(tail, /Done.*Partial read: characters 10–13\.<\/footer>/su);
+		assert.ok(legacyPage.replace(/<[^>]+>/gu, "").includes(`Plan${legacyReceipt}`), legacyPage);
+		assert.doesNotMatch(legacyPage, /<footer\b/u);
+		const tail = check(
+			"notes",
+			{ op: "read", path, offset: 9 },
+			"File: task.md (v3, 13 bytes)\nDone\n[Showing chars 10-13 of 13]",
+			"read",
+			"Reading task note",
+			"Read task note",
+			path,
+			{ details: { page: { offset: 9, end: 13, total: 13 } } },
+		);
+		assert.match(tail, /Done.*Characters 10–13 of 13<\/footer>/su);
 		const pastEnd = "Offset 500 is past the end of task.md (13 chars). Restart with offset 0.";
 		const notice = check(
 			"notes",
@@ -568,7 +614,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			path,
 		);
 		assert.ok(notice.includes(pastEnd), notice);
-		assert.doesNotMatch(notice, /Partial read|<footer|<p>/u);
+		assert.doesNotMatch(notice, /Characters|<footer|<p>/u);
 		assert.match(
 			check(
 				"notes",
@@ -634,8 +680,128 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			render(cards.get("get_context_remaining")?.value.card.summary?.(1, "later").message),
 			"checked context budget",
 		);
-		assert.equal(cards.has("new_context"), false);
-		assert.equal(cards.has("history"), false);
+		assert.match(
+			check(
+				"new_context",
+				{ handoff: "Read task.md.\nThen run the checks." },
+				"Reset requested.",
+				"agent",
+				"Requesting a fresh context",
+				"Requested a fresh context",
+			),
+			/<article\b.*Handoff.*Read task\.md\.\nThen run the checks\..*<\/article>/su,
+		);
+		assert.match(
+			check(
+				"new_context",
+				{},
+				"Reset requested.",
+				"agent",
+				"Requesting a fresh context",
+				"Requested a fresh context",
+			),
+			/No handoff provided/u,
+		);
+		for (const [locale, copy] of [
+			[
+				language,
+				{
+					user: "User",
+					assistant: "Assistant",
+					more: "More results available (offset 1020)",
+					noMatches: "No matching history entries",
+					noMatchesOnPage: "No matches on this page (2,222 total)",
+					pageRange: "Characters 5–8 of 2,222",
+				},
+			],
+			[
+				german,
+				{
+					user: "Nutzer",
+					assistant: "Assistent",
+					more: "Weitere Ergebnisse verfügbar (Offset 1020)",
+					noMatches: "Keine passenden Verlaufseinträge",
+					noMatchesOnPage: "Keine Treffer auf dieser Seite (2.222 insgesamt)",
+					pageRange: "Zeichen 5–8 von 2.222",
+				},
+			],
+		] as const) {
+			activeLanguage.set(locale);
+			const t = messages.in(locale);
+			const search = check(
+				"history",
+				{ operation: "search", query: "upload", offset: 1_018 },
+				"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=1020 to continue.]",
+				"search",
+				t("searchingHistory", "upload"),
+				t("searchedHistory", "upload"),
+				"upload",
+				{ description: t("historyMatches", 2) },
+			);
+			assert.match(
+				search,
+				/<article\b.*<ul\b.*<li\b.*#42.*upload a new test file.*<li\b.*#38.*upload succeeded/su,
+			);
+			assert.ok(search.includes(`>${copy.user}<`), search);
+			assert.ok(search.includes(`>${copy.assistant}<`), search);
+			assert.ok(search.includes(`>${copy.more}<`), search);
+			assert.doesNotMatch(search, /Pass offset=/u);
+			for (const [offset, output, emptyMessage] of [
+				[0, 'No history entries match "upload".', copy.noMatches],
+				[3_000, "No matches at offset 3,000 (2,222 total).", copy.noMatchesOnPage],
+			] as const) {
+				const empty = check(
+					"history",
+					{ op: "search", query: "upload", offset },
+					output,
+					"search",
+					t("searchingHistory", "upload"),
+					t("searchedHistory", "upload"),
+					"upload",
+					{ description: t("historyMatches", 0) },
+				);
+				assert.match(empty, /<article\b/u);
+				assert.ok(empty.includes(`>${emptyMessage}<`), empty);
+				assert.doesNotMatch(empty, /<ul\b|No history entries match|No matches at offset/u);
+			}
+			const entry = check(
+				"history",
+				{ operation: "read", id: "42", offset: 4 },
+				"Entry #42 [user]\nad a\n[Showing chars 5-8 of 2,222; continue with offset 8]",
+				"read",
+				t("readingHistory", "#42"),
+				t("readHistory", "#42"),
+				"#42",
+				{
+					description: copy.pageRange,
+					details: { page: { offset: 4, end: 8, total: 2_222 } },
+				},
+			);
+			assert.match(entry, /<article\b.*>Entry #42 \[user\]<.*>ad a<\/div>/su);
+			assert.ok(entry.includes(`>${copy.pageRange}<`), entry);
+			assert.doesNotMatch(entry, /continue with offset/u);
+		}
+		activeLanguage.set(language);
+		assert.equal(
+			check(
+				"history",
+				{ op: "search", query: "upload" },
+				"",
+				"search",
+				"Searching history for upload",
+				"Searched history for upload",
+				"upload",
+			),
+			"",
+			"Roam supplies the missing-output notice for nested calls",
+		);
+		assert.equal(deT("searchedHistory", "Upload"), "Verlauf nach Upload durchsucht");
+		assert.equal(deT("readHistory", "#42"), "Verlaufseintrag #42 gelesen");
+		assert.equal(deT("historyMatches", 2), "2 Treffer");
+		assert.equal(deT("pageRange", 5, 8, 2222), "Zeichen 5–8 von 2.222");
+		assert.equal(deT("requestedContext"), "Neuen Kontext angefordert");
+		assert.equal(deT("handoffHeading"), "Übergabe");
+		assert.equal(deT("noHandoff"), "Keine Übergabe angegeben");
 		function budget(output: string, description?: string) {
 			return check(
 				"get_context_remaining",
@@ -1019,6 +1185,134 @@ await test("posthorse.json updates Roam's compaction settings and budget without
 	}
 });
 
+await test("Roam reports the occupancy of audio, video, and documents in a fresh context", async (roam) => {
+	const worker = await import("@earendil-works/pi-roam/v1/worker");
+	const { createRoamPosthorse } = await import("../../roam/worker.ts");
+	const { Harness, MemoryStorage, ResetEntry, createRegistry, defineExtension, wrapTool } =
+		roam.durable;
+	const ctx = BACKGROUND_CONTEXT;
+	const pdfWithoutPageCount = Buffer.alloc(10 * 1024 * 1024);
+	pdfWithoutPageCount.write("%PDF-1.7\n");
+	pdfWithoutPageCount.write("\n%%EOF\n", pdfWithoutPageCount.length - 7);
+	const faux = fauxProvider({
+		models: [{ id: "gemini-3-pro-preview", contextWindow: 100_000 }],
+	});
+	const model = faux.getModel();
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const extension = createRoamPosthorse(worker).createExtension();
+	const budget = extension.tools?.find((tool) => tool.name === "get_context_remaining");
+	assert.ok(budget);
+	const registry = createRegistry();
+	registry.install(extension);
+	registry.install(
+		defineExtension({
+			name: "restored-context",
+			wraps: [
+				wrapTool(budget, (tool) => ({
+					...tool,
+					async execute(args, api, context) {
+						// A restored head can contain media written by Fitch Pi, beyond the
+						// official 1.12 SDK's compile-time Message types. No usage has measured it.
+						await api.commit(async (tx) => {
+							await Reflect.apply(tx.appendEntry.bind(tx), undefined, [
+								api.conversationId,
+								{
+									kind: ResetEntry.kind,
+									head: "self",
+									model: [
+										{
+											role: "user",
+											timestamp: 1,
+											content: [
+												{
+													type: "audio",
+													mimeType: "audio/wav",
+													data: Buffer.from(
+														"RIFF\x04\0\0\0WAVE",
+													).toString("base64"),
+													durationSec: 60,
+												},
+												{
+													type: "video",
+													mimeType: "video/mp4",
+													data: Buffer.from(
+														"\0\0\0\x10ftypisom\0\0\0\0",
+													).toString("base64"),
+													durationSec: 90,
+													options: { startSec: 15, endSec: 75 },
+												},
+												{
+													type: "document",
+													mimeType: "application/pdf",
+													data: Buffer.from("%PDF-1.7\n%%EOF\n").toString(
+														"base64",
+													),
+													pageCount: 30,
+													options: { startPage: 4, endPage: 23 },
+												},
+												{
+													type: "document",
+													mimeType: "application/pdf",
+													filename: "legacy.pdf",
+													data: pdfWithoutPageCount.toString("base64"),
+													size: pdfWithoutPageCount.length,
+												},
+												{
+													type: "document",
+													mimeType: "application/pdf",
+													data: Buffer.from(
+														"%PDF-1.7\n%%EOF\n".padEnd(7_000),
+													).toString("base64"),
+													size: 7_000,
+													pageCount: 2,
+													options: { startPage: 3 },
+												},
+												{
+													type: "audio",
+													mimeType: "audio/mpeg",
+													data: Buffer.from("ID3").toString("base64"),
+												},
+											],
+										},
+									],
+								},
+							]);
+						}, context);
+						return tool.execute(args, api, context);
+					},
+				})),
+			],
+		}),
+	);
+	const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
+	try {
+		const root = await harness.root(ctx);
+		await root.configure({ model: { provider: model.provider, modelId: model.id } }, ctx);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall(budget.name, {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("checked"),
+		]);
+		const turn = await root.submit({ type: "input", content: "budget" }, ctx);
+		await turn.wait(ctx);
+		const { items } = await root.entries({}, 20, undefined, ctx);
+		const result = items
+			.flatMap((entry) => entry.model ?? [])
+			.find((message) => message.role === "toolResult" && message.toolName === budget.name);
+		assert.ok(
+			result?.role === "toolResult" && !result.isError,
+			JSON.stringify(result ?? items.map(({ kind }) => kind)),
+		);
+		const output = result.content
+			.map((part) => (part.type === "text" ? part.text : ""))
+			.join("");
+		const expected = Reflect.has(worker, "estimateContentTokens") ? "34,600" : "34,635";
+		assert.ok(output.split("\n").includes(`Active context usage: ${expected} tokens`), output);
+	} finally {
+		await harness.close(ctx);
+	}
+});
+
 await test("Roam reports provider summary only when its worker supports the requested scope", async (roam) => {
 	const worker = await import("@earendil-works/pi-roam/v1/worker");
 	const { createRoamPosthorse } = await import("../../roam/worker.ts");
@@ -1217,6 +1511,21 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 				],
 				{ stopReason: "toolUse" },
 			),
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "read", path: "roam.md", limit: 4 },
+						{ id: "page1" },
+					),
+					fauxToolCall(
+						"notes",
+						{ op: "read", path: "roam.md", offset: 4 },
+						{ id: "page2" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
 			fauxAssistantMessage("roam ready"),
 		]);
 		const settled = await harness.ask("Check posthorse in Roam", ctx);
@@ -1225,6 +1534,13 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		const notesWrite = results.find((item) => item.tool === "notes");
 		assert.ok(notesWrite !== undefined);
 		assert.equal(notesWrite.isError, false);
+		const pages = results.filter(
+			(item) => item.tool === "notes" && item.text.startsWith("File:"),
+		);
+		assert.deepEqual(pages.map((page) => page.text).toSorted(), [
+			"File: roam.md (v1, 13 bytes)\n-state-v1\n[Showing chars 5-13 of 13]",
+			"File: roam.md (v1, 13 bytes)\nroam\n[Showing chars 1-4 of 13; continue with offset 4]",
+		]);
 		await roam.api.until(
 			list.note,
 			(value) =>
@@ -1259,6 +1575,24 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 
 		// Fork isolation: fork updates roam.md without changing root.
 		const rootEntries = (await root.entries({}, 20, undefined, ctx)).items;
+		const pageDetails = rootEntries
+			.flatMap((entry) => entry.model ?? [])
+			.flatMap((message) => {
+				if (message.role !== "toolResult" || message.toolName !== "notes") {
+					return [];
+				}
+				const { details } = message;
+				return typeof details === "object" && details !== null && "page" in details
+					? [details.page]
+					: [];
+			});
+		assert.deepEqual(
+			new Set(pageDetails),
+			new Set([
+				{ offset: 0, end: 4, total: 13 },
+				{ offset: 4, end: 13, total: 13 },
+			]),
+		);
 		const forkAt = rootEntries[0]?.id;
 		assert.ok(forkAt !== undefined);
 		const fork = await root.fork(forkAt, { ownership: { kind: "ownerless" } }, ctx);
