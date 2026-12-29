@@ -5234,6 +5234,365 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 			await harness.close(BACKGROUND_CONTEXT);
 		}
 	}
+
+	// Round-2 #3: [toolUse, toolResult(error), assistant(length)] classifies as [error], NOT [pending error].
+	{
+		const lengthErrorSummary = buildDurableRecoveryRecord({
+			entries: [],
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "Run check" }], timestamp: 100 },
+				fauxAssistantMessage(
+					[fauxToolCall("bash", { command: "npm test" }, { id: "lc1" })],
+					{
+						stopReason: "toolUse",
+					},
+				),
+				{
+					role: "toolResult",
+					toolCallId: "lc1",
+					toolName: "bash",
+					content: [{ type: "text", text: "LENGTH_FOLLOWED_ERROR: failed" }],
+					isError: true,
+					timestamp: 102,
+				},
+				fauxAssistantMessage("partial explanation", { stopReason: "length" }),
+			],
+			notesIndex: undefined,
+			notesToolName: "notes",
+			historyPointer: "use history (search/read) to inspect earlier entries",
+			maxChars: 2_000,
+		});
+		assert.ok(lengthErrorSummary.includes("- [error] bash"), lengthErrorSummary);
+		assert.equal(lengthErrorSummary.includes("[pending error]"), false, lengthErrorSummary);
+	}
+
+	// Round-2 #2: ContextEdits targeting head.id invalidate cached skip and toggle Posthorse-head detection.
+	{
+		const { faux, models } = makeModels(16_000);
+		const compaction: CompactionSettings = {
+			enabled: true,
+			reserveTokens: 2_000,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+		};
+		const extension = makeExtension({ compaction, models });
+		const beforeRequestReg = extension.hooks?.find(
+			(entry) => entry.task === GenerationTask.definition.name,
+		);
+		assert.ok(beforeRequestReg && hasBeforeRequest(beforeRequestReg.handlers));
+		const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+		let onHook:
+			| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+			| undefined;
+		const spy = defineExtension({
+			name: "head-edit-spy",
+			tools: extension.tools ?? [],
+			hooks: [
+				hook(GenerationTask, {
+					async beforeRequest(_req, api) {
+						await onHook?.(api);
+					},
+				}),
+			],
+		});
+		const harness = await makeHarness(new MemoryStorage(), [spy], models, compaction);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			const headEntry = await root.commit(async (tx) => {
+				await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "HEAD_EDIT_OWNER_GOAL" }],
+							timestamp: 1_000,
+						},
+					],
+				});
+				const kept = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "kept" }],
+							timestamp: 1_100,
+						},
+					],
+				});
+				return tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: kept.id,
+					model: [
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: `${DURABLE_SUMMARY_PREFIX}${AUTO_HANDOFF_PREFIX}\nOriginal Posthorse record${DURABLE_SUMMARY_SUFFIX}`,
+								},
+							],
+							timestamp: 1_200,
+						},
+					],
+					data: { reason: "threshold" },
+				});
+			}, BACKGROUND_CONTEXT);
+			const nativeSummaryMsg: Message = {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: `${DURABLE_SUMMARY_PREFIX}Replaced native summary${DURABLE_SUMMARY_SUFFIX}`,
+					},
+				],
+				timestamp: 1_200,
+			};
+			const posthorseSummaryMsg: Message = {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: `${DURABLE_SUMMARY_PREFIX}${AUTO_HANDOFF_PREFIX}\nReplaced Posthorse record${DURABLE_SUMMARY_SUFFIX}`,
+					},
+				],
+				timestamp: 1_200,
+			};
+
+			// Step A: Original head IS a Posthorse head -> skips and caches "skip".
+			let stepAResult: { readonly messages: readonly Message[] } | undefined;
+			let ranA = false;
+			onHook = async (liveApi) => {
+				if (!ranA) {
+					ranA = true;
+					stepAResult = await beforeRequestHandler(
+						{
+							messages: [
+								{ role: "system", content: "", timestamp: 1_200 },
+								posthorseSummaryMsg,
+								{
+									role: "user",
+									content: [{ type: "text", text: "kept" }],
+									timestamp: 1_100,
+								},
+							],
+						},
+						liveApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("a")]);
+			await (
+				await root.submit({ type: "input", content: "a" }, BACKGROUND_CONTEXT)
+			).wait(BACKGROUND_CONTEXT);
+			assert.equal(stepAResult, undefined, "Posthorse head must skip");
+
+			// Step B: ContextEdit replaces head.id with a generic native summary -> invalidates cached skip and injects recovery!
+			const replaceToNative = await root.submit(
+				{
+					type: "write",
+					entry: {
+						kind: "pi.user",
+						edits: [
+							{
+								target: headEntry.id,
+								action: "replace",
+								messages: [nativeSummaryMsg],
+							},
+						],
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			await replaceToNative.wait(BACKGROUND_CONTEXT);
+			let stepBResult: { readonly messages: readonly Message[] } | undefined;
+			let ranB = false;
+			onHook = async (liveApi) => {
+				if (!ranB) {
+					ranB = true;
+					stepBResult = await beforeRequestHandler(
+						{
+							messages: [
+								{ role: "system", content: "", timestamp: 1_200 },
+								nativeSummaryMsg,
+								{
+									role: "user",
+									content: [{ type: "text", text: "kept" }],
+									timestamp: 1_100,
+								},
+							],
+						},
+						liveApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("b")]);
+			await (
+				await root.submit({ type: "input", content: "b" }, BACKGROUND_CONTEXT)
+			).wait(BACKGROUND_CONTEXT);
+			assert.ok(
+				stepBResult !== undefined,
+				"replacing Posthorse head with native must inject",
+			);
+			assert.ok(
+				JSON.stringify(stepBResult.messages[3]?.content).includes("HEAD_EDIT_OWNER_GOAL"),
+			);
+
+			// Step C: ContextEdit replaces head.id back to a Posthorse head -> must skip without duplicating!
+			const replaceToPosthorse = await root.submit(
+				{
+					type: "write",
+					entry: {
+						kind: "pi.user",
+						edits: [
+							{
+								target: headEntry.id,
+								action: "replace",
+								messages: [posthorseSummaryMsg],
+							},
+						],
+					},
+				},
+				BACKGROUND_CONTEXT,
+			);
+			await replaceToPosthorse.wait(BACKGROUND_CONTEXT);
+			let stepCResult: { readonly messages: readonly Message[] } | undefined;
+			let ranC = false;
+			onHook = async (liveApi) => {
+				if (!ranC) {
+					ranC = true;
+					stepCResult = await beforeRequestHandler(
+						{
+							messages: [
+								{ role: "system", content: "", timestamp: 1_200 },
+								posthorseSummaryMsg,
+								{
+									role: "user",
+									content: [{ type: "text", text: "kept" }],
+									timestamp: 1_100,
+								},
+							],
+						},
+						liveApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("c")]);
+			await (
+				await root.submit({ type: "input", content: "c" }, BACKGROUND_CONTEXT)
+			).wait(BACKGROUND_CONTEXT);
+			assert.equal(
+				stepCResult,
+				undefined,
+				"replacing native head with Posthorse head must not duplicate recovery",
+			);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
+
+	// Round-2 #1: beforeCompact loads edits from intermediate older head markers in [priorHead, firstKept).
+	{
+		const { models } = makeModels(16_000);
+		const compaction: CompactionSettings = {
+			enabled: true,
+			reserveTokens: 2_000,
+			keepRecentTokens: 60,
+			backgroundTokens: 0,
+		};
+		const harness = await makeHarness(
+			new MemoryStorage(),
+			[
+				makeExtension({
+					compaction,
+					models,
+					peer: {
+						...createDefaultPeerCapabilities("durable"),
+						compaction: { mode: "all" },
+					},
+				}),
+			],
+			models,
+			compaction,
+		);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			await root.commit(async (tx) => {
+				const originalUser = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "PRE_INTERMEDIATE_ORIGINAL" }],
+							timestamp: 1_000,
+						},
+					],
+				});
+				// Intermediate older head marker replacing originalUser with REPLACED_BY_INTERMEDIATE_HEAD.
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: originalUser.id,
+					edits: [
+						{
+							target: originalUser.id,
+							action: "replace",
+							messages: [
+								{
+									role: "user",
+									content: [
+										{ type: "text", text: "REPLACED_BY_INTERMEDIATE_HEAD" },
+									],
+									timestamp: 1_000,
+								},
+							],
+						},
+					],
+					data: { reason: "threshold" },
+				});
+				// Newer prior head keeping originalUser alive; selectActive() will drop the intermediate head above.
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: originalUser.id,
+					data: { reason: "threshold" },
+				});
+				await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: `TAIL_KEEP ${"pad ".repeat(80)}` }],
+							timestamp: 2_000,
+						},
+					],
+				});
+			}, BACKGROUND_CONTEXT);
+			const taskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+			await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+			const latestCompaction = (await allEntries(root)).findLast((entry) =>
+				CompactionEntry.is(entry),
+			);
+			assert.ok(latestCompaction !== undefined);
+			const text = JSON.stringify(latestCompaction.model ?? []);
+			assert.ok(text.includes(AUTO_HANDOFF_PREFIX), text);
+			assert.ok(
+				text.includes("REPLACED_BY_INTERMEDIATE_HEAD"),
+				`expected beforeCompact to honor intermediate older head marker replace edit, got:\n${text}`,
+			);
+			assert.equal(text.includes("PRE_INTERMEDIATE_ORIGINAL"), false, text);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
 });
 
 await test("default Durable extension options resolve the host default compaction reserve", async () => {

@@ -11,7 +11,7 @@ const MAX_NOTABLE_OUTCOMES = 4;
 
 const FILE_TOOLS = new Set(["read", "edit", "write", "apply_patch", "replace_text", "write_files"]);
 const QUIET_OUTCOME_TOOLS = new Set([...FILE_TOOLS, "notes", "get_context_remaining", "history"]);
-const INCOMPLETE_STOPS = new Set(["error", "aborted", "length"]);
+const INCOMPLETE_STOPS = new Set(["error", "aborted", "deferred"]);
 
 type ToolCallMeta = {
 	readonly name: string;

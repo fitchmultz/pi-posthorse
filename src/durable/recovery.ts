@@ -665,6 +665,18 @@ export async function resolveRecoveryComposition(
 	};
 }
 
+function editScanStart(
+	entries: readonly EntryRecord[],
+	firstKept: Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"],
+): Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"] {
+	const first = entries[0];
+	if (first === undefined) {
+		return firstKept;
+	}
+	const candidate = first.head ?? first.id;
+	return candidate < firstKept ? candidate : firstKept;
+}
+
 async function resolveRecoverySummary(
 	compaction: Parameters<CompactionHooks["beforeCompact"]>[0],
 	api: HookApi,
@@ -683,7 +695,11 @@ async function resolveRecoverySummary(
 		composition?.notesAvailable === true && negotiated.registerNotesTool
 			? loadNotesIndexSnapshot(api, docs, compaction.firstKept, context)
 			: Promise.resolve(undefined),
-		loadPostCutEditEntries(api, compaction.firstKept, context),
+		loadPostCutEditEntries(
+			api,
+			editScanStart(compaction.entries, compaction.firstKept),
+			context,
+		),
 	]);
 	const candidate = buildDurableRecoveryRecord({
 		messages: compaction.messages,

@@ -176,6 +176,25 @@ function hasHeadAffectingEdit(entry: EntryRecord, headId: EntryId): boolean {
 	return entry.edits?.some((edit) => edit.target <= headId) === true;
 }
 
+function hasExactTargetEdit(entry: EntryRecord, targetId: EntryId): boolean {
+	return entry.edits?.some((edit) => edit.target === targetId) === true;
+}
+
+function latestEditForTarget(
+	entries: readonly EntryRecord[],
+	targetId: EntryId,
+): ContextEdit | undefined {
+	let found: ContextEdit | undefined;
+	for (const entry of entries) {
+		for (const edit of entry.edits ?? []) {
+			if (edit.target === targetId) {
+				found = edit;
+			}
+		}
+	}
+	return found;
+}
+
 async function scanDeltaSince(
 	api: HookApi,
 	cached: ConversationRecoveryState,
@@ -202,6 +221,9 @@ async function scanDeltaSince(
 				return { kind: "rescan" };
 			}
 			if (cached.kind === "inject" && hasHeadAffectingEdit(entry, cached.headId)) {
+				return { kind: "rescan" };
+			}
+			if (cached.kind === "skip" && hasExactTargetEdit(entry, cached.headId)) {
 				return { kind: "rescan" };
 			}
 		}
@@ -649,8 +671,10 @@ async function resolveIncrementalCacheHit(
 	return spliceCompanionRecovery(messages, cached);
 }
 
-function hasPosthorseRecoveryHead(head: EntryRecord): boolean {
-	const firstUser = head.model?.find((message) => message.role === "user");
+function hasPosthorseRecoveryHead(head: EntryRecord, headEdit: ContextEdit | undefined): boolean {
+	const firstUser = applyEntryContribution(head, headEdit).find(
+		(message) => message.role === "user",
+	);
 	if (firstUser === undefined) {
 		return false;
 	}
@@ -660,6 +684,7 @@ function hasPosthorseRecoveryHead(head: EntryRecord): boolean {
 
 function isInterceptableCompactionHead(
 	head: EntryRecord,
+	headEdit: ContextEdit | undefined,
 	negotiated: NegotiatedPosthorseComposition,
 ): head is EntryRecord & { readonly head: EntryId } {
 	if (head.head === undefined || head.kind !== "pi.compaction") {
@@ -669,7 +694,7 @@ function isInterceptableCompactionHead(
 	if (reason === undefined || !shouldInterceptCompaction(reason, negotiated)) {
 		return false;
 	}
-	return !hasPosthorseRecoveryHead(head);
+	return !hasPosthorseRecoveryHead(head, headEdit);
 }
 
 async function attachCompanionRecovery(
@@ -704,7 +729,8 @@ async function attachCompanionRecovery(
 		return messages;
 	}
 	const { head, postHeadEditEntries, tipId } = latest;
-	if (!isInterceptableCompactionHead(head, env.negotiated)) {
+	const headEdit = latestEditForTarget(postHeadEditEntries, head.id);
+	if (!isInterceptableCompactionHead(head, headEdit, env.negotiated)) {
 		storeLru(env.cache, convKey, {
 			kind: "skip",
 			headId: head.id,
