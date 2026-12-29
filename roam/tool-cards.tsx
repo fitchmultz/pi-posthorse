@@ -194,16 +194,20 @@ function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 	const newline = call.output.indexOf("\n");
 	const body = newline < 0 ? "" : call.output.slice(newline + 1);
 	const page = readPage(body, call.details);
+	const text = page?.text ?? body;
+	let caption: string | undefined;
+	if (page !== undefined && text !== "" && (page.start > 1 || page.end < page.total)) {
+		caption = t("pageRange", page.start, page.end, page.total);
+	} else if (page === undefined && text !== "") {
+		const offset = call.args.kind === "object" ? call.args.value.offset : undefined;
+		if (typeof offset === "number" && offset > 0) {
+			caption = t("tail", offset + 1, offset + text.length);
+		}
+	}
 	return (
 		<>
-			<NoteText text={page?.text ?? body} path={path} />
-			{page !== undefined &&
-				page.text !== "" &&
-				(page.start > 1 || page.end < page.total) && (
-					<footer className={styles.meta}>
-						{t("pageRange", page.start, page.end, page.total)}
-					</footer>
-				)}
+			<NoteText text={text} path={path} />
+			{caption !== undefined && <footer className={styles.meta}>{caption}</footer>}
 		</>
 	);
 }

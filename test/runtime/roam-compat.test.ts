@@ -558,14 +558,15 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		);
 		const quotedFooter = "[Showing chars 1-4 of 13; continue with offset 4]";
 		const quotedBody = `Plan\n${quotedFooter}`;
-		for (const details of [
-			undefined,
-			{ page: { offset: 0, end: quotedBody.length, total: quotedBody.length } },
-		]) {
+		for (const [offset, details] of [
+			[0, undefined],
+			[0, { page: { offset: 0, end: quotedBody.length, total: quotedBody.length } }],
+			[9, undefined],
+		] as const) {
 			const html = check(
 				"notes",
-				{ op: "read", path },
-				`File: task.md (v3, ${quotedBody.length} bytes)\n${quotedBody}`,
+				{ op: "read", path, offset },
+				`File: task.md (v3, ${offset + quotedBody.length} bytes)\n${quotedBody}`,
 				"read",
 				"Reading task note",
 				"Read task note",
@@ -573,7 +574,11 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				{ details },
 			);
 			assert.ok(html.replace(/<[^>]+>/gu, "").includes(quotedFooter), html);
-			assert.doesNotMatch(html, /<footer\b/u);
+			if (offset > 0) {
+				assert.match(html, /<footer[^>]*>Partial read: characters 10–63\.<\/footer>/u);
+			} else {
+				assert.doesNotMatch(html, /<footer\b/u);
+			}
 		}
 		const tail = check(
 			"notes",

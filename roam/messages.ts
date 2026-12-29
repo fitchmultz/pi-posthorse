@@ -21,6 +21,8 @@ export const messages = posthorse.messages({
 		more: "More results available",
 		pageRange: (start: number, end: number, total: number) =>
 			`Characters ${formatNumber(start)}–${formatNumber(end)} of ${formatNumber(total)}`,
+		tail: (start: number, end: number) =>
+			`Partial read: characters ${formatNumber(start)}–${formatNumber(end)}.`,
 		loading: "Loading notes…",
 		unavailable: "Notes aren’t available",
 		unavailableWhy: (why: string) => `Notes aren’t available: ${why}`,
@@ -191,6 +193,8 @@ export const messages = posthorse.messages({
 		more: "Weitere Ergebnisse verfügbar",
 		pageRange: (start: number, end: number, total: number) =>
 			`Zeichen ${formatNumber(start)}–${formatNumber(end)} von ${formatNumber(total)}`,
+		tail: (start: number, end: number) =>
+			`Teilweise gelesen: Zeichen ${formatNumber(start)}–${formatNumber(end)}.`,
 		loading: "Notizen werden geladen…",
 		unavailable: "Notizen sind nicht verfügbar",
 		unavailableWhy: (why: string) => `Notizen sind nicht verfügbar: ${why}`,
