@@ -119,16 +119,25 @@ function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overf
 		: undefined;
 }
 
+type LatestHeadScan = {
+	readonly head: EntryRecord;
+	readonly postHeadEditEntries: readonly EntryRecord[];
+};
+
 async function findLatestHeadMarker(
 	api: HookApi,
 	context: PosthorseContext,
-): Promise<EntryRecord | undefined> {
+): Promise<LatestHeadScan | undefined> {
+	const postHeadEditEntries: EntryRecord[] = [];
 	let cursor: Cursor | undefined;
 	for (;;) {
 		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
 		for (const entry of page.items) {
 			if (entry.head !== undefined) {
-				return entry;
+				return { head: entry, postHeadEditEntries: postHeadEditEntries.reverse() };
+			}
+			if (entry.edits !== undefined && entry.edits.length > 0) {
+				postHeadEditEntries.push(entry);
 			}
 		}
 		if (page.next === undefined) {
@@ -136,6 +145,21 @@ async function findLatestHeadMarker(
 		}
 		cursor = page.next;
 	}
+}
+
+function activeHeadEditFingerprint(
+	postHeadEditEntries: readonly EntryRecord[],
+	headId: EntryId,
+): string {
+	const parts: string[] = [];
+	for (const entry of postHeadEditEntries) {
+		for (const edit of entry.edits ?? []) {
+			if (edit.target <= headId) {
+				parts.push(`${String(entry.id)}:${String(edit.target)}:${edit.action}`);
+			}
+		}
+	}
+	return parts.join("|");
 }
 
 function applyEntryContribution(
@@ -414,8 +438,12 @@ async function attachCompanionRecovery(
 	if (!needsCompanionRecovery(messages)) {
 		return messages;
 	}
-	const head = await findLatestHeadMarker(api, context);
-	if (head?.head === undefined || head.kind !== "pi.compaction") {
+	const latest = await findLatestHeadMarker(api, context);
+	if (latest === undefined) {
+		return messages;
+	}
+	const { head, postHeadEditEntries } = latest;
+	if (head.head === undefined || head.kind !== "pi.compaction") {
 		return messages;
 	}
 	const reason = compactionReasonOf(head);
@@ -429,7 +457,8 @@ async function attachCompanionRecovery(
 	if (composition === undefined || composition.budget.state === "unsupported") {
 		return messages;
 	}
-	const cacheKey = `${String(api.conversationId)}:${String(head.id)}`;
+	const editFingerprint = activeHeadEditFingerprint(postHeadEditEntries, head.id);
+	const cacheKey = `${String(api.conversationId)}:${String(head.id)}:${editFingerprint}`;
 	let cached = env.cache.get(cacheKey);
 	if (cached === undefined) {
 		const built = await buildCachedProviderRecovery(

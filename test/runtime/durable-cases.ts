@@ -3334,6 +3334,76 @@ await test("beforeRequest preserves Posthorse recovery record alongside provider
 			),
 			true,
 		);
+
+		// 4. Context edits added AFTER the first post-compaction request under the exact same head.id:
+		//    - Omitting a compacted entry (BETWEEN_ROLLOVERS_OWNER_INTENT) must invalidate the cached
+		//      recovery record so omitted content is NOT reintroduced.
+		//    - Omitting the retained entry (ROLLOVER_2_KEPT_TAIL) must recompute retainedNonSystemCount
+		//      so the recovery message stays BEFORE fresh post-compaction input (NEW_TURN_AFTER_FALLBACK).
+		const entriesAfterFallback = await allEntries(root);
+		const betweenEntry = entriesAfterFallback.find(
+			(entry) =>
+				entry.kind === "pi.user" &&
+				JSON.stringify(entry.model).includes("BETWEEN_ROLLOVERS_OWNER_INTENT"),
+		);
+		const keptTailEntry = entriesAfterFallback.find(
+			(entry) =>
+				entry.kind === "pi.user" &&
+				JSON.stringify(entry.model).includes("ROLLOVER_2_KEPT_TAIL"),
+		);
+		assert.ok(betweenEntry !== undefined && keptTailEntry !== undefined);
+		const editSub = await root.submit(
+			{
+				type: "write",
+				entry: {
+					kind: "pi.user",
+					edits: [
+						{ target: betweenEntry.id, action: "omit" },
+						{ target: keptTailEntry.id, action: "omit" },
+					],
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+		await editSub.wait(BACKGROUND_CONTEXT);
+		let liveAfterEditMessages: readonly Message[] | undefined;
+		faux.setResponses([
+			(context: TranscriptContext) => {
+				liveAfterEditMessages = context.messages;
+				return fauxAssistantMessage("ack after context edit");
+			},
+		]);
+		const afterEditTurn = await root.submit(
+			{ type: "input", content: "FRESH_TURN_AFTER_CONTEXT_EDIT" },
+			BACKGROUND_CONTEXT,
+		);
+		await afterEditTurn.wait(BACKGROUND_CONTEXT);
+		assert.ok(liveAfterEditMessages !== undefined);
+		const companionIdx = liveAfterEditMessages.findIndex(
+			(message) =>
+				message.role === "user" &&
+				JSON.stringify(message.content).includes(AUTO_HANDOFF_PREFIX),
+		);
+		const firstPostCompactionTurnIdx = liveAfterEditMessages.findIndex(
+			(message) =>
+				message.role === "user" &&
+				JSON.stringify(message.content).includes("NEW_TURN_AFTER_FALLBACK"),
+		);
+		assert.ok(companionIdx >= 0, "expected companion recovery after context edit");
+		assert.ok(
+			firstPostCompactionTurnIdx > companionIdx,
+			`expected companion recovery (${companionIdx}) BEFORE first post-compaction turn (${firstPostCompactionTurnIdx}) after retained tail omission`,
+		);
+		const editedCompanionText = JSON.stringify(liveAfterEditMessages[companionIdx]?.content);
+		assert.ok(
+			editedCompanionText.includes("ROLLOVER_1_RETAINED_TAIL_INTENT"),
+			editedCompanionText,
+		);
+		assert.equal(
+			editedCompanionText.includes("BETWEEN_ROLLOVERS_OWNER_INTENT"),
+			false,
+			`omitted compacted entry must not be reintroduced from cache:\n${editedCompanionText}`,
+		);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
