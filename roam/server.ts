@@ -3,49 +3,98 @@ import {
 	constant,
 	defineFacet,
 	deny,
+	type IdOf,
+	keyed,
+	method,
 	obj,
 	opt,
 	type Static,
+	str,
 } from "@earendil-works/pi-roam/v1";
 import {
+	type Applied,
+	checkLocks,
 	ConfigFiles,
 	configFile,
 	defineConfigFile,
 	type LayerRead,
+	policySnapshot,
+	thingServer,
 } from "@earendil-works/pi-roam/v1/server";
-import { Compaction, PosthorseSettings } from "./own.ts";
+import {
+	applySettingsPatch,
+	Compaction,
+	type CompactionValue,
+	DEFAULT_POSTHORSE_SETTINGS,
+	PosthorseFileSettings,
+	PosthorseSettingsKind,
+	PosthorseSettingsStateSchema,
+	SETTINGS_FIELDS,
+	settingsChanges,
+	settingsFields,
+} from "./own.ts";
+import { posthorse } from "./plugin.ts";
 
-const schema = obj({ compaction: opt(Compaction) });
-const settings = defineConfigFile({
+const fileSchema = obj({ compaction: opt(Compaction) });
+const posthorseConfigFile = defineConfigFile({
 	name: "posthorse.json",
 	format: "jsonc",
-	schema,
+	schema: fileSchema,
 	display: { "/compaction": "value" },
 	reporters: [],
 });
 
-function compaction(layer: LayerRead<Static<typeof schema>>) {
+function compactionLayer(layer: LayerRead<Static<typeof fileSchema>>): CompactionValue | undefined {
 	switch (layer.kind) {
 		case "read":
 			return layer.value.compaction;
 		case "unreadable":
 			return layer.held?.value.compaction;
 		case "absent":
-			return;
+			return undefined;
 	}
 }
 
+function mergeFileLayers(layers: {
+	readonly pi: LayerRead<Static<typeof fileSchema>>;
+	readonly admin: LayerRead<Static<typeof fileSchema>>;
+}): CompactionValue {
+	return {
+		...compactionLayer(layers.pi),
+		...compactionLayer(layers.admin),
+	};
+}
+
+const Stored = obj({ value: PosthorseSettingsStateSchema });
+const Configurations = posthorse.document("configuration", {
+	version: 1,
+	schema: Stored,
+	keyed: true,
+	persist: true,
+	initial: () => ({ value: DEFAULT_POSTHORSE_SETTINGS }),
+	checkpointWhen: () => true,
+});
+const thingId = str<IdOf<typeof PosthorseSettingsKind>>();
+const SettingsStore = posthorse.local("configuration", {
+	version: 1,
+	params: {},
+	members: {
+		configurations: keyed(Stored),
+		set: method(obj({ thing: thingId, patch: settingsChanges })),
+		clear: method(obj({ thing: thingId })),
+	},
+});
+const WRITTEN: Applied = { kind: "written" };
+
 export default defineFacet((host, self) => {
-	self.contribute(ConfigFiles, [settings]);
+	self.contribute(ConfigFiles, [posthorseConfigFile]);
+
 	host.serve(
-		PosthorseSettings,
+		PosthorseFileSettings,
 		(_params, _principal, _admitted, own) => {
-			const state = own.follow(configFile(own, settings).attach);
+			const state = own.follow(configFile(own, posthorseConfigFile).attach);
 			return {
-				compaction: own.derive([state], ([{ layers }]) => ({
-					...compaction(layers.pi),
-					...compaction(layers.admin),
-				})),
+				compaction: own.derive([state], ([{ layers }]) => mergeFileLayers(layers)),
 			};
 		},
 		{
@@ -53,8 +102,82 @@ export default defineFacet((host, self) => {
 				constant(
 					principal.kind === "worker"
 						? allow({})
-						: deny("Posthorse settings are for session workers only."),
+						: deny("Posthorse file settings are for session workers only."),
 				),
 		},
 	);
+
+	host.serve(SettingsStore, (_params, storeSelf) => {
+		const configurations = storeSelf.document(Configurations);
+		const policy = policySnapshot(storeSelf);
+		return {
+			configurations,
+			set: ({ thing, patch }, ctx) =>
+				storeSelf.tx(async (tx) => {
+					const draft = await tx.draft(configurations, thing);
+					const next = applySettingsPatch(draft.value, patch);
+					const edits = SETTINGS_FIELDS.map((field) => ({
+						field,
+						from: draft.value[field],
+						to: next[field],
+					}));
+					tx.check(() =>
+						checkLocks(policy, PosthorseSettingsKind.name, thing, edits, ctx),
+					);
+					draft.value = next;
+					return null;
+				}, ctx),
+			clear: async ({ thing }, ctx) => {
+				await configurations.retire(thing, ctx);
+				return null;
+			},
+		};
+	});
+
+	thingServer(host, PosthorseSettingsKind, {
+		implement: ({ thing, self: thingSelf }) => {
+			const store = thingSelf.get(SettingsStore, {});
+			const stored = store.configurations.at(thing);
+			const fileState = thingSelf.follow(configFile(thingSelf, posthorseConfigFile).attach);
+			function field<K extends keyof typeof settingsFields>(key: K) {
+				return thingSelf.derive([stored], ([{ value }]) => value[key]);
+			}
+			return {
+				enabled: () => field("enabled"),
+				reserveTokens: () => field("reserveTokens"),
+				keepRecentTokens: () => field("keepRecentTokens"),
+				backgroundTokens: () => field("backgroundTokens"),
+				providerSummary: () => field("providerSummary"),
+				softReminderThreshold: () => field("softReminderThreshold"),
+				softReminderBandMaxTokens: () => field("softReminderBandMaxTokens"),
+				softReminderBandFraction: () => field("softReminderBandFraction"),
+				fileFallback: () =>
+					thingSelf.derive([fileState], ([{ layers }]) => mergeFileLayers(layers)),
+				configure: (patch, ctx) => store.set({ thing, patch }, ctx),
+			};
+		},
+		making: async ({ thing, input }, ctx) => {
+			await (await ctx.get(SettingsStore, {})).set({ thing, patch: input }, ctx);
+		},
+		deleted: async (thing, ctx) => {
+			await (await ctx.get(SettingsStore, {})).clear({ thing }, ctx);
+		},
+		policy: {
+			value: {
+				fields: settingsFields,
+				read: async (thing, ctx) => {
+					const store = await ctx.get(SettingsStore, {});
+					return (
+						(await store.configurations.get(thing, ctx))?.value ??
+						DEFAULT_POSTHORSE_SETTINGS
+					);
+				},
+				apply: async (thing, patch, ctx) => {
+					await (await ctx.get(SettingsStore, {})).set({ thing, patch }, ctx);
+					return Object.fromEntries(Object.keys(patch).map((field) => [field, WRITTEN]));
+				},
+			},
+			lock: { withholds: ["edit"] },
+		},
+	});
 });

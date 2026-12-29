@@ -1,5 +1,5 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
-import { DescriptionIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
+import { DescriptionIcon, thingPage, useMessages } from "@earendil-works/pi-roam/v1/web";
 import {
 	entryRenderer,
 	SessionParts,
@@ -9,8 +9,10 @@ import {
 import { isRecord } from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
 import { NotesPane, notesPane, notesRoute } from "./notes-pane.tsx";
+import { PosthorseSettingsKind, SETTINGS_READ } from "./own.ts";
 import { posthorse } from "./plugin.ts";
 import styles from "./posthorse.module.css";
+import { PosthorseSettingsMake, PosthorseSettingsView } from "./settings-ui.tsx";
 import { budgetCard, notesCard } from "./tool-cards.tsx";
 
 function reminderText(data: unknown): string | undefined {
@@ -23,6 +25,14 @@ function reminderText(data: unknown): string | undefined {
 
 export default defineFacet((_host, self) => {
 	self.contribute(Translations, messages.translations);
+	thingPage(self, PosthorseSettingsKind, {
+		title: messages.message("kindTitle"),
+		icon: DescriptionIcon,
+		views: [],
+		configuration: true,
+		make: { component: PosthorseSettingsMake },
+		settings: { component: PosthorseSettingsView, read: SETTINGS_READ },
+	});
 	entryRenderer(self, posthorse.entry("reminder"), function CheckpointReminder({ entry }) {
 		const { t } = useMessages(messages);
 		const data: unknown = entry.data;

@@ -1,31 +1,211 @@
-import { Server, bool, int, num, obj, oneOf, opt } from "@earendil-works/pi-roam/v1";
+import {
+	admin,
+	bool,
+	int,
+	method,
+	nul,
+	num,
+	obj,
+	oneOf,
+	opt,
+	Server,
+	type Static,
+	union,
+	viewer,
+} from "@earendil-works/pi-roam/v1";
+import { messages } from "./messages.ts";
 import { posthorse } from "./plugin.ts";
 
 const tokens = int({ min: 0, max: Number.MAX_SAFE_INTEGER });
+const positiveTokens = int({ min: 1, max: Number.MAX_SAFE_INTEGER });
+// Chord's numeric bounds are inclusive. Durable requires 0 < threshold < 1 and 0 < fraction <= 1.
+const threshold = num({ min: Number.MIN_VALUE, max: 1 - Number.EPSILON / 2 });
+const bandFraction = num({ min: Number.MIN_VALUE, max: 1 });
+
+export const PROVIDER_SUMMARIES = ["off", "auto", "prefix", "window"] as const;
+export type ProviderSummaryMode = (typeof PROVIDER_SUMMARIES)[number];
+const providerSummarySchema = oneOf(...PROVIDER_SUMMARIES);
+
 export const Compaction = obj({
 	enabled: opt(bool()),
 	reserveTokens: opt(tokens),
 	keepRecentTokens: opt(tokens),
 	backgroundTokens: opt(tokens),
-	providerSummary: opt(oneOf("off", "auto", "prefix", "window")),
+	providerSummary: opt(providerSummarySchema),
 	softReminder: opt(
 		obj({
-			// Chord's numeric bounds are inclusive. Durable requires 0 < threshold < 1.
-			threshold: opt(num({ min: Number.MIN_VALUE, max: 1 - Number.EPSILON / 2 })),
+			threshold: opt(threshold),
 			band: opt(
 				obj({
-					maxTokens: int({ min: 1, max: Number.MAX_SAFE_INTEGER }),
-					fraction: num({ min: Number.MIN_VALUE, max: 1 }),
+					maxTokens: positiveTokens,
+					fraction: bandFraction,
 				}),
 			),
 		}),
 	),
 });
+export type CompactionValue = Static<typeof Compaction>;
 
-export const PosthorseSettings = posthorse.remote("settings", {
+export const PosthorseFileSettings = posthorse.remote("file-settings", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: { compaction: Compaction },
 });
+
+export const settingsFields = {
+	enabled: union([bool(), nul()]),
+	reserveTokens: union([tokens, nul()]),
+	keepRecentTokens: union([tokens, nul()]),
+	backgroundTokens: union([tokens, nul()]),
+	providerSummary: union([providerSummarySchema, nul()]),
+	softReminderThreshold: union([threshold, nul()]),
+	softReminderBandMaxTokens: union([positiveTokens, nul()]),
+	softReminderBandFraction: union([bandFraction, nul()]),
+};
+export const PosthorseSettingsStateSchema = obj(settingsFields);
+export type PosthorseSettingsState = Static<typeof PosthorseSettingsStateSchema>;
+
+export const DEFAULT_POSTHORSE_SETTINGS: PosthorseSettingsState = {
+	enabled: null,
+	reserveTokens: null,
+	keepRecentTokens: null,
+	backgroundTokens: null,
+	providerSummary: null,
+	softReminderThreshold: null,
+	softReminderBandMaxTokens: null,
+	softReminderBandFraction: null,
+};
+
+export const settingsChanges = obj({
+	enabled: opt(settingsFields.enabled),
+	reserveTokens: opt(settingsFields.reserveTokens),
+	keepRecentTokens: opt(settingsFields.keepRecentTokens),
+	backgroundTokens: opt(settingsFields.backgroundTokens),
+	providerSummary: opt(settingsFields.providerSummary),
+	softReminderThreshold: opt(settingsFields.softReminderThreshold),
+	softReminderBandMaxTokens: opt(settingsFields.softReminderBandMaxTokens),
+	softReminderBandFraction: opt(settingsFields.softReminderBandFraction),
+});
+export type PosthorseSettingsPatch = Static<typeof settingsChanges>;
+
+export const SETTINGS_FIELDS = [
+	"enabled",
+	"reserveTokens",
+	"keepRecentTokens",
+	"backgroundTokens",
+	"providerSummary",
+	"softReminderThreshold",
+	"softReminderBandMaxTokens",
+	"softReminderBandFraction",
+] as const;
+
+export const SETTINGS_READ = [...SETTINGS_FIELDS, "fileFallback"] as const;
+
+export const PosthorseSettingsKind = posthorse.thing("settings", {
+	version: 1,
+	make: { atLeast: admin },
+	placeAtLeast: admin,
+	override: true,
+	state: {
+		...settingsFields,
+		fileFallback: Compaction,
+	},
+	methods: { configure: method(settingsChanges) },
+	ticks: {
+		read: {
+			label: messages.message("tickRead"),
+			gives: SETTINGS_READ,
+			atLeast: viewer,
+		},
+		edit: {
+			label: messages.message("tickEdit"),
+			for: "people",
+			gives: ["read", "configure"],
+			atLeast: admin,
+		},
+	},
+	input: settingsChanges,
+	seed: { name: "Posthorse settings", input: {} },
+});
+
+export function applySettingsPatch(
+	current: PosthorseSettingsState,
+	patch: PosthorseSettingsPatch,
+): PosthorseSettingsState {
+	return {
+		enabled: patch.enabled === undefined ? current.enabled : patch.enabled,
+		reserveTokens:
+			patch.reserveTokens === undefined ? current.reserveTokens : patch.reserveTokens,
+		keepRecentTokens:
+			patch.keepRecentTokens === undefined
+				? current.keepRecentTokens
+				: patch.keepRecentTokens,
+		backgroundTokens:
+			patch.backgroundTokens === undefined
+				? current.backgroundTokens
+				: patch.backgroundTokens,
+		providerSummary:
+			patch.providerSummary === undefined ? current.providerSummary : patch.providerSummary,
+		softReminderThreshold:
+			patch.softReminderThreshold === undefined
+				? current.softReminderThreshold
+				: patch.softReminderThreshold,
+		softReminderBandMaxTokens:
+			patch.softReminderBandMaxTokens === undefined
+				? current.softReminderBandMaxTokens
+				: patch.softReminderBandMaxTokens,
+		softReminderBandFraction:
+			patch.softReminderBandFraction === undefined
+				? current.softReminderBandFraction
+				: patch.softReminderBandFraction,
+	};
+}
+
+export function hasAnySettingsOverride(values: PosthorseSettingsState): boolean {
+	return SETTINGS_FIELDS.some((field) => values[field] !== null);
+}
+
+function mergeSoftReminder(
+	fallback: CompactionValue["softReminder"],
+	override: PosthorseSettingsState,
+): CompactionValue["softReminder"] {
+	const reminderThreshold = override.softReminderThreshold ?? fallback?.threshold;
+	const bandMaxTokens = override.softReminderBandMaxTokens ?? fallback?.band?.maxTokens;
+	const bandFractionValue = override.softReminderBandFraction ?? fallback?.band?.fraction;
+	const band =
+		bandMaxTokens !== undefined && bandFractionValue !== undefined
+			? { maxTokens: bandMaxTokens, fraction: bandFractionValue }
+			: undefined;
+	if (reminderThreshold === undefined && band === undefined) {
+		return undefined;
+	}
+	return {
+		...(reminderThreshold === undefined ? {} : { threshold: reminderThreshold }),
+		...(band === undefined ? {} : { band }),
+	};
+}
+
+export function mergeCompactionSettings(
+	fallback: CompactionValue,
+	override: PosthorseSettingsState | undefined,
+): CompactionValue {
+	if (override === undefined) {
+		return fallback;
+	}
+	const enabled = override.enabled ?? fallback.enabled;
+	const reserveTokens = override.reserveTokens ?? fallback.reserveTokens;
+	const keepRecentTokens = override.keepRecentTokens ?? fallback.keepRecentTokens;
+	const backgroundTokens = override.backgroundTokens ?? fallback.backgroundTokens;
+	const providerSummary = override.providerSummary ?? fallback.providerSummary;
+	const softReminder = mergeSoftReminder(fallback.softReminder, override);
+	return {
+		...(enabled === undefined ? {} : { enabled }),
+		...(reserveTokens === undefined ? {} : { reserveTokens }),
+		...(keepRecentTokens === undefined ? {} : { keepRecentTokens }),
+		...(backgroundTokens === undefined ? {} : { backgroundTokens }),
+		...(providerSummary === undefined ? {} : { providerSummary }),
+		...(softReminder === undefined ? {} : { softReminder }),
+	};
+}

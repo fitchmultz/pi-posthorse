@@ -1,4 +1,4 @@
-import { contribute, defineFacet, type Static } from "@earendil-works/pi-roam/v1";
+import { contribute, defineFacet, until, withTicks } from "@earendil-works/pi-roam/v1";
 import {
 	conversationId,
 	drawnInput,
@@ -7,10 +7,12 @@ import {
 } from "@earendil-works/pi-roam/v1/harness";
 import * as piRoamWorker from "@earendil-works/pi-roam/v1/worker";
 import {
+	againWhen,
 	HarnessPlugins,
 	HarnessSettings,
 	type OpenHarness,
 	SessionHarness,
+	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
@@ -27,7 +29,14 @@ import type {
 } from "../src/durable/types.ts";
 import { createDefaultPeerCapabilities } from "../src/peer-contract.ts";
 import { PosthorseNotes } from "./contract.ts";
-import { type Compaction, PosthorseSettings } from "./own.ts";
+import {
+	type CompactionValue,
+	mergeCompactionSettings,
+	PosthorseFileSettings,
+	PosthorseSettingsKind,
+	type PosthorseSettingsState,
+	SETTINGS_FIELDS,
+} from "./own.ts";
 import { posthorse } from "./plugin.ts";
 
 // Roam workers cannot import pi-ai. Match Roam's plugins/transcript/conversation-figures.ts
@@ -83,9 +92,9 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 
 const supportsAuto = supportsAutoProviderSummary(piRoamWorker);
 // The installed host's declarations may predate reminders or automatic summary selection.
-type SharedCompaction = Omit<Static<typeof Compaction>, "providerSummary" | "softReminder">;
+type SharedCompaction = Omit<CompactionValue, "providerSummary" | "softReminder">;
 
-function harnessSettings({ providerSummary, softReminder, ...base }: Static<typeof Compaction>) {
+function harnessSettings({ providerSummary, softReminder, ...base }: CompactionValue) {
 	if (!("providerSummary" in piRoamWorker.DEFAULT_COMPACTION_POLICY)) {
 		// Official Durable supports the token settings, but not provider summaries or reminders.
 		return Object.keys(base).length === 0 ? {} : { compaction: base };
@@ -143,11 +152,74 @@ export default defineFacet((host) => {
 		part.contribute(HarnessPlugins, [createExtension(() => settings.value.compaction)]);
 	});
 	contribute(host, posthorse.id("policy"), (part) => {
-		const config = part.get(PosthorseSettings, {});
+		const fileConfig = part.get(PosthorseFileSettings, {});
+		let fileFallback: CompactionValue = {};
+		let thingSettings: PosthorseSettingsState | undefined;
+		let targetVersion = 0;
 		// The hook is a worker-local function, not part of the JSON sent over Chord.
-		const contribution = part.writable<{ compaction?: SharedCompaction }>(harnessSettings({}));
-		part.on(config.compaction, ({ value }) => contribution.set(harnessSettings(value)));
+		const initial = harnessSettings(mergeCompactionSettings(fileFallback, thingSettings));
+		const wanted = part.writable<{
+			readonly version: number;
+			readonly settings: { readonly compaction?: SharedCompaction };
+		}>({ version: 0, settings: initial });
+		const contribution = part.writable<{ readonly compaction?: SharedCompaction }>(initial);
+		const published = part.writable(0);
 		part.contribute(HarnessSettings, contribution);
+		const settings = part.registry(HarnessSettings);
+
+		const enqueue = (): number => {
+			targetVersion += 1;
+			wanted.set({
+				version: targetVersion,
+				settings: harnessSettings(mergeCompactionSettings(fileFallback, thingSettings)),
+			});
+			return targetVersion;
+		};
+
+		part.on(wanted, ({ value }) => {
+			contribution.set(value.settings);
+			published.set(value.version);
+		});
+		part.on(fileConfig.compaction, ({ value }) => {
+			fileFallback = value;
+			enqueue();
+		});
+
+		thingHarness(part, PosthorseSettingsKind, (held) => {
+			const nearest = held.findLast(({ granted }) => granted.has("read"));
+			const read = nearest === undefined ? undefined : withTicks(nearest.ref, "read");
+			thingSettings =
+				read === undefined
+					? undefined
+					: {
+							enabled: read.enabled.value,
+							reserveTokens: read.reserveTokens.value,
+							keepRecentTokens: read.keepRecentTokens.value,
+							backgroundTokens: read.backgroundTokens.value,
+							providerSummary: read.providerSummary.value,
+							softReminderThreshold: read.softReminderThreshold.value,
+							softReminderBandMaxTokens: read.softReminderBandMaxTokens.value,
+							softReminderBandFraction: read.softReminderBandFraction.value,
+						};
+			const version = enqueue();
+			return {
+				ready: async (ctx) => {
+					await until(published, (current) => current >= version, ctx);
+					await until(
+						settings,
+						(value) => value.compaction === contribution.value.compaction,
+						ctx,
+					);
+				},
+				again: againWhen<
+					string | number | boolean | null,
+					string | number | boolean | null
+				>(
+					read === undefined ? [] : SETTINGS_FIELDS.map((key) => read[key]),
+					(value) => value,
+				),
+			};
+		});
 	});
 
 	host.serve(

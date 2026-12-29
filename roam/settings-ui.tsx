@@ -1,0 +1,766 @@
+import { Button, Stack } from "@earendil-works/elanor-react";
+import { formatNumber, type InputOf, reportError, type ThingId } from "@earendil-works/pi-roam/v1";
+import {
+	ActionRow,
+	ErrorLine,
+	InputRow,
+	type MakeProps,
+	PickRow,
+	RestartAltIcon,
+	RowHeading,
+	RowList,
+	RowNote,
+	type ThingSettingsProps,
+	useAction,
+	useMakeState,
+	useMessages,
+	useOverriddenStart,
+	ValueRow,
+} from "@earendil-works/pi-roam/v1/web";
+import { type ReactElement, useMemo, useState } from "react";
+import { messages } from "./messages.ts";
+import {
+	applySettingsPatch,
+	type CompactionValue,
+	DEFAULT_POSTHORSE_SETTINGS,
+	hasAnySettingsOverride,
+	PosthorseSettingsKind,
+	type PosthorseSettingsPatch,
+	type PosthorseSettingsState,
+	PROVIDER_SUMMARIES,
+	type ProviderSummaryMode,
+	SETTINGS_READ,
+} from "./own.ts";
+import styles from "./settings-ui.module.css";
+
+type SettingsGroup = "rollover" | "budgets" | "reminders";
+type EnabledChoice = "default" | "enabled" | "disabled";
+type ProviderSummaryChoice = "default" | ProviderSummaryMode;
+type NumericField =
+	| "reserveTokens"
+	| "keepRecentTokens"
+	| "backgroundTokens"
+	| "softReminderThreshold"
+	| "softReminderBandMaxTokens"
+	| "softReminderBandFraction";
+type DraftMap = Partial<Record<NumericField, string>>;
+type SubmittedDrafts = { readonly fields: DraftMap };
+type ValidationKey =
+	| "invalidNonNegativeInt"
+	| "invalidPositiveInt"
+	| "invalidThreshold"
+	| "invalidBandFraction";
+type ParseResult =
+	| { readonly ok: true; readonly value: number | null }
+	| { readonly ok: false; readonly key: ValidationKey };
+type SettingsMakeProps = MakeProps<InputOf<typeof PosthorseSettingsKind>>;
+type OverriddenValues = {
+	readonly values: PosthorseSettingsState;
+	readonly fileFallback: CompactionValue;
+};
+
+const EMPTY_FALLBACK: CompactionValue = {};
+const DEFAULT_START: OverriddenValues = {
+	values: DEFAULT_POSTHORSE_SETTINGS,
+	fileFallback: EMPTY_FALLBACK,
+};
+
+const NUMERIC_GROUPS: Readonly<Record<NumericField, SettingsGroup>> = {
+	reserveTokens: "budgets",
+	keepRecentTokens: "budgets",
+	backgroundTokens: "budgets",
+	softReminderThreshold: "reminders",
+	softReminderBandMaxTokens: "reminders",
+	softReminderBandFraction: "reminders",
+};
+
+const BUDGET_FIELDS: readonly NumericField[] = [
+	"reserveTokens",
+	"keepRecentTokens",
+	"backgroundTokens",
+];
+const REMINDER_FIELDS: readonly NumericField[] = [
+	"softReminderThreshold",
+	"softReminderBandMaxTokens",
+	"softReminderBandFraction",
+];
+const ALL_NUMERIC_FIELDS: readonly NumericField[] = [...BUDGET_FIELDS, ...REMINDER_FIELDS];
+
+const SUMMARY_MESSAGE_KEYS: Readonly<
+	Record<
+		ProviderSummaryMode,
+		| "providerSummaryOff"
+		| "providerSummaryAuto"
+		| "providerSummaryPrefix"
+		| "providerSummaryWindow"
+	>
+> = {
+	off: "providerSummaryOff",
+	auto: "providerSummaryAuto",
+	prefix: "providerSummaryPrefix",
+	window: "providerSummaryWindow",
+};
+
+function enabledChoiceOf(value: boolean | null): EnabledChoice {
+	if (value === null) {
+		return "default";
+	}
+	return value ? "enabled" : "disabled";
+}
+
+function enabledValueOf(choice: EnabledChoice): boolean | null {
+	switch (choice) {
+		case "default":
+			return null;
+		case "enabled":
+			return true;
+		case "disabled":
+			return false;
+	}
+}
+
+function parseIntegerDraft(
+	trimmed: string,
+	min: number,
+	key: "invalidNonNegativeInt" | "invalidPositiveInt",
+): ParseResult {
+	if (!/^\d+$/u.test(trimmed)) {
+		return { ok: false, key };
+	}
+	const parsed = Number(trimmed);
+	return Number.isSafeInteger(parsed) && parsed >= min
+		? { ok: true, value: parsed }
+		: { ok: false, key };
+}
+
+function parseNumericField(field: NumericField, raw: string): ParseResult {
+	const trimmed = raw.trim();
+	if (trimmed === "") {
+		return { ok: true, value: null };
+	}
+	if (field === "softReminderBandMaxTokens") {
+		return parseIntegerDraft(trimmed, 1, "invalidPositiveInt");
+	}
+	if (field === "reserveTokens" || field === "keepRecentTokens" || field === "backgroundTokens") {
+		return parseIntegerDraft(trimmed, 0, "invalidNonNegativeInt");
+	}
+	const parsed = Number(trimmed);
+	if (field === "softReminderThreshold") {
+		return Number.isFinite(parsed) && parsed > 0 && parsed < 1
+			? { ok: true, value: parsed }
+			: { ok: false, key: "invalidThreshold" };
+	}
+	return Number.isFinite(parsed) && parsed > 0 && parsed <= 1
+		? { ok: true, value: parsed }
+		: { ok: false, key: "invalidBandFraction" };
+}
+
+function numericFallbackOf(field: NumericField, fallback: CompactionValue): number | undefined {
+	switch (field) {
+		case "reserveTokens":
+			return fallback.reserveTokens;
+		case "keepRecentTokens":
+			return fallback.keepRecentTokens;
+		case "backgroundTokens":
+			return fallback.backgroundTokens;
+		case "softReminderThreshold":
+			return fallback.softReminder?.threshold;
+		case "softReminderBandMaxTokens":
+			return fallback.softReminder?.band?.maxTokens;
+		case "softReminderBandFraction":
+			return fallback.softReminder?.band?.fraction;
+	}
+}
+
+function isTokenField(field: NumericField): boolean {
+	return (
+		field === "reserveTokens" ||
+		field === "keepRecentTokens" ||
+		field === "backgroundTokens" ||
+		field === "softReminderBandMaxTokens"
+	);
+}
+
+function formatInputValue(value: number | null): string {
+	return value === null ? "" : String(value);
+}
+
+function hasFileFallback(fallback: CompactionValue): boolean {
+	return (
+		fallback.enabled !== undefined ||
+		fallback.reserveTokens !== undefined ||
+		fallback.keepRecentTokens !== undefined ||
+		fallback.backgroundTokens !== undefined ||
+		fallback.providerSummary !== undefined ||
+		fallback.softReminder?.threshold !== undefined ||
+		fallback.softReminder?.band !== undefined
+	);
+}
+
+function NumericSettingRow({
+	field,
+	value,
+	draft,
+	fallback,
+	pending,
+	mode,
+	onDraft,
+	onCommit,
+}: {
+	readonly field: NumericField;
+	readonly value: number | null;
+	readonly draft: string | undefined;
+	readonly fallback: number | undefined;
+	readonly pending: boolean;
+	readonly mode: "readonly" | "live" | "make";
+	readonly onDraft?: (field: NumericField, text: string) => void;
+	readonly onCommit?: (field: NumericField) => void;
+}): ReactElement {
+	const { t } = useMessages(messages);
+	const label = t(field);
+	const description = t(`${field}Description`);
+	const formatMetric = (count: number): string =>
+		isTokenField(field) ? formatNumber(count) : String(count);
+
+	const fallbackDisplay = (): string => {
+		if (fallback !== undefined) {
+			return t("fromFileValue", formatMetric(fallback));
+		}
+		if (field === "backgroundTokens") {
+			return t("hostDefaultValue", formatNumber(32_768));
+		}
+		if (field === "softReminderThreshold") {
+			return t("hostDefaultValue", "0.9");
+		}
+		if (field === "softReminderBandMaxTokens" || field === "softReminderBandFraction") {
+			return t("unset");
+		}
+		return t("hostDefault");
+	};
+
+	if (mode === "readonly") {
+		let shown: string;
+		if (value === null) {
+			shown = fallbackDisplay();
+		} else if (isTokenField(field)) {
+			shown = t("tokens", value);
+		} else {
+			shown = String(value);
+		}
+		return (
+			<ValueRow
+				data={{ "data-posthorse-setting": field }}
+				description={description}
+				label={label}
+				value={shown}
+			/>
+		);
+	}
+
+	const committedText = formatInputValue(value);
+	const shownText = draft ?? committedText;
+	const dirty = draft !== undefined && draft.trim() !== committedText;
+	return (
+		<InputRow
+			data={{ "data-posthorse-setting": field }}
+			description={description}
+			label={label}
+			onChange={(next) => {
+				onDraft?.(field, next);
+			}}
+			placeholder={fallbackDisplay()}
+			value={shownText}
+			{...(mode === "live" && onCommit !== undefined
+				? {
+						onSubmit: () => {
+							onCommit(field);
+						},
+						end: (
+							<Button
+								data-posthorse-save={field}
+								disabled={!dirty || pending}
+								hierarchy="secondary"
+								onClick={() => {
+									onCommit(field);
+								}}
+								pending={pending && dirty}
+							>
+								{t("save")}
+							</Button>
+						),
+					}
+				: {})}
+		/>
+	);
+}
+
+function RolloverSection({
+	values,
+	fileFallback,
+	pending,
+	error,
+	onPatch,
+}: {
+	readonly values: PosthorseSettingsState;
+	readonly fileFallback: CompactionValue;
+	readonly pending: boolean;
+	readonly error?: string | undefined;
+	readonly onPatch?: (patch: PosthorseSettingsPatch, group: SettingsGroup) => void;
+}): ReactElement {
+	const { t } = useMessages(messages);
+
+	const enabledOptions = useMemo(() => {
+		const fallbackEnabled = fileFallback.enabled;
+		const defaultLabel =
+			fallbackEnabled === undefined
+				? t("defaultEnabledHostOption")
+				: t("defaultFileOption", t(fallbackEnabled ? "enabled" : "disabled"));
+		return [
+			{ value: "default" as const, label: defaultLabel },
+			{ value: "enabled" as const, label: t("enabled") },
+			{ value: "disabled" as const, label: t("disabled") },
+		];
+	}, [fileFallback.enabled, t]);
+
+	const summaryOptions = useMemo(() => {
+		const fallbackSummary = fileFallback.providerSummary;
+		const defaultLabel =
+			fallbackSummary === undefined
+				? t("defaultHostOption")
+				: t("defaultFileOption", t(SUMMARY_MESSAGE_KEYS[fallbackSummary]));
+		return [
+			{ value: "default" as const, label: defaultLabel },
+			...PROVIDER_SUMMARIES.map((option) => ({
+				value: option,
+				label: t(SUMMARY_MESSAGE_KEYS[option]),
+			})),
+		];
+	}, [fileFallback.providerSummary, t]);
+
+	return (
+		<>
+			<RowHeading>{t("groupRollover")}</RowHeading>
+			<RowList data={{ "data-posthorse-group": "rollover" }}>
+				<PickRow<EnabledChoice>
+					data={{ "data-posthorse-setting": "enabled" }}
+					description={t("enabledDescription")}
+					label={t("automatic")}
+					options={enabledOptions}
+					pending={pending}
+					presentation="dropdown"
+					value={enabledChoiceOf(values.enabled)}
+					{...(onPatch === undefined
+						? {}
+						: {
+								onPick: (choice) => {
+									onPatch({ enabled: enabledValueOf(choice) }, "rollover");
+								},
+							})}
+				/>
+				<PickRow<ProviderSummaryChoice>
+					data={{ "data-posthorse-setting": "providerSummary" }}
+					description={t("providerSummaryDescription")}
+					label={t("providerSummary")}
+					options={summaryOptions}
+					pending={pending}
+					presentation="dropdown"
+					value={values.providerSummary ?? "default"}
+					{...(onPatch === undefined
+						? {}
+						: {
+								onPick: (choice) => {
+									onPatch(
+										{ providerSummary: choice === "default" ? null : choice },
+										"rollover",
+									);
+								},
+							})}
+				/>
+			</RowList>
+			{error === undefined ? null : <ErrorLine text={error} />}
+		</>
+	);
+}
+
+function NumericGroupSection({
+	group,
+	heading,
+	fields,
+	values,
+	fileFallback,
+	drafts,
+	pending,
+	mode,
+	note,
+	error,
+	onDraft,
+	onCommitField,
+}: {
+	readonly group: SettingsGroup;
+	readonly heading: string;
+	readonly fields: readonly NumericField[];
+	readonly values: PosthorseSettingsState;
+	readonly fileFallback: CompactionValue;
+	readonly drafts: DraftMap;
+	readonly pending: boolean;
+	readonly mode: "readonly" | "live" | "make";
+	readonly note?: ReactElement | null;
+	readonly error?: string | undefined;
+	readonly onDraft?: (field: NumericField, text: string) => void;
+	readonly onCommitField?: (field: NumericField) => void;
+}): ReactElement {
+	return (
+		<>
+			<RowHeading>{heading}</RowHeading>
+			<RowList data={{ "data-posthorse-group": group }}>
+				{fields.map((field) => (
+					<NumericSettingRow
+						draft={drafts[field]}
+						fallback={numericFallbackOf(field, fileFallback)}
+						field={field}
+						key={field}
+						mode={mode}
+						pending={pending}
+						value={values[field]}
+						{...(onDraft === undefined ? {} : { onDraft })}
+						{...(onCommitField === undefined ? {} : { onCommit: onCommitField })}
+					/>
+				))}
+			</RowList>
+			{note ?? null}
+			{error === undefined ? null : <ErrorLine text={error} />}
+		</>
+	);
+}
+
+function hasIncompleteBand(values: PosthorseSettingsState, fileFallback: CompactionValue): boolean {
+	const effectiveBandMax =
+		values.softReminderBandMaxTokens ?? fileFallback.softReminder?.band?.maxTokens;
+	const effectiveBandFraction =
+		values.softReminderBandFraction ?? fileFallback.softReminder?.band?.fraction;
+	return (effectiveBandMax !== undefined) !== (effectiveBandFraction !== undefined);
+}
+
+function SettingsFields({
+	values,
+	fileFallback,
+	drafts,
+	error,
+	errorGroup,
+	pending,
+	mode,
+	onPatch,
+	onDraft,
+	onCommitField,
+	onResetAll,
+}: {
+	readonly values: PosthorseSettingsState;
+	readonly fileFallback: CompactionValue;
+	readonly drafts: DraftMap;
+	readonly error?: string | undefined;
+	readonly errorGroup?: SettingsGroup | undefined;
+	readonly pending: boolean;
+	readonly mode: "readonly" | "live" | "make";
+	readonly onPatch?: (patch: PosthorseSettingsPatch, group: SettingsGroup) => void;
+	readonly onDraft?: (field: NumericField, text: string) => void;
+	readonly onCommitField?: (field: NumericField) => void;
+	readonly onResetAll?: () => void;
+}): ReactElement {
+	const { t } = useMessages(messages);
+	const showReset = mode === "live" && onResetAll !== undefined && hasAnySettingsOverride(values);
+	const groupError = (group: SettingsGroup): string | undefined =>
+		errorGroup === group ? error : undefined;
+	const numericHandlers = {
+		...(onDraft === undefined ? {} : { onDraft }),
+		...(onCommitField === undefined ? {} : { onCommitField }),
+	};
+	const incompleteBandNote = hasIncompleteBand(values, fileFallback) ? (
+		<RowNote data={{ "data-posthorse-incomplete-band": "" }}>{t("incompleteBandNote")}</RowNote>
+	) : null;
+
+	return (
+		<Stack
+			align="stretch"
+			aria-busy={pending}
+			className={styles.settings}
+			data-posthorse-settings=""
+			gap="xxSmall"
+		>
+			<RowNote>{t("settingsHelp")}</RowNote>
+			{hasFileFallback(fileFallback) ? (
+				<RowNote data={{ "data-posthorse-file-fallback": "" }}>
+					{t("fileFallbackNote")}
+				</RowNote>
+			) : null}
+
+			<RolloverSection
+				error={groupError("rollover")}
+				fileFallback={fileFallback}
+				pending={pending}
+				values={values}
+				{...(onPatch === undefined ? {} : { onPatch })}
+			/>
+
+			<NumericGroupSection
+				drafts={drafts}
+				error={groupError("budgets")}
+				fields={BUDGET_FIELDS}
+				fileFallback={fileFallback}
+				group="budgets"
+				heading={t("groupBudgets")}
+				mode={mode}
+				pending={pending}
+				values={values}
+				{...numericHandlers}
+			/>
+
+			<NumericGroupSection
+				drafts={drafts}
+				error={groupError("reminders")}
+				fields={REMINDER_FIELDS}
+				fileFallback={fileFallback}
+				group="reminders"
+				heading={t("groupReminders")}
+				mode={mode}
+				note={incompleteBandNote}
+				pending={pending}
+				values={values}
+				{...numericHandlers}
+			/>
+
+			{showReset ? (
+				<RowList data={{ "data-posthorse-group": "reset" }}>
+					<ActionRow
+						Icon={RestartAltIcon}
+						data={{ "data-posthorse-reset-all": "" }}
+						disabled={pending}
+						label={t("resetAll")}
+						onChoose={onResetAll}
+					/>
+				</RowList>
+			) : null}
+		</Stack>
+	);
+}
+
+export function PosthorseSettingsView({
+	held,
+	readOnly,
+}: ThingSettingsProps<typeof PosthorseSettingsKind, typeof SETTINGS_READ>): ReactElement {
+	const { t } = useMessages(messages);
+	const edit = readOnly ? undefined : held.can.edit;
+	const action = useAction(held);
+	const [drafts, setDrafts] = useState<DraftMap>({});
+	const [problem, setProblem] = useState<
+		{ readonly group: SettingsGroup; readonly text: string } | undefined
+	>(undefined);
+	const [errorGroup, setErrorGroup] = useState<SettingsGroup | undefined>(undefined);
+
+	const values: PosthorseSettingsState = {
+		enabled: held.data.enabled,
+		reserveTokens: held.data.reserveTokens,
+		keepRecentTokens: held.data.keepRecentTokens,
+		backgroundTokens: held.data.backgroundTokens,
+		providerSummary: held.data.providerSummary,
+		softReminderThreshold: held.data.softReminderThreshold,
+		softReminderBandMaxTokens: held.data.softReminderBandMaxTokens,
+		softReminderBandFraction: held.data.softReminderBandFraction,
+	};
+
+	const runPatch = (
+		patch: PosthorseSettingsPatch,
+		group: SettingsGroup,
+		submitted?: SubmittedDrafts,
+	): void => {
+		if (edit === undefined) {
+			return;
+		}
+		setProblem(undefined);
+		setErrorGroup(group);
+		action
+			.run((ctx) => edit.configure(patch, ctx))
+			.then((result) => {
+				if (result.kind !== "done" || submitted === undefined) {
+					return;
+				}
+				setDrafts((current) => {
+					let changed = false;
+					const next: DraftMap = {};
+					for (const field of ALL_NUMERIC_FIELDS) {
+						const text = current[field];
+						if (text === undefined) {
+							continue;
+						}
+						if (
+							Object.hasOwn(submitted.fields, field) &&
+							submitted.fields[field] === text
+						) {
+							changed = true;
+							continue;
+						}
+						next[field] = text;
+					}
+					return changed ? next : current;
+				});
+			})
+			.catch((error: unknown) => reportError("posthorse settings", error));
+	};
+
+	const commitField = (field: NumericField): void => {
+		const raw = drafts[field] ?? formatInputValue(values[field]);
+		const parsed = parseNumericField(field, raw);
+		const group = NUMERIC_GROUPS[field];
+		if (!parsed.ok) {
+			setProblem({ group, text: t(parsed.key) });
+			return;
+		}
+		runPatch({ [field]: parsed.value }, group, { fields: { [field]: raw } });
+	};
+
+	const activeError = problem?.text ?? action.error;
+	const activeGroup = problem?.group ?? errorGroup;
+
+	return (
+		<SettingsFields
+			drafts={drafts}
+			error={activeError}
+			errorGroup={activeGroup}
+			fileFallback={held.data.fileFallback}
+			mode={edit === undefined ? "readonly" : "live"}
+			pending={action.pending}
+			values={values}
+			{...(edit === undefined
+				? {}
+				: {
+						onPatch: (patch, group) => {
+							runPatch(patch, group);
+						},
+						onDraft: (field, text) => {
+							setDrafts((current) => ({ ...current, [field]: text }));
+							setProblem((current) =>
+								current?.group === NUMERIC_GROUPS[field] ? undefined : current,
+							);
+						},
+						onCommitField: commitField,
+						onResetAll: () => {
+							runPatch(DEFAULT_POSTHORSE_SETTINGS, "rollover", {
+								fields: { ...drafts },
+							});
+						},
+					})}
+		/>
+	);
+}
+
+function validateMakeDrafts(
+	base: PosthorseSettingsState,
+	drafts: DraftMap,
+):
+	| { readonly ok: true; readonly input: PosthorseSettingsState }
+	| { readonly ok: false; readonly group: SettingsGroup; readonly key: ValidationKey } {
+	const next: Record<NumericField, number | null> = {
+		reserveTokens: base.reserveTokens,
+		keepRecentTokens: base.keepRecentTokens,
+		backgroundTokens: base.backgroundTokens,
+		softReminderThreshold: base.softReminderThreshold,
+		softReminderBandMaxTokens: base.softReminderBandMaxTokens,
+		softReminderBandFraction: base.softReminderBandFraction,
+	};
+	for (const field of ALL_NUMERIC_FIELDS) {
+		const raw = drafts[field];
+		if (raw === undefined) {
+			continue;
+		}
+		const parsed = parseNumericField(field, raw);
+		if (!parsed.ok) {
+			return { ok: false, group: NUMERIC_GROUPS[field], key: parsed.key };
+		}
+		next[field] = parsed.value;
+	}
+	return { ok: true, input: { ...base, ...next } };
+}
+
+function MakeForm({
+	blocked,
+	onState,
+	prefill,
+	start,
+}: SettingsMakeProps & { readonly start: OverriddenValues }): ReactElement {
+	const { t } = useMessages(messages);
+	const [values, setValues] = useState<PosthorseSettingsState>(() =>
+		prefill === undefined ? start.values : applySettingsPatch(start.values, prefill),
+	);
+	const [drafts, setDrafts] = useState<DraftMap>({});
+	const checked = useMemo(() => validateMakeDrafts(values, drafts), [values, drafts]);
+
+	useMakeState(
+		onState,
+		() =>
+			checked.ok
+				? { kind: "ready", input: checked.input }
+				: { kind: "missing", line: t(checked.key) },
+		[checked, t],
+	);
+
+	return (
+		<SettingsFields
+			drafts={drafts}
+			error={checked.ok ? undefined : t(checked.key)}
+			errorGroup={checked.ok ? undefined : checked.group}
+			fileFallback={start.fileFallback}
+			mode={blocked ? "readonly" : "make"}
+			pending={blocked}
+			values={checked.ok ? checked.input : values}
+			{...(blocked
+				? {}
+				: {
+						onPatch: (patch) => {
+							setValues((current) => applySettingsPatch(current, patch));
+						},
+						onDraft: (field, text) => {
+							setDrafts((current) => ({ ...current, [field]: text }));
+						},
+					})}
+		/>
+	);
+}
+
+function FromOverridden({
+	thing,
+	...props
+}: SettingsMakeProps & { readonly thing: ThingId }): ReactElement | null {
+	const { start } = useOverriddenStart(
+		PosthorseSettingsKind,
+		props.workspace,
+		thing,
+		SETTINGS_READ,
+		(data): OverriddenValues => ({
+			values: {
+				enabled: data.enabled,
+				reserveTokens: data.reserveTokens,
+				keepRecentTokens: data.keepRecentTokens,
+				backgroundTokens: data.backgroundTokens,
+				providerSummary: data.providerSummary,
+				softReminderThreshold: data.softReminderThreshold,
+				softReminderBandMaxTokens: data.softReminderBandMaxTokens,
+				softReminderBandFraction: data.softReminderBandFraction,
+			},
+			fileFallback: data.fileFallback,
+		}),
+		DEFAULT_START,
+	);
+	if (start === undefined) {
+		return null;
+	}
+	return <MakeForm {...props} start={start} />;
+}
+
+export function PosthorseSettingsMake({
+	overrides,
+	...props
+}: SettingsMakeProps): ReactElement | null {
+	if (overrides === undefined) {
+		return <MakeForm {...props} start={DEFAULT_START} />;
+	}
+	return <FromOverridden {...props} thing={overrides} />;
+}

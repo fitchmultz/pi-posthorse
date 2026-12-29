@@ -64,6 +64,7 @@ export const messages = posthorse.messages({
 		remainingBudget: "Remaining budget",
 		automatic: "Automatic rollover",
 		providerSummary: "Provider summary",
+		providerSummaryOff: "Off",
 		providerSummaryAuto: "Chosen by the model",
 		providerSummaryPrefix: "Retained reply prefix",
 		providerSummaryWindow: "Whole context window",
@@ -79,5 +80,182 @@ export const messages = posthorse.messages({
 		usableUsage: (share: number) =>
 			`${formatNumber(share, { style: "percent" })} of usable budget used`,
 		tokens: (count: number) => `${formatNumber(count)} ${count === 1 ? "token" : "tokens"}`,
+		kindTitle: "Posthorse settings",
+		tickRead: "Read",
+		tickEdit: "Edit",
+		settingsHelp:
+			"These settings apply to sessions in this workspace and its subfolders. A closer workspace’s settings take precedence. Blank fields fall back to posthorse.json and then host defaults.",
+		fileFallbackNote: "posthorse.json supplies fallback values for any blank field below.",
+		groupRollover: "Rollover",
+		groupBudgets: "Token budgets",
+		groupReminders: "Task-note reminders",
+		enabledDescription:
+			"Turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.",
+		defaultEnabledHostOption: "Default (Host default: Enabled)",
+		providerSummaryDescription:
+			"Optional summary requested on rollover on hosts that support provider summaries. Hosts without support ignore it.",
+		defaultHostOption: "Default (Host default)",
+		defaultFileOption: (value: string) => `Default (posthorse.json: ${value})`,
+		reserveTokens: "Reply reserve (tokens)",
+		reserveTokensDescription:
+			"Room kept free for the reply. Usable budget is the context window minus this reserve.",
+		keepRecentTokens: "Retained tail (tokens)",
+		keepRecentTokensDescription: "Recent context kept verbatim after rollover.",
+		backgroundTokens: "Background compaction lead (tokens)",
+		backgroundTokensDescription:
+			"Starts background compaction this many tokens before rollover. Use 0 to disable.",
+		softReminderThreshold: "Reminder threshold",
+		softReminderThresholdDescription:
+			"Fraction of the usable budget where the task-note reminder fires (between 0 and 1).",
+		softReminderBandMaxTokens: "Reminder band cap (tokens)",
+		softReminderBandMaxTokensDescription:
+			"Maximum width of the reminder band before rollover. Requires reminder band fraction.",
+		softReminderBandFraction: "Reminder band fraction",
+		softReminderBandFractionDescription:
+			"Share of the usable budget for the reminder band (greater than 0, up to 1). Requires reminder band cap.",
+		incompleteBandNote:
+			"Set both reminder band cap and reminder band fraction to activate a reminder band.",
+		hostDefault: "Host default",
+		hostDefaultValue: (value: string) => `Host default (${value})`,
+		fromFileValue: (value: string) => `posthorse.json: ${value}`,
+		unset: "Unset",
+		save: "Save",
+		resetAll: "Reset all overrides to defaults",
+		invalidNonNegativeInt: "Enter a whole number 0 or greater, or leave blank for default.",
+		invalidPositiveInt: "Enter a whole number 1 or greater, or leave blank for default.",
+		invalidThreshold:
+			"Enter a number greater than 0 and less than 1, or leave blank for default.",
+		invalidBandFraction:
+			"Enter a number greater than 0 and up to 1, or leave blank for default.",
+	},
+	de: {
+		notes: "Notizen",
+		checkpoint: "Hinweis zur Aufgabennotiz",
+		checkpointDetail:
+			"Aktualisiere die Statusnotiz der Aufgabe, wenn sie veraltet ist, oder lege eine an, falls noch keine besteht, und fahre dann im selben Lauf mit dem nächsten Schritt fort.",
+		noNotes: "Noch keine Aufgabennotizen",
+		noMatches: "Keine passenden Notizen",
+		more: "Weitere Ergebnisse verfügbar",
+		partial: (start: string, end: string, total: string) =>
+			`Teilweise gelesen: Zeichen ${start}–${end} von ${total}.`,
+		tail: (start: number, end: number) =>
+			`Teilweise gelesen: Zeichen ${formatNumber(start)}–${formatNumber(end)}.`,
+		loading: "Notizen werden geladen…",
+		unavailable: "Notizen sind nicht verfügbar",
+		unavailableWhy: (why: string) => `Notizen sind nicht verfügbar: ${why}`,
+		closing: "Notizen sind nicht verfügbar, während diese Sitzung geschlossen wird",
+		missing: "Diese Notiz ist nicht mehr verfügbar",
+		notesFailed: (error: string) => `Notizen konnten nicht geladen werden: ${error}`,
+		noteFailed: (error: string) => `Diese Notiz konnte nicht geladen werden: ${error}`,
+		open: (path: string) => `${path} in Notizen öffnen`,
+		back: "Zurück zu den Notizen",
+		copy: "Notiz kopieren",
+		copied: "Kopiert",
+		copyFailed: "Notiz konnte nicht kopiert werden",
+		listing: "Aufgabennotizen werden aufgelistet",
+		listed: "Aufgabennotizen aufgelistet",
+		reading: "Aufgabennotiz wird gelesen",
+		read: "Aufgabennotiz gelesen",
+		searching: "Aufgabennotizen werden durchsucht",
+		searched: "Aufgabennotizen durchsucht",
+		saving: "Aufgabennotiz wird gespeichert",
+		saved: "Aufgabennotiz gespeichert",
+		clearing: "Aufgabennotiz wird geleert",
+		cleared: "Aufgabennotiz geleert",
+		appending: "An Aufgabennotiz wird angehängt",
+		appended: "An Aufgabennotiz angehängt",
+		usingNotes: "Arbeitet mit Aufgabennotizen",
+		usedNotes: "Mit Aufgabennotizen gearbeitet",
+		cutArguments: "Argumente wurden gekürzt.",
+		resultNotKept: "Ergebnis wird für Skriptaufrufe nicht gespeichert",
+		opList: "Auflisten",
+		opRead: "Lesen",
+		opSearch: "Suchen",
+		opWrite: "Schreiben",
+		opAppend: "Anhängen",
+		queryInput: (query: string) => `Suche: ${query}`,
+		uses: (count: number, place: "first" | "later") =>
+			`${place === "first" ? "Aufgabennotizen" : "aufgabennotizen"} ${count === 1 ? "verwendet" : `${formatNumber(count)}-mal verwendet`}`,
+		saveReceipt: "Gespeichert",
+		clearReceipt: "Geleert",
+		appendReceipt: "Angehängt",
+		revision: (version: number, bytes: number) =>
+			`v${formatNumber(version)} · ${formatNumber(bytes)} ${bytes === 1 ? "Byte" : "Bytes"}`,
+		checking: "Kontextbudget wird geprüft",
+		checked: "Kontextbudget geprüft",
+		checks: (n: number, place: "first" | "later") =>
+			`${place === "first" ? "Kontextbudget" : "kontextbudget"} ${n === 1 ? "geprüft" : `${formatNumber(n)}-mal geprüft`}`,
+		usableBudget: "Nutzbares Budget",
+		used: "Verwendet",
+		remainingBudget: "Verbleibendes Budget",
+		automatic: "Automatischer Wechsel",
+		providerSummary: "Anbieter-Zusammenfassung",
+		providerSummaryOff: "Aus",
+		providerSummaryAuto: "Vom Modell gewählt",
+		providerSummaryPrefix: "Behaltener Antwort-Präfix",
+		providerSummaryWindow: "Gesamtes Kontextfenster",
+		enabled: "Aktiviert",
+		disabled: "Deaktiviert",
+		unknown: "Unbekannt",
+		off: (remaining: number | null) =>
+			remaining === null
+				? "Automatischer Wechsel deaktiviert"
+				: `${formatNumber(remaining)} ${remaining === 1 ? "Token" : "Tokens"} verbleibend · Automatischer Wechsel deaktiviert`,
+		usage: (share: number) =>
+			`${formatNumber(share, { style: "percent" })} des Kontextfensters verwendet`,
+		usableUsage: (share: number) =>
+			`${formatNumber(share, { style: "percent" })} des nutzbaren Budgets verwendet`,
+		tokens: (count: number) => `${formatNumber(count)} ${count === 1 ? "Token" : "Tokens"}`,
+		kindTitle: "Posthorse-Einstellungen",
+		tickRead: "Lesen",
+		tickEdit: "Bearbeiten",
+		settingsHelp:
+			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Einstellungen in näheren Arbeitsbereichen haben Vorrang. Leere Felder fallen auf posthorse.json und danach auf Host-Standardwerte zurück.",
+		fileFallbackNote:
+			"posthorse.json liefert Rückfallwerte für jedes unten leer gelassene Feld.",
+		groupRollover: "Kontextwechsel",
+		groupBudgets: "Token-Budgets",
+		groupReminders: "Hinweise für Aufgabennotizen",
+		enabledDescription:
+			"Schaltet automatischen Kontextwechsel und Hinweise für Aufgabennotizen ein oder aus. Manuelle Komprimierung bleibt unverändert.",
+		defaultEnabledHostOption: "Standard (Host-Standard: Aktiviert)",
+		providerSummaryDescription:
+			"Optionale Zusammenfassung beim Kontextwechsel auf Hosts mit Unterstützung für Anbieter-Zusammenfassungen. Nicht unterstützte Hosts ignorieren diese Einstellung.",
+		defaultHostOption: "Standard (Host-Standard)",
+		defaultFileOption: (value: string) => `Standard (posthorse.json: ${value})`,
+		reserveTokens: "Antwort-Reserve (Tokens)",
+		reserveTokensDescription:
+			"Platz, der für die Antwort freigehalten wird. Das nutzbare Budget ist das Kontextfenster minus diese Reserve.",
+		keepRecentTokens: "Behaltener Verlauf (Tokens)",
+		keepRecentTokensDescription:
+			"Jüngster Kontext, der nach einem Kontextwechsel wortgetreu erhalten bleibt.",
+		backgroundTokens: "Vorlauf für Hintergrundkomprimierung (Tokens)",
+		backgroundTokensDescription:
+			"Startet die Hintergrundkomprimierung so viele Tokens vor dem Wechsel. Mit 0 deaktivieren.",
+		softReminderThreshold: "Hinweisschwelle",
+		softReminderThresholdDescription:
+			"Anteil des nutzbaren Budgets, ab dem der Hinweis zur Aufgabennotiz erscheint (zwischen 0 und 1).",
+		softReminderBandMaxTokens: "Obergrenze des Hinweisbands (Tokens)",
+		softReminderBandMaxTokensDescription:
+			"Maximale Breite des Hinweisbands vor dem Wechsel. Erfordert einen Hinweisband-Anteil.",
+		softReminderBandFraction: "Anteil des Hinweisbands",
+		softReminderBandFractionDescription:
+			"Anteil des nutzbaren Budgets für das Hinweisband (größer als 0, bis 1). Erfordert eine Obergrenze.",
+		incompleteBandNote:
+			"Lege sowohl die Obergrenze als auch den Anteil fest, um das Hinweisband zu aktivieren.",
+		hostDefault: "Host-Standard",
+		hostDefaultValue: (value: string) => `Host-Standard (${value})`,
+		fromFileValue: (value: string) => `posthorse.json: ${value}`,
+		unset: "Nicht festgelegt",
+		save: "Speichern",
+		resetAll: "Alle Überschreibungen auf Standard zurücksetzen",
+		invalidNonNegativeInt:
+			"Gib eine ganze Zahl ab 0 ein oder lasse das Feld für den Standard leer.",
+		invalidPositiveInt:
+			"Gib eine ganze Zahl ab 1 ein oder lasse das Feld für den Standard leer.",
+		invalidThreshold:
+			"Gib eine Zahl größer als 0 und kleiner als 1 ein oder lasse das Feld für den Standard leer.",
+		invalidBandFraction:
+			"Gib eine Zahl größer als 0 und höchstens 1 ein oder lasse das Feld für den Standard leer.",
 	},
 });
