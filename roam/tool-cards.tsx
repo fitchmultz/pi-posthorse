@@ -200,7 +200,9 @@ function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 		caption = t("pageRange", page.start, page.end, page.total);
 	} else if (page === undefined && text !== "") {
 		const offset = call.args.kind === "object" ? call.args.value.offset : undefined;
-		if (typeof offset === "number" && offset > 0) {
+		const legacyContinuation =
+			/(?:^|\n)\[Showing chars [\d,]+-[\d,]+ of [\d,]+\. Pass offset=\d+ to continue\.\]$/u;
+		if (typeof offset === "number" && offset > 0 && !legacyContinuation.test(body)) {
 			caption = t("tail", offset + 1, offset + text.length);
 		}
 	}

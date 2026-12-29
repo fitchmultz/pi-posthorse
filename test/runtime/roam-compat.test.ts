@@ -580,6 +580,18 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				assert.doesNotMatch(html, /<footer\b/u);
 			}
 		}
+		const legacyReceipt = "[Showing chars 4-8 of 13. Pass offset=8 to continue.]";
+		const legacyPage = check(
+			"notes",
+			{ op: "read", path, offset: 4 },
+			`File: task.md (v3, 13 bytes)\nPlan\n${legacyReceipt}`,
+			"read",
+			"Reading task note",
+			"Read task note",
+			path,
+		);
+		assert.ok(legacyPage.replace(/<[^>]+>/gu, "").includes(`Plan${legacyReceipt}`), legacyPage);
+		assert.doesNotMatch(legacyPage, /<footer\b/u);
 		const tail = check(
 			"notes",
 			{ op: "read", path, offset: 9 },
