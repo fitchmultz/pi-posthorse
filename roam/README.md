@@ -4,7 +4,25 @@ Deterministic context rollover, durable conversation-scoped task notes, and cros
 
 ## Configure rollover
 
-Roam reads an optional `posthorse.json` from the Pi’s config folder. Find the folder with `pi-roam paths --json` (`config`). For the default Pi it is usually `~/.config/pi/server/default/`. Create or edit `posthorse.json` there. Roam applies valid changes live, without a restart. `pi-roam config` shows the settings layers and applied entries; `pi-roam config check` validates the file.
+Open **Global Settings -> Tools and plugins -> Posthorse settings** to inspect and edit Posthorse rollover settings in Roam. Changes apply live to running sessions without a restart.
+
+- **Workspace overrides**: add or override **Posthorse settings** in a workspace to customize sessions in that workspace and its subfolders. A closer workspace’s settings take precedence.
+- **Unset fields**: leaving a field at **Default** or blank falls back to `posthorse.json`, and then to host defaults.
+- **Device policy (`pi.json`)**: set `kinds["posthorse.settings"].value` in `pi.json` to push defaults to the seeded settings, and `"lock": true` to prevent edits from the UI.
+
+Settings fields:
+
+- **Automatic rollover** (`enabled`): turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.
+- **Provider summary** (`providerSummary`): `off`, `prefix`, `window`, or `auto` on hosts that support provider summaries. `auto` lets the model choose; a provider summary can make an extra model request. Hosts without provider-summary support ignore it.
+- **Reply reserve** (`reserveTokens`): room kept free for the reply. The usable budget is the context window minus this reserve. Durable defaults it to 16,384 when omitted.
+- **Retained tail** (`keepRecentTokens`): recent context kept verbatim after rollover. Durable defaults it to 20,000 when omitted.
+- **Background compaction lead** (`backgroundTokens`): starts background compaction that far before rollover. Durable defaults it to 32,768 when omitted; `0` turns it off. Background compaction can roll over before the usable budget is full.
+- **Reminder threshold** (`softReminderThreshold`): sets when the task-note reminder fires as a fraction of the usable budget (between 0 and 1; defaults to 0.9).
+- **Reminder band cap and fraction** (`softReminderBandMaxTokens`, `softReminderBandFraction`): optional upper bound (in tokens) and share of usable budget for the reminder band before rollover. Set both fields to activate a reminder band.
+
+### File fallback (`posthorse.json`)
+
+Roam also reads an optional `posthorse.json` from the Pi’s config folder as a live fallback for any field left unset in **Posthorse settings**. Find the folder with `pi-roam paths --json` (`config`). For the default Pi it is usually `~/.config/pi/server/default/`. `pi-roam config` shows the settings layers and applied entries; `pi-roam config check` validates the file.
 
 ```json
 {
@@ -15,18 +33,15 @@ Roam reads an optional `posthorse.json` from the Pi’s config folder. Find the 
     "backgroundTokens": 0,
     "providerSummary": "auto",
     "softReminder": {
-      "threshold": 0.9
+      "threshold": 0.9,
+      "band": {
+        "maxTokens": 32000,
+        "fraction": 0.1
+      }
     }
   }
 }
 ```
-
-- `enabled` turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.
-- `reserveTokens` is the room kept free for the reply. The usable budget is the context window minus this reserve.
-- `keepRecentTokens` is the recent context kept verbatim after rollover.
-- `backgroundTokens` starts background compaction that far before rollover. Durable defaults it to 32,768 when omitted; `0` turns it off. Background compaction can roll over before the usable budget is full.
-- `providerSummary` is `off`, `prefix`, `window`, or `auto` on hosts that support provider summaries. `auto` lets the model choose; a provider summary can make an extra model request. Hosts without provider-summary support ignore it.
-- `softReminder.threshold` sets when the task-note reminder fires as a fraction of the usable budget.
 
 Omitted files or fields keep the host defaults. Official Pi 1.12 applies the token settings and `enabled` only.
 
