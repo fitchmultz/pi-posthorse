@@ -14,8 +14,8 @@ import type {
 import {
 	EMPTY_HANDOFF,
 	MAX_HANDOFF_CHARS,
+	MIN_USABLE_TOKENS,
 	PAGE_MARGIN_TOKENS,
-	POSTHORSE_SOFT_REMINDER_TEXT,
 	freshRolloverLine,
 	formatCount,
 	isRecord,
@@ -31,6 +31,7 @@ import {
 	configuredDurableModels,
 	durableBudget,
 	durableToolStatus,
+	durableUnsupportedGuidance,
 	effectiveProviderSummary,
 	forEstimate,
 	formatDurableToolReference,
@@ -45,14 +46,10 @@ import {
 } from "./host.ts";
 import { createDurableNoteDocs, createDurableNotesTool } from "./notes.ts";
 import { createBeforeCompactHook } from "./recovery.ts";
-import {
-	POSTHORSE_SOFT_REMINDER_KEY_PREFIX,
-	hostSoftReminderConfigured,
-	hostSoftReminderKey,
-} from "./reminder.ts";
+import { hostSoftReminderConfigured } from "./reminder.ts";
+import { createBeforeRequestHook } from "./request-hook.ts";
 import type {
 	PosthorseContext,
-	PosthorseDurableNoteDocs,
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
 	PosthorseExtension,
@@ -328,6 +325,15 @@ function capacityModeLines(budget: DurableBudget, used: number | undefined): rea
 	if (budget.state === "disabled") {
 		return ["Automatic rollover: disabled"];
 	}
+	if (budget.state === "unsupported") {
+		const usable = Math.max(0, budget.usable ?? 0);
+		return [
+			`Automatic rollover: unsupported (usable budget ${formatCount(usable)} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum; native compaction applies)`,
+			...(budget.reserveTokens === undefined
+				? []
+				: [`Reserve: ${formatCount(budget.reserveTokens)} tokens`]),
+		];
+	}
 	if (budget.state === "unknown") {
 		return ["Automatic rollover: unknown until the active model context window is known"];
 	}
@@ -488,16 +494,11 @@ function createContextRemainingTool(
 	return options.direct ? { ...base, direct: true } : base;
 }
 
-function formatNotesLine(
-	toolName: string,
-	status: DurableToolStatus,
-	noteCount: number,
-): string | undefined {
+function formatNotesLine(toolName: string, status: DurableToolStatus): string | undefined {
 	if (status === "unavailable") {
 		return undefined;
 	}
-	const countSuffix = noteCount > 0 ? ` (${formatCount(noteCount)} saved)` : "";
-	return `Task notes: use ${formatDurableToolReference(toolName, status)}${countSuffix} to record the goal, decisions, and progress.`;
+	return `Task notes: use ${formatDurableToolReference(toolName, status)} to record the goal, decisions, and progress.`;
 }
 
 function formatHistoryLine(
@@ -538,25 +539,15 @@ function formatResetLine(
 	return undefined;
 }
 
-async function loadSafeNotesIndex(
-	input: PromptInput<ToolRegistration>,
-	docs: PosthorseDurableNoteDocs,
-	context: PosthorseContext,
-): Promise<Readonly<{ readonly entries: readonly unknown[] }> | undefined> {
-	try {
-		const index = await input.read.snapshot(docs.index, input.conversationId, context);
-		return index !== undefined && Array.isArray(index.entries) ? index : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 function rolloverGuidance(
 	budget: DurableBudget,
 	providerSummary: DurableCompactionResolution["providerSummary"],
 ): string {
 	if (budget.state === "disabled") {
 		return "Automatic context rollover is disabled for this conversation.";
+	}
+	if (budget.state === "unsupported") {
+		return durableUnsupportedGuidance(budget);
 	}
 	if (budget.contextWindow === undefined) {
 		return "Automatic context rollover applies when the active model context window supports automatic rollover; the active model's context capacity is not known until the host resolves it.";
@@ -574,49 +565,20 @@ function contextRemainingGuidanceLine(status: DurableToolStatus): string | undef
 	return `Call ${formatDurableToolReference("get_context_remaining", status)} before reporting remaining capacity; never guess from response-token limits.`;
 }
 
-async function softReminderSentence(
-	input: PromptInput<ToolRegistration>,
-	primitives: PosthorseDurablePrimitives,
+function softReminderSentence(
 	compaction: DurableCompactionResolution,
 	notesStatus: DurableToolStatus,
 	budget: DurableBudget,
-	context: PosthorseContext,
-): Promise<string | undefined> {
+): string | undefined {
 	if (
 		notesStatus === "unavailable" ||
 		!compaction.enabled ||
-		budget.state === "disabled" ||
+		budget.state !== "enabled" ||
 		!hostSoftReminderConfigured(compaction)
 	) {
 		return undefined;
 	}
-	const state = await input.read.snapshot(primitives.AgentDoc, input.conversationId, context);
-	const key = hostSoftReminderKey(state);
-	if (key === "") {
-		// The host marked this budget's reminder suppressed; emit no reminder sentence.
-		return undefined;
-	}
-	if (key !== undefined && key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
-		return POSTHORSE_SOFT_REMINDER_TEXT;
-	}
 	return "One routine task-note update reminder may arrive near the rollover line.";
-}
-
-async function notesGuidanceLine(
-	input: PromptInput<ToolRegistration>,
-	docs: PosthorseDurableNoteDocs,
-	negotiated: NegotiatedPosthorseComposition,
-	notesStatus: DurableToolStatus,
-	context: PosthorseContext,
-): Promise<string | undefined> {
-	if (notesStatus === "unavailable") {
-		return undefined;
-	}
-	const notesIndex = negotiated.registerNotesTool
-		? await loadSafeNotesIndex(input, docs, context)
-		: undefined;
-	const noteCount = notesIndex === undefined ? 0 : notesIndex.entries.length;
-	return formatNotesLine(negotiated.notesToolName, notesStatus, noteCount);
 }
 
 function appendBudgetGuidance(lines: string[], budget: DurableBudget): void {
@@ -641,15 +603,39 @@ function promptModel(
 	return models === undefined ? undefined : resolveAgentModel(models, input.agent);
 }
 
-async function renderGuidanceSection(
+function appendRolloverTailGuidance(
+	lines: string[],
+	budget: DurableBudget,
+	notesStatus: DurableToolStatus,
+): void {
+	if (budget.state === "disabled") {
+		return;
+	}
+	if (budget.state === "unsupported") {
+		const restore =
+			notesStatus === "unavailable"
+				? "After compaction or a manual reset, verify live state before stateful or external work."
+				: "After compaction or a manual reset, restore relevant notes and todos, then verify live state before stateful or external work.";
+		lines.push(`${restore} History keeps prior turns; handoffs record inputs, not progress.`);
+		return;
+	}
+	const afterRollover =
+		notesStatus === "unavailable"
+			? "After rollover, verify live state before stateful or external work."
+			: "After rollover, restore relevant notes and todos, then verify live state before stateful or external work.";
+	lines.push(
+		'Do not reduce scope, skip steps or verification, or write a final summary because rollover is near, and do not wait for the user to say "continue". Finish when the requested work and its verification are complete, or report a genuine blocker.',
+		`${afterRollover} History keeps prior turns; automatic handoffs record inputs, not progress.`,
+	);
+}
+
+function renderGuidanceSection(
 	input: PromptInput<ToolRegistration>,
 	primitives: PosthorseDurablePrimitives,
-	docs: PosthorseDurableNoteDocs,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
 	options: Pick<PosthorseDurableOptions, "compaction" | "models">,
-	context: PosthorseContext,
-): Promise<string | undefined> {
+): string | undefined {
 	const agent = input.agent;
 	const compaction = resolveCompaction(
 		primitives,
@@ -662,29 +648,25 @@ async function renderGuidanceSection(
 	const model = promptModel(input, options.models);
 	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
 	const budget = durableBudget(compaction, contextWindow);
-	const providerSummary = effectiveProviderSummary(
-		compaction.providerSummary,
-		model,
-		primitives.providerSummaryScope,
-	);
+	const providerSummary =
+		budget.state === "enabled"
+			? effectiveProviderSummary(
+					compaction.providerSummary,
+					model,
+					primitives.providerSummaryScope,
+				)
+			: undefined;
 	const lines: string[] = [];
 	const notesStatus = durableToolStatus(agent, negotiated.notesToolName);
 	if (negotiated.compactionMode !== "off") {
 		lines.push(rolloverGuidance(budget, providerSummary));
 		appendBudgetGuidance(lines, budget);
-		const reminder = await softReminderSentence(
-			input,
-			primitives,
-			compaction,
-			notesStatus,
-			budget,
-			context,
-		);
+		const reminder = softReminderSentence(compaction, notesStatus, budget);
 		if (reminder !== undefined) {
 			lines.push(reminder);
 		}
 	}
-	const notesLine = await notesGuidanceLine(input, docs, negotiated, notesStatus, context);
+	const notesLine = formatNotesLine(negotiated.notesToolName, notesStatus);
 	if (notesLine !== undefined) {
 		lines.push(notesLine);
 	}
@@ -702,15 +684,8 @@ async function renderGuidanceSection(
 	if (remainingLine !== undefined) {
 		lines.push(remainingLine, "No routine budget checks are needed.");
 	}
-	if (negotiated.compactionMode !== "off" && budget.state !== "disabled") {
-		const afterRollover =
-			notesStatus === "unavailable"
-				? "After rollover, verify live state before stateful or external work."
-				: "After rollover, restore relevant notes and todos, then verify live state before stateful or external work.";
-		lines.push(
-			'Do not reduce scope, skip steps or verification, or write a final summary because rollover is near, and do not wait for the user to say "continue". Finish when the requested work and its verification are complete, or report a genuine blocker.',
-			`${afterRollover} History keeps prior turns; automatic handoffs record inputs, not progress.`,
-		);
+	if (negotiated.compactionMode !== "off") {
+		appendRolloverTailGuidance(lines, budget, notesStatus);
 	}
 	return lines.length > 0 ? lines.join("\n") : undefined;
 }
@@ -745,9 +720,19 @@ export function createPosthorseDurableExtensionWithPrimitives(
 		tools.push(createContextRemainingTool(primitives, peer, negotiated, toolOptions));
 	}
 
-	const guidanceSection = primitives.section(negotiated.sectionKey, (input, context) =>
-		renderGuidanceSection(input, primitives, docs, peer, negotiated, options, context),
+	const guidanceSection = primitives.section(negotiated.sectionKey, (input) =>
+		renderGuidanceSection(input, primitives, peer, negotiated, options),
 	);
+	const requestHook =
+		negotiated.compactionMode === "off"
+			? undefined
+			: createBeforeRequestHook(
+					primitives,
+					docs,
+					negotiated,
+					options.roamInputHelpers,
+					options,
+				);
 	const hooks =
 		negotiated.compactionMode === "off"
 			? []
@@ -759,6 +744,7 @@ export function createPosthorseDurableExtensionWithPrimitives(
 						options.roamInputHelpers,
 						options,
 					),
+					...(requestHook === undefined ? [] : [requestHook]),
 				];
 
 	return primitives.defineExtension({

@@ -91,9 +91,14 @@ function count(value: string): number {
 	return Number(value.replaceAll(",", ""));
 }
 
-function rolloverStatus(output: string, hasLine: boolean): "disabled" | "enabled" | "unknown" {
-	const status = /^Automatic rollover: (disabled|enabled|unknown)\b/mu.exec(output)?.[1];
-	if (status === "disabled" || status === "unknown") {
+function rolloverStatus(
+	output: string,
+	hasLine: boolean,
+): "disabled" | "unsupported" | "enabled" | "unknown" {
+	const status = /^Automatic rollover: (disabled|unsupported|enabled|unknown)\b/mu.exec(
+		output,
+	)?.[1];
+	if (status === "disabled" || status === "unsupported" || status === "unknown") {
 		return status;
 	}
 	return status === "enabled" || hasLine ? "enabled" : "unknown";
@@ -496,6 +501,9 @@ export const budgetCard: ToolCard = {
 		const { share, usableShare, remainingCapacity, automatic } = budget(call.output);
 		if (automatic === "disabled") {
 			return messages.message("off", remainingCapacity ?? null);
+		}
+		if (automatic === "unsupported") {
+			return messages.message("unsupportedSummary", remainingCapacity ?? null);
 		}
 		if (usableShare !== undefined) {
 			return messages.message("usableUsage", usableShare);

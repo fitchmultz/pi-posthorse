@@ -1,0 +1,571 @@
+import type { Message } from "@earendil-works/pi-ai";
+import type {
+	ContextEdit,
+	Cursor,
+	EntryId,
+	EntryRecord,
+	HookApi,
+	HookRegistration,
+} from "@earendil-works/pi-durable";
+import {
+	AUTO_HANDOFF_PREFIX,
+	POSTHORSE_SOFT_REMINDER_TEXT,
+	automaticHandoffCap,
+	isRecord,
+	optionalString,
+	stripDurableSummaryEnvelope,
+} from "../core-contracts.ts";
+import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
+import { storedProviderSummary } from "./host.ts";
+import {
+	buildDurableRecoveryRecord,
+	isAbortError,
+	loadNotesIndexSnapshot,
+	loadPostCutEditEntries,
+	resolveRecoveryComposition,
+	shouldInterceptCompaction,
+	type DurableBeforeCompactOptions,
+	type RecoveryComposition,
+} from "./recovery.ts";
+import {
+	POSTHORSE_REMINDER_ENTRY_KIND,
+	POSTHORSE_SOFT_REMINDER_KEY_PREFIX,
+	hostSoftReminderConfigured,
+	hostSoftReminderKey,
+} from "./reminder.ts";
+import type {
+	DurableMessage,
+	PosthorseContext,
+	PosthorseDurableNoteDocs,
+	PosthorseDurablePrimitives,
+	RoamInputHelpers,
+} from "./types.ts";
+
+const SCAN_PAGE_SIZE = 128;
+const MAX_CACHED_RECOVERIES = 64;
+const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
+const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
+const STAND_IN_UNAVAILABLE =
+	"The earlier conversation was summarized. Its summary is not available to this model.";
+
+type CachedProviderRecovery = {
+	readonly summary: string;
+	readonly retainedNonSystemCount: number;
+	readonly timestamp: number;
+};
+
+function messageText(content: string | readonly unknown[]): string {
+	if (typeof content === "string") {
+		return content;
+	}
+	return content
+		.flatMap((part) =>
+			isRecord(part) && part.type === "text" && typeof part.text === "string"
+				? [part.text]
+				: [],
+		)
+		.join("\n");
+}
+
+function hasUserText(messages: readonly DurableMessage[], needle: string): boolean {
+	for (const message of messages) {
+		if (message.role === "user" && messageText(message.content).includes(needle)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isStandInOrNativeSummaryMessage(message: DurableMessage | undefined): boolean {
+	if (message?.role !== "user") {
+		return false;
+	}
+	const text = messageText(message.content).trimStart();
+	return (
+		text.startsWith(STAND_IN_PREFIX) ||
+		text === STAND_IN_UNAVAILABLE ||
+		stripDurableSummaryEnvelope(text).wrapped
+	);
+}
+
+function hasLeadingCompactionSummaryMessage(messages: readonly Message[]): boolean {
+	for (const message of messages) {
+		if (message.role === "system") {
+			continue;
+		}
+		return isStandInOrNativeSummaryMessage(message);
+	}
+	return false;
+}
+
+function needsCompanionRecovery(messages: readonly Message[]): boolean {
+	const first = messages[0];
+	if (first?.role !== "system" || hasUserText(messages, AUTO_HANDOFF_PREFIX)) {
+		return false;
+	}
+	return (
+		isRecord(Reflect.get(first, "providerSummary")) ||
+		hasLeadingCompactionSummaryMessage(messages)
+	);
+}
+
+function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overflow" | undefined {
+	if (!isRecord(entry.data)) {
+		return undefined;
+	}
+	const reason = entry.data.reason;
+	return reason === "manual" || reason === "threshold" || reason === "overflow"
+		? reason
+		: undefined;
+}
+
+async function findLatestHeadMarker(
+	api: HookApi,
+	context: PosthorseContext,
+): Promise<EntryRecord | undefined> {
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
+		for (const entry of page.items) {
+			if (entry.head !== undefined) {
+				return entry;
+			}
+		}
+		if (page.next === undefined) {
+			return undefined;
+		}
+		cursor = page.next;
+	}
+}
+
+function applyEntryContribution(
+	entry: EntryRecord,
+	edit: ContextEdit | undefined,
+): readonly DurableMessage[] {
+	if (edit?.action === "omit") {
+		return [];
+	}
+	const raw = edit?.action === "replace" ? edit.messages : (entry.model ?? []);
+	return raw.filter(
+		(message) => message.role !== "assistant" || !EXCLUDED_STOP_REASONS.has(message.stopReason),
+	);
+}
+
+function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId, ContextEdit> {
+	const edits = new Map<EntryId, ContextEdit>();
+	for (const group of groups) {
+		for (const entry of group) {
+			for (const edit of entry.edits ?? []) {
+				edits.set(edit.target, edit);
+			}
+		}
+	}
+	return edits;
+}
+
+async function scanCompactedPrefix(
+	api: HookApi,
+	firstKept: EntryId,
+	context: PosthorseContext,
+): Promise<readonly EntryRecord[]> {
+	const reversed: EntryRecord[] = [];
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
+		for (const entry of page.items) {
+			if (entry.id >= firstKept) {
+				continue;
+			}
+			reversed.push(entry);
+			if (entry.head !== undefined) {
+				return reversed.reverse();
+			}
+		}
+		if (page.next === undefined) {
+			return reversed.reverse();
+		}
+		cursor = page.next;
+	}
+}
+
+async function scanRetainedEntries(
+	api: HookApi,
+	firstKept: EntryId,
+	headId: EntryId,
+	context: PosthorseContext,
+): Promise<readonly EntryRecord[]> {
+	const retained: EntryRecord[] = [];
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await api.entries(
+			{ order: "ascending", minEntryId: firstKept },
+			SCAN_PAGE_SIZE,
+			cursor,
+			context,
+		);
+		for (const entry of page.items) {
+			if (entry.id >= headId) {
+				return retained;
+			}
+			if (entry.head === undefined) {
+				retained.push(entry);
+			}
+		}
+		if (page.next === undefined) {
+			return retained;
+		}
+		cursor = page.next;
+	}
+}
+
+function countNonSystemMessages(
+	entries: readonly EntryRecord[],
+	edits: ReadonlyMap<EntryId, ContextEdit>,
+): number {
+	let count = 0;
+	for (const entry of entries) {
+		for (const message of applyEntryContribution(entry, edits.get(entry.id))) {
+			if (message.role !== "system") {
+				count += 1;
+			}
+		}
+	}
+	return count;
+}
+
+function storeCachedRecovery(
+	cache: Map<string, CachedProviderRecovery>,
+	key: string,
+	value: CachedProviderRecovery,
+): void {
+	cache.delete(key);
+	cache.set(key, value);
+	if (cache.size > MAX_CACHED_RECOVERIES) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) {
+			cache.delete(oldest);
+		}
+	}
+}
+
+function recoveryTimestamp(head: EntryRecord, fallback: number): number {
+	const summary = storedProviderSummary(head);
+	const payload = summary?.messages[0];
+	if (payload?.timestamp !== undefined && payload.timestamp > 0) {
+		return payload.timestamp;
+	}
+	const modelTimestamp = head.model?.[0]?.timestamp;
+	return modelTimestamp !== undefined && modelTimestamp > 0 ? modelTimestamp : fallback;
+}
+
+function findProviderSummaryBoundary(messages: readonly Message[]): number {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (
+			message?.role === "system" &&
+			Reflect.get(message, "providerSummaryBoundary") === true
+		) {
+			return index;
+		}
+	}
+	return -1;
+}
+
+function skipLeadingSystemAndStandIn(messages: readonly Message[]): number {
+	let index = 0;
+	while (index < messages.length && messages[index]?.role === "system") {
+		index += 1;
+	}
+	const first = messages[0];
+	const hasDirectBlock =
+		first?.role === "system" && isRecord(Reflect.get(first, "providerSummary"));
+	if (!hasDirectBlock && isStandInOrNativeSummaryMessage(messages[index])) {
+		index += 1;
+	}
+	return index;
+}
+
+function recoveryInsertionIndex(
+	messages: readonly Message[],
+	retainedNonSystemCount: number,
+): number {
+	const boundary = findProviderSummaryBoundary(messages);
+	if (boundary >= 0) {
+		return boundary + 1;
+	}
+	let index = skipLeadingSystemAndStandIn(messages);
+	let skipped = 0;
+	while (index < messages.length && skipped < retainedNonSystemCount) {
+		if (messages[index]?.role !== "system") {
+			skipped += 1;
+		}
+		index += 1;
+	}
+	return index;
+}
+
+async function buildCachedProviderRecovery(
+	head: EntryRecord & { readonly head: EntryId },
+	api: HookApi,
+	docs: PosthorseDurableNoteDocs,
+	negotiated: NegotiatedPosthorseComposition,
+	composition: RecoveryComposition,
+	roamInputHelpers: RoamInputHelpers | undefined,
+	context: PosthorseContext,
+): Promise<{ readonly entry: CachedProviderRecovery; readonly cacheable: boolean }> {
+	const [compactedEntries, retainedEntries, postCut, notesIndex] = await Promise.all([
+		scanCompactedPrefix(api, head.head, context),
+		scanRetainedEntries(api, head.head, head.id, context),
+		loadPostCutEditEntries(api, head.head, context),
+		composition.notesAvailable && negotiated.registerNotesTool
+			? loadNotesIndexSnapshot(api, docs, head.head, context)
+			: Promise.resolve(undefined),
+	]);
+	const edits = collectEdits([compactedEntries, retainedEntries, postCut.entries]);
+	const compactedMessages = compactedEntries.flatMap((entry) =>
+		applyEntryContribution(entry, edits.get(entry.id)),
+	);
+	const summary = buildDurableRecoveryRecord({
+		messages: compactedMessages,
+		entries: compactedEntries,
+		postCutEntries: postCut.entries,
+		notesIndex,
+		...(composition.notesAvailable
+			? {
+					notesToolName: negotiated.notesToolName,
+					notesToolStatus: composition.notesToolStatus,
+				}
+			: {}),
+		historyPointer: composition.historyPointer,
+		historyAvailable: composition.historyAvailable,
+		hostKind: negotiated.hostKind,
+		roamInputHelpers,
+		maxChars: automaticHandoffCap(composition.contextWindow),
+	});
+	return {
+		entry: {
+			summary,
+			retainedNonSystemCount: countNonSystemMessages(retainedEntries, edits),
+			timestamp: recoveryTimestamp(head, api.now()),
+		},
+		cacheable: postCut.verified,
+	};
+}
+
+function hasCompletedAssistant(entry: EntryRecord): boolean {
+	return (
+		entry.model?.some(
+			(message) =>
+				message.role === "assistant" && !EXCLUDED_STOP_REASONS.has(message.stopReason),
+		) === true
+	);
+}
+
+function reminderEntryText(entry: EntryRecord): string {
+	const text = isRecord(entry.data) ? optionalString(entry.data.text) : undefined;
+	return text !== undefined && text.trim() !== "" ? text : POSTHORSE_SOFT_REMINDER_TEXT;
+}
+
+async function pendingSoftReminderText(
+	api: HookApi,
+	context: PosthorseContext,
+): Promise<string | undefined> {
+	let sawCompletedAssistant = false;
+	let cursor: Cursor | undefined;
+	for (;;) {
+		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
+		for (const entry of page.items) {
+			if (entry.kind === POSTHORSE_REMINDER_ENTRY_KIND) {
+				return sawCompletedAssistant ? undefined : reminderEntryText(entry);
+			}
+			if (entry.head !== undefined) {
+				return POSTHORSE_SOFT_REMINDER_TEXT;
+			}
+			if (hasCompletedAssistant(entry)) {
+				sawCompletedAssistant = true;
+			}
+		}
+		if (page.next === undefined) {
+			return POSTHORSE_SOFT_REMINDER_TEXT;
+		}
+		cursor = page.next;
+	}
+}
+
+type ProviderRecoveryEnv = {
+	readonly docs: PosthorseDurableNoteDocs;
+	readonly negotiated: NegotiatedPosthorseComposition;
+	readonly roamInputHelpers: RoamInputHelpers | undefined;
+	readonly cache: Map<string, CachedProviderRecovery>;
+};
+
+async function attachCompanionRecovery(
+	messages: readonly Message[],
+	api: HookApi,
+	env: ProviderRecoveryEnv,
+	loadComposition: () => Promise<RecoveryComposition | undefined>,
+	context: PosthorseContext,
+): Promise<readonly Message[]> {
+	if (!needsCompanionRecovery(messages)) {
+		return messages;
+	}
+	const head = await findLatestHeadMarker(api, context);
+	if (head?.head === undefined || head.kind !== "pi.compaction") {
+		return messages;
+	}
+	const reason = compactionReasonOf(head);
+	if (reason === undefined || !shouldInterceptCompaction(reason, env.negotiated)) {
+		return messages;
+	}
+	if (head.model !== undefined && hasUserText(head.model, AUTO_HANDOFF_PREFIX)) {
+		return messages;
+	}
+	const composition = await loadComposition();
+	if (composition === undefined || composition.budget.state === "unsupported") {
+		return messages;
+	}
+	const cacheKey = `${String(api.conversationId)}:${String(head.id)}`;
+	let cached = env.cache.get(cacheKey);
+	if (cached === undefined) {
+		const built = await buildCachedProviderRecovery(
+			{ ...head, head: head.head },
+			api,
+			env.docs,
+			env.negotiated,
+			composition,
+			env.roamInputHelpers,
+			context,
+		);
+		cached = built.entry;
+		if (built.cacheable) {
+			storeCachedRecovery(env.cache, cacheKey, cached);
+		}
+	}
+	const insertAt = recoveryInsertionIndex(messages, cached.retainedNonSystemCount);
+	return messages.toSpliced(insertAt, 0, {
+		role: "user",
+		content: [{ type: "text", text: cached.summary }],
+		timestamp: cached.timestamp,
+	});
+}
+
+async function attachSoftReminder(
+	messages: readonly Message[],
+	primitives: PosthorseDurablePrimitives,
+	api: HookApi,
+	loadComposition: () => Promise<RecoveryComposition | undefined>,
+	context: PosthorseContext,
+): Promise<readonly Message[]> {
+	if (hasUserText(messages, POSTHORSE_SOFT_REMINDER_TEXT)) {
+		return messages;
+	}
+	const state = await api.snapshot(primitives.AgentDoc, api.conversationId, context);
+	const key = hostSoftReminderKey(state);
+	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
+		return messages;
+	}
+	const composition = await loadComposition();
+	if (
+		composition === undefined ||
+		!composition.notesAvailable ||
+		!composition.compaction.enabled ||
+		composition.budget.state !== "enabled" ||
+		!hostSoftReminderConfigured(composition.compaction)
+	) {
+		return messages;
+	}
+	const reminder = await pendingSoftReminderText(api, context);
+	if (reminder === undefined) {
+		return messages;
+	}
+	return [
+		...messages,
+		{
+			role: "user",
+			content: [{ type: "text", text: reminder }],
+			timestamp: api.now(),
+		},
+	];
+}
+
+/**
+ * Register a `GenerationTask.beforeRequest` hook that:
+ * 1. Preserves Posthorse's deterministic recovery record alongside provider-summary-only compactions.
+ * 2. Delivers active task-note soft reminders as a trailing user cue without mutating the cached system prompt.
+ */
+export function createBeforeRequestHook(
+	primitives: PosthorseDurablePrimitives,
+	docs: PosthorseDurableNoteDocs,
+	negotiated: NegotiatedPosthorseComposition,
+	roamInputHelpers?: RoamInputHelpers,
+	options?: DurableBeforeCompactOptions,
+): HookRegistration | undefined {
+	if (primitives.GenerationTask === undefined) {
+		return undefined;
+	}
+	const recoveryEnv: ProviderRecoveryEnv = {
+		docs,
+		negotiated,
+		roamInputHelpers,
+		cache: new Map<string, CachedProviderRecovery>(),
+	};
+	return primitives.hook(primitives.GenerationTask, {
+		async beforeRequest({ messages }, api, context) {
+			if (messages[0]?.role !== "system") {
+				return;
+			}
+			let loaded = false;
+			let cachedComposition: RecoveryComposition | undefined;
+			const loadComposition = async (): Promise<RecoveryComposition | undefined> => {
+				if (!loaded) {
+					loaded = true;
+					try {
+						cachedComposition = await resolveRecoveryComposition(
+							primitives,
+							api,
+							api,
+							negotiated,
+							options,
+							context,
+						);
+					} catch (error) {
+						if (isAbortError(error, context)) {
+							throw error;
+						}
+						cachedComposition = undefined;
+					}
+				}
+				return cachedComposition;
+			};
+
+			let updated = messages;
+			try {
+				updated = await attachCompanionRecovery(
+					updated,
+					api,
+					recoveryEnv,
+					loadComposition,
+					context,
+				);
+			} catch (error) {
+				if (isAbortError(error, context)) {
+					throw error;
+				}
+			}
+			try {
+				updated = await attachSoftReminder(
+					updated,
+					primitives,
+					api,
+					loadComposition,
+					context,
+				);
+			} catch (error) {
+				if (isAbortError(error, context)) {
+					throw error;
+				}
+			}
+			return updated === messages ? undefined : { messages: updated };
+		},
+	});
+}

@@ -20,6 +20,7 @@ import {
 	AgentDoc,
 	CompactionEntry,
 	CompactionTask,
+	GenerationTask,
 	Harness,
 	MemoryStorage,
 	ResetEntry,
@@ -36,6 +37,7 @@ import {
 	type Cursor,
 	type EntryRecord,
 	type Extension,
+	type GenerationHooks,
 	type HarnessSettings,
 	type Storage,
 	type StorageWrite,
@@ -181,6 +183,7 @@ function makeSummarySupportedExtension(options: PosthorseDurableOptions = {}) {
 			section,
 			hook,
 			CompactionTask,
+			GenerationTask,
 			defineDoc,
 			defineDocFamily,
 			AgentDoc,
@@ -240,15 +243,23 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 		models,
 	});
 	const guidance = extension.sections?.[0];
+	const beforeRequestHook = extension.hooks?.find(
+		(entry) => entry.task === GenerationTask.definition.name,
+	);
 	const toolOnly = makeExtension({
 		peer: createDefaultPeerCapabilities("coding-agent-tool-host"),
 	}).sections?.[0];
 	const budget = extension.tools?.find((tool) => tool.name === "get_context_remaining");
 	const notes = extension.tools?.find((tool) => tool.name === "notes");
-	assert.ok(guidance && budget && notes && toolOnly);
+	assert.ok(guidance && beforeRequestHook && budget && notes && toolOnly);
+	if (!hasBeforeRequest(beforeRequestHook.handlers)) {
+		throw new Error("expected beforeRequest handler");
+	}
+	const capturedBeforeRequest = beforeRequestHook.handlers.beforeRequest;
 	const sections: string[] = [];
 	const restrictedSections: string[] = [];
 	const inactiveToolSections: (string | undefined)[] = [];
+	const requestReminders: boolean[] = [];
 	const probe = defineExtension({
 		name: "posthorse",
 		sections: [
@@ -283,6 +294,14 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 				assert.ok(text !== undefined);
 				sections.push(text);
 				return text;
+			}),
+		],
+		hooks: [
+			hook(GenerationTask, {
+				beforeRequest(request, api, context) {
+					const pinnedApi = { ...api, policy };
+					return capturedBeforeRequest(request, pinnedApi, context);
+				},
 			}),
 		],
 		tools: [
@@ -336,10 +355,28 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 			Object.assign(state, { softReminderKey: "other-plugin:12600:16000" });
 		}, BACKGROUND_CONTEXT);
 		faux.setResponses([
-			fauxAssistantMessage([fauxToolCall("get_context_remaining", {})], {
-				stopReason: "toolUse",
-			}),
-			fauxAssistantMessage("checked"),
+			(context: TranscriptContext) => {
+				requestReminders.push(
+					context.messages.some(
+						(message) =>
+							message.role === "user" &&
+							JSON.stringify(message.content).includes(POSTHORSE_SOFT_REMINDER_TEXT),
+					),
+				);
+				return fauxAssistantMessage([fauxToolCall("get_context_remaining", {})], {
+					stopReason: "toolUse",
+				});
+			},
+			(context: TranscriptContext) => {
+				requestReminders.push(
+					context.messages.some(
+						(message) =>
+							message.role === "user" &&
+							JSON.stringify(message.content).includes(POSTHORSE_SOFT_REMINDER_TEXT),
+					),
+				);
+				return fauxAssistantMessage("checked");
+			},
 		]);
 		const turn = await root.submit({ type: "input", content: "budget" }, BACKGROUND_CONTEXT);
 		await turn.wait(BACKGROUND_CONTEXT);
@@ -349,7 +386,12 @@ await test("run policy drives the prompt and budget, and a passive reminder reac
 		assert.match(sections[0] ?? "", /Provider summary: window/u);
 		assert.match(sections[0] ?? "", /One routine task-note update/u);
 		assert.equal(sections[0]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), false);
-		assert.equal(sections[1]?.includes(POSTHORSE_SOFT_REMINDER_TEXT), true);
+		assert.equal(
+			sections[1],
+			sections[0],
+			"leading posthorse system prompt section must stay byte-invariant when soft reminder activates",
+		);
+		assert.deepEqual(requestReminders, [false, true]);
 		assert.match(sections[0], /rollover is near.*\nAfter rollover, restore/u);
 		assert.equal(restrictedSections.length, 2);
 		assert.deepEqual(inactiveToolSections, [undefined, undefined]);
@@ -1766,6 +1808,10 @@ function hasBeforeCompact(handlers: object): handlers is Pick<CompactionHooks, "
 	return "beforeCompact" in handlers && typeof handlers.beforeCompact === "function";
 }
 
+function hasBeforeRequest(handlers: object): handlers is Pick<GenerationHooks, "beforeRequest"> {
+	return "beforeRequest" in handlers && typeof handlers.beforeRequest === "function";
+}
+
 await test("overflow recovers from storage failures without a model summary and respects cancellation", async (t) => {
 	const negotiated = negotiatePosthorseComposition(createDefaultPeerCapabilities("durable"));
 	const primitives = {
@@ -2654,11 +2700,25 @@ await test("prompt guidance stays conditional when the active context window is 
 	}
 });
 
-await test("small-threshold Durable beforeCompact still runs zero-LLM rollover", async () => {
-	const { faux, models } = makeModels(4_000);
+await test("small-budget Durable (< 10,000 usable tokens) reports unsupported and delegates compaction to native summarization", async () => {
+	assert.equal(
+		durableBudget({ enabled: true, reserveTokens: 2_000 }, 8_000).state,
+		"unsupported",
+	);
+	assert.equal(
+		durableBudget({ enabled: true, reserveTokens: undefined }, 8_000).state,
+		"unsupported",
+	);
+	assert.equal(
+		durableBudget({ enabled: true, reserveTokens: 7_000 }, 16_000).state,
+		"unsupported",
+	);
+	assert.equal(durableBudget({ enabled: true, reserveTokens: 6_000 }, 16_000).state, "enabled");
+
+	const { faux, models } = makeModels(8_000);
 	const compaction: CompactionSettings = {
 		enabled: true,
-		reserveTokens: 3_500,
+		reserveTokens: 3_000,
 		keepRecentTokens: 80,
 		backgroundTokens: 0,
 	};
@@ -2668,6 +2728,7 @@ await test("small-threshold Durable beforeCompact still runs zero-LLM rollover",
 		models,
 		compaction,
 	);
+	const seenSections: string[] = [];
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
@@ -2675,30 +2736,759 @@ await test("small-threshold Durable beforeCompact still runs zero-LLM rollover",
 			BACKGROUND_CONTEXT,
 		);
 		faux.setResponses([
-			fauxAssistantMessage("ack big input"),
-			fauxAssistantMessage("ack after small rollover"),
+			(context: TranscriptContext) => {
+				for (const message of context.messages) {
+					if (
+						message.role === "system" &&
+						"sections" in message &&
+						typeof message.sections.posthorse === "string"
+					) {
+						seenSections.push(message.sections.posthorse);
+					}
+				}
+				return fauxAssistantMessage(
+					[fauxToolCall("get_context_remaining", {}, { id: "small-budget" })],
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("ack check"),
+			fauxAssistantMessage("ack part 1"),
+			fauxAssistantMessage("native summary for tiny model"),
+			fauxAssistantMessage("ack part 2"),
 		]);
 		const first = await root.submit(
-			{ type: "input", content: `Trigger threshold ${"token ".repeat(450)}` },
+			{ type: "input", content: "check small budget" },
 			BACKGROUND_CONTEXT,
 		);
 		await first.wait(BACKGROUND_CONTEXT);
 		const second = await root.submit(
-			{ type: "input", content: "continue after small rollover" },
+			{ type: "input", content: `First chunk ${"token ".repeat(1_600)}` },
 			BACKGROUND_CONTEXT,
 		);
 		await second.wait(BACKGROUND_CONTEXT);
+		const third = await root.submit(
+			{ type: "input", content: `Push threshold ${"token ".repeat(2_000)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await third.wait(BACKGROUND_CONTEXT);
 
-		assert.equal(faux.state.callCount, 2);
+		assert.equal(faux.state.callCount, 5);
 		const entries = await allEntries(root);
+		const budgetText = toolResultText(entries, "get_context_remaining", "small-budget");
+		assert.match(budgetText, /Automatic rollover: unsupported \(usable budget 5,000 tokens/u);
+		assert.equal(budgetText.includes("Rollover line:"), false, budgetText);
+		const guidanceText = seenSections[0] ?? "";
+		assert.match(guidanceText, /Posthorse: unsupported configuration\./u);
+		assert.doesNotMatch(guidanceText, /The rollover line is|because rollover is near/u);
 		const threshold = entries.find(
 			(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
 		);
-		assert.ok(threshold !== undefined, "expected zero-LLM threshold compaction");
-		assert.ok(JSON.stringify(threshold.model).includes(AUTO_HANDOFF_PREFIX));
+		assert.ok(threshold !== undefined, "expected native threshold compaction");
+		assert.ok(JSON.stringify(threshold.model).includes("native summary for tiny model"));
+		assert.equal(JSON.stringify(threshold.model).includes(AUTO_HANDOFF_PREFIX), false);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
+});
+
+await test("system prompt section stays byte-invariant across note writes and soft-reminder delivery/consumption", async () => {
+	const { faux, models } = makeModels(16_000);
+	const softReminder = createPosthorseSoftReminder();
+	const policy = { ...WINDOW_POLICY, softReminder };
+	const baseExt = makeSummarySupportedExtension({ models });
+	const baseSection = baseExt.sections?.[0];
+	const baseBeforeRequest = baseExt.hooks?.find(
+		(entry) => entry.task === GenerationTask.definition.name,
+	);
+	assert.ok(baseSection && baseBeforeRequest);
+	if (!hasBeforeRequest(baseBeforeRequest.handlers)) {
+		throw new Error("expected beforeRequest handler");
+	}
+	const runBeforeRequest = baseBeforeRequest.handlers.beforeRequest;
+	let lastTaskId: TaskId | undefined;
+	const wrapped = defineExtension({
+		name: "posthorse",
+		tools: baseExt.tools ?? [],
+		sections: [
+			section("posthorse", (input, context) => {
+				const pinnedInput = { ...input, policy };
+				return baseSection.render(pinnedInput, context);
+			}),
+		],
+		hooks: [
+			...(baseExt.hooks ?? []).filter(
+				(entry) => entry.task !== GenerationTask.definition.name,
+			),
+			hook(GenerationTask, {
+				beforeRequest(request, api, context) {
+					lastTaskId = api.taskId;
+					const pinnedApi = { ...api, policy };
+					return runBeforeRequest(request, pinnedApi, context);
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [wrapped], models, {
+		enabled: true,
+		reserveTokens: 2_000,
+	});
+	const capturedSections: string[] = [];
+	const capturedReminderFlags: boolean[] = [];
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		const capture = (context: TranscriptContext): void => {
+			for (const message of context.messages) {
+				if (
+					message.role === "system" &&
+					"sections" in message &&
+					typeof message.sections.posthorse === "string"
+				) {
+					capturedSections.push(message.sections.posthorse);
+				}
+			}
+			capturedReminderFlags.push(
+				context.messages.some(
+					(message) =>
+						message.role === "user" &&
+						JSON.stringify(message.content).includes(POSTHORSE_SOFT_REMINDER_TEXT),
+				),
+			);
+		};
+		faux.setResponses([
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage(
+					[
+						fauxToolCall(
+							"notes",
+							{ op: "write", path: "task.md", content: "v1" },
+							{ id: "nw-1" },
+						),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage("saved note 1");
+			},
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage("acknowledged reminder");
+			},
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage("after reminder consumed");
+			},
+		]);
+		const t1 = await root.submit(
+			{ type: "input", content: "write a note" },
+			BACKGROUND_CONTEXT,
+		);
+		await t1.wait(BACKGROUND_CONTEXT);
+
+		// Simulate Durable firing the passive soft reminder entry + marking AgentDoc.softReminderKey.
+		assert.ok(lastTaskId !== undefined);
+		const reminder = softReminder.hook({
+			conversationId: root.id,
+			taskId: lastTaskId,
+			tokens: 13_000,
+			threshold: 12_600,
+			contextWindow: 16_000,
+		});
+		await root.commit(async (tx) => {
+			Object.assign(await tx.doc(AgentDoc, root.id), { softReminderKey: reminder.key });
+			await tx.appendEntry(root.id, {
+				kind: reminder.entry.kind,
+				data: reminder.entry.data,
+			});
+		}, BACKGROUND_CONTEXT);
+
+		const t2 = await root.submit({ type: "input", content: "next step" }, BACKGROUND_CONTEXT);
+		await t2.wait(BACKGROUND_CONTEXT);
+
+		// Once the assistant answered after the reminder entry, subsequent turns must NOT repeat it.
+		const t3 = await root.submit({ type: "input", content: "third step" }, BACKGROUND_CONTEXT);
+		await t3.wait(BACKGROUND_CONTEXT);
+
+		assert.equal(capturedSections.length, 4);
+		for (const sectionText of capturedSections) {
+			assert.equal(sectionText, capturedSections[0]);
+			assert.equal(sectionText.includes("saved)"), false, sectionText);
+			assert.equal(sectionText.includes(POSTHORSE_SOFT_REMINDER_TEXT), false, sectionText);
+		}
+		assert.deepEqual(capturedReminderFlags, [false, false, true, false]);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("beforeRequest preserves Posthorse recovery record alongside providerSummary compactions without touching steering", async () => {
+	const { faux, models } = makeModels(16_000);
+	const compaction: CompactionSettings = {
+		enabled: true,
+		reserveTokens: 2_000,
+		keepRecentTokens: 80,
+		backgroundTokens: 0,
+	};
+	const extension = makeExtension({ compaction, models });
+	const beforeRequestReg = extension.hooks?.find(
+		(entry) => entry.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestReg);
+	if (!hasBeforeRequest(beforeRequestReg.handlers)) {
+		throw new Error("expected beforeRequest handler");
+	}
+	const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+
+	let onLiveBeforeRequest:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spy = defineExtension({
+		name: "capture-api",
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					await onLiveBeforeRequest?.(api);
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [extension, spy], models, compaction);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "plan.md", content: "keep this plan" },
+						{ id: "ps-note" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("recorded note"),
+		]);
+		const first = await root.submit(
+			{ type: "input", content: "OWNER_INTENT_BEFORE_PROVIDER_SUMMARY" },
+			BACKGROUND_CONTEXT,
+		);
+		await first.wait(BACKGROUND_CONTEXT);
+
+		// Commit a retained entry and a providerSummary-only threshold CompactionEntry (no model field).
+		const retainedEntry = await root.commit(async (tx) => {
+			return tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "RETAINED_TAIL_MESSAGE" }],
+						timestamp: 2_000,
+					},
+				],
+			});
+		}, BACKGROUND_CONTEXT);
+		const payload = {
+			provider: "openai",
+			api: "openai-responses",
+			model: "faux-1",
+			scope: "window",
+			outputTokens: 30,
+			timestamp: 2_500,
+			block: { type: "compaction", encrypted_content: "opaque-window-block" },
+		};
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: retainedEntry.id,
+				data: {
+					reason: "threshold",
+					providerSummary: [
+						{
+							type: "providerSummary",
+							provider: "openai-responses",
+							mode: "window",
+							boundaryEntry: retainedEntry.id,
+							payload,
+							leadingDeclarations: [],
+						},
+					],
+				},
+			});
+		}, BACKGROUND_CONTEXT);
+
+		// Run checks inside a live GenerationTask.beforeRequest invocation so HookApi is active.
+		let ranWindowChecks = false;
+		onLiveBeforeRequest = async (liveApi) => {
+			if (ranWindowChecks) {
+				return;
+			}
+			ranWindowChecks = true;
+			// 1. Steering request (no leading system message) must be left untouched.
+			const steerMessages: Message[] = [
+				{ role: "user", content: [{ type: "text", text: "steer" }], timestamp: 3_000 },
+			];
+			assert.equal(
+				await beforeRequestHandler(
+					{ messages: steerMessages },
+					liveApi,
+					BACKGROUND_CONTEXT,
+				),
+				undefined,
+			);
+
+			// 2. Window-mode providerSummary replay gets Posthorse recovery record right after providerSummaryBoundary.
+			const leadSystem: Message = { role: "system", content: "", timestamp: 2_500 };
+			Reflect.set(leadSystem, "providerSummary", payload);
+			const boundarySystem: Message = { role: "system", content: "", timestamp: 2_500 };
+			Reflect.set(boundarySystem, "providerSummaryBoundary", true);
+			const windowMessages: Message[] = [
+				leadSystem,
+				{
+					role: "user",
+					content: [{ type: "text", text: "RETAINED_TAIL_MESSAGE" }],
+					timestamp: 2_000,
+				},
+				boundarySystem,
+				{
+					role: "user",
+					content: [{ type: "text", text: "NEW_TURN_INPUT" }],
+					timestamp: 3_000,
+				},
+			];
+			const firstInjected = await beforeRequestHandler(
+				{ messages: windowMessages },
+				liveApi,
+				BACKGROUND_CONTEXT,
+			);
+			assert.ok(firstInjected !== undefined);
+			assert.equal(firstInjected.messages.length, 5);
+			const injectedMsg = firstInjected.messages[3];
+			assert.equal(injectedMsg?.role, "user");
+			const injectedText = JSON.stringify(injectedMsg.content);
+			assert.ok(injectedText.includes(AUTO_HANDOFF_PREFIX), injectedText);
+			assert.ok(injectedText.includes("OWNER_INTENT_BEFORE_PROVIDER_SUMMARY"), injectedText);
+			assert.ok(injectedText.includes("plan.md"), injectedText);
+			assert.equal(
+				JSON.stringify(firstInjected.messages[4]?.content).includes("NEW_TURN_INPUT"),
+				true,
+			);
+
+			// Second call in the same compaction epoch must reuse identical bytes (cache-stable).
+			const secondInjected = await beforeRequestHandler(
+				{ messages: windowMessages },
+				liveApi,
+				BACKGROUND_CONTEXT,
+			);
+			assert.deepEqual(secondInjected?.messages[3], injectedMsg);
+		};
+		faux.setResponses([fauxAssistantMessage("window turn done")]);
+		const windowTurn = await root.submit(
+			{ type: "input", content: "trigger live hook for window check" },
+			BACKGROUND_CONTEXT,
+		);
+		await windowTurn.wait(BACKGROUND_CONTEXT);
+		assert.equal(ranWindowChecks, true);
+
+		// 3. Provider-summary-failure -> native text fallback (no providerSummary stored on head,
+		//    generic DURABLE_SUMMARY_PREFIX in head.model) STILL gets Posthorse companion recovery live!
+		onLiveBeforeRequest = undefined;
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: retainedEntry.id,
+				model: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: `${DURABLE_SUMMARY_PREFIX}Generic native fallback summary${DURABLE_SUMMARY_SUFFIX}`,
+							},
+						],
+						timestamp: 4_000,
+					},
+				],
+				data: { reason: "threshold" },
+			});
+		}, BACKGROUND_CONTEXT);
+		let liveFallbackMessages: readonly Message[] | undefined;
+		faux.setResponses([
+			(context: TranscriptContext) => {
+				liveFallbackMessages = context.messages;
+				return fauxAssistantMessage("ack after fallback");
+			},
+		]);
+		const fallbackTurn = await root.submit(
+			{ type: "input", content: "NEW_TURN_AFTER_FALLBACK" },
+			BACKGROUND_CONTEXT,
+		);
+		await fallbackTurn.wait(BACKGROUND_CONTEXT);
+		assert.ok(liveFallbackMessages !== undefined);
+		const companion = liveFallbackMessages.find(
+			(message) =>
+				message.role === "user" &&
+				JSON.stringify(message.content).includes(AUTO_HANDOFF_PREFIX),
+		);
+		assert.ok(companion !== undefined, "expected companion recovery on native fallback");
+		const fallbackText = JSON.stringify(companion.content);
+		assert.ok(fallbackText.includes("OWNER_INTENT_BEFORE_PROVIDER_SUMMARY"), fallbackText);
+		assert.ok(fallbackText.includes("plan.md"), fallbackText);
+		assert.ok(
+			liveFallbackMessages.some(
+				(message) =>
+					message.role === "user" &&
+					JSON.stringify(message.content).includes("Generic native fallback summary"),
+			),
+		);
+		assert.equal(
+			JSON.stringify(liveFallbackMessages.at(-1)?.content).includes(
+				"NEW_TURN_AFTER_FALLBACK",
+			),
+			true,
+		);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and scope, and preserves errors under tight budgets", () => {
+	const messages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: "Fix the auth middleware and run tests" }],
+			timestamp: 100,
+		},
+		{
+			role: "assistant",
+			content: [
+				fauxToolCall("read", { path: "src/auth.ts" }, { id: "c1" }),
+				fauxToolCall("edit", { path: "src/auth.ts" }, { id: "c2" }),
+				fauxToolCall(
+					"write_files",
+					{ files: [{ path: "src/session.ts", mode: "create", content: "export {};" }] },
+					{ id: "c3" },
+				),
+				fauxToolCall(
+					"apply_patch",
+					{ input: "*** Begin Patch\n*** Update File: src/router.ts\n@@\n*** End Patch" },
+					{ id: "c4" },
+				),
+				fauxToolCall("bash", { command: "npm test" }, { id: "c5" }),
+				fauxToolCall("codemode", { code: "return true;" }, { id: "c6" }),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 101,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "read",
+			content: [{ type: "text", text: "export function auth() {}" }],
+			isError: false,
+			timestamp: 102,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c2",
+			toolName: "edit",
+			content: [{ type: "text", text: "Edited src/auth.ts" }],
+			isError: false,
+			timestamp: 103,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c3",
+			toolName: "write_files",
+			content: [{ type: "text", text: "Created src/session.ts" }],
+			isError: false,
+			timestamp: 104,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c4",
+			toolName: "apply_patch",
+			content: [{ type: "text", text: "Patched src/router.ts" }],
+			isError: false,
+			timestamp: 105,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c5",
+			toolName: "bash",
+			content: [{ type: "text", text: "FAIL test/auth.test.ts: expected 401 got 500" }],
+			isError: true,
+			timestamp: 106,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c6",
+			toolName: "codemode",
+			content: [{ type: "text", text: "ran script" }],
+			isError: false,
+			details: {
+				calls: [
+					{ name: "read", status: "done", subject: { path: "src/config.ts" } },
+					{
+						name: "bash",
+						status: "error",
+						arguments: { command: "npm run lint" },
+						error: "oxlint found 1 error in src/auth.ts",
+					},
+				],
+			},
+			timestamp: 107,
+		},
+		{
+			role: "assistant",
+			content: [fauxToolCall("bash", { command: "npm run check" }, { id: "c7" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 108,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "c7",
+			toolName: "bash",
+			content: [{ type: "text", text: "tsc passed with 0 errors" }],
+			isError: false,
+			timestamp: 109,
+		},
+	];
+	const full = buildDurableRecoveryRecord({
+		entries: [],
+		messages,
+		notesIndex: { entries: [{ path: "task.md", updatedAt: 10, bytes: 64, version: 2 }] },
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+	});
+	assert.ok(
+		full.includes("Working set (compacted window; verify live state if modified):"),
+		full,
+	);
+	assert.ok(full.includes("- src/auth.ts (read; edited)"), full);
+	assert.ok(full.includes("- src/session.ts (edited)"), full);
+	assert.ok(full.includes("- src/router.ts (edited)"), full);
+	assert.ok(full.includes("- src/config.ts (read)"), full);
+	assert.ok(full.includes("Recent tool outcomes (compacted window; verify live state):"), full);
+	assert.ok(
+		full.includes("[error] bash (npm test): FAIL test/auth.test.ts: expected 401 got 500"),
+		full,
+	);
+	assert.ok(
+		full.includes("[error] bash (npm run lint): oxlint found 1 error in src/auth.ts"),
+		full,
+	);
+	assert.ok(
+		full.includes("[pending result] bash (npm run check): tsc passed with 0 errors"),
+		full,
+	);
+	assert.ok(full.includes("Compacted window scope:"), full);
+
+	// Tight-budget regression test: many touched files must not drop recent errors/outcomes.
+	const manyFileCalls = Array.from({ length: 25 }, (_, index) =>
+		fauxToolCall(
+			"read",
+			{ path: `src/modules/feature-${index}/implementation.ts` },
+			{ id: `r${index}` },
+		),
+	);
+	const manyFileResults: DurableMessage[] = manyFileCalls.map((call, index) => ({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "read",
+		content: [{ type: "text", text: `file ${index}` }],
+		isError: false,
+		timestamp: 200 + index,
+	}));
+	const tightMessages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: "CRITICAL_OWNER_GOAL" }],
+			timestamp: 199,
+		},
+		{
+			role: "assistant",
+			content: [
+				...manyFileCalls,
+				fauxToolCall("edit", { path: "src/critical.ts" }, { id: "ce1" }),
+				fauxToolCall("bash", { command: "npm test" }, { id: "cb1" }),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 200,
+		},
+		...manyFileResults,
+		{
+			role: "toolResult",
+			toolCallId: "ce1",
+			toolName: "edit",
+			content: [{ type: "text", text: "Edited src/critical.ts" }],
+			isError: false,
+			timestamp: 250,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cb1",
+			toolName: "bash",
+			content: [{ type: "text", text: "FATAL_TEST_FAILURE: token mismatch" }],
+			isError: true,
+			timestamp: 251,
+		},
+	];
+	const tightBudget = 1_100;
+	const tight = buildDurableRecoveryRecord({
+		entries: [],
+		messages: tightMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: tightBudget,
+	});
+	assert.ok(tight.length <= tightBudget, `expected <= ${tightBudget}, got ${tight.length}`);
+	assert.ok(tight.includes("CRITICAL_OWNER_GOAL"), tight);
+	assert.ok(tight.includes("- src/critical.ts (edited)"), tight);
+	assert.ok(
+		tight.includes("FATAL_TEST_FAILURE: token mismatch"),
+		`expected recent error outcome to survive under tight budget, got:\n${tight}`,
+	);
+
+	// Batch of pending non-error reads + an earlier completed error: error must be prioritized over pending reads.
+	const pendingReadCalls = Array.from({ length: 12 }, (_, index) =>
+		fauxToolCall("read", { path: `src/pending-${index}.ts` }, { id: `pr${index}` }),
+	);
+	const pendingReadResults: DurableMessage[] = pendingReadCalls.map((call, index) => ({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "read",
+		content: [{ type: "text", text: `pending read content ${"x".repeat(160)} ${index}` }],
+		isError: false,
+		timestamp: 320 + index,
+	}));
+	const errorVsPendingMessages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: "Check failing tests" }],
+			timestamp: 300,
+		},
+		{
+			role: "assistant",
+			content: [fauxToolCall("bash", { command: "npm test" }, { id: "err-call" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 301,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "err-call",
+			toolName: "bash",
+			content: [{ type: "text", text: "PRIORITIZED_ERROR: migration checksum mismatch" }],
+			isError: true,
+			timestamp: 302,
+		},
+		{
+			role: "assistant",
+			content: pendingReadCalls,
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 310,
+		},
+		...pendingReadResults,
+	];
+	const errorVsPending = buildDurableRecoveryRecord({
+		entries: [],
+		messages: errorVsPendingMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: 1_200,
+	});
+	assert.ok(errorVsPending.length <= 1_200);
+	assert.ok(
+		errorVsPending.includes("PRIORITIZED_ERROR: migration checksum mismatch"),
+		`expected error to take priority over pending non-error reads, got:\n${errorVsPending}`,
+	);
+
+	// Large owner brief with no tool touches/outcomes: short scope line must not waste 1/3 of budget.
+	const ownerBrief1 = `BRIEF_ONE ${"requirement ".repeat(120).trim()}`;
+	const ownerBrief2 = `BRIEF_TWO ${"constraint ".repeat(120).trim()}`;
+	const noToolsBudget = 3_600;
+	const noToolsSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [
+			{ role: "user", content: [{ type: "text", text: ownerBrief1 }], timestamp: 400 },
+			{ role: "user", content: [{ type: "text", text: ownerBrief2 }], timestamp: 401 },
+		],
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: noToolsBudget,
+	});
+	assert.ok(noToolsSummary.length <= noToolsBudget);
+	assert.ok(
+		noToolsSummary.includes(ownerBrief1) && noToolsSummary.includes(ownerBrief2),
+		`expected both large owner briefs to fit when no files/outcomes exist, got length ${noToolsSummary.length}:\n${noToolsSummary}`,
+	);
 });
 
 await test("default Durable extension options resolve the host default compaction reserve", async () => {

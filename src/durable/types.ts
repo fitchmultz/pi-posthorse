@@ -17,6 +17,7 @@ import type {
 	DEFAULT_COMPACTION_POLICY,
 	EntryRecord,
 	Extension,
+	GenerationTask,
 	ResetEntry,
 	RewindableConversationDocFamilyToken,
 	RewindableConversationDocToken,
@@ -77,6 +78,7 @@ export interface PosthorseDurablePrimitives {
 	readonly section: typeof section;
 	readonly hook: typeof hook;
 	readonly CompactionTask: typeof CompactionTask;
+	readonly GenerationTask?: typeof GenerationTask;
 	readonly defineDoc: typeof defineDoc;
 	readonly defineDocFamily: typeof defineDocFamily;
 	readonly AgentDoc: typeof AgentDoc;
