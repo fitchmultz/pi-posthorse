@@ -861,8 +861,8 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.match(editableMakeHtml, /data-value="disabled">Disabled/u);
 		assert.match(editableMakeHtml, /data-value="auto">Chosen by the model/u);
 		assert.match(editableMakeHtml, /value="48000"/u);
-		assert.match(editableMakeHtml, /placeholder="Host default \(32,768\)"/u);
-		assert.match(editableMakeHtml, /placeholder="Host default \(0\.9\)"/u);
+		assert.match(editableMakeHtml, /placeholder="Default"/u);
+		assert.doesNotMatch(editableMakeHtml, /Host default/u);
 		assert.match(editableMakeHtml, /data-posthorse-incomplete-band=""/u);
 		assert.doesNotMatch(editableMakeHtml, /<style\b|\sstyle=/iu);
 
@@ -885,10 +885,10 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			readOnlyMakeHtml,
 			/data-posthorse-setting="enabled"[^>]*data-editable="false"/u,
 		);
-		assert.match(readOnlyMakeHtml, /data-value="default">Default \(Host default: Enabled\)/u);
+		assert.match(readOnlyMakeHtml, /data-value="default">Default<\/span>/u);
 		assert.match(readOnlyMakeHtml, /data-readonly="true"/u);
 		assert.match(readOnlyMakeHtml, /48,000 tokens/u);
-		assert.match(readOnlyMakeHtml, /Host default \(32,768\)/u);
+		assert.doesNotMatch(readOnlyMakeHtml, /Host default/u);
 		assert.doesNotMatch(readOnlyMakeHtml, /data-posthorse-save=/u);
 		assert.doesNotMatch(readOnlyMakeHtml, /data-posthorse-reset-all=/u);
 		assert.doesNotMatch(readOnlyMakeHtml, /<style\b|\sstyle=/iu);
@@ -1954,6 +1954,7 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		Compaction,
 		DEFAULT_POSTHORSE_SETTINGS,
 		mergeCompactionSettings,
+		parsePosthorseNumericInput,
 		PosthorseSettingsStateSchema,
 	} = await import("../../roam/own.ts");
 
@@ -2032,6 +2033,32 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		}),
 		undefined,
 	);
+
+	// Decimal fraction parser accepts both dot and German decimal comma inputs.
+	assert.deepEqual(parsePosthorseNumericInput("softReminderThreshold", "0,9"), {
+		ok: true,
+		value: 0.9,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderThreshold", ",85"), {
+		ok: true,
+		value: 0.85,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderBandFraction", "0,1"), {
+		ok: true,
+		value: 0.1,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderBandFraction", "1,0"), {
+		ok: true,
+		value: 1,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderThreshold", "1,0"), {
+		ok: false,
+		key: "invalidThreshold",
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderBandFraction", "0,9,1"), {
+		ok: false,
+		key: "invalidBandFraction",
+	});
 });
 
 await test("PosthorseSettingsKind overrides posthorse.json live, supports workspace overrides, persists across restart, and obeys pi.json policy locks", async (roam) => {

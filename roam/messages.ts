@@ -91,6 +91,7 @@ export const messages = posthorse.messages({
 		groupReminders: "Task-note reminders",
 		enabledDescription:
 			"Turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.",
+		defaultOption: "Default",
 		defaultEnabledHostOption: "Default (Host default: Enabled)",
 		providerSummaryDescription:
 			"Optional summary requested on rollover on hosts that support provider summaries. Hosts without support ignore it.",
@@ -218,6 +219,7 @@ export const messages = posthorse.messages({
 		groupReminders: "Hinweise für Aufgabennotizen",
 		enabledDescription:
 			"Schaltet automatischen Kontextwechsel und Hinweise für Aufgabennotizen ein oder aus. Manuelle Komprimierung bleibt unverändert.",
+		defaultOption: "Standard",
 		defaultEnabledHostOption: "Standard (Host-Standard: Aktiviert)",
 		providerSummaryDescription:
 			"Optionale Zusammenfassung beim Kontextwechsel auf Hosts mit Unterstützung für Anbieter-Zusammenfassungen. Nicht unterstützte Hosts ignorieren diese Einstellung.",

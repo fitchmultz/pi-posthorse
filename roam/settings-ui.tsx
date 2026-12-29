@@ -24,6 +24,9 @@ import {
 	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
 	hasAnySettingsOverride,
+	type NumericValidationKey,
+	parsePosthorseNumericInput,
+	type PosthorseNumericField,
 	PosthorseSettingsKind,
 	type PosthorseSettingsPatch,
 	type PosthorseSettingsState,
@@ -36,33 +39,19 @@ import styles from "./settings-ui.module.css";
 type SettingsGroup = "rollover" | "budgets" | "reminders";
 type EnabledChoice = "default" | "enabled" | "disabled";
 type ProviderSummaryChoice = "default" | ProviderSummaryMode;
-type NumericField =
-	| "reserveTokens"
-	| "keepRecentTokens"
-	| "backgroundTokens"
-	| "softReminderThreshold"
-	| "softReminderBandMaxTokens"
-	| "softReminderBandFraction";
+type NumericField = PosthorseNumericField;
 type DraftMap = Partial<Record<NumericField, string>>;
 type SubmittedDrafts = { readonly fields: DraftMap };
-type ValidationKey =
-	| "invalidNonNegativeInt"
-	| "invalidPositiveInt"
-	| "invalidThreshold"
-	| "invalidBandFraction";
-type ParseResult =
-	| { readonly ok: true; readonly value: number | null }
-	| { readonly ok: false; readonly key: ValidationKey };
+type ValidationKey = NumericValidationKey;
 type SettingsMakeProps = MakeProps<InputOf<typeof PosthorseSettingsKind>>;
 type OverriddenValues = {
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue;
+	readonly fileFallback: CompactionValue | undefined;
 };
 
-const EMPTY_FALLBACK: CompactionValue = {};
 const DEFAULT_START: OverriddenValues = {
 	values: DEFAULT_POSTHORSE_SETTINGS,
-	fileFallback: EMPTY_FALLBACK,
+	fileFallback: undefined,
 };
 
 const NUMERIC_GROUPS: Readonly<Record<NumericField, SettingsGroup>> = {
@@ -119,43 +108,13 @@ function enabledValueOf(choice: EnabledChoice): boolean | null {
 	}
 }
 
-function parseIntegerDraft(
-	trimmed: string,
-	min: number,
-	key: "invalidNonNegativeInt" | "invalidPositiveInt",
-): ParseResult {
-	if (!/^\d+$/u.test(trimmed)) {
-		return { ok: false, key };
+function numericFallbackOf(
+	field: NumericField,
+	fallback: CompactionValue | undefined,
+): number | undefined {
+	if (fallback === undefined) {
+		return undefined;
 	}
-	const parsed = Number(trimmed);
-	return Number.isSafeInteger(parsed) && parsed >= min
-		? { ok: true, value: parsed }
-		: { ok: false, key };
-}
-
-function parseNumericField(field: NumericField, raw: string): ParseResult {
-	const trimmed = raw.trim();
-	if (trimmed === "") {
-		return { ok: true, value: null };
-	}
-	if (field === "softReminderBandMaxTokens") {
-		return parseIntegerDraft(trimmed, 1, "invalidPositiveInt");
-	}
-	if (field === "reserveTokens" || field === "keepRecentTokens" || field === "backgroundTokens") {
-		return parseIntegerDraft(trimmed, 0, "invalidNonNegativeInt");
-	}
-	const parsed = Number(trimmed);
-	if (field === "softReminderThreshold") {
-		return Number.isFinite(parsed) && parsed > 0 && parsed < 1
-			? { ok: true, value: parsed }
-			: { ok: false, key: "invalidThreshold" };
-	}
-	return Number.isFinite(parsed) && parsed > 0 && parsed <= 1
-		? { ok: true, value: parsed }
-		: { ok: false, key: "invalidBandFraction" };
-}
-
-function numericFallbackOf(field: NumericField, fallback: CompactionValue): number | undefined {
 	switch (field) {
 		case "reserveTokens":
 			return fallback.reserveTokens;
@@ -185,7 +144,10 @@ function formatInputValue(value: number | null): string {
 	return value === null ? "" : String(value);
 }
 
-function hasFileFallback(fallback: CompactionValue): boolean {
+function hasFileFallback(fallback: CompactionValue | undefined): boolean {
+	if (fallback === undefined) {
+		return false;
+	}
 	return (
 		fallback.enabled !== undefined ||
 		fallback.reserveTokens !== undefined ||
@@ -202,6 +164,7 @@ function NumericSettingRow({
 	value,
 	draft,
 	fallback,
+	fallbackKnown,
 	pending,
 	mode,
 	onDraft,
@@ -211,6 +174,7 @@ function NumericSettingRow({
 	readonly value: number | null;
 	readonly draft: string | undefined;
 	readonly fallback: number | undefined;
+	readonly fallbackKnown: boolean;
 	readonly pending: boolean;
 	readonly mode: "readonly" | "live" | "make";
 	readonly onDraft?: (field: NumericField, text: string) => void;
@@ -223,6 +187,9 @@ function NumericSettingRow({
 		isTokenField(field) ? formatNumber(count) : String(count);
 
 	const fallbackDisplay = (): string => {
+		if (!fallbackKnown) {
+			return t("defaultOption");
+		}
 		if (fallback !== undefined) {
 			return t("fromFileValue", formatMetric(fallback));
 		}
@@ -302,7 +269,7 @@ function RolloverSection({
 	onPatch,
 }: {
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue;
+	readonly fileFallback: CompactionValue | undefined;
 	readonly pending: boolean;
 	readonly error?: string | undefined;
 	readonly onPatch?: (patch: PosthorseSettingsPatch, group: SettingsGroup) => void;
@@ -310,24 +277,33 @@ function RolloverSection({
 	const { t } = useMessages(messages);
 
 	const enabledOptions = useMemo(() => {
-		const fallbackEnabled = fileFallback.enabled;
-		const defaultLabel =
-			fallbackEnabled === undefined
-				? t("defaultEnabledHostOption")
-				: t("defaultFileOption", t(fallbackEnabled ? "enabled" : "disabled"));
+		let defaultLabel: string;
+		if (fileFallback === undefined) {
+			defaultLabel = t("defaultOption");
+		} else if (fileFallback.enabled === undefined) {
+			defaultLabel = t("defaultEnabledHostOption");
+		} else {
+			defaultLabel = t("defaultFileOption", t(fileFallback.enabled ? "enabled" : "disabled"));
+		}
 		return [
 			{ value: "default" as const, label: defaultLabel },
 			{ value: "enabled" as const, label: t("enabled") },
 			{ value: "disabled" as const, label: t("disabled") },
 		];
-	}, [fileFallback.enabled, t]);
+	}, [fileFallback, t]);
 
 	const summaryOptions = useMemo(() => {
-		const fallbackSummary = fileFallback.providerSummary;
-		const defaultLabel =
-			fallbackSummary === undefined
-				? t("defaultHostOption")
-				: t("defaultFileOption", t(SUMMARY_MESSAGE_KEYS[fallbackSummary]));
+		let defaultLabel: string;
+		if (fileFallback === undefined) {
+			defaultLabel = t("defaultOption");
+		} else if (fileFallback.providerSummary === undefined) {
+			defaultLabel = t("defaultHostOption");
+		} else {
+			defaultLabel = t(
+				"defaultFileOption",
+				t(SUMMARY_MESSAGE_KEYS[fileFallback.providerSummary]),
+			);
+		}
 		return [
 			{ value: "default" as const, label: defaultLabel },
 			...PROVIDER_SUMMARIES.map((option) => ({
@@ -335,7 +311,7 @@ function RolloverSection({
 				label: t(SUMMARY_MESSAGE_KEYS[option]),
 			})),
 		];
-	}, [fileFallback.providerSummary, t]);
+	}, [fileFallback, t]);
 
 	return (
 		<>
@@ -400,7 +376,7 @@ function NumericGroupSection({
 	readonly heading: string;
 	readonly fields: readonly NumericField[];
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue;
+	readonly fileFallback: CompactionValue | undefined;
 	readonly drafts: DraftMap;
 	readonly pending: boolean;
 	readonly mode: "readonly" | "live" | "make";
@@ -417,6 +393,7 @@ function NumericGroupSection({
 					<NumericSettingRow
 						draft={drafts[field]}
 						fallback={numericFallbackOf(field, fileFallback)}
+						fallbackKnown={fileFallback !== undefined}
 						field={field}
 						key={field}
 						mode={mode}
@@ -433,11 +410,14 @@ function NumericGroupSection({
 	);
 }
 
-function hasIncompleteBand(values: PosthorseSettingsState, fileFallback: CompactionValue): boolean {
+function hasIncompleteBand(
+	values: PosthorseSettingsState,
+	fileFallback: CompactionValue | undefined,
+): boolean {
 	const effectiveBandMax =
-		values.softReminderBandMaxTokens ?? fileFallback.softReminder?.band?.maxTokens;
+		values.softReminderBandMaxTokens ?? fileFallback?.softReminder?.band?.maxTokens;
 	const effectiveBandFraction =
-		values.softReminderBandFraction ?? fileFallback.softReminder?.band?.fraction;
+		values.softReminderBandFraction ?? fileFallback?.softReminder?.band?.fraction;
 	return (effectiveBandMax !== undefined) !== (effectiveBandFraction !== undefined);
 }
 
@@ -455,7 +435,7 @@ function SettingsFields({
 	onResetAll,
 }: {
 	readonly values: PosthorseSettingsState;
-	readonly fileFallback: CompactionValue;
+	readonly fileFallback: CompactionValue | undefined;
 	readonly drafts: DraftMap;
 	readonly error?: string | undefined;
 	readonly errorGroup?: SettingsGroup | undefined;
@@ -608,7 +588,7 @@ export function PosthorseSettingsView({
 
 	const commitField = (field: NumericField): void => {
 		const raw = drafts[field] ?? formatInputValue(values[field]);
-		const parsed = parseNumericField(field, raw);
+		const parsed = parsePosthorseNumericInput(field, raw);
 		const group = NUMERIC_GROUPS[field];
 		if (!parsed.ok) {
 			setProblem({ group, text: t(parsed.key) });
@@ -671,7 +651,7 @@ function validateMakeDrafts(
 		if (raw === undefined) {
 			continue;
 		}
-		const parsed = parseNumericField(field, raw);
+		const parsed = parsePosthorseNumericInput(field, raw);
 		if (!parsed.ok) {
 			return { ok: false, group: NUMERIC_GROUPS[field], key: parsed.key };
 		}

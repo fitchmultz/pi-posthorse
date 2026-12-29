@@ -163,6 +163,71 @@ export function applySettingsPatch(
 	};
 }
 
+export type PosthorseNumericField =
+	| "reserveTokens"
+	| "keepRecentTokens"
+	| "backgroundTokens"
+	| "softReminderThreshold"
+	| "softReminderBandMaxTokens"
+	| "softReminderBandFraction";
+
+export type NumericValidationKey =
+	| "invalidNonNegativeInt"
+	| "invalidPositiveInt"
+	| "invalidThreshold"
+	| "invalidBandFraction";
+
+export type NumericParseResult =
+	| { readonly ok: true; readonly value: number | null }
+	| { readonly ok: false; readonly key: NumericValidationKey };
+
+function parseIntegerInput(
+	trimmed: string,
+	min: number,
+	key: "invalidNonNegativeInt" | "invalidPositiveInt",
+): NumericParseResult {
+	if (!/^\d+$/u.test(trimmed)) {
+		return { ok: false, key };
+	}
+	const parsed = Number(trimmed);
+	return Number.isSafeInteger(parsed) && parsed >= min
+		? { ok: true, value: parsed }
+		: { ok: false, key };
+}
+
+function parseFractionInput(
+	trimmed: string,
+	inclusiveMax: boolean,
+	key: "invalidThreshold" | "invalidBandFraction",
+): NumericParseResult {
+	if (!/^(?:\d+(?:[.,]\d+)?|[.,]\d+)$/u.test(trimmed)) {
+		return { ok: false, key };
+	}
+	const parsed = Number(trimmed.replace(",", "."));
+	const inRange = inclusiveMax ? parsed > 0 && parsed <= 1 : parsed > 0 && parsed < 1;
+	return Number.isFinite(parsed) && inRange ? { ok: true, value: parsed } : { ok: false, key };
+}
+
+export function parsePosthorseNumericInput(
+	field: PosthorseNumericField,
+	raw: string,
+): NumericParseResult {
+	const trimmed = raw.trim();
+	if (trimmed === "") {
+		return { ok: true, value: null };
+	}
+	if (field === "softReminderBandMaxTokens") {
+		return parseIntegerInput(trimmed, 1, "invalidPositiveInt");
+	}
+	if (field === "reserveTokens" || field === "keepRecentTokens" || field === "backgroundTokens") {
+		return parseIntegerInput(trimmed, 0, "invalidNonNegativeInt");
+	}
+	if (field === "softReminderThreshold") {
+		return parseFractionInput(trimmed, false, "invalidThreshold");
+	}
+	return parseFractionInput(trimmed, true, "invalidBandFraction");
+}
+
 export function hasAnySettingsOverride(values: PosthorseSettingsState): boolean {
 	return SETTINGS_FIELDS.some((field) => values[field] !== null);
 }
