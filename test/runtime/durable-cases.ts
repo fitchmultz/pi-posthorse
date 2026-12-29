@@ -73,6 +73,7 @@ import { hostSoftReminderConfigured } from "../../src/durable/reminder.ts";
 import { activeContextUsage } from "../../src/durable/core.ts";
 import {
 	durableBudget,
+	durableUnsupportedGuidance,
 	effectiveProviderSummary,
 	hostCompactionPolicy,
 	hostContextPrimitives,
@@ -2705,10 +2706,67 @@ await test("small-budget Durable (< 10,000 usable tokens) reports unsupported an
 		durableBudget({ enabled: true, reserveTokens: 2_000 }, 8_000).state,
 		"unsupported",
 	);
-	assert.equal(
-		durableBudget({ enabled: true, reserveTokens: undefined }, 8_000).state,
-		"unsupported",
+	const unresolvedReserveSmall = durableBudget(
+		{ enabled: true, reserveTokens: undefined },
+		8_000,
 	);
+	assert.equal(unresolvedReserveSmall.state, "unsupported");
+	assert.equal(unresolvedReserveSmall.usable, undefined);
+	const unresolvedGuidance = durableUnsupportedGuidance(unresolvedReserveSmall);
+	assert.match(unresolvedGuidance, /context window \(8,000 tokens\) is below the 10,000-token/u);
+	assert.doesNotMatch(unresolvedGuidance, /0 usable tokens|\(0 tokens\)/u);
+
+	// Live get_context_remaining with small window + unresolved reserve must not invent 0 usable tokens.
+	const { faux: unresolvedFaux, models: unresolvedModels } = makeModels(8_000);
+	const unresolvedExt = createPosthorseDurableExtensionWithPrimitives(
+		{
+			defineExtension,
+			defineTool,
+			section,
+			hook,
+			CompactionTask,
+			GenerationTask,
+			defineDoc,
+			defineDocFamily,
+			AgentDoc,
+			calculateContextTokens,
+			estimateMessageTokens,
+		},
+		{ models: unresolvedModels },
+	);
+	const unresolvedHarness = await makeHarness(
+		new MemoryStorage(),
+		[unresolvedExt],
+		unresolvedModels,
+	);
+	try {
+		const root = await unresolvedHarness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		unresolvedFaux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("get_context_remaining", {}, { id: "unresolved-small" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+		const turn = await root.submit({ type: "input", content: "check" }, BACKGROUND_CONTEXT);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const unresolvedBudgetText = toolResultText(
+			await allEntries(root),
+			"get_context_remaining",
+			"unresolved-small",
+		);
+		assert.match(
+			unresolvedBudgetText,
+			/Automatic rollover: unsupported \(context window 8,000 tokens is below the 10,000-token minimum/u,
+		);
+		assert.doesNotMatch(unresolvedBudgetText, /usable budget 0 tokens/u);
+	} finally {
+		await unresolvedHarness.close(BACKGROUND_CONTEXT);
+	}
 	assert.equal(
 		durableBudget({ enabled: true, reserveTokens: 7_000 }, 16_000).state,
 		"unsupported",
@@ -3488,6 +3546,188 @@ await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and 
 	assert.ok(
 		noToolsSummary.includes(ownerBrief1) && noToolsSummary.includes(ownerBrief2),
 		`expected both large owner briefs to fit when no files/outcomes exist, got length ${noToolsSummary.length}:\n${noToolsSummary}`,
+	);
+
+	// 4 oversized notable command outputs + 1 earlier shorter notable output under tight budget:
+	// MAX_NOTABLE_OUTCOMES must apply to retained notable outcomes, not pre-sliced candidates.
+	const oversizedNotables: DurableMessage[] = [
+		{ role: "user", content: [{ type: "text", text: "Run checks" }], timestamp: 500 },
+		{
+			role: "assistant",
+			content: [fauxToolCall("bash", { command: "echo short" }, { id: "n-short" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 501,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "n-short",
+			toolName: "bash",
+			content: [{ type: "text", text: "OK_SHORT" }],
+			isError: false,
+			timestamp: 502,
+		},
+		...[1, 2, 3, 4].flatMap<DurableMessage>((idx) => [
+			{
+				role: "assistant",
+				content: [
+					fauxToolCall(
+						"bash",
+						{ command: `long-cmd-${idx}-${"a".repeat(80)}` },
+						{ id: `n-long-${idx}` },
+					),
+				],
+				api: "faux",
+				provider: "faux",
+				model: "faux-1",
+				usage: {
+					input: 10,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 510 + idx * 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: `n-long-${idx}`,
+				toolName: "bash",
+				content: [{ type: "text", text: `LONG_OUTPUT_${idx} ${"z".repeat(220)}` }],
+				isError: false,
+				timestamp: 511 + idx * 2,
+			},
+		]),
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "finished checks" }],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 530,
+		},
+	];
+	// Pick a tight maxChars where the 4 long notable lines (~230 chars each) won't fit in the
+	// outcomes budget (~125 chars left after header+inputs+scope), while the shorter earlier outcome fits cleanly.
+	const notableSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: oversizedNotables,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: 620,
+	});
+	assert.ok(notableSummary.length <= 620);
+	assert.ok(
+		notableSummary.includes("OK_SHORT"),
+		`expected shorter earlier notable outcome to fit when 4 recent notables are oversized, got:\n${notableSummary}`,
+	);
+
+	// Bidirectional spillover + aligned reserve:
+	// Many touched files + 1 short outcome + large owner brief -> unused outcomes share flows into working set.
+	const manyFilesCalls = Array.from({ length: 18 }, (_, idx) =>
+		fauxToolCall("edit", { path: `packages/core/src/module-${idx}.ts` }, { id: `mf-${idx}` }),
+	);
+	const manyFilesMessages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: `LARGE_OWNER_GOAL ${"detail ".repeat(170).trim()}` }],
+			timestamp: 600,
+		},
+		{
+			role: "assistant",
+			content: [
+				...manyFilesCalls,
+				fauxToolCall("bash", { command: "true" }, { id: "mf-ok" }),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 601,
+		},
+		...manyFilesCalls.map<DurableMessage>((call, idx) => ({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: "edit",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 602 + idx,
+		})),
+		{
+			role: "toolResult",
+			toolCallId: "mf-ok",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 630,
+		},
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "done" }],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 631,
+		},
+	];
+	const spilloverBudget = 2_400;
+	const spilloverSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: manyFilesMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: spilloverBudget,
+	});
+	assert.ok(spilloverSummary.length <= spilloverBudget);
+	assert.ok(spilloverSummary.includes("LARGE_OWNER_GOAL"), spilloverSummary);
+	// Working set must spill into unused outcomes budget (well over half of the ~750-char remaining room).
+	const wsSectionStart = spilloverSummary.indexOf("Working set (compacted window;");
+	const outSectionStart = spilloverSummary.indexOf("Recent tool outcomes (compacted window;");
+	assert.ok(wsSectionStart >= 0 && outSectionStart > wsSectionStart, spilloverSummary);
+	const wsSectionLen = outSectionStart - wsSectionStart;
+	assert.ok(
+		wsSectionLen > 450,
+		`expected working set to spill into unused outcomes budget (>450 chars), got ${wsSectionLen}:\n${spilloverSummary}`,
 	);
 });
 

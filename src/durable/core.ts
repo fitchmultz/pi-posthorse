@@ -326,9 +326,16 @@ function capacityModeLines(budget: DurableBudget, used: number | undefined): rea
 		return ["Automatic rollover: disabled"];
 	}
 	if (budget.state === "unsupported") {
-		const usable = Math.max(0, budget.usable ?? 0);
+		let reason: string;
+		if (budget.usable !== undefined) {
+			reason = `usable budget ${formatCount(Math.max(0, budget.usable))} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
+		} else if (budget.contextWindow !== undefined) {
+			reason = `context window ${formatCount(budget.contextWindow)} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
+		} else {
+			reason = `below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
+		}
 		return [
-			`Automatic rollover: unsupported (usable budget ${formatCount(usable)} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum; native compaction applies)`,
+			`Automatic rollover: unsupported (${reason}; native compaction applies)`,
 			...(budget.reserveTokens === undefined
 				? []
 				: [`Reserve: ${formatCount(budget.reserveTokens)} tokens`]),

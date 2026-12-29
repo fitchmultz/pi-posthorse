@@ -293,15 +293,21 @@ export function durableBudget(
 export function durableUnsupportedGuidance(budget: DurableBudget): string {
 	const window = budget.contextWindow;
 	const reserve = budget.reserveTokens;
-	const usable = Math.max(0, budget.usable ?? 0);
+	const usable = budget.usable === undefined ? undefined : Math.max(0, budget.usable);
 	const remedy =
 		window !== undefined && window < MIN_USABLE_TOKENS
 			? `The model's context window is under ${formatCount(MIN_USABLE_TOKENS)} tokens, so lowering reserveTokens cannot make it usable. Use a larger-context model.`
 			: "Lower compaction reserveTokens or use a larger-context model.";
-	const details =
-		window !== undefined && reserve !== undefined
-			? `The model's context window (${formatCount(window)} tokens) minus compaction reserveTokens (${formatCount(reserve)}) leaves ${formatCount(usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. `
-			: `Usable context (${formatCount(usable)} tokens) is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum. `;
+	let details: string;
+	if (window !== undefined && reserve !== undefined && usable !== undefined) {
+		details = `The model's context window (${formatCount(window)} tokens) minus compaction reserveTokens (${formatCount(reserve)}) leaves ${formatCount(usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. `;
+	} else if (usable !== undefined) {
+		details = `Usable context (${formatCount(usable)} tokens) is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum. `;
+	} else if (window !== undefined) {
+		details = `The model's context window (${formatCount(window)} tokens) is below the ${formatCount(MIN_USABLE_TOKENS)}-token usable minimum. `;
+	} else {
+		details = `Usable context is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum. `;
+	}
 	return `Posthorse: unsupported configuration. ${details}Automatic Posthorse rollover and task-note reminders are off for this model, so native compaction applies. ${remedy}`;
 }
 

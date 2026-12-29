@@ -351,23 +351,79 @@ function sectionCost(text: string | undefined): number {
 	return text === undefined || text === "" ? 0 : text.length + 2;
 }
 
+function packWorkingSetAndOutcomes(
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	remaining: number,
+): readonly string[] {
+	if (remaining <= 2 || (!rich.hasFiles && !rich.hasOutcomes)) {
+		return [];
+	}
+	const fullWs = rich.hasFiles
+		? rich.packWorkingSet(Math.min(MAX_WORKING_SET_CHARS, remaining - 2))
+		: undefined;
+	const fullOut = rich.hasOutcomes
+		? rich.packToolOutcomes(Math.min(MAX_TOOL_OUTCOMES_CHARS, remaining - 2))
+		: undefined;
+	const wsCost = sectionCost(fullWs);
+	const outCost = sectionCost(fullOut);
+	if (wsCost + outCost <= remaining) {
+		return [fullWs, fullOut].filter((value): value is string => value !== undefined);
+	}
+	const half = Math.floor(remaining / 2);
+	if (wsCost <= half) {
+		const outBudget = Math.min(MAX_TOOL_OUTCOMES_CHARS, Math.max(0, remaining - wsCost - 2));
+		const out = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
+		return [fullWs, out].filter((value): value is string => value !== undefined);
+	}
+	if (outCost <= half) {
+		const wsBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, remaining - outCost - 2));
+		const ws = wsBudget > 0 ? rich.packWorkingSet(wsBudget) : undefined;
+		return [ws, fullOut].filter((value): value is string => value !== undefined);
+	}
+	const wsHalfBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, half - 2));
+	const initialWs = wsHalfBudget > 0 ? rich.packWorkingSet(wsHalfBudget) : undefined;
+	const outBudget = Math.min(
+		MAX_TOOL_OUTCOMES_CHARS,
+		Math.max(0, remaining - sectionCost(initialWs) - 2),
+	);
+	const finalOut = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
+	const finalWsBudget = Math.min(
+		MAX_WORKING_SET_CHARS,
+		Math.max(0, remaining - sectionCost(finalOut) - 2),
+	);
+	const finalWs = finalWsBudget > 0 ? rich.packWorkingSet(finalWsBudget) : initialWs;
+	return [finalWs, finalOut].filter((value): value is string => value !== undefined);
+}
+
+function packRichSections(
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	budgetChars: number,
+): { readonly sections: readonly string[]; readonly totalChars: number } {
+	const sections: string[] = [];
+	let used = 0;
+	if (rich.scopeLine !== undefined && sectionCost(rich.scopeLine) <= budgetChars) {
+		sections.push(rich.scopeLine);
+		used += sectionCost(rich.scopeLine);
+	}
+	for (const section of packWorkingSetAndOutcomes(rich, Math.max(0, budgetChars - used))) {
+		const cost = sectionCost(section);
+		if (used + cost <= budgetChars) {
+			sections.push(section);
+			used += cost;
+		}
+	}
+	return { sections, totalChars: used };
+}
+
 function appendRichContext(
 	base: string,
 	rich: ReturnType<typeof analyzeDurableRichContext>,
 	maxChars: number,
 ): string {
-	let output = appendSection(base, rich.scopeLine, maxChars);
-	const afterScope = Math.max(0, maxChars - output.length - 2);
-	if (rich.hasFiles && afterScope > 0) {
-		const workingSetShare = rich.hasOutcomes
-			? Math.min(MAX_WORKING_SET_CHARS, Math.floor(afterScope / 2))
-			: Math.min(MAX_WORKING_SET_CHARS, afterScope);
-		output = appendSection(output, rich.packWorkingSet(workingSetShare), maxChars);
-	}
-	const afterWorkingSet = Math.max(0, maxChars - output.length - 2);
-	if (rich.hasOutcomes && afterWorkingSet > 0) {
-		const outcomesBudget = Math.min(MAX_TOOL_OUTCOMES_CHARS, afterWorkingSet);
-		output = appendSection(output, rich.packToolOutcomes(outcomesBudget), maxChars);
+	let output = base;
+	const { sections } = packRichSections(rich, Math.max(0, maxChars - output.length));
+	for (const section of sections) {
+		output = appendSection(output, section, maxChars);
 	}
 	return output.length <= maxChars ? output : output.slice(0, maxChars);
 }
@@ -404,15 +460,8 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 	);
 	const rich = analyzeDurableRichContext(input.messages, input.entries, inputs.length);
 	const remainingAfterHeader = Math.max(0, maxChars - header.length);
-	const actualRichChars =
-		sectionCost(rich.scopeLine) +
-		sectionCost(rich.hasFiles ? rich.packWorkingSet(MAX_WORKING_SET_CHARS) : undefined) +
-		sectionCost(rich.hasOutcomes ? rich.packToolOutcomes(MAX_TOOL_OUTCOMES_CHARS) : undefined);
-	const contextReserve = Math.min(
-		actualRichChars,
-		MAX_RICH_CONTEXT_RESERVE,
-		Math.floor(remainingAfterHeader / 3),
-	);
+	const maxReserve = Math.min(MAX_RICH_CONTEXT_RESERVE, Math.floor(remainingAfterHeader / 3));
+	const contextReserve = packRichSections(rich, maxReserve).totalChars;
 	const withInputs = fitInputsWithinBudget(
 		header,
 		inputs,

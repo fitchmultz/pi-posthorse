@@ -271,15 +271,21 @@ function packOutcomes(
 	const pendingNonErrors = candidates.filter((item) => item.priority === 2);
 	const notable = candidates
 		.filter((item) => item.priority === 3)
-		.toSorted((left, right) => right.order - left.order)
-		.slice(0, MAX_NOTABLE_OUTCOMES);
+		.toSorted((left, right) => right.order - left.order);
 	const prioritized = [...pendingErrors, ...completedErrors, ...pendingNonErrors, ...notable];
 	const kept: OutcomeCandidate[] = [];
 	let used = OUTCOMES_HEADER.length;
+	let keptNotable = 0;
 	for (const item of prioritized) {
+		if (item.priority === 3 && keptNotable >= MAX_NOTABLE_OUTCOMES) {
+			continue;
+		}
 		if (used + item.line.length + 1 <= maxChars) {
 			kept.push(item);
 			used += item.line.length + 1;
+			if (item.priority === 3) {
+				keptNotable += 1;
+			}
 		}
 	}
 	if (kept.length === 0) {
