@@ -389,8 +389,12 @@ export const newContextCard: ToolCard = {
 	detail: NewContextDetail,
 };
 
+function historyOp(call: CardCall): string | undefined {
+	return argument(call, "op") ?? argument(call, "operation");
+}
+
 function historyLabel(call: CardCall, running: boolean): Label {
-	switch (argument(call, "op")) {
+	switch (historyOp(call)) {
 		case "search": {
 			const query = argument(call, "query")?.trim() ?? "";
 			return {
@@ -471,18 +475,12 @@ function HistoryFileCard({ title, children }: { title: string; children: ReactNo
 function HistorySearchDetail({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
 	const page = historySearchPage(call.output);
-	const title = t("historyResults");
 	if (page === undefined) {
-		return call.output === "" && call.diagnostics.length === 0 ? (
-			<HistoryFileCard title={title}>
-				<p className={styles.meta}>{t("resultNotKept")}</p>
-			</HistoryFileCard>
-		) : (
-			<PlainOutput call={call} />
-		);
+		// Roam explains missing output for nested calls.
+		return <PlainOutput call={call} />;
 	}
 	return (
-		<HistoryFileCard title={title}>
+		<HistoryFileCard title={t("historyResults")}>
 			{page.hits.length === 0 ? (
 				<p className={styles.meta}>
 					{page.total === undefined
@@ -534,7 +532,7 @@ function HistoryReadDetail({ call }: { call: ToolCall }) {
 
 function HistoryDetail({ call }: { call: ToolCall }) {
 	if (call.status === "done") {
-		const op = argument(call, "op");
+		const op = historyOp(call);
 		if (op === "search") {
 			return <HistorySearchDetail call={call} />;
 		}
@@ -553,7 +551,7 @@ export const historyCard: ToolCard = {
 		if (call.status !== "done") {
 			return;
 		}
-		const op = argument(call, "op");
+		const op = historyOp(call);
 		if (op === "search") {
 			const page = historySearchPage(call.output);
 			return page === undefined

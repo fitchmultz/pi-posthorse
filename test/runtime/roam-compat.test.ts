@@ -718,7 +718,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			const t = messages.in(locale);
 			const search = check(
 				"history",
-				{ op: "search", query: "upload", offset: 1_018 },
+				{ operation: "search", query: "upload", offset: 1_018 },
 				"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=1020 to continue.]",
 				"search",
 				t("searchingHistory", "upload"),
@@ -754,7 +754,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			}
 			const entry = check(
 				"history",
-				{ op: "read", id: "42", offset: 4 },
+				{ operation: "read", id: "42", offset: 4 },
 				"Entry #42 [user]\nad a\n[Showing chars 5-8 of 2,222; continue with offset 8]",
 				"read",
 				t("readingHistory", "#42"),
@@ -770,6 +770,19 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			assert.doesNotMatch(entry, /continue with offset/u);
 		}
 		activeLanguage.set(language);
+		assert.equal(
+			check(
+				"history",
+				{ op: "search", query: "upload" },
+				"",
+				"search",
+				"Searching history for upload",
+				"Searched history for upload",
+				"upload",
+			),
+			"",
+			"Roam supplies the missing-output notice for nested calls",
+		);
 		assert.equal(deT("searchedHistory", "Upload"), "Verlauf nach Upload durchsucht");
 		assert.equal(deT("readHistory", "#42"), "Verlaufseintrag #42 gelesen");
 		assert.equal(deT("historyMatches", 2), "2 Treffer");
@@ -1166,7 +1179,9 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 	const { Harness, MemoryStorage, ResetEntry, createRegistry, defineExtension, wrapTool } =
 		roam.durable;
 	const ctx = BACKGROUND_CONTEXT;
-	const pdfWithoutPageCount = Buffer.from("%PDF-1.7\n%%EOF\n".padEnd(7_000));
+	const pdfWithoutPageCount = Buffer.alloc(10 * 1024 * 1024);
+	pdfWithoutPageCount.write("%PDF-1.7\n");
+	pdfWithoutPageCount.write("\n%%EOF\n", pdfWithoutPageCount.length - 7);
 	const faux = fauxProvider({
 		models: [{ id: "gemini-3-pro-preview", contextWindow: 100_000 }],
 	});
@@ -1232,6 +1247,16 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 													size: pdfWithoutPageCount.length,
 												},
 												{
+													type: "document",
+													mimeType: "application/pdf",
+													data: Buffer.from(
+														"%PDF-1.7\n%%EOF\n".padEnd(7_000),
+													).toString("base64"),
+													size: 7_000,
+													pageCount: 2,
+													options: { startPage: 3 },
+												},
+												{
 													type: "audio",
 													mimeType: "audio/mpeg",
 													data: Buffer.from("ID3").toString("base64"),
@@ -1269,7 +1294,7 @@ await test("Roam reports the occupancy of audio, video, and documents in a fresh
 		const output = result.content
 			.map((part) => (part.type === "text" ? part.text : ""))
 			.join("");
-		const expected = Reflect.has(worker, "estimateContentTokens") ? "33,400" : "33,892";
+		const expected = Reflect.has(worker, "estimateContentTokens") ? "34,600" : "34,635";
 		assert.ok(output.split("\n").includes(`Active context usage: ${expected} tokens`), output);
 	} finally {
 		await harness.close(ctx);

@@ -101,9 +101,11 @@ function mediaChars(part: unknown): number {
 				positiveHint(options.endPage) ?? Infinity,
 			);
 			const pages = end - (positiveHint(options.startPage) ?? 1) + 1;
-			return Number.isFinite(pages) && pages > 0
-				? pages * DOCUMENT_TOKENS_PER_PAGE * CHARS_PER_TOKEN
-				: (positiveHint(part.size) ?? ESTIMATED_IMAGE_CHARS);
+			if (Number.isFinite(pages) && pages > 0) {
+				return pages * DOCUMENT_TOKENS_PER_PAGE * CHARS_PER_TOKEN;
+			}
+			const isText = typeof part.mimeType === "string" && /^text\//iu.test(part.mimeType);
+			return (isText ? positiveHint(part.size) : undefined) ?? ESTIMATED_IMAGE_CHARS;
 		}
 		default:
 			return ESTIMATED_IMAGE_CHARS;
