@@ -446,6 +446,7 @@ function sessionNotes(
 	const collected = sessionNoteTouches({
 		branch: chainEntries,
 		allEntries: notes?.entries ?? allEntries,
+		bindings: notes?.bindings,
 		projected,
 		retained: sources.retained,
 		sessionDir: bindingDirectory,

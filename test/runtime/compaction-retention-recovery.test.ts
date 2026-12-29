@@ -1177,7 +1177,13 @@ await test("3E: canonicalizes session-local note keys across absPath and empty-l
 		sessionNotesEvidence(entries, entries, projected, {
 			retained: new Set(),
 			span: undefined,
-			notes: { binding, entries, destination: notesRoot, fork: undefined },
+			notes: {
+				binding,
+				entries,
+				bindings: [binding],
+				destination: notesRoot,
+				fork: undefined,
+			},
 		}).section(2_000),
 	);
 	const lines = section.split("\n");

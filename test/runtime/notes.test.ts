@@ -1979,33 +1979,71 @@ await test("batch edits using tilde paths adopt inherited fork notes", async (t)
 	}
 });
 
-await test("resuming from a different directory reads journal metadata once and keeps the saved notes root", async (t) => {
-	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-notes-override-")));
-	t.after(() => rmSync(cwd, { recursive: true, force: true }));
-	const root = join(cwd, "previous", ".pi", "notes");
-	mkdirSync(root, { recursive: true });
-	writeFileSync(join(root, "task.md"), "saved notes root");
-	const manager = SessionManager.inMemory(cwd);
-	manager.appendCustomEntry(NOTES_BINDING, {
-		version: 1,
-		kind: "project",
-		owner: requireValue(manager.getHeader()),
-		root,
-		scope: "",
+for (const reason of ["fork", "resume"] as const) {
+	await test(`${reason} startup reads journal metadata and parses each binding once`, async (t) => {
+		const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-notes-binding-")));
+		t.after(() => rmSync(cwd, { recursive: true, force: true }));
+		const root = join(cwd, "previous", ".pi", "notes");
+		mkdirSync(root, { recursive: true });
+		writeFileSync(join(root, "task.md"), "saved notes root");
+		const manager = SessionManager.inMemory(cwd);
+		const owner = requireValue(manager.getHeader());
+		const binding = {
+			version: 1,
+			kind: "project",
+			owner: reason === "fork" ? { id: "parent", timestamp: owner.timestamp } : owner,
+			root,
+			scope: "",
+		};
+		const id = manager.appendCustomEntry(NOTES_BINDING, binding);
+		const readBinding = t.mock.fn(() => binding);
+		type ReadOptions = { readonly images: "defer" };
+		const readEntries: (options?: ReadOptions) => ReturnType<SessionManager["getEntries"]> =
+			manager.getEntries.bind(manager);
+		const getEntries = t.mock.method(manager, "getEntries", (options?: ReadOptions) => {
+			if (options === undefined) {
+				return readEntries();
+			}
+			const entries = readEntries(options);
+			const index = entries.findIndex((entry) => entry.id === id);
+			const entry = entries[index];
+			assert.equal(entry?.type, "custom");
+			entries[index] = {
+				...entry,
+				get data() {
+					return readBinding();
+				},
+			};
+			return entries;
+		});
+		const { handlers, tools, context } = await setup();
+		const ctx = { ...context, cwd, sessionManager: manager };
+		await requireValue(handlers.get("session_start"))({ reason }, ctx);
+		// Only Posthorse's deferred read counts, not the host's own projection reads.
+		assert.deepEqual(
+			getEntries.mock.calls.map((call) => call.arguments).filter((args) => args.length > 0),
+			[[{ images: "defer" }]],
+		);
+		assert.equal(readBinding.mock.callCount(), 1);
+		if (reason === "resume") {
+			assert.match(
+				toolText(await run(tools, "notes", { op: "read", path: "task.md" }, ctx)),
+				/saved notes root/u,
+			);
+		} else {
+			await run(
+				tools,
+				"notes",
+				{ op: "write", path: "task.md", content: "private copy" },
+				ctx,
+			);
+			assert.equal(
+				readFileSync(join(cwd, ".pi", "notes", forkScope(owner), "task.md"), "utf8").trim(),
+				"private copy",
+			);
+		}
 	});
-	const getEntries = t.mock.method(manager, "getEntries");
-	const { handlers, tools, context } = await setup();
-	const ctx = { ...context, cwd, sessionManager: manager };
-	await requireValue(handlers.get("session_start"))({ reason: "resume" }, ctx);
-	assert.deepEqual(
-		getEntries.mock.calls.map((call) => call.arguments),
-		[[{ images: "defer" }]],
-	);
-	assert.match(
-		toolText(await run(tools, "notes", { op: "read", path: "task.md" }, ctx)),
-		/saved notes root/u,
-	);
-});
+}
 
 await test("resuming a fork defers ancestor reads and still discovers recorded cross-project notes", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-resumed-notes-")));

@@ -44,6 +44,7 @@ import {
 	type ForkBinding,
 	type NoteAddress,
 	type NoteBinding,
+	type NoteJournal,
 	type NoteOwner,
 	type NoteScope,
 	type NoteTouchRecord,
@@ -143,19 +144,19 @@ export class SessionNotes {
 		binding: NoteBinding,
 		manager: NotesManager,
 		source: NoteSource,
-		entries: readonly EntryLike[],
+		journal: NoteJournal,
 	) {
 		this.#pi = pi;
 		this.binding = binding;
 		this.#manager = manager;
 		this.#source = source;
 		this.#caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
-		this.#owned = ownedPaths(binding, entries, process.platform, this.#caseInsensitive);
+		this.#owned = ownedPaths(binding, journal.entries, process.platform, this.#caseInsensitive);
 		this.scopes = [
 			binding,
 			{ root: binding.root, scope: "" },
 			...(binding.kind === "fork" && binding.source !== null ? [binding.source] : []),
-			...scopesOf([...entries, ...source.entries]),
+			...scopesOf([...journal.bindings, ...source.bindings]),
 		];
 		this.resolvedScopes = resolveNoteScopes(this.scopes);
 		this.#lexicalRoots = collectLexicalRoots(this.resolvedScopes);
@@ -233,7 +234,7 @@ export class SessionNotes {
 		if (this.#ancestorScanPending === undefined) {
 			const pending = scanSourceEntries(file)
 				.then(({ entries, missing }) => {
-					const scopes = scopesOf(entries);
+					const scopes = scopesOf(bindingsOf(entries));
 					const resolvedScopes = resolveNoteScopes(scopes);
 					const scan: AncestorScan = {
 						resolvedScopes,
@@ -449,31 +450,34 @@ type SessionState =
 function launchOverride(
 	manager: NotesManager,
 	root: string,
-	entries: readonly EntryLike[],
+	bindings: readonly NoteBinding[],
 ): string | undefined {
 	const header = manager.getHeader();
 	if (header === null) {
 		return;
 	}
-	const own = bindingsOf(entries).filter((item) => sameOwner(item.owner, header));
+	const own = bindings.filter((item) => sameOwner(item.owner, header));
 	return own.some((item) => samePath(item.root, root)) ? undefined : own.at(-1)?.root;
 }
 /** Share a snapshot within one lookup without scanning the journal on a warm store lookup. */
-function lazySessionEntries(manager: NotesManager): () => readonly EntryLike[] {
-	let entries: readonly EntryLike[] | undefined;
+function lazyNoteJournal(manager: NotesManager): () => NoteJournal {
+	let journal: NoteJournal | undefined;
 	return () => {
-		entries ??= sessionEntriesMetadata(manager);
-		return entries;
+		if (journal === undefined) {
+			const entries = sessionEntriesMetadata(manager);
+			journal = { entries, bindings: bindingsOf(entries) };
+		}
+		return journal;
 	};
 }
 /** Foreign bindings are ancestry, never writable destinations. A fork has one owner across roots. */
 function recoveryScopes(
 	header: NoteOwner & { readonly parentSession?: string | undefined },
-	entries: readonly EntryLike[],
+	journal: NoteJournal,
 	destination: string | undefined,
 	sessions: ReadonlyMap<string, SessionState>,
 ): NotesRecovery {
-	const persisted = bindingsOf(entries);
+	const persisted = journal.bindings;
 	const own = persisted.filter((binding) => sameOwner(binding.owner, header));
 	const inherited = own.length !== persisted.length;
 	for (const state of sessions.values()) {
@@ -489,7 +493,7 @@ function recoveryScopes(
 			? undefined
 			: candidates.findLast((item) => samePath(item.root, destination));
 	return {
-		entries,
+		...journal,
 		binding,
 		destination,
 		fork: isFork
@@ -533,7 +537,7 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 	};
 	const targetNotesRoot = (
 		ctx: ExtensionContext,
-		readEntries: () => readonly EntryLike[],
+		readJournal: () => NoteJournal,
 		tracking?: ExecutionCwdQuery,
 	): string => {
 		selectOwner(ctx);
@@ -546,29 +550,29 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		if (queried.active) {
 			return root;
 		}
-		launch ??= { pinned: launchOverride(ctx.sessionManager, root, readEntries()) };
+		launch ??= { pinned: launchOverride(ctx.sessionManager, root, readJournal().bindings) };
 		return launch.pinned ?? root;
 	};
 
 	const get = (ctx: ExtensionContext, tracking?: ExecutionCwdQuery): Promise<SessionNotes> => {
-		const readEntries = lazySessionEntries(ctx.sessionManager);
+		const readJournal = lazyNoteJournal(ctx.sessionManager);
 		let key: string;
-		let entries: readonly EntryLike[];
+		let journal: NoteJournal;
 		try {
-			key = targetNotesRoot(ctx, readEntries, tracking);
+			key = targetNotesRoot(ctx, readJournal, tracking);
 			const existing = sessions.get(key);
 			if (existing !== undefined) {
 				return existing.kind === "initializing"
 					? existing.value
 					: Promise.resolve(existing.value);
 			}
-			entries = readEntries();
+			journal = readJournal();
 		} catch (error) {
 			return Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}
-		const initialized = loadNotesBinding(ctx.sessionManager, key, entries)
+		const initialized = loadNotesBinding(ctx.sessionManager, key, journal)
 			.then(({ binding, source, created }) => {
-				const session = new SessionNotes(pi, binding, ctx.sessionManager, source, entries);
+				const session = new SessionNotes(pi, binding, ctx.sessionManager, source, journal);
 				if (sessions.get(key)?.value === initialized) {
 					if (created) {
 						pi.appendEntry(NOTES_BINDING, binding);
@@ -601,18 +605,18 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		},
 		call: (id) => ({ id, rootId: calls.get(id) ?? id }),
 		recovery: (ctx: ExtensionContext) => {
-			const readEntries = lazySessionEntries(ctx.sessionManager);
+			const readJournal = lazyNoteJournal(ctx.sessionManager);
 			let destination: string | undefined;
 			try {
-				destination = targetNotesRoot(ctx, readEntries);
+				destination = targetNotesRoot(ctx, readJournal);
 			} catch {
 				// No relative address is trustworthy while the execution directory is unavailable.
 			}
 			const header = ctx.sessionManager.getHeader();
-			const entries = readEntries();
+			const journal = readJournal();
 			return header === null
-				? { entries, binding: undefined, destination: undefined, fork: undefined }
-				: recoveryScopes(header, entries, destination, sessions);
+				? { ...journal, binding: undefined, destination: undefined, fork: undefined }
+				: recoveryScopes(header, journal, destination, sessions);
 		},
 	};
 }

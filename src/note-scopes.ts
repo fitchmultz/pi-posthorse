@@ -305,16 +305,23 @@ export function parseBinding(value: unknown): NoteBinding | undefined {
 }
 /** Preserve the caller's journal precedence; consumers select the last matching binding. */
 export function bindingsOf(entries: readonly EntryLike[]): NoteBinding[] {
-	return entries.flatMap((entry) => {
-		const binding =
-			entry.type === "custom" && entry.customType === NOTES_BINDING
-				? parseBinding(entry.data)
-				: undefined;
-		return binding === undefined ? [] : [binding];
-	});
+	const bindings: NoteBinding[] = [];
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === NOTES_BINDING) {
+			const binding = parseBinding(entry.data);
+			if (binding !== undefined) {
+				bindings.push(binding);
+			}
+		}
+	}
+	return bindings;
 }
-export function scopesOf(entries: readonly EntryLike[]): NoteScope[] {
-	return bindingsOf(entries).flatMap((binding) =>
+export type NoteJournal = {
+	readonly entries: readonly EntryLike[];
+	readonly bindings: readonly NoteBinding[];
+};
+export function scopesOf(bindings: readonly NoteBinding[]): NoteScope[] {
+	return bindings.flatMap((binding) =>
 		binding.kind === "fork" && binding.source !== null ? [binding, binding.source] : [binding],
 	);
 }

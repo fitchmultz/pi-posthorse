@@ -11,6 +11,7 @@ import { sessionNoteTouches } from "./note-evidence.ts";
 import type { NoteFile } from "./note-inventory.ts";
 import { fileDigest, fileIdentity, mapBatch, readManifest } from "./note-snapshots.ts";
 import {
+	bindingsOf,
 	canonicalPath,
 	forksDirectory,
 	isCaseInsensitiveNotesRoot,
@@ -552,7 +553,7 @@ export class NoteDiscovery {
 			projected: session.projection,
 			retained: new Set(),
 			directories: new Set(
-				[...session.scopes, ...scopesOf(sourceEntries)].map(scopeDirectory),
+				[...session.scopes, ...scopesOf(bindingsOf(sourceEntries))].map(scopeDirectory),
 			),
 		});
 		const paths = new Set(touches.map((touch) => touch.notePath));
