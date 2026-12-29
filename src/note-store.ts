@@ -138,12 +138,17 @@ export class SessionNotes {
 	#ancestorScan: AncestorScan | undefined;
 	#ancestorScanPending: Promise<AncestorScan> | undefined;
 	readonly #revisions = new Map<string, number>();
-	constructor(pi: NotesApi, binding: NoteBinding, manager: NotesManager, source: NoteSource) {
+	constructor(
+		pi: NotesApi,
+		binding: NoteBinding,
+		manager: NotesManager,
+		source: NoteSource,
+		entries: readonly EntryLike[],
+	) {
 		this.#pi = pi;
 		this.binding = binding;
 		this.#manager = manager;
 		this.#source = source;
-		const entries = sessionEntriesMetadata(manager);
 		this.#caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
 		this.#owned = ownedPaths(binding, entries, process.platform, this.#caseInsensitive);
 		this.scopes = [
@@ -441,15 +446,25 @@ type SessionState =
 	| { readonly kind: "initializing"; readonly value: Promise<SessionNotes> }
 	| { readonly kind: "ready"; readonly value: SessionNotes };
 /** A visited project's later binding does not relocate the session's launch project. */
-function launchOverride(manager: NotesManager, root: string): string | undefined {
+function launchOverride(
+	manager: NotesManager,
+	root: string,
+	entries: readonly EntryLike[],
+): string | undefined {
 	const header = manager.getHeader();
 	if (header === null) {
 		return;
 	}
-	const own = bindingsOf(sessionEntriesMetadata(manager)).filter((item) =>
-		sameOwner(item.owner, header),
-	);
+	const own = bindingsOf(entries).filter((item) => sameOwner(item.owner, header));
 	return own.some((item) => samePath(item.root, root)) ? undefined : own.at(-1)?.root;
+}
+/** Share a snapshot within one lookup without scanning the journal on a warm store lookup. */
+function lazySessionEntries(manager: NotesManager): () => readonly EntryLike[] {
+	let entries: readonly EntryLike[] | undefined;
+	return () => {
+		entries ??= sessionEntriesMetadata(manager);
+		return entries;
+	};
 }
 /** Foreign bindings are ancestry, never writable destinations. A fork has one owner across roots. */
 function recoveryScopes(
@@ -516,7 +531,11 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 			owner = key;
 		}
 	};
-	const targetNotesRoot = (ctx: ExtensionContext, tracking?: ExecutionCwdQuery): string => {
+	const targetNotesRoot = (
+		ctx: ExtensionContext,
+		readEntries: () => readonly EntryLike[],
+		tracking?: ExecutionCwdQuery,
+	): string => {
 		selectOwner(ctx);
 		const queried = tracking ?? queryExecutionCwd(pi.events, ctx);
 		const root = resolveRoot(
@@ -527,26 +546,29 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		if (queried.active) {
 			return root;
 		}
-		launch ??= { pinned: launchOverride(ctx.sessionManager, root) };
+		launch ??= { pinned: launchOverride(ctx.sessionManager, root, readEntries()) };
 		return launch.pinned ?? root;
 	};
 
 	const get = (ctx: ExtensionContext, tracking?: ExecutionCwdQuery): Promise<SessionNotes> => {
+		const readEntries = lazySessionEntries(ctx.sessionManager);
 		let key: string;
+		let entries: readonly EntryLike[];
 		try {
-			key = targetNotesRoot(ctx, tracking);
+			key = targetNotesRoot(ctx, readEntries, tracking);
+			const existing = sessions.get(key);
+			if (existing !== undefined) {
+				return existing.kind === "initializing"
+					? existing.value
+					: Promise.resolve(existing.value);
+			}
+			entries = readEntries();
 		} catch (error) {
 			return Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}
-		const existing = sessions.get(key);
-		if (existing !== undefined) {
-			return existing.kind === "initializing"
-				? existing.value
-				: Promise.resolve(existing.value);
-		}
-		const initialized = loadNotesBinding(ctx.sessionManager, key)
+		const initialized = loadNotesBinding(ctx.sessionManager, key, entries)
 			.then(({ binding, source, created }) => {
-				const session = new SessionNotes(pi, binding, ctx.sessionManager, source);
+				const session = new SessionNotes(pi, binding, ctx.sessionManager, source, entries);
 				if (sessions.get(key)?.value === initialized) {
 					if (created) {
 						pi.appendEntry(NOTES_BINDING, binding);
@@ -579,14 +601,15 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 		},
 		call: (id) => ({ id, rootId: calls.get(id) ?? id }),
 		recovery: (ctx: ExtensionContext) => {
+			const readEntries = lazySessionEntries(ctx.sessionManager);
 			let destination: string | undefined;
 			try {
-				destination = targetNotesRoot(ctx);
+				destination = targetNotesRoot(ctx, readEntries);
 			} catch {
 				// No relative address is trustworthy while the execution directory is unavailable.
 			}
 			const header = ctx.sessionManager.getHeader();
-			const entries = sessionEntriesMetadata(ctx.sessionManager);
+			const entries = readEntries();
 			return header === null
 				? { entries, binding: undefined, destination: undefined, fork: undefined }
 				: recoveryScopes(header, entries, destination, sessions);

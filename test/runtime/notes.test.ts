@@ -1979,6 +1979,34 @@ await test("batch edits using tilde paths adopt inherited fork notes", async (t)
 	}
 });
 
+await test("resuming from a different directory reads journal metadata once and keeps the saved notes root", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-notes-override-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, "previous", ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	writeFileSync(join(root, "task.md"), "saved notes root");
+	const manager = SessionManager.inMemory(cwd);
+	manager.appendCustomEntry(NOTES_BINDING, {
+		version: 1,
+		kind: "project",
+		owner: requireValue(manager.getHeader()),
+		root,
+		scope: "",
+	});
+	const getEntries = t.mock.method(manager, "getEntries");
+	const { handlers, tools, context } = await setup();
+	const ctx = { ...context, cwd, sessionManager: manager };
+	await requireValue(handlers.get("session_start"))({ reason: "resume" }, ctx);
+	assert.deepEqual(
+		getEntries.mock.calls.map((call) => call.arguments),
+		[[{ images: "defer" }]],
+	);
+	assert.match(
+		toolText(await run(tools, "notes", { op: "read", path: "task.md" }, ctx)),
+		/saved notes root/u,
+	);
+});
+
 await test("resuming a fork defers ancestor reads and still discovers recorded cross-project notes", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-resumed-notes-")));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));

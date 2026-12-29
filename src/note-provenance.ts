@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
-import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
+import { sessionBranchMetadata } from "./host.ts";
 import { pathComparisonKey } from "./paths.ts";
 import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
@@ -383,10 +383,10 @@ async function isReadOnlySubagent(manager: NotesManager, ownerId: string): Promi
 async function forkBinding(
 	manager: NotesManager,
 	binding: ForkBinding,
+	entries: readonly EntryLike[],
 	source: NoteSource,
 	readOnly: boolean,
 ): Promise<ForkBinding> {
-	const entries = [...sessionEntriesMetadata(manager), ...source.entries];
 	const bindings = bindingsOf(entries);
 	const index = provenanceIndex(entries, bindings);
 	const scope = parentBinding(
@@ -429,6 +429,7 @@ async function forkBinding(
 export async function loadNotesBinding(
 	manager: NotesManager,
 	root: string,
+	entries: readonly EntryLike[],
 ): Promise<{
 	readonly binding: NoteBinding;
 	readonly source: NoteSource;
@@ -442,7 +443,7 @@ export async function loadNotesBinding(
 	if (!Number.isFinite(Date.parse(owner.timestamp))) {
 		throw new Error("Invalid session timestamp for notes ownership.");
 	}
-	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast(
+	const own = bindingsOf(entries).findLast(
 		(binding) => sameOwner(binding.owner, owner) && binding.root === root,
 	);
 	if (own !== undefined) {
@@ -461,10 +462,10 @@ export async function loadNotesBinding(
 		file: header.parentSession,
 		missing: scan.missing,
 	};
-	const inherited = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]).filter(
-		(binding) => !sameOwner(binding.owner, owner),
-	);
-	const fork = header.parentSession !== undefined || inherited.length > 0;
+	const allEntries = source.entries.length === 0 ? entries : [...entries, ...source.entries];
+	const fork =
+		header.parentSession !== undefined ||
+		bindingsOf(allEntries).some((binding) => !sameOwner(binding.owner, owner));
 	const binding: NoteBinding = fork
 		? await forkBinding(
 				manager,
@@ -478,6 +479,7 @@ export async function loadNotesBinding(
 					seeds: [],
 					absent: [],
 				},
+				allEntries,
 				source,
 				await isReadOnlySubagent(manager, owner.id),
 			)

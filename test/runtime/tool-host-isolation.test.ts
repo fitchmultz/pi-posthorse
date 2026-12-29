@@ -20,7 +20,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
 import { isToolOnlyHost, observeSessionStart, resolveAgentDir } from "../../src/host.ts";
 import { NOTES_BINDING } from "../../src/note-scopes.ts";
@@ -227,6 +227,37 @@ await test("tool hosts announce the same authoritative capabilities before and a
 	);
 	assert.ok(entries.includes(NOTES_BINDING));
 	assert.equal(readFileSync(join(ctx.cwd, ".pi", "notes", "lazy.md"), "utf8"), "ready");
+});
+
+await test("startup and model selection reuse the provider-summary projection until the leaf or session changes", async (t) => {
+	const cwd = project(t);
+	const manager = SessionManager.inMemory(cwd);
+	const build = t.mock.method(manager, "buildSessionProjection");
+	const { context, handlers } = await setup();
+	const ctx = {
+		...context,
+		cwd,
+		sessionManager: manager,
+		model: { ...context.model, provider: "chatgpt-rotate" },
+	};
+	const selectModel = requireValue(handlers.get("model_select"));
+
+	await requireValue(handlers.get("session_start"))({ reason: "startup" }, ctx);
+	assert.equal(build.mock.callCount(), 1);
+	await selectModel({}, ctx);
+	await selectModel({}, ctx);
+	assert.equal(build.mock.callCount(), 1);
+
+	manager.appendMessage({ role: "user", content: "Changed leaf", timestamp: 1 });
+	await selectModel({}, ctx);
+	assert.equal(build.mock.callCount(), 2);
+
+	manager.newSession();
+	await selectModel({}, ctx);
+	assert.equal(build.mock.callCount(), 3);
+	manager.newSession();
+	await selectModel({}, ctx);
+	assert.equal(build.mock.callCount(), 4, "a new session can have the same empty leaf");
 });
 
 await test("tool-only hosts do not schedule resets, report invented budgets, or compact", async () => {

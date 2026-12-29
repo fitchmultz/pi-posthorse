@@ -52,10 +52,10 @@ await test("fork startup and history search leave archived images on disk; histo
 		await start({ type: "session_start" }, ctx);
 	}
 	assert.deepEqual(appended, [NOTES_BINDING]);
-	assert.ok(getEntries.mock.callCount() > 0);
-	for (const call of getEntries.mock.calls) {
-		assert.deepEqual(call.arguments, [{ images: "defer" }]);
-	}
+	assert.deepEqual(
+		getEntries.mock.calls.map((call) => call.arguments),
+		[[{ images: "defer" }]],
+	);
 	assert.deepEqual(
 		getBranch.mock.calls.map((call) => call.arguments),
 		[[undefined, { images: "defer" }]],
