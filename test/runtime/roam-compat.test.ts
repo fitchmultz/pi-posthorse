@@ -2059,6 +2059,40 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		ok: false,
 		key: "invalidBandFraction",
 	});
+
+	// Whole-number token parser accepts consistently grouped EN/DE counts and rejects decimals or mixed/malformed groups.
+	assert.deepEqual(parsePosthorseNumericInput("reserveTokens", "64,000"), {
+		ok: true,
+		value: 64_000,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("reserveTokens", "1,000,000"), {
+		ok: true,
+		value: 1_000_000,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("keepRecentTokens", "64.000"), {
+		ok: true,
+		value: 64_000,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderBandMaxTokens", "32\u202f000"), {
+		ok: true,
+		value: 32_000,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("reserveTokens", "64.5"), {
+		ok: false,
+		key: "invalidNonNegativeInt",
+	});
+	assert.deepEqual(parsePosthorseNumericInput("reserveTokens", "64,00"), {
+		ok: false,
+		key: "invalidNonNegativeInt",
+	});
+	assert.deepEqual(parsePosthorseNumericInput("reserveTokens", "1,000.000"), {
+		ok: false,
+		key: "invalidNonNegativeInt",
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderBandMaxTokens", "0"), {
+		ok: false,
+		key: "invalidPositiveInt",
+	});
 });
 
 await test("PosthorseSettingsKind overrides posthorse.json live, supports workspace overrides, persists across restart, and obeys pi.json policy locks", async (roam) => {

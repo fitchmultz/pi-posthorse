@@ -197,10 +197,15 @@ function parseIntegerInput(
 	min: number,
 	key: "invalidNonNegativeInt" | "invalidPositiveInt",
 ): NumericParseResult {
-	if (!/^\d+$/u.test(trimmed)) {
+	let digits: string;
+	if (/^\d+$/u.test(trimmed)) {
+		digits = trimmed;
+	} else if (/^\d{1,3}([,. \u00a0\u202f])\d{3}(?:\1\d{3})*$/u.test(trimmed)) {
+		digits = trimmed.replaceAll(/[,. \u00a0\u202f]/gu, "");
+	} else {
 		return { ok: false, key };
 	}
-	const parsed = Number(trimmed);
+	const parsed = Number(digits);
 	return Number.isSafeInteger(parsed) && parsed >= min
 		? { ok: true, value: parsed }
 		: { ok: false, key };
