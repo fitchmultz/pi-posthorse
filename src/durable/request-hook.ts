@@ -44,7 +44,7 @@ import type {
 const SCAN_PAGE_SIZE = 128;
 const DELTA_PAGE_SIZE = 16;
 const MAX_CACHED_RECOVERIES = 64;
-const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred", "length"]);
+const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
 const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
 const STAND_IN_UNAVAILABLE =
 	"The earlier conversation was summarized. Its summary is not available to this model.";
@@ -72,7 +72,7 @@ type ConversationRecoveryState =
 			readonly lastScannedEntryId: EntryId;
 	  }
 	| {
-			readonly kind: "skip";
+			readonly kind: "skip" | "unsupported";
 			readonly headId: EntryId;
 			readonly lastScannedEntryId: EntryId;
 	  };
@@ -88,15 +88,6 @@ function messageText(content: string | readonly unknown[]): string {
 				: [],
 		)
 		.join("\n");
-}
-
-function hasUserText(messages: readonly DurableMessage[], needle: string): boolean {
-	for (const message of messages) {
-		if (message.role === "user" && messageText(message.content).includes(needle)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 function isStandInOrNativeSummaryMessage(message: DurableMessage | undefined): boolean {
@@ -250,17 +241,17 @@ function applyEntryContribution(
 }
 
 function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId, ContextEdit> {
-	const entriesWithEdits: EntryRecord[] = [];
+	const byId = new Map<EntryId, EntryRecord>();
 	for (const group of groups) {
 		for (const entry of group) {
-			if (entry.edits !== undefined && entry.edits.length > 0) {
-				entriesWithEdits.push(entry);
+			if (entry.edits !== undefined && entry.edits.length > 0 && !byId.has(entry.id)) {
+				byId.set(entry.id, entry);
 			}
 		}
 	}
-	entriesWithEdits.sort((left, right) => left.id - right.id);
+	const ordered = [...byId.values()].toSorted((left, right) => left.id - right.id);
 	const edits = new Map<EntryId, ContextEdit>();
-	for (const entry of entriesWithEdits) {
+	for (const entry of ordered) {
 		for (const edit of entry.edits ?? []) {
 			edits.set(edit.target, edit);
 		}
@@ -281,9 +272,11 @@ async function scanActiveCompactionWindow(
 ): Promise<{
 	readonly compacted: readonly EntryRecord[];
 	readonly retained: readonly EntryRecord[];
+	readonly editCarriers: readonly EntryRecord[];
 }> {
 	const compactedReversed: EntryRecord[] = [];
 	const retainedReversed: EntryRecord[] = [];
+	const editCarriers: EntryRecord[] = [];
 	let priorFirstKept: EntryId | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
@@ -296,12 +289,16 @@ async function scanActiveCompactionWindow(
 				return {
 					compacted: compactedReversed.reverse(),
 					retained: retainedReversed.reverse(),
+					editCarriers,
 				};
 			}
 			if (entry.head !== undefined) {
 				if (priorFirstKept === undefined) {
 					priorFirstKept = entry.head;
 					compactedReversed.push(entry);
+				} else if (entry.edits !== undefined && entry.edits.length > 0) {
+					// Match Durable's deriveRange: edits on intermediate older head markers still apply.
+					editCarriers.push(entry);
 				}
 				continue;
 			}
@@ -315,12 +312,31 @@ async function scanActiveCompactionWindow(
 			return {
 				compacted: compactedReversed.reverse(),
 				retained: retainedReversed.reverse(),
+				editCarriers,
 			};
 		}
 		cursor = page.next;
 	}
 }
 
+function toolCallCount(message: DurableMessage): number {
+	if (message.role !== "assistant" || !Array.isArray(message.content)) {
+		return 0;
+	}
+	let calls = 0;
+	for (const block of message.content) {
+		if (block.type === "toolCall") {
+			calls += 1;
+		}
+	}
+	return calls;
+}
+
+/**
+ * Count retained non-system messages matching Durable's `orderToolResults()`:
+ * orphan/duplicate `toolResult` messages are dropped and each assistant `toolCall`
+ * always yields one paired `toolResult` message (matched or synthesized).
+ */
 function countNonSystemMessages(
 	entries: readonly EntryRecord[],
 	edits: ReadonlyMap<EntryId, ContextEdit>,
@@ -328,9 +344,10 @@ function countNonSystemMessages(
 	let count = 0;
 	for (const entry of entries) {
 		for (const message of applyEntryContribution(entry, edits.get(entry.id))) {
-			if (message.role !== "system") {
-				count += 1;
+			if (message.role === "system" || message.role === "toolResult") {
+				continue;
 			}
+			count += 1 + toolCallCount(message);
 		}
 	}
 	return count;
@@ -436,15 +453,18 @@ async function buildCachedProviderRecovery(
 			? loadNotesIndexSnapshot(api, docs, head.head, context)
 			: Promise.resolve(undefined),
 	]);
-	const { compacted: compactedEntries, retained: retainedEntries } = window;
-	const edits = collectEdits([compactedEntries, retainedEntries, postCut.entries]);
+	const { compacted: compactedEntries, retained: retainedEntries, editCarriers } = window;
+	const edits = collectEdits([compactedEntries, retainedEntries, editCarriers, postCut.entries]);
+	const allPostCutEdits = [...editCarriers, ...postCut.entries].toSorted(
+		(left, right) => left.id - right.id,
+	);
 	const compactedMessages = compactedEntries.flatMap((entry) =>
 		applyEntryContribution(entry, edits.get(entry.id)),
 	);
 	const summary = buildDurableRecoveryRecord({
 		messages: compactedMessages,
 		entries: compactedEntries,
-		postCutEntries: postCut.entries,
+		postCutEntries: allPostCutEdits,
 		notesIndex,
 		...(composition.notesAvailable
 			? {
@@ -473,6 +493,17 @@ function hasCompletedAssistant(entry: EntryRecord): boolean {
 		entry.model?.some(
 			(message) =>
 				message.role === "assistant" && !EXCLUDED_STOP_REASONS.has(message.stopReason),
+		) === true
+	);
+}
+
+function hasTerminalAssistant(entry: EntryRecord): boolean {
+	return (
+		entry.model?.some(
+			(message) =>
+				message.role === "assistant" &&
+				!EXCLUDED_STOP_REASONS.has(message.stopReason) &&
+				message.stopReason !== "toolUse",
 		) === true
 	);
 }
@@ -524,6 +555,7 @@ async function pendingSoftReminderText(
 	context: PosthorseContext,
 ): Promise<PendingReminderScan> {
 	let sawCompletedAssistant = false;
+	let sawTerminalAssistant = false;
 	let tipId: EntryId | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
@@ -536,14 +568,20 @@ async function pendingSoftReminderText(
 					: { pending: true, text: reminderEntryText(entry) };
 			}
 			if (entry.head !== undefined) {
-				return { pending: true, text: POSTHORSE_SOFT_REMINDER_TEXT };
+				// Reached the active compaction/reset head without a reminder entry in this window.
+				return { pending: false, tipId };
 			}
 			if (hasCompletedAssistant(entry)) {
 				sawCompletedAssistant = true;
 			}
+			if (hasTerminalAssistant(entry)) {
+				sawTerminalAssistant = true;
+			}
 		}
 		if (page.next === undefined) {
-			return { pending: true, text: POSTHORSE_SOFT_REMINDER_TEXT };
+			return sawTerminalAssistant
+				? { pending: false, tipId }
+				: { pending: true, text: POSTHORSE_SOFT_REMINDER_TEXT };
 		}
 		cursor = page.next;
 	}
@@ -600,6 +638,9 @@ async function resolveIncrementalCacheHit(
 	if (composition === undefined || composition.budget.state === "unsupported") {
 		storeLru(env.cache, convKey, { ...cached, lastScannedEntryId: delta.tipId });
 		return messages;
+	}
+	if (cached.kind !== "inject") {
+		return undefined;
 	}
 	if (compositionFingerprint(composition) !== cached.compositionFingerprint) {
 		return undefined;
@@ -673,6 +714,11 @@ async function attachCompanionRecovery(
 	}
 	const composition = await loadComposition();
 	if (composition === undefined || composition.budget.state === "unsupported") {
+		storeLru(env.cache, convKey, {
+			kind: "unsupported",
+			headId: head.id,
+			lastScannedEntryId: tipId,
+		});
 		return messages;
 	}
 	const editFingerprint = activeHeadEditFingerprint(postHeadEditEntries, head.id);
@@ -718,9 +764,6 @@ async function attachSoftReminder(
 	loadComposition: () => Promise<RecoveryComposition | undefined>,
 	context: PosthorseContext,
 ): Promise<readonly Message[]> {
-	if (hasUserText(messages, POSTHORSE_SOFT_REMINDER_TEXT)) {
-		return messages;
-	}
 	const state = await api.snapshot(primitives.AgentDoc, api.conversationId, context);
 	const key = hostSoftReminderKey(state);
 	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {

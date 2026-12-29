@@ -1800,8 +1800,15 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 	const models = createModels();
 	models.setProvider(faux.provider);
 	const registry = createRegistry();
+	const compactionSettings = {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 60,
+		backgroundTokens: 0,
+	};
 	registry.install(
 		createPosthorseDurableExtension({
+			compaction: compactionSettings,
 			roamInputHelpers: roam.harness,
 			peer: {
 				...createDefaultPeerCapabilities("roam"),
@@ -1815,12 +1822,7 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 			models,
 			registry,
 			settings: {
-				compaction: {
-					enabled: true,
-					reserveTokens: 200,
-					keepRecentTokens: 60,
-					backgroundTokens: 0,
-				},
+				compaction: compactionSettings,
 			},
 		},
 		BACKGROUND_CONTEXT,

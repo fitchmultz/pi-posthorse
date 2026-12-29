@@ -67,16 +67,16 @@ function resultText(content: readonly unknown[]): string {
 		.trim();
 }
 
-function collectToolCalls(messages: readonly DurableMessage[]): Map<string, ToolCallMeta> {
+function extractAssistantToolCalls(
+	message: Extract<DurableMessage, { role: "assistant" }>,
+): Map<string, ToolCallMeta> {
 	const calls = new Map<string, ToolCallMeta>();
-	for (const message of messages) {
-		if (message.role !== "assistant" || !Array.isArray(message.content)) {
-			continue;
-		}
-		for (const block of message.content) {
-			if (block.type === "toolCall" && block.id !== "" && block.name !== "") {
-				calls.set(block.id, { name: block.name, arguments: block.arguments });
-			}
+	if (!Array.isArray(message.content)) {
+		return calls;
+	}
+	for (const block of message.content) {
+		if (block.type === "toolCall" && block.id !== "" && block.name !== "") {
+			calls.set(block.id, { name: block.name, arguments: block.arguments });
 		}
 	}
 	return calls;
@@ -340,7 +340,7 @@ function formatCompactedScope(
 }
 
 type ResultScanState = {
-	readonly calls: ReadonlyMap<string, ToolCallMeta>;
+	calls: ReadonlyMap<string, ToolCallMeta>;
 	readonly files: Map<string, FileTouch>;
 	readonly outcomes: OutcomeCandidate[];
 	readonly trailingStart: number;
@@ -413,7 +413,7 @@ export function analyzeDurableRichContext(
 	ownerInputs: number,
 ): DurableRichContext {
 	const state: ResultScanState = {
-		calls: collectToolCalls(messages),
+		calls: new Map<string, ToolCallMeta>(),
 		files: new Map<string, FileTouch>(),
 		outcomes: [],
 		trailingStart: lastCompletedAssistantIndex(messages),
@@ -421,10 +421,17 @@ export function analyzeDurableRichContext(
 		outcomeClock: { next: 0 },
 		toolErrors: 0,
 	};
+	let totalCalls = 0;
 	let toolResults = 0;
 
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
+		if (message?.role === "assistant") {
+			const turnCalls = extractAssistantToolCalls(message);
+			state.calls = turnCalls;
+			totalCalls += turnCalls.size;
+			continue;
+		}
 		if (message?.role !== "toolResult") {
 			continue;
 		}
@@ -434,7 +441,7 @@ export function analyzeDurableRichContext(
 
 	const touchedFiles = state.files.size;
 	const editedFiles = [...state.files.values()].filter((file) => file.edited).length;
-	const toolCalls = Math.max(state.calls.size, toolResults);
+	const toolCalls = Math.max(totalCalls, toolResults);
 	return {
 		scopeLine: formatCompactedScope(entries, {
 			ownerInputs,

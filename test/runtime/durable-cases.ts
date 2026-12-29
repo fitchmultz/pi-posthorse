@@ -4592,6 +4592,648 @@ await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and 
 		failureVsFiles.includes("LONG_TEST_FAILURE: assertion mismatch in checkout pipeline"),
 		`expected long failing test to survive ahead of extra file paths, got:\n${failureVsFiles}`,
 	);
+
+	// Reused provider toolCallId ("call_0") across turns must bind turn-locally, and
+	// errorFloor must drop scopeLine if needed under an ultra-tight budget so errors survive.
+	const reusedCallIdMessages: DurableMessage[] = [
+		{ role: "user", content: [{ type: "text", text: "Fix build" }], timestamp: 800 },
+		{
+			role: "assistant",
+			content: [fauxToolCall("edit", { path: "src/turn1-target.ts" }, { id: "call_0" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 801,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_0",
+			toolName: "edit",
+			content: [{ type: "text", text: "edited" }],
+			isError: false,
+			timestamp: 802,
+		},
+		{
+			role: "assistant",
+			content: [fauxToolCall("bash", { command: "npm test" }, { id: "call_0" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 803,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_0",
+			toolName: "bash",
+			content: [{ type: "text", text: "REUSED_ID_ERROR: build failed" }],
+			isError: true,
+			timestamp: 804,
+		},
+	];
+	const reusedSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: reusedCallIdMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: 2_000,
+	});
+	assert.ok(reusedSummary.includes("src/turn1-target.ts (edited)"), reusedSummary);
+	assert.ok(reusedSummary.includes("REUSED_ID_ERROR: build failed"), reusedSummary);
+	assert.ok(reusedSummary.includes("2 tool calls"), reusedSummary);
+
+	// Ultra-tight budget where header + input (~435 chars) + error (~105 chars) fit in 560 chars
+	// ONLY when scopeLine (~70 chars) is dropped for errorFloor.
+	const tightErrorDropScope = buildDurableRecoveryRecord({
+		entries: [],
+		messages: reusedCallIdMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: 560,
+	});
+	assert.ok(tightErrorDropScope.length <= 560);
+	assert.ok(
+		tightErrorDropScope.includes("REUSED_ID_ERROR: build failed"),
+		`expected errorFloor to drop scopeLine under tight budget, got:\n${tightErrorDropScope}`,
+	);
+});
+
+await test("adversarial Durable 1.12 runtime edge cases: default reserve alignment, length stops, orphan toolResults, stale reminders, intermediate head edits, unsupported cache, and softReminder suppression", async () => {
+	// 1. Default reserve (16,384) on a 20,000-token model => usable 3,616 (< 10,000 unsupported)
+	//    must align across get_context_remaining AND beforeCompact (delegating to native compaction).
+	{
+		const { faux, models } = makeModels(20_000);
+		const harness = await makeHarness(
+			new MemoryStorage(),
+			[makeExtension({ models })],
+			models,
+			{
+				enabled: true,
+				keepRecentTokens: 80,
+				backgroundTokens: 0,
+			},
+		);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			faux.setResponses([
+				fauxAssistantMessage([fauxToolCall("get_context_remaining", {}, { id: "d20k" })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("ack"),
+				fauxAssistantMessage("ack big"),
+				fauxAssistantMessage("native summary for 20k default reserve"),
+				fauxAssistantMessage("ack post"),
+			]);
+			const t1 = await root.submit({ type: "input", content: "check" }, BACKGROUND_CONTEXT);
+			await t1.wait(BACKGROUND_CONTEXT);
+			const t2 = await root.submit(
+				{ type: "input", content: `big ${"tok ".repeat(2_000)}` },
+				BACKGROUND_CONTEXT,
+			);
+			await t2.wait(BACKGROUND_CONTEXT);
+			const t3 = await root.submit(
+				{ type: "input", content: `more ${"tok ".repeat(2_000)}` },
+				BACKGROUND_CONTEXT,
+			);
+			await t3.wait(BACKGROUND_CONTEXT);
+			const entries = await allEntries(root);
+			const budgetText = toolResultText(entries, "get_context_remaining", "d20k");
+			assert.match(
+				budgetText,
+				/Automatic rollover: unsupported \(usable budget 3,616 tokens/u,
+			);
+			const threshold = entries.find(
+				(entry) => CompactionEntry.is(entry) && entry.data.reason === "threshold",
+			);
+			assert.ok(threshold !== undefined, "expected native compaction on 20k default reserve");
+			assert.equal(JSON.stringify(threshold.model).includes(AUTO_HANDOFF_PREFIX), false);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
+
+	// 2 & 3 & 5: stopReason:"length" in retained tail, orphan/duplicate toolResults dropped to match
+	// orderToolResults(), and edits on intermediate older head markers inside [priorFirstKept, head.id).
+	{
+		const { faux, models } = makeModels(16_000);
+		const compaction: CompactionSettings = {
+			enabled: true,
+			reserveTokens: 2_000,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+		};
+		const extension = makeExtension({ compaction, models });
+		const beforeRequestReg = extension.hooks?.find(
+			(entry) => entry.task === GenerationTask.definition.name,
+		);
+		assert.ok(beforeRequestReg && hasBeforeRequest(beforeRequestReg.handlers));
+		const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+		let onHook:
+			| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+			| undefined;
+		const spy = defineExtension({
+			name: "edge-spy",
+			tools: extension.tools ?? [],
+			hooks: [
+				hook(GenerationTask, {
+					async beforeRequest(_req, api) {
+						await onHook?.(api);
+					},
+				}),
+			],
+		});
+		const harness = await makeHarness(new MemoryStorage(), [spy], models, compaction);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			const secretCompacted = await root.commit(async (tx) => {
+				return tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "INTERMEDIATE_HEAD_OMITTED_SECRET" }],
+							timestamp: 1_000,
+						},
+					],
+				});
+			}, BACKGROUND_CONTEXT);
+			const survivingCompacted = await root.commit(async (tx) => {
+				return tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "SURVIVING_COMPACTED_INTENT" }],
+							timestamp: 1_100,
+						},
+					],
+				});
+			}, BACKGROUND_CONTEXT);
+			// Older head marker carrying an omit edit targeting secretCompacted, followed by priorHead keeping secretCompacted..survivingCompacted.
+			await root.commit(async (tx) => {
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: secretCompacted.id,
+					edits: [{ target: secretCompacted.id, action: "omit" }],
+					data: { reason: "threshold" },
+				});
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: secretCompacted.id,
+					data: { reason: "threshold" },
+				});
+				// Retained tail: a stopReason:"length" assistant message + an orphan toolResult + duplicate toolResult.
+				const keptLength = await tx.appendEntry(root.id, {
+					kind: "pi.assistant",
+					model: [fauxAssistantMessage("truncated reply", { stopReason: "length" })],
+				});
+				await tx.appendEntry(root.id, {
+					kind: "pi.toolResult",
+					model: [
+						{
+							role: "toolResult",
+							toolCallId: "orphan-call",
+							toolName: "read",
+							content: [{ type: "text", text: "orphan" }],
+							isError: false,
+							timestamp: 1_500,
+						},
+						{
+							role: "toolResult",
+							toolCallId: "orphan-call",
+							toolName: "read",
+							content: [{ type: "text", text: "dup" }],
+							isError: false,
+							timestamp: 1_501,
+						},
+					],
+				});
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: keptLength.id,
+					model: [
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: `${DURABLE_SUMMARY_PREFIX}Native fallback${DURABLE_SUMMARY_SUFFIX}`,
+								},
+							],
+							timestamp: 2_000,
+						},
+					],
+					data: { reason: "threshold" },
+				});
+			}, BACKGROUND_CONTEXT);
+			assert.ok(survivingCompacted.id > 0);
+			// Durable projects: [system, user(summary), assistant(length), user(POST_TURN)] — orphans dropped!
+			const reqMessages: Message[] = [
+				{ role: "system", content: "", timestamp: 2_000 },
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: `${DURABLE_SUMMARY_PREFIX}Native fallback${DURABLE_SUMMARY_SUFFIX}`,
+						},
+					],
+					timestamp: 2_000,
+				},
+				fauxAssistantMessage("truncated reply", { stopReason: "length" }),
+				{
+					role: "user",
+					content: [{ type: "text", text: "POST_COMPACTION_USER_TURN" }],
+					timestamp: 2_500,
+				},
+			];
+			let result: { readonly messages: readonly Message[] } | undefined;
+			onHook = async (liveApi) => {
+				if (result === undefined) {
+					result = await beforeRequestHandler(
+						{ messages: reqMessages },
+						liveApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("done")]);
+			const turn = await root.submit({ type: "input", content: "go" }, BACKGROUND_CONTEXT);
+			await turn.wait(BACKGROUND_CONTEXT);
+			assert.ok(result !== undefined);
+			// Recovery must land at index 3: AFTER assistant(length) (index 2) and BEFORE POST_COMPACTION_USER_TURN (index 4).
+			assert.equal(result.messages[2]?.role, "assistant");
+			assert.equal(result.messages[3]?.role, "user");
+			const recText = JSON.stringify(result.messages[3].content);
+			assert.ok(recText.includes(AUTO_HANDOFF_PREFIX), recText);
+			assert.ok(recText.includes("SURVIVING_COMPACTED_INTENT"), recText);
+			assert.equal(
+				recText.includes("INTERMEDIATE_HEAD_OMITTED_SECRET"),
+				false,
+				"edits on intermediate older head markers must apply",
+			);
+			assert.ok(
+				JSON.stringify(result.messages[4]?.content).includes("POST_COMPACTION_USER_TURN"),
+			);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
+
+	// 4 & 7 & 8 & 2(length reminder consumption):
+	// - AgentDoc.softReminderKey === "" suppresses guidance sentence
+	// - User quoting POSTHORSE_SOFT_REMINDER_TEXT does NOT suppress a pending soft reminder
+	// - stopReason:"length" consumes a pending reminder
+	// - A stale softReminderKey predating a compaction head does NOT infinitely re-inject
+	{
+		const { faux, models } = makeModels(16_000);
+		const softReminder = createPosthorseSoftReminder({ threshold: 0.9 });
+		const policy = {
+			enabled: true,
+			reserveTokens: 2_000,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+			pruneSearchTools: true,
+			providerSummary: "off",
+			softReminder,
+		} as const;
+		const extension = makeExtension({ models });
+		const guidanceSection = extension.sections?.[0];
+		const beforeRequestReg = extension.hooks?.find(
+			(entry) => entry.task === GenerationTask.definition.name,
+		);
+		assert.ok(
+			guidanceSection && beforeRequestReg && hasBeforeRequest(beforeRequestReg.handlers),
+		);
+		const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+		let suppressedGuidance: string | undefined;
+		let lastTaskId: TaskId | undefined;
+		let onHook:
+			| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+			| undefined;
+		const spy = defineExtension({
+			name: "reminder-edge-spy",
+			tools: extension.tools ?? [],
+			sections: [
+				section("posthorse", async (input, context) => {
+					const pinnedInput = { ...input, policy };
+					const rendered = await guidanceSection.render(pinnedInput, context);
+					suppressedGuidance = rendered;
+					return rendered;
+				}),
+			],
+			hooks: [
+				hook(GenerationTask, {
+					async beforeRequest(_req, api) {
+						lastTaskId = api.taskId;
+						await onHook?.(api);
+					},
+				}),
+			],
+		});
+		const harness = await makeHarness(new MemoryStorage(), [spy], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			// Fix 7: softReminderKey === "" suppresses the guidance sentence.
+			await root.commit(async (tx) => {
+				Object.assign(await tx.doc(AgentDoc, root.id), { softReminderKey: "" });
+			}, BACKGROUND_CONTEXT);
+			faux.setResponses([fauxAssistantMessage("ok")]);
+			const t0 = await root.submit({ type: "input", content: "hi" }, BACKGROUND_CONTEXT);
+			await t0.wait(BACKGROUND_CONTEXT);
+			assert.ok(suppressedGuidance !== undefined);
+			assert.doesNotMatch(suppressedGuidance, /One routine task-note update reminder/u);
+			assert.ok(lastTaskId !== undefined);
+
+			// Fix 8: User quoting POSTHORSE_SOFT_REMINDER_TEXT must NOT suppress a pending reminder.
+			const rem = softReminder.hook({
+				conversationId: root.id,
+				taskId: lastTaskId,
+				tokens: 13_000,
+				threshold: 12_600,
+				contextWindow: 16_000,
+			});
+			await root.commit(async (tx) => {
+				Object.assign(await tx.doc(AgentDoc, root.id), { softReminderKey: rem.key });
+				await tx.appendEntry(root.id, rem.entry);
+			}, BACKGROUND_CONTEXT);
+			const quotedMessages: Message[] = [
+				{ role: "system", content: "", timestamp: 1_000 },
+				{
+					role: "user",
+					content: [{ type: "text", text: `Quoting: ${POSTHORSE_SOFT_REMINDER_TEXT}` }],
+					timestamp: 1_000,
+				},
+			];
+			let quotedResult: { readonly messages: readonly Message[] } | undefined;
+			onHook = async (liveApi) => {
+				if (quotedResult === undefined) {
+					const pinnedApi = { ...liveApi, policy };
+					quotedResult = await beforeRequestHandler(
+						{ messages: quotedMessages },
+						pinnedApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("truncated", { stopReason: "length" })]);
+			const t1 = await root.submit({ type: "input", content: "quote" }, BACKGROUND_CONTEXT);
+			await t1.wait(BACKGROUND_CONTEXT);
+			assert.ok(
+				quotedResult !== undefined && quotedResult.messages.length === 3,
+				"user-quoted reminder text must not suppress real pending soft reminder",
+			);
+
+			// Fix 2: The preceding stopReason:"length" response must have consumed the reminder.
+			let afterLengthResult: { readonly messages: readonly Message[] } | undefined;
+			let checkedLength = false;
+			onHook = async (liveApi) => {
+				if (!checkedLength) {
+					checkedLength = true;
+					const pinnedApi = { ...liveApi, policy };
+					afterLengthResult = await beforeRequestHandler(
+						{
+							messages: [
+								{ role: "system", content: "", timestamp: 2_000 },
+								{
+									role: "user",
+									content: [{ type: "text", text: "next" }],
+									timestamp: 2_000,
+								},
+							],
+						},
+						pinnedApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("ok")]);
+			const t2 = await root.submit({ type: "input", content: "next" }, BACKGROUND_CONTEXT);
+			await t2.wait(BACKGROUND_CONTEXT);
+			assert.equal(checkedLength, true);
+			assert.equal(afterLengthResult, undefined, "stopReason:length must consume reminder");
+
+			// Fix 4: Stale softReminderKey with a CompactionEntry head and NO reminder entry after head must NOT fire.
+			await root.commit(async (tx) => {
+				const kept = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "kept" }],
+							timestamp: 3_000,
+						},
+					],
+				});
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: kept.id,
+					data: { reason: "threshold" },
+				});
+			}, BACKGROUND_CONTEXT);
+			let afterHeadResult: { readonly messages: readonly Message[] } | undefined;
+			let checkedHead = false;
+			onHook = async (liveApi) => {
+				if (!checkedHead) {
+					checkedHead = true;
+					const pinnedApi = { ...liveApi, policy };
+					afterHeadResult = await beforeRequestHandler(
+						{
+							messages: [
+								{ role: "system", content: "", timestamp: 4_000 },
+								{
+									role: "user",
+									content: [{ type: "text", text: "fresh" }],
+									timestamp: 4_000,
+								},
+							],
+						},
+						pinnedApi,
+						BACKGROUND_CONTEXT,
+					);
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("ok")]);
+			const t3 = await root.submit({ type: "input", content: "fresh" }, BACKGROUND_CONTEXT);
+			await t3.wait(BACKGROUND_CONTEXT);
+			assert.equal(checkedHead, true);
+			assert.equal(
+				afterHeadResult,
+				undefined,
+				"stale softReminderKey predating compaction head must not re-inject",
+			);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
+
+	// 6: Unsupported <10k model caches skip state in O(1) without re-running full backward scans.
+	{
+		const { faux, models } = makeModels(8_000);
+		const compaction: CompactionSettings = {
+			enabled: true,
+			reserveTokens: 2_000,
+			keepRecentTokens: 80,
+			backgroundTokens: 0,
+		};
+		const extension = makeExtension({ compaction, models });
+		const beforeRequestReg = extension.hooks?.find(
+			(entry) => entry.task === GenerationTask.definition.name,
+		);
+		assert.ok(beforeRequestReg && hasBeforeRequest(beforeRequestReg.handlers));
+		const beforeRequestHandler = beforeRequestReg.handlers.beforeRequest;
+		let onHook:
+			| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+			| undefined;
+		const spy = defineExtension({
+			name: "unsupported-cache-spy",
+			hooks: [
+				hook(GenerationTask, {
+					async beforeRequest(_req, api) {
+						await onHook?.(api);
+					},
+				}),
+			],
+		});
+		const harness = await makeHarness(new MemoryStorage(), [spy], models, compaction);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			await root.configure(
+				{ model: { provider: "faux", modelId: "faux-1" } },
+				BACKGROUND_CONTEXT,
+			);
+			await root.commit(async (tx) => {
+				const kept = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [
+						{ role: "user", content: [{ type: "text", text: "k" }], timestamp: 1_000 },
+					],
+				});
+				await tx.appendEntry(root.id, {
+					kind: CompactionEntry.kind,
+					head: kept.id,
+					model: [
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: `${DURABLE_SUMMARY_PREFIX}Small model summary${DURABLE_SUMMARY_SUFFIX}`,
+								},
+							],
+							timestamp: 1_100,
+						},
+					],
+					data: { reason: "threshold" },
+				});
+				for (let index = 0; index < 150; index++) {
+					await tx.appendEntry(root.id, {
+						kind: "pi.user",
+						model: [
+							{
+								role: "user",
+								content: [{ type: "text", text: `small filler ${index}` }],
+								timestamp: 1_200 + index,
+							},
+						],
+					});
+				}
+			}, BACKGROUND_CONTEXT);
+			const msgs: Message[] = [
+				{ role: "system", content: "", timestamp: 2_000 },
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: `${DURABLE_SUMMARY_PREFIX}Small model summary${DURABLE_SUMMARY_SUFFIX}`,
+						},
+					],
+					timestamp: 1_100,
+				},
+				{ role: "user", content: [{ type: "text", text: "turn" }], timestamp: 2_000 },
+			];
+			const runCounted = async (liveApi: Parameters<CompactionHooks["beforeCompact"]>[1]) => {
+				let calls = 0;
+				const wrapped = {
+					...liveApi,
+					async entries(
+						filter: Parameters<typeof liveApi.entries>[0],
+						limit: Parameters<typeof liveApi.entries>[1],
+						cursor: Parameters<typeof liveApi.entries>[2],
+						ctx: Parameters<typeof liveApi.entries>[3],
+					) {
+						calls += 1;
+						return liveApi.entries(filter, limit, cursor, ctx);
+					},
+				};
+				const res = await beforeRequestHandler(
+					{ messages: msgs },
+					wrapped,
+					BACKGROUND_CONTEXT,
+				);
+				return { res, calls };
+			};
+			let coldCalls = 0;
+			onHook = async (liveApi) => {
+				if (coldCalls === 0) {
+					const out = await runCounted(liveApi);
+					assert.equal(out.res, undefined);
+					coldCalls = out.calls;
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("ok1")]);
+			const t1 = await root.submit({ type: "input", content: "c1" }, BACKGROUND_CONTEXT);
+			await t1.wait(BACKGROUND_CONTEXT);
+			assert.ok(coldCalls >= 2, `expected multi-page cold scan, got ${coldCalls}`);
+
+			let warmCalls = 0;
+			onHook = async (liveApi) => {
+				if (warmCalls === 0) {
+					const out = await runCounted(liveApi);
+					assert.equal(out.res, undefined);
+					warmCalls = out.calls;
+				}
+			};
+			faux.setResponses([fauxAssistantMessage("ok2")]);
+			const t2 = await root.submit({ type: "input", content: "c2" }, BACKGROUND_CONTEXT);
+			await t2.wait(BACKGROUND_CONTEXT);
+			assert.equal(warmCalls, 1, "unsupported model must cache skip state in O(1)");
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	}
 });
 
 await test("default Durable extension options resolve the host default compaction reserve", async () => {

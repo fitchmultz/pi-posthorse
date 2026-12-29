@@ -46,7 +46,7 @@ import {
 } from "./host.ts";
 import { createDurableNoteDocs, createDurableNotesTool } from "./notes.ts";
 import { createBeforeCompactHook } from "./recovery.ts";
-import { hostSoftReminderConfigured } from "./reminder.ts";
+import { hostSoftReminderConfigured, hostSoftReminderKey } from "./reminder.ts";
 import { createBeforeRequestHook } from "./request-hook.ts";
 import type {
 	PosthorseContext,
@@ -572,17 +572,25 @@ function contextRemainingGuidanceLine(status: DurableToolStatus): string | undef
 	return `Call ${formatDurableToolReference("get_context_remaining", status)} before reporting remaining capacity; never guess from response-token limits.`;
 }
 
-function softReminderSentence(
+async function softReminderSentence(
+	input: PromptInput<ToolRegistration>,
+	primitives: PosthorseDurablePrimitives,
 	compaction: DurableCompactionResolution,
 	notesStatus: DurableToolStatus,
 	budget: DurableBudget,
-): string | undefined {
+	context: PosthorseContext,
+): Promise<string | undefined> {
 	if (
 		notesStatus === "unavailable" ||
 		!compaction.enabled ||
 		budget.state !== "enabled" ||
 		!hostSoftReminderConfigured(compaction)
 	) {
+		return undefined;
+	}
+	const state = await input.read.snapshot(primitives.AgentDoc, input.conversationId, context);
+	if (hostSoftReminderKey(state) === "") {
+		// The host marked this budget's reminder suppressed; emit no reminder sentence.
 		return undefined;
 	}
 	return "One routine task-note update reminder may arrive near the rollover line.";
@@ -636,13 +644,14 @@ function appendRolloverTailGuidance(
 	);
 }
 
-function renderGuidanceSection(
+async function renderGuidanceSection(
 	input: PromptInput<ToolRegistration>,
 	primitives: PosthorseDurablePrimitives,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
 	options: Pick<PosthorseDurableOptions, "compaction" | "models">,
-): string | undefined {
+	context: PosthorseContext,
+): Promise<string | undefined> {
 	const agent = input.agent;
 	const compaction = resolveCompaction(
 		primitives,
@@ -668,7 +677,14 @@ function renderGuidanceSection(
 	if (negotiated.compactionMode !== "off") {
 		lines.push(rolloverGuidance(budget, providerSummary));
 		appendBudgetGuidance(lines, budget);
-		const reminder = softReminderSentence(compaction, notesStatus, budget);
+		const reminder = await softReminderSentence(
+			input,
+			primitives,
+			compaction,
+			notesStatus,
+			budget,
+			context,
+		);
 		if (reminder !== undefined) {
 			lines.push(reminder);
 		}
@@ -727,8 +743,8 @@ export function createPosthorseDurableExtensionWithPrimitives(
 		tools.push(createContextRemainingTool(primitives, peer, negotiated, toolOptions));
 	}
 
-	const guidanceSection = primitives.section(negotiated.sectionKey, (input) =>
-		renderGuidanceSection(input, primitives, peer, negotiated, options),
+	const guidanceSection = primitives.section(negotiated.sectionKey, (input, context) =>
+		renderGuidanceSection(input, primitives, peer, negotiated, options, context),
 	);
 	const requestHook =
 		negotiated.compactionMode === "off"

@@ -28,6 +28,7 @@ import {
 	resolveAgentCompaction,
 	resolveAgentModel,
 	resolveDurableModels,
+	withDefaultCompactionReserve,
 	type DurableBudget,
 	type DurableCompactionResolution,
 	type DurableToolStatus,
@@ -113,12 +114,19 @@ function collectEditsByTarget(
 	entries: readonly EntryRecord[],
 	postCutEntries: readonly EntryRecord[],
 ): Map<number, NonNullable<EntryRecord["edits"]>[number]> {
-	const editsByTarget = new Map<number, NonNullable<EntryRecord["edits"]>[number]>();
+	const byId = new Map<number, EntryRecord>();
 	for (const group of [entries, postCutEntries]) {
 		for (const entry of group) {
-			for (const edit of entry.edits ?? []) {
-				editsByTarget.set(edit.target, edit);
+			if (entry.edits !== undefined && entry.edits.length > 0 && !byId.has(entry.id)) {
+				byId.set(entry.id, entry);
 			}
+		}
+	}
+	const ordered = [...byId.values()].toSorted((left, right) => left.id - right.id);
+	const editsByTarget = new Map<number, NonNullable<EntryRecord["edits"]>[number]>();
+	for (const entry of ordered) {
+		for (const edit of entry.edits ?? []) {
+			editsByTarget.set(edit.target, edit);
 		}
 	}
 	return editsByTarget;
@@ -416,7 +424,15 @@ function packRichSections(
 ): { readonly sections: readonly string[]; readonly totalChars: number } {
 	const sections: string[] = [];
 	let used = 0;
-	if (rich.scopeLine !== undefined && sectionCost(rich.scopeLine) <= budgetChars) {
+	const fullErrors =
+		rich.toolErrors > 0 && budgetChars > 2
+			? rich.packErrorOutcomes(Math.min(MAX_TOOL_OUTCOMES_CHARS, budgetChars - 2))
+			: undefined;
+	const errorFloor = sectionCost(fullErrors);
+	if (
+		rich.scopeLine !== undefined &&
+		sectionCost(rich.scopeLine) <= Math.max(0, budgetChars - errorFloor)
+	) {
 		sections.push(rich.scopeLine);
 		used += sectionCost(rich.scopeLine);
 	}
@@ -623,13 +639,16 @@ export async function resolveRecoveryComposition(
 	const models = resolveDurableModels(options?.models, api.models);
 	const model = resolveAgentModel(models, agent);
 	const peer = options?.peer ?? createDefaultPeerCapabilities(negotiated.hostKind);
-	const compaction = resolveAgentCompaction(
-		isRecord(holder) && Reflect.get(holder, "policy") !== undefined ? holder : api,
-		agent,
-		peer,
-		negotiated,
-		options?.compaction,
-		primitives.supportsAutoProviderSummary,
+	const compaction = withDefaultCompactionReserve(
+		resolveAgentCompaction(
+			isRecord(holder) && Reflect.get(holder, "policy") !== undefined ? holder : api,
+			agent,
+			peer,
+			negotiated,
+			options?.compaction,
+			primitives.supportsAutoProviderSummary,
+		),
+		primitives.DEFAULT_COMPACTION_POLICY?.reserveTokens,
 	);
 	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
 	const budget = durableBudget(compaction, contextWindow);
