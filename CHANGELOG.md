@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.10.114 - 2026-12-29
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: adopt baseline 1.5, Oxlint and Oxfmt 6.2, and Python 1.4 (#328) ([3d252e1](https://github.com/fitchmultz/pi-posthorse/commit/3d252e1da3e656a2a948bcdd543a8de22c360aee))
+
+### What's Changed
+
+- feat(roam): add first-party Roam UI, live Notes pane, and overflow fallback recovery by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/330
+- feat(durable,roam): feature-detect Fitch Pi Track 3 policy, estimators, provider summary, and soft reminders by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/331
+- fix(durable,roam): gate soft-reminder prompt on notes availability and support Track 4 PersistedMessage by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/332
+- fix: resolve end-to-end audit findings across recovery, notes, history, Durable, and Roam by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/334
+- feat(roam): configure compaction and align rollover budgets with Pi by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/333
+- fix(durable): align handoff sizing with native usable budget by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/335
+- feat(roam): clarify rollover budgets and plugin setup by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/336
+- feat!: require Node 26.13.1 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/337
+- test(durable): exercise unknown context window with zero-width model by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/338
+- fix: allow Node 24 installs without support guarantee by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/339
+- Add native Pi Roam Global Settings for Posthorse by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/340
+- feat(durable,roam): preserve Posthorse recovery with provider summaries and freeze guidance by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/341
+- chore(roam): polish Posthorse Roam settings copy in EN and DE by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/342
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.112...v0.10.114
+
 ## 0.10.113 - 2026-12-28
 
 <!-- npm-release:unreleased:start -->
