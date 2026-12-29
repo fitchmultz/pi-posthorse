@@ -17,7 +17,7 @@ import {
 	useOverriddenStart,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { type ReactElement, useMemo, useState } from "react";
+import { type ReactElement, useEffect, useMemo, useState } from "react";
 import { messages } from "./messages.ts";
 import {
 	applySettingsPatch,
@@ -636,16 +636,62 @@ export function PosthorseSettingsView({
 	>(undefined);
 	const [errorGroup, setErrorGroup] = useState<SettingsGroup | undefined>(undefined);
 
+	const {
+		reserveTokens,
+		keepRecentTokens,
+		backgroundTokens,
+		softReminderThreshold,
+		softReminderBandMaxTokens,
+		softReminderBandFraction,
+	} = held.data;
 	const values: PosthorseSettingsState = {
 		enabled: held.data.enabled,
-		reserveTokens: held.data.reserveTokens,
-		keepRecentTokens: held.data.keepRecentTokens,
-		backgroundTokens: held.data.backgroundTokens,
+		reserveTokens,
+		keepRecentTokens,
+		backgroundTokens,
 		providerSummary: held.data.providerSummary,
-		softReminderThreshold: held.data.softReminderThreshold,
-		softReminderBandMaxTokens: held.data.softReminderBandMaxTokens,
-		softReminderBandFraction: held.data.softReminderBandFraction,
+		softReminderThreshold,
+		softReminderBandMaxTokens,
+		softReminderBandFraction,
 	};
+
+	useEffect(() => {
+		if (action.pending) {
+			return;
+		}
+		const committed: Record<NumericField, number | null> = {
+			reserveTokens,
+			keepRecentTokens,
+			backgroundTokens,
+			softReminderThreshold,
+			softReminderBandMaxTokens,
+			softReminderBandFraction,
+		};
+		setDrafts((current) => {
+			let changed = false;
+			const next: DraftMap = {};
+			for (const field of ALL_NUMERIC_FIELDS) {
+				const text = current[field];
+				if (text === undefined) {
+					continue;
+				}
+				if (text.trim() === formatPosthorseNumericInput(committed[field])) {
+					changed = true;
+					continue;
+				}
+				next[field] = text;
+			}
+			return changed ? next : current;
+		});
+	}, [
+		action.pending,
+		reserveTokens,
+		keepRecentTokens,
+		backgroundTokens,
+		softReminderThreshold,
+		softReminderBandMaxTokens,
+		softReminderBandFraction,
+	]);
 
 	const runPatch = (
 		patch: PosthorseSettingsPatch,
