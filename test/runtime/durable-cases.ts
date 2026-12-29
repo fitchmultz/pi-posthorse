@@ -2773,10 +2773,10 @@ await test("small-budget Durable (< 10,000 usable tokens) reports unsupported an
 	);
 	assert.equal(durableBudget({ enabled: true, reserveTokens: 6_000 }, 16_000).state, "enabled");
 
-	const { faux, models } = makeModels(8_000);
+	const { faux, models } = makeModels(12_000);
 	const compaction: CompactionSettings = {
 		enabled: true,
-		reserveTokens: 3_000,
+		reserveTokens: 7_000,
 		keepRecentTokens: 80,
 		backgroundTokens: 0,
 	};

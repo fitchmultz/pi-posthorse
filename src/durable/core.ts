@@ -327,10 +327,10 @@ function capacityModeLines(budget: DurableBudget, used: number | undefined): rea
 	}
 	if (budget.state === "unsupported") {
 		let reason: string;
-		if (budget.usable !== undefined) {
-			reason = `usable budget ${formatCount(Math.max(0, budget.usable))} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
-		} else if (budget.contextWindow !== undefined) {
+		if (budget.contextWindow !== undefined && budget.contextWindow < MIN_USABLE_TOKENS) {
 			reason = `context window ${formatCount(budget.contextWindow)} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
+		} else if (budget.usable !== undefined) {
+			reason = `usable budget ${formatCount(Math.max(0, budget.usable))} tokens is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
 		} else {
 			reason = `below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum`;
 		}
