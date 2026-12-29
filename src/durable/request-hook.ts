@@ -44,7 +44,7 @@ import type {
 const SCAN_PAGE_SIZE = 128;
 const DELTA_PAGE_SIZE = 16;
 const MAX_CACHED_RECOVERIES = 64;
-const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
+const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred", "length"]);
 const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
 const STAND_IN_UNAVAILABLE =
 	"The earlier conversation was summarized. Its summary is not available to this model.";
@@ -575,6 +575,15 @@ async function resolveIncrementalCacheHit(
 	return spliceCompanionRecovery(messages, cached);
 }
 
+function hasPosthorseRecoveryHead(head: EntryRecord): boolean {
+	const firstUser = head.model?.find((message) => message.role === "user");
+	if (firstUser === undefined) {
+		return false;
+	}
+	const unwrapped = stripDurableSummaryEnvelope(messageText(firstUser.content).trimStart()).body;
+	return unwrapped.trimStart().startsWith(AUTO_HANDOFF_PREFIX);
+}
+
 function isInterceptableCompactionHead(
 	head: EntryRecord,
 	negotiated: NegotiatedPosthorseComposition,
@@ -586,7 +595,7 @@ function isInterceptableCompactionHead(
 	if (reason === undefined || !shouldInterceptCompaction(reason, negotiated)) {
 		return false;
 	}
-	return head.model === undefined || !hasUserText(head.model, AUTO_HANDOFF_PREFIX);
+	return !hasPosthorseRecoveryHead(head);
 }
 
 async function attachCompanionRecovery(
