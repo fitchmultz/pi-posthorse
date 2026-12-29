@@ -686,6 +686,13 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			/Usable budget|Remaining budget|Context window|Until rollover|Rolls over at|Reply reserve|Before context limit|Cumulative session tokens/u,
 		);
 		assert.match(disabled, /aria-valuetext="19%"/u);
+		const unsupportedBudget = budget(
+			"Context capacity: 8,000 tokens\nActive context usage: 2,000 tokens\nRemaining tokens: 6,000\nAutomatic rollover: unsupported (usable budget 6,000 tokens is below the 10,000-token minimum; native compaction applies)\nReserve: 2,000 tokens",
+			"6,000 tokens remaining · Automatic rollover unsupported",
+		);
+		assert.match(unsupportedBudget, /Used<\/dt><dd>2,000 tokens<\/dd>/u);
+		assert.match(unsupportedBudget, /Automatic rollover<\/dt><dd>Unsupported<\/dd>/u);
+		assert.doesNotMatch(unsupportedBudget, /Usable budget|Remaining budget/u);
 		assert.match(
 			budget("Automatic rollover: unknown until the active model context window is known"),
 			/Automatic rollover<\/dt><dd>Unknown<\/dd>/u,
@@ -1392,12 +1399,12 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 		assert.ok(overflowCompaction !== undefined, "expected Roam overflow compaction entry");
 		assert.ok(JSON.stringify(overflowCompaction.model).includes(AUTO_HANDOFF_PREFIX));
 
-		// FAUX_MODELS contextWindow is 128,000, so reserve 127,500 => blocking threshold 500 tokens.
+		// FAUX_MODELS contextWindow is 128,000, so reserve 118,000 => usable 10,000 (supported minimum).
 		await reopenedRoot.configure(
 			{
 				compaction: {
 					enabled: true,
-					reserveTokens: 127_500,
+					reserveTokens: 118_000,
 					keepRecentTokens: 80,
 					backgroundTokens: 0,
 				},
@@ -1415,7 +1422,7 @@ await test("roam plugin loads cleanly, serves docs, isolates forks, preserves no
 				return fauxAssistantMessage("ack after threshold rollover");
 			},
 		]);
-		await harness.ask(`Trigger threshold ${"token ".repeat(450)}`, ctx);
+		await harness.ask(`Trigger threshold ${"token ".repeat(8_000)}`, ctx);
 		await harness.ask("continue after threshold", ctx);
 		assert.equal(thresholdModelCalls, 2);
 		const entriesAfterThreshold = (
@@ -1557,7 +1564,7 @@ await test("roam plugin hot reloads cleanly from a temp copy and coexists with a
 			{
 				compaction: {
 					enabled: true,
-					reserveTokens: 127_500,
+					reserveTokens: 118_000,
 					keepRecentTokens: 80,
 					backgroundTokens: 0,
 				},
@@ -1581,7 +1588,7 @@ await test("roam plugin hot reloads cleanly from a temp copy and coexists with a
 				return fauxAssistantMessage("post-rollover ack");
 			},
 		]);
-		await harness.ask(`Run sibling tool ${"stacked ".repeat(450)}`, ctx);
+		await harness.ask(`Run sibling tool ${"stacked ".repeat(6_000)}`, ctx);
 		const siblingResult = harness.results().findLast((item) => item.tool === "sibling_ping");
 		await harness.ask("continue after stacked rollover", ctx);
 		assert.ok(siblingResult !== undefined, "expected sibling_ping tool result");
@@ -1636,7 +1643,7 @@ await test("roam recovery extracts owner text from real inputDraft before clippi
 			{
 				compaction: {
 					enabled: true,
-					reserveTokens: 127_500,
+					reserveTokens: 118_000,
 					keepRecentTokens: 80,
 					backgroundTokens: 0,
 				},
@@ -1737,7 +1744,7 @@ await test("roam recovery extracts owner text from real inputDraft before clippi
 		);
 		await s5.wait(ctx);
 		const s6 = await root.submit(
-			inputDraft(personAuthor, `FINAL_TRIGGER ${"pad ".repeat(200)}`, []),
+			inputDraft(personAuthor, `FINAL_TRIGGER ${"padding ".repeat(6_000)}`, []),
 			ctx,
 		);
 		await s6.wait(ctx);
@@ -1793,8 +1800,15 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 	const models = createModels();
 	models.setProvider(faux.provider);
 	const registry = createRegistry();
+	const compactionSettings = {
+		enabled: true,
+		reserveTokens: 200,
+		keepRecentTokens: 60,
+		backgroundTokens: 0,
+	};
 	registry.install(
 		createPosthorseDurableExtension({
+			compaction: compactionSettings,
 			roamInputHelpers: roam.harness,
 			peer: {
 				...createDefaultPeerCapabilities("roam"),
@@ -1808,12 +1822,7 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 			models,
 			registry,
 			settings: {
-				compaction: {
-					enabled: true,
-					reserveTokens: 200,
-					keepRecentTokens: 60,
-					backgroundTokens: 0,
-				},
+				compaction: compactionSettings,
 			},
 		},
 		BACKGROUND_CONTEXT,

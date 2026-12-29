@@ -1,4 +1,4 @@
-import { isRecord, optionalString, unknownArray } from "./contracts.ts";
+import { isRecord, optionalString, unknownArray } from "./core-contracts.ts";
 
 export type NoteAction =
 	| "read"

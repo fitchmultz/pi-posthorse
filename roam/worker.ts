@@ -125,6 +125,7 @@ export function createRoamPosthorse(worker: typeof piRoamWorker): {
 		section: worker.section,
 		hook: worker.hook,
 		CompactionTask: worker.CompactionTask,
+		GenerationTask: worker.GenerationTask,
 		DEFAULT_COMPACTION_POLICY: worker.DEFAULT_COMPACTION_POLICY,
 		defineDoc: worker.defineDoc,
 		defineDocFamily: worker.defineDocFamily,

@@ -70,11 +70,16 @@ export const messages = posthorse.messages({
 		providerSummaryWindow: "Whole context window",
 		enabled: "Enabled",
 		disabled: "Disabled",
+		unsupported: "Unsupported",
 		unknown: "Unknown",
 		off: (remaining: number | null) =>
 			remaining === null
 				? "Automatic rollover disabled"
 				: `${formatNumber(remaining)} ${remaining === 1 ? "token" : "tokens"} remaining · Automatic rollover disabled`,
+		unsupportedSummary: (remaining: number | null) =>
+			remaining === null
+				? "Automatic rollover unsupported"
+				: `${formatNumber(remaining)} ${remaining === 1 ? "token" : "tokens"} remaining · Automatic rollover unsupported`,
 		usage: (share: number) =>
 			`${formatNumber(share, { style: "percent" })} of context window used`,
 		usableUsage: (share: number) =>
@@ -210,11 +215,16 @@ export const messages = posthorse.messages({
 		providerSummaryWindow: "Gesamtes Kontextfenster",
 		enabled: "Aktiviert",
 		disabled: "Deaktiviert",
+		unsupported: "Nicht unterstützt",
 		unknown: "Unbekannt",
 		off: (remaining: number | null) =>
 			remaining === null
 				? "Automatischer Wechsel deaktiviert"
 				: `${formatNumber(remaining)} ${remaining === 1 ? "Token" : "Tokens"} verbleibend · Automatischer Wechsel deaktiviert`,
+		unsupportedSummary: (remaining: number | null) =>
+			remaining === null
+				? "Automatischer Wechsel nicht unterstützt"
+				: `${formatNumber(remaining)} ${remaining === 1 ? "Token" : "Tokens"} verbleibend · Automatischer Wechsel nicht unterstützt`,
 		usage: (share: number) =>
 			`${formatNumber(share, { style: "percent" })} des Kontextfensters verwendet`,
 		usableUsage: (share: number) =>

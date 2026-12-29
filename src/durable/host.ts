@@ -3,13 +3,16 @@ import type {
 	Agent,
 	CompactionSettings,
 	EntryRecord,
-	HookApi,
 	JsonObject,
-	PromptInput,
-	ToolExecutionApi,
 	ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { isRecord, unknownArray } from "../core-contracts.ts";
+import {
+	MIN_USABLE_TOKENS,
+	budgetState,
+	formatCount,
+	isRecord,
+	unknownArray,
+} from "../core-contracts.ts";
 import type {
 	NegotiatedPosthorseComposition,
 	PosthorsePeerCapabilitiesV1,
@@ -172,7 +175,7 @@ export function resolveAgentModel(
 }
 
 export function resolveAgentCompaction(
-	holder: PromptInput<ToolRegistration> | ToolExecutionApi | HookApi,
+	holder: unknown,
 	agent: Agent<ToolRegistration>,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
@@ -226,53 +229,86 @@ export function withDefaultCompactionReserve(
 	return { ...compaction, reserveTokens: defaultReserveTokens };
 }
 
-type DurableBudgetState = "disabled" | "unknown" | "enabled";
+export type DurableBudgetState = "disabled" | "unsupported" | "unknown" | "enabled";
 export type DurableBudget = {
 	readonly contextWindow: number | undefined;
 	readonly reserveTokens: number | undefined;
 	readonly state: DurableBudgetState;
+	readonly usable: number | undefined;
 	readonly rolloverLine: number | undefined;
 };
+
+function validContextWindow(value: number | undefined): number | undefined {
+	return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function validReserveTokens(value: number | undefined): number | undefined {
+	return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
 
 export function durableBudget(
 	compaction: Pick<DurableCompactionResolution, "enabled" | "reserveTokens">,
 	contextWindow: number | undefined,
 ): DurableBudget {
-	const hasWindow =
-		contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0;
-	const reserve = compaction.reserveTokens;
-	const hasReserve = reserve !== undefined && Number.isFinite(reserve) && reserve >= 0;
+	const window = validContextWindow(contextWindow);
+	const reserve = validReserveTokens(compaction.reserveTokens);
+	const usable = window !== undefined && reserve !== undefined ? window - reserve : undefined;
 	if (!compaction.enabled) {
 		return {
-			contextWindow: hasWindow ? contextWindow : undefined,
-			reserveTokens: hasReserve ? reserve : undefined,
+			contextWindow: window,
+			reserveTokens: reserve,
 			state: "disabled",
+			usable,
 			rolloverLine: undefined,
 		};
 	}
-	if (!hasWindow) {
+	if (window === undefined) {
 		return {
 			contextWindow: undefined,
-			reserveTokens: hasReserve ? reserve : undefined,
+			reserveTokens: reserve,
 			state: "unknown",
+			usable: undefined,
 			rolloverLine: undefined,
 		};
 	}
-	const window = contextWindow;
-	if (!hasReserve) {
+	if (reserve === undefined || usable === undefined) {
 		return {
 			contextWindow: window,
 			reserveTokens: undefined,
-			state: "enabled",
+			state: window < MIN_USABLE_TOKENS ? "unsupported" : "enabled",
+			usable: undefined,
 			rolloverLine: undefined,
 		};
 	}
+	const state = budgetState(true, usable);
 	return {
 		contextWindow: window,
 		reserveTokens: reserve,
-		state: "enabled",
-		rolloverLine: Math.max(0, window - reserve) + 1,
+		state,
+		usable,
+		rolloverLine: state === "enabled" ? usable + 1 : undefined,
 	};
+}
+
+export function durableUnsupportedGuidance(budget: DurableBudget): string {
+	const window = budget.contextWindow;
+	const reserve = budget.reserveTokens;
+	const usable = budget.usable === undefined ? undefined : Math.max(0, budget.usable);
+	const remedy =
+		window !== undefined && window < MIN_USABLE_TOKENS
+			? `The model's context window is under ${formatCount(MIN_USABLE_TOKENS)} tokens, so lowering reserveTokens cannot make it usable. Use a larger-context model.`
+			: "Lower compaction reserveTokens or use a larger-context model.";
+	let details: string;
+	if (window !== undefined && reserve !== undefined && usable !== undefined) {
+		details = `The model's context window (${formatCount(window)} tokens) minus compaction reserveTokens (${formatCount(reserve)}) leaves ${formatCount(usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. `;
+	} else if (usable !== undefined) {
+		details = `Usable context (${formatCount(usable)} tokens) is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum. `;
+	} else if (window !== undefined) {
+		details = `The model's context window (${formatCount(window)} tokens) is below the ${formatCount(MIN_USABLE_TOKENS)}-token usable minimum. `;
+	} else {
+		details = `Usable context is below the ${formatCount(MIN_USABLE_TOKENS)}-token minimum. `;
+	}
+	return `Posthorse: unsupported configuration. ${details}Automatic Posthorse rollover and task-note reminders are off for this model, so native compaction applies. ${remedy}`;
 }
 
 export type DurableToolStatus = "direct" | "callable" | "deferred" | "unavailable";

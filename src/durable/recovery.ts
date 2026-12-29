@@ -21,14 +21,20 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
 import {
+	durableBudget,
 	durableToolStatus,
 	formatDurableToolReference,
 	isProviderSummaryRequest,
+	resolveAgentCompaction,
 	resolveAgentModel,
 	resolveDurableModels,
+	withDefaultCompactionReserve,
+	type DurableBudget,
+	type DurableCompactionResolution,
 	type DurableToolStatus,
 	type ProviderSummaryRequest,
 } from "./host.ts";
+import { analyzeDurableRichContext } from "./recovery-context.ts";
 import { compareNoteIndexEntries, formatBytes } from "./tool-support.ts";
 import type {
 	DurableMessage,
@@ -36,6 +42,7 @@ import type {
 	NotesIndexState,
 	PosthorseContext,
 	PosthorseDurableNoteDocs,
+	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
 	RoamInputHelpers,
 } from "./types.ts";
@@ -56,13 +63,16 @@ export interface DurableRecoveryBuildInput {
 	readonly maxChars?: number;
 }
 
-type DurableBeforeCompactOptions = {
+export type DurableBeforeCompactOptions = {
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly models?: Models | (() => Models);
+	readonly compaction?: PosthorseDurableOptions["compaction"];
 };
 
-type RecoveryComposition = {
+export type RecoveryComposition = {
 	readonly contextWindow: number | undefined;
+	readonly compaction: DurableCompactionResolution;
+	readonly budget: DurableBudget;
 	readonly notesAvailable: boolean;
 	readonly notesToolStatus: DurableToolStatus;
 	readonly historyPointer: string;
@@ -104,12 +114,19 @@ function collectEditsByTarget(
 	entries: readonly EntryRecord[],
 	postCutEntries: readonly EntryRecord[],
 ): Map<number, NonNullable<EntryRecord["edits"]>[number]> {
-	const editsByTarget = new Map<number, NonNullable<EntryRecord["edits"]>[number]>();
+	const byId = new Map<number, EntryRecord>();
 	for (const group of [entries, postCutEntries]) {
 		for (const entry of group) {
-			for (const edit of entry.edits ?? []) {
-				editsByTarget.set(edit.target, edit);
+			if (entry.edits !== undefined && entry.edits.length > 0 && !byId.has(entry.id)) {
+				byId.set(entry.id, entry);
 			}
+		}
+	}
+	const ordered = [...byId.values()].toSorted((left, right) => left.id - right.id);
+	const editsByTarget = new Map<number, NonNullable<EntryRecord["edits"]>[number]>();
+	for (const entry of ordered) {
+		for (const edit of entry.edits ?? []) {
+			editsByTarget.set(edit.target, edit);
 		}
 	}
 	return editsByTarget;
@@ -325,6 +342,123 @@ function notesPointer(name: string, status: DurableToolStatus | undefined): stri
 	return formatDurableToolReference(name, status, "list/read");
 }
 
+const MAX_WORKING_SET_CHARS = 1_200;
+const MAX_TOOL_OUTCOMES_CHARS = 1_500;
+const MAX_RICH_CONTEXT_RESERVE = 2_800;
+const RECOVERY_DIRECTIVE =
+	"This record preserves inputs and touched state, not current progress. Restore relevant notes and verify live state before continuing stateful or external work.";
+
+function appendSection(base: string, section: string | undefined, maxChars: number): string {
+	if (section === undefined || section === "" || base.length + 2 + section.length > maxChars) {
+		return base;
+	}
+	return `${base}\n\n${section}`;
+}
+
+function sectionCost(text: string | undefined): number {
+	return text === undefined || text === "" ? 0 : text.length + 2;
+}
+
+function packWithErrorFloor(
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	remaining: number,
+	errorFloor: number,
+): readonly string[] {
+	const afterErrors = Math.max(0, remaining - errorFloor);
+	const wsCap = Math.min(afterErrors, Math.floor(remaining / 2));
+	const wsBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, wsCap - 2));
+	const initialWs = wsBudget > 0 ? rich.packWorkingSet(wsBudget) : undefined;
+	const outBudget = Math.min(
+		MAX_TOOL_OUTCOMES_CHARS,
+		Math.max(0, remaining - sectionCost(initialWs) - 2),
+	);
+	const finalOut = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
+	const finalWsBudget = Math.min(
+		MAX_WORKING_SET_CHARS,
+		Math.max(0, remaining - sectionCost(finalOut) - 2),
+	);
+	const finalWs = finalWsBudget > 0 ? rich.packWorkingSet(finalWsBudget) : initialWs;
+	return [finalWs, finalOut].filter((value): value is string => value !== undefined);
+}
+
+function packWorkingSetAndOutcomes(
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	remaining: number,
+): readonly string[] {
+	if (remaining <= 2 || (!rich.hasFiles && !rich.hasOutcomes)) {
+		return [];
+	}
+	const fullWs = rich.hasFiles
+		? rich.packWorkingSet(Math.min(MAX_WORKING_SET_CHARS, remaining - 2))
+		: undefined;
+	const fullOut = rich.hasOutcomes
+		? rich.packToolOutcomes(Math.min(MAX_TOOL_OUTCOMES_CHARS, remaining - 2))
+		: undefined;
+	const wsCost = sectionCost(fullWs);
+	const outCost = sectionCost(fullOut);
+	if (wsCost + outCost <= remaining) {
+		return [fullWs, fullOut].filter((value): value is string => value !== undefined);
+	}
+	const fullErrors =
+		rich.toolErrors > 0
+			? rich.packErrorOutcomes(Math.min(MAX_TOOL_OUTCOMES_CHARS, remaining - 2))
+			: undefined;
+	const errorFloor = sectionCost(fullErrors);
+	const half = Math.floor(remaining / 2);
+	if (outCost <= half) {
+		const wsBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, remaining - outCost - 2));
+		const ws = wsBudget > 0 ? rich.packWorkingSet(wsBudget) : undefined;
+		return [ws, fullOut].filter((value): value is string => value !== undefined);
+	}
+	if (wsCost <= half && remaining - wsCost >= errorFloor) {
+		const outBudget = Math.min(MAX_TOOL_OUTCOMES_CHARS, Math.max(0, remaining - wsCost - 2));
+		const out = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
+		return [fullWs, out].filter((value): value is string => value !== undefined);
+	}
+	return packWithErrorFloor(rich, remaining, errorFloor);
+}
+
+function packRichSections(
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	budgetChars: number,
+): { readonly sections: readonly string[]; readonly totalChars: number } {
+	const sections: string[] = [];
+	let used = 0;
+	const fullErrors =
+		rich.toolErrors > 0 && budgetChars > 2
+			? rich.packErrorOutcomes(Math.min(MAX_TOOL_OUTCOMES_CHARS, budgetChars - 2))
+			: undefined;
+	const errorFloor = sectionCost(fullErrors);
+	if (
+		rich.scopeLine !== undefined &&
+		sectionCost(rich.scopeLine) <= Math.max(0, budgetChars - errorFloor)
+	) {
+		sections.push(rich.scopeLine);
+		used += sectionCost(rich.scopeLine);
+	}
+	for (const section of packWorkingSetAndOutcomes(rich, Math.max(0, budgetChars - used))) {
+		const cost = sectionCost(section);
+		if (used + cost <= budgetChars) {
+			sections.push(section);
+			used += cost;
+		}
+	}
+	return { sections, totalChars: used };
+}
+
+function appendRichContext(
+	base: string,
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	maxChars: number,
+): string {
+	let output = base;
+	const { sections } = packRichSections(rich, Math.max(0, maxChars - output.length));
+	for (const section of sections) {
+		output = appendSection(output, section, maxChars);
+	}
+	return output.length <= maxChars ? output : output.slice(0, maxChars);
+}
+
 /**
  * Pure, deterministic, bounded recovery record builder for Durable compactions.
  * Never requests a provider summary and skips prior synthetic compaction/reset wrappers.
@@ -337,6 +471,7 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 			: `- Task notes: use ${notesPointer(input.notesToolName, input.notesToolStatus)} to restore saved state`;
 	const headerParts = [
 		AUTO_HANDOFF_PREFIX,
+		RECOVERY_DIRECTIVE,
 		"",
 		"Recovery tools:",
 		`- Earlier conversation: ${input.historyPointer}`,
@@ -354,7 +489,17 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 		input.hostKind,
 		input.roamInputHelpers,
 	);
-	return fitInputsWithinBudget(header, inputs, maxChars, input.historyAvailable ?? true);
+	const rich = analyzeDurableRichContext(input.messages, input.entries, inputs.length);
+	const remainingAfterHeader = Math.max(0, maxChars - header.length);
+	const maxReserve = Math.min(MAX_RICH_CONTEXT_RESERVE, Math.floor(remainingAfterHeader / 3));
+	const contextReserve = packRichSections(rich, maxReserve).totalChars;
+	const withInputs = fitInputsWithinBudget(
+		header,
+		inputs,
+		Math.max(header.length, maxChars - contextReserve),
+		input.historyAvailable ?? true,
+	);
+	return appendRichContext(withInputs, rich, maxChars);
 }
 
 function historyPointerFor(
@@ -395,7 +540,7 @@ function historyPointerFor(
 	};
 }
 
-function shouldInterceptCompaction(
+export function shouldInterceptCompaction(
 	reason: "manual" | "threshold" | "overflow",
 	negotiated: NegotiatedPosthorseComposition,
 ): boolean {
@@ -408,14 +553,14 @@ function shouldInterceptCompaction(
 	return true;
 }
 
-function isAbortError(error: unknown, context: PosthorseContext): boolean {
+export function isAbortError(error: unknown, context: PosthorseContext): boolean {
 	return (
 		context.abortSignal?.aborted === true ||
 		(error instanceof Error && error.name === "AbortError")
 	);
 }
 
-async function loadNotesIndexSnapshot(
+export async function loadNotesIndexSnapshot(
 	api: HookApi,
 	docs: PosthorseDurableNoteDocs,
 	firstKept: Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"],
@@ -448,7 +593,7 @@ async function loadNotesIndexSnapshot(
 	}
 }
 
-async function loadPostCutEditEntries(
+export async function loadPostCutEditEntries(
 	api: HookApi,
 	firstKept: Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"],
 	context: PosthorseContext,
@@ -482,7 +627,9 @@ async function loadPostCutEditEntries(
 	}
 }
 
-async function resolveRecoveryComposition(
+export async function resolveRecoveryComposition(
+	primitives: PosthorseDurablePrimitives,
+	holder: unknown,
 	api: HookApi,
 	negotiated: NegotiatedPosthorseComposition,
 	options: DurableBeforeCompactOptions | undefined,
@@ -492,16 +639,42 @@ async function resolveRecoveryComposition(
 	const models = resolveDurableModels(options?.models, api.models);
 	const model = resolveAgentModel(models, agent);
 	const peer = options?.peer ?? createDefaultPeerCapabilities(negotiated.hostKind);
+	const compaction = withDefaultCompactionReserve(
+		resolveAgentCompaction(
+			isRecord(holder) && Reflect.get(holder, "policy") !== undefined ? holder : api,
+			agent,
+			peer,
+			negotiated,
+			options?.compaction,
+			primitives.supportsAutoProviderSummary,
+		),
+		primitives.DEFAULT_COMPACTION_POLICY?.reserveTokens,
+	);
 	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const budget = durableBudget(compaction, contextWindow);
 	const notesToolStatus = durableToolStatus(agent, negotiated.notesToolName);
 	const history = historyPointerFor(negotiated, agent);
 	return {
 		contextWindow,
+		compaction,
+		budget,
 		notesAvailable: notesToolStatus !== "unavailable",
 		notesToolStatus,
 		historyPointer: history.pointer,
 		historyAvailable: history.available,
 	};
+}
+
+function editScanStart(
+	entries: readonly EntryRecord[],
+	firstKept: Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"],
+): Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"] {
+	const first = entries[0];
+	if (first === undefined) {
+		return firstKept;
+	}
+	const candidate = first.head ?? first.id;
+	return candidate < firstKept ? candidate : firstKept;
 }
 
 async function resolveRecoverySummary(
@@ -522,7 +695,11 @@ async function resolveRecoverySummary(
 		composition?.notesAvailable === true && negotiated.registerNotesTool
 			? loadNotesIndexSnapshot(api, docs, compaction.firstKept, context)
 			: Promise.resolve(undefined),
-		loadPostCutEditEntries(api, compaction.firstKept, context),
+		loadPostCutEditEntries(
+			api,
+			editScanStart(compaction.entries, compaction.firstKept),
+			context,
+		),
 	]);
 	const candidate = buildDurableRecoveryRecord({
 		messages: compaction.messages,
@@ -657,7 +834,14 @@ export function createBeforeCompactHook(
 			context.abortSignal?.throwIfAborted();
 			let composition: RecoveryComposition | undefined;
 			try {
-				composition = await resolveRecoveryComposition(api, negotiated, options, context);
+				composition = await resolveRecoveryComposition(
+					primitives,
+					compaction,
+					api,
+					negotiated,
+					options,
+					context,
+				);
 			} catch (error) {
 				if (isAbortError(error, context)) {
 					throw error;
@@ -665,6 +849,9 @@ export function createBeforeCompactHook(
 				composition = undefined;
 			}
 			context.abortSignal?.throwIfAborted();
+			if (composition?.budget.state === "unsupported") {
+				return;
+			}
 			try {
 				const summary = await resolveRecoverySummary(
 					compaction,
