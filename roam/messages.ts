@@ -98,7 +98,7 @@ export const messages = posthorse.messages({
 		enabledDescription:
 			"Turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.",
 		providerSummaryDescription:
-			"On supported models, ask for a summary when starting a fresh context. This can add an extra model call.",
+			"Ask the model for a summary when starting a fresh context, if your version of Pi supports it. This can add an extra model call.",
 		providerSummaryUnsupportedDescription:
 			"This version of Pi doesn’t support summaries at rollover. Saved settings take effect in versions that do.",
 		providerSummaryAutoUnsupported: "Chosen by the model (not available here)",
@@ -106,7 +106,7 @@ export const messages = posthorse.messages({
 		defaultHostOption: "Built-in default",
 		defaultUnsupportedOption: "Default (not available here)",
 		defaultHostValueOption: (value: string) => `Built-in default (${value})`,
-		defaultFileOption: (value: string) => `Settings file: ${value}`,
+		defaultFileOption: (value: string) => `Default (settings file: ${value})`,
 		reserveTokens: "Reply reserve (tokens)",
 		reserveTokensDescription:
 			"Room kept free for the reply. Usable budget is the context window minus this reserve.",
@@ -245,7 +245,7 @@ export const messages = posthorse.messages({
 		enabledDescription:
 			"Schaltet den automatischen Kontextwechsel und die Erinnerungen an Aufgabennotizen ein oder aus. Die manuelle Komprimierung bleibt unverändert.",
 		providerSummaryDescription:
-			"Bei unterstützten Modellen kannst du beim Kontextwechsel eine Zusammenfassung anfordern. Dafür kann eine zusätzliche Anfrage nötig sein.",
+			"Wenn deine Pi-Version diese Funktion unterstützt, kannst du beim Kontextwechsel eine Zusammenfassung anfordern. Dafür kann eine zusätzliche Anfrage an das Modell nötig sein.",
 		providerSummaryUnsupportedDescription:
 			"Diese Pi-Version unterstützt keine Zusammenfassungen beim Kontextwechsel. Gespeicherte Einstellungen gelten in Versionen, die das unterstützen.",
 		providerSummaryAutoUnsupported: "Vom Modell gewählt (hier nicht verfügbar)",
@@ -253,7 +253,7 @@ export const messages = posthorse.messages({
 		defaultHostOption: "Voreinstellung",
 		defaultUnsupportedOption: "Standard (hier nicht verfügbar)",
 		defaultHostValueOption: (value: string) => `Voreinstellung (${value})`,
-		defaultFileOption: (value: string) => `Einstellungsdatei: ${value}`,
+		defaultFileOption: (value: string) => `Standard (Einstellungsdatei: ${value})`,
 		reserveTokens: "Antwort-Reserve (Tokens)",
 		reserveTokensDescription:
 			"Platz, der für die Antwort freigehalten wird. Das nutzbare Budget ist das Kontextfenster minus diese Reserve.",

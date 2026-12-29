@@ -379,6 +379,11 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.equal(deT("checks", 2, "later"), "Kontextbudget 2-mal geprüft");
 		assert.equal(enT("hostDefaultTokens", 16_384), "Built-in default (16,384)");
 		assert.equal(deT("hostDefaultTokens", 16_384), "Voreinstellung (16.384)");
+		assert.equal(enT("defaultFileOption", "Enabled"), "Default (settings file: Enabled)");
+		assert.equal(
+			deT("defaultFileOption", "Aktiviert"),
+			"Standard (Einstellungsdatei: Aktiviert)",
+		);
 		assert.equal(enT("fromFileTokens", 64_000), "Settings file: 64,000");
 		assert.equal(deT("fromFileTokens", 64_000), "Einstellungsdatei: 64.000");
 		assert.equal(enT("hostDefaultFraction", 0.9), "Built-in default (0.9)");
