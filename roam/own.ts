@@ -1,6 +1,7 @@
 import {
 	admin,
 	bool,
+	editor,
 	int,
 	method,
 	nul,
@@ -52,7 +53,8 @@ export const HostDefaults = obj({
 	keepRecentTokens: tokens,
 	backgroundTokens: tokens,
 	providerSummary: opt(providerSummarySchema),
-	softReminderThreshold: threshold,
+	supportsAutoProviderSummary: bool(),
+	softReminderThreshold: opt(threshold),
 });
 export type HostDefaultsValue = Static<typeof HostDefaults>;
 
@@ -62,6 +64,9 @@ export const PosthorseFileSettings = posthorse.remote("file-settings", {
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: { compaction: Compaction },
+	methods: {
+		allowFileFallback: method(obj({}), bool()),
+	},
 });
 
 export const settingsFields = {
@@ -115,8 +120,8 @@ export const SETTINGS_READ = [...SETTINGS_FIELDS, "fileFallback", "hostDefaults"
 
 export const PosthorseSettingsKind = posthorse.thing("settings", {
 	version: 1,
-	make: { atLeast: admin },
-	placeAtLeast: admin,
+	make: { atLeast: { people: editor, agents: admin } },
+	placeAtLeast: { people: editor, agents: admin },
 	override: true,
 	state: {
 		...settingsFields,
@@ -134,7 +139,7 @@ export const PosthorseSettingsKind = posthorse.thing("settings", {
 			label: messages.message("tickEdit"),
 			for: "people",
 			gives: ["read", "configure"],
-			atLeast: admin,
+			atLeast: editor,
 		},
 	},
 	input: settingsChanges,
@@ -216,12 +221,26 @@ function parseFractionInput(
 	inclusiveMax: boolean,
 	key: "invalidThreshold" | "invalidBandFraction",
 ): NumericParseResult {
-	if (!/^(?:\d+(?:[.,]\d+)?|[.,]\d+)$/u.test(trimmed)) {
+	if (!/^(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:[eE][+-]?\d+)?$/u.test(trimmed)) {
 		return { ok: false, key };
 	}
 	const parsed = Number(trimmed.replace(",", "."));
 	const inRange = inclusiveMax ? parsed > 0 && parsed <= 1 : parsed > 0 && parsed < 1;
 	return Number.isFinite(parsed) && inRange ? { ok: true, value: parsed } : { ok: false, key };
+}
+
+export function formatPosthorseNumericInput(value: number | null): string {
+	if (value === null) {
+		return "";
+	}
+	const raw = String(value);
+	const match = /^(\d+)(?:\.(\d+))?[eE]-(\d+)$/u.exec(raw);
+	if (match === null) {
+		return raw;
+	}
+	const [, whole = "", frac = "", expText = "0"] = match;
+	const zeros = Number(expText) - whole.length;
+	return zeros >= 0 ? `0.${"0".repeat(zeros)}${whole}${frac}` : raw;
 }
 
 export function parsePosthorseNumericInput(

@@ -11,6 +11,7 @@ import {
 	type Static,
 	str,
 } from "@earendil-works/pi-roam/v1";
+import * as piRoamServer from "@earendil-works/pi-roam/v1/server";
 import {
 	type Applied,
 	checkLocks,
@@ -22,6 +23,7 @@ import {
 	policySnapshot,
 	thingServer,
 } from "@earendil-works/pi-roam/v1/server";
+import { supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { DEFAULT_SOFT_REMINDER_THRESHOLD } from "../src/durable/reminder.ts";
 import {
 	applySettingsPatch,
@@ -90,6 +92,7 @@ const SettingsStore = posthorse.local("configuration", {
 const WRITTEN: Applied = { kind: "written" };
 
 function hostDefaults(): HostDefaultsValue {
+	const supportsReminders = "providerSummary" in DEFAULT_COMPACTION_POLICY;
 	const summary: unknown = Reflect.get(DEFAULT_COMPACTION_POLICY, "providerSummary");
 	return {
 		enabled: DEFAULT_COMPACTION_POLICY.enabled,
@@ -99,7 +102,8 @@ function hostDefaults(): HostDefaultsValue {
 		...(summary === "off" || summary === "auto" || summary === "prefix" || summary === "window"
 			? { providerSummary: summary }
 			: {}),
-		softReminderThreshold: DEFAULT_SOFT_REMINDER_THRESHOLD,
+		supportsAutoProviderSummary: supportsAutoProviderSummary(piRoamServer),
+		...(supportsReminders ? { softReminderThreshold: DEFAULT_SOFT_REMINDER_THRESHOLD } : {}),
 	};
 }
 const HOST_DEFAULTS: HostDefaultsValue = hostDefaults();
@@ -111,8 +115,17 @@ export default defineFacet((host, self) => {
 		PosthorseFileSettings,
 		(_params, _principal, _admitted, own) => {
 			const state = own.follow(configFile(own, posthorseConfigFile).attach);
+			const policy = policySnapshot(own);
 			return {
 				compaction: own.derive([state], ([{ layers }]) => mergeFileLayers(layers)),
+				allowFileFallback: async () => {
+					const now = policy.value;
+					return (
+						now !== undefined &&
+						!now.gates.has(PosthorseSettingsKind.name) &&
+						!now.locked.has(PosthorseSettingsKind.name)
+					);
+				},
 			};
 		},
 		{

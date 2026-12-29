@@ -85,7 +85,8 @@ export const messages = posthorse.messages({
 		tickEdit: "Edit",
 		settingsHelp:
 			"These settings apply to sessions in this workspace and its subfolders. A closer workspace’s settings take precedence. Blank fields fall back to posthorse.json and then host defaults.",
-		fileFallbackNote: "posthorse.json supplies fallback values for any blank field below.",
+		settingsHelpWithFile:
+			"These settings apply to sessions in this workspace and its subfolders. A closer workspace’s settings take precedence. Blank fields use the active posthorse.json fallbacks shown below, then host defaults.",
 		groupRollover: "Rollover",
 		groupBudgets: "Token budgets",
 		groupReminders: "Task-note reminders",
@@ -93,8 +94,12 @@ export const messages = posthorse.messages({
 			"Turns automatic rollover and task-note reminders on or off. Manual compaction is unchanged.",
 		providerSummaryDescription:
 			"Optional summary requested on rollover on hosts that support provider summaries. Hosts without support ignore it.",
+		providerSummaryUnsupportedDescription:
+			"Not supported on this host. Values saved here take effect on hosts with provider-summary support.",
+		providerSummaryAutoUnsupported: "Chosen by the model (unsupported on this host)",
 		defaultOption: "Default",
 		defaultHostOption: "Default (Host default)",
+		defaultUnsupportedOption: "Default (Not supported on this host)",
 		defaultHostValueOption: (value: string) => `Default (Host default: ${value})`,
 		defaultFileOption: (value: string) => `Default (posthorse.json: ${value})`,
 		reserveTokens: "Reply reserve (tokens)",
@@ -116,9 +121,16 @@ export const messages = posthorse.messages({
 			"Share of the usable budget for the reminder band (greater than 0, up to 1). Requires reminder band cap.",
 		incompleteBandNote:
 			"Set both reminder band cap and reminder band fraction to activate a reminder band.",
+		remindersUnsupportedNote:
+			"This host ignores task-note reminder settings. Values saved here take effect on hosts with soft-reminder support.",
 		hostDefault: "Host default",
-		hostDefaultValue: (value: string) => `Host default (${value})`,
-		fromFileValue: (value: string) => `posthorse.json: ${value}`,
+		hostDefaultTokens: (count: number) => `Host default (${formatNumber(count)})`,
+		hostDefaultFraction: (value: number) =>
+			`Host default (${formatNumber(value, { maximumFractionDigits: 10 })})`,
+		fromFileTokens: (count: number) => `posthorse.json: ${formatNumber(count)}`,
+		fromFileFraction: (value: number) =>
+			`posthorse.json: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
+		fraction: (value: number) => formatNumber(value, { maximumFractionDigits: 10 }),
 		unset: "Unset",
 		save: "Save",
 		resetAll: "Reset all overrides to defaults",
@@ -212,8 +224,8 @@ export const messages = posthorse.messages({
 		tickEdit: "Bearbeiten",
 		settingsHelp:
 			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Einstellungen in näheren Arbeitsbereichen haben Vorrang. Leere Felder fallen auf posthorse.json und danach auf Host-Standardwerte zurück.",
-		fileFallbackNote:
-			"posthorse.json liefert Rückfallwerte für jedes unten leer gelassene Feld.",
+		settingsHelpWithFile:
+			"Diese Einstellungen gelten für Sitzungen in diesem Arbeitsbereich und seinen Unterordnern. Einstellungen in näheren Arbeitsbereichen haben Vorrang. Leere Felder nutzen die unten gezeigten Rückfallwerte aus posthorse.json und danach Host-Standardwerte.",
 		groupRollover: "Kontextwechsel",
 		groupBudgets: "Token-Budgets",
 		groupReminders: "Hinweise für Aufgabennotizen",
@@ -221,8 +233,12 @@ export const messages = posthorse.messages({
 			"Schaltet automatischen Kontextwechsel und Hinweise für Aufgabennotizen ein oder aus. Manuelle Komprimierung bleibt unverändert.",
 		providerSummaryDescription:
 			"Optionale Zusammenfassung beim Kontextwechsel auf Hosts mit Unterstützung für Anbieter-Zusammenfassungen. Nicht unterstützte Hosts ignorieren diese Einstellung.",
+		providerSummaryUnsupportedDescription:
+			"Auf diesem Host nicht unterstützt. Hier gespeicherte Werte greifen auf Hosts mit Unterstützung für Anbieter-Zusammenfassungen.",
+		providerSummaryAutoUnsupported: "Vom Modell gewählt (auf diesem Host nicht unterstützt)",
 		defaultOption: "Standard",
 		defaultHostOption: "Standard (Host-Standard)",
+		defaultUnsupportedOption: "Standard (Auf diesem Host nicht unterstützt)",
 		defaultHostValueOption: (value: string) => `Standard (Host-Standard: ${value})`,
 		defaultFileOption: (value: string) => `Standard (posthorse.json: ${value})`,
 		reserveTokens: "Antwort-Reserve (Tokens)",
@@ -245,9 +261,16 @@ export const messages = posthorse.messages({
 			"Anteil des nutzbaren Budgets für das Hinweisband (größer als 0, bis 1). Erfordert eine Obergrenze.",
 		incompleteBandNote:
 			"Lege sowohl die Obergrenze als auch den Anteil fest, um das Hinweisband zu aktivieren.",
+		remindersUnsupportedNote:
+			"Dieser Host ignoriert Einstellungen für Aufgabennotiz-Hinweise. Hier gespeicherte Werte greifen auf Hosts mit Unterstützung für weiche Hinweise.",
 		hostDefault: "Host-Standard",
-		hostDefaultValue: (value: string) => `Host-Standard (${value})`,
-		fromFileValue: (value: string) => `posthorse.json: ${value}`,
+		hostDefaultTokens: (count: number) => `Host-Standard (${formatNumber(count)})`,
+		hostDefaultFraction: (value: number) =>
+			`Host-Standard (${formatNumber(value, { maximumFractionDigits: 10 })})`,
+		fromFileTokens: (count: number) => `posthorse.json: ${formatNumber(count)}`,
+		fromFileFraction: (value: number) =>
+			`posthorse.json: ${formatNumber(value, { maximumFractionDigits: 10 })}`,
+		fraction: (value: number) => formatNumber(value, { maximumFractionDigits: 10 }),
 		unset: "Nicht festgelegt",
 		save: "Speichern",
 		resetAll: "Alle Überschreibungen auf Standard zurücksetzen",

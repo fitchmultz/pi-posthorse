@@ -1,5 +1,5 @@
 import { Button, Stack } from "@earendil-works/elanor-react";
-import { formatNumber, type InputOf, reportError, type ThingId } from "@earendil-works/pi-roam/v1";
+import { type InputOf, reportError, type ThingId } from "@earendil-works/pi-roam/v1";
 import {
 	ActionRow,
 	ErrorLine,
@@ -23,6 +23,7 @@ import {
 	applySettingsPatch,
 	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
+	formatPosthorseNumericInput,
 	hasAnySettingsOverride,
 	type HostDefaultsValue,
 	type NumericValidationKey,
@@ -165,10 +166,6 @@ function isTokenField(field: NumericField): boolean {
 	);
 }
 
-function formatInputValue(value: number | null): string {
-	return value === null ? "" : String(value);
-}
-
 function hasFileFallback(fallback: CompactionValue | undefined): boolean {
 	if (fallback === undefined) {
 		return false;
@@ -210,20 +207,25 @@ function NumericSettingRow({
 	const { t } = useMessages(messages);
 	const label = t(field);
 	const description = t(`${field}Description`);
-	const formatMetric = (count: number): string =>
-		isTokenField(field) ? formatNumber(count) : String(count);
+	const tokens = isTokenField(field);
 
 	const fallbackDisplay = (): string => {
 		if (!fallbackKnown) {
 			return t("defaultOption");
 		}
 		if (fallback !== undefined) {
-			return t("fromFileValue", formatMetric(fallback));
+			return tokens ? t("fromFileTokens", fallback) : t("fromFileFraction", fallback);
 		}
 		if (hostDefault !== undefined) {
-			return t("hostDefaultValue", formatMetric(hostDefault));
+			return tokens
+				? t("hostDefaultTokens", hostDefault)
+				: t("hostDefaultFraction", hostDefault);
 		}
-		if (field === "softReminderBandMaxTokens" || field === "softReminderBandFraction") {
+		if (
+			field === "softReminderThreshold" ||
+			field === "softReminderBandMaxTokens" ||
+			field === "softReminderBandFraction"
+		) {
 			return t("unset");
 		}
 		return t("hostDefault");
@@ -233,10 +235,10 @@ function NumericSettingRow({
 		let shown: string;
 		if (value === null) {
 			shown = fallbackDisplay();
-		} else if (isTokenField(field)) {
+		} else if (tokens) {
 			shown = t("tokens", value);
 		} else {
-			shown = String(value);
+			shown = t("fraction", value);
 		}
 		return (
 			<ValueRow
@@ -248,9 +250,10 @@ function NumericSettingRow({
 		);
 	}
 
-	const committedText = formatInputValue(value);
+	const committedText = formatPosthorseNumericInput(value);
 	const shownText = draft ?? committedText;
 	const dirty = draft !== undefined && draft.trim() !== committedText;
+	const canSave = dirty && !pending;
 	return (
 		<InputRow
 			data={{ "data-posthorse-setting": field }}
@@ -264,15 +267,19 @@ function NumericSettingRow({
 			{...(mode === "live" && onCommit !== undefined
 				? {
 						onSubmit: () => {
-							onCommit(field);
+							if (canSave) {
+								onCommit(field);
+							}
 						},
 						end: (
 							<Button
 								data-posthorse-save={field}
-								disabled={!dirty || pending}
+								disabled={!canSave}
 								hierarchy="secondary"
 								onClick={() => {
-									onCommit(field);
+									if (canSave) {
+										onCommit(field);
+									}
 								}}
 								pending={pending && dirty}
 							>
@@ -323,6 +330,13 @@ function RolloverSection({
 		];
 	}, [fileFallback, hostDefaults, t]);
 
+	const summaryUnsupported =
+		hostDefaults !== undefined && hostDefaults.providerSummary === undefined;
+	const autoUnsupported =
+		hostDefaults !== undefined &&
+		hostDefaults.providerSummary !== undefined &&
+		!hostDefaults.supportsAutoProviderSummary;
+
 	const summaryOptions = useMemo(() => {
 		let defaultLabel: string;
 		if (fileFallback === undefined) {
@@ -337,6 +351,8 @@ function RolloverSection({
 				"defaultHostValueOption",
 				t(SUMMARY_MESSAGE_KEYS[hostDefaults.providerSummary]),
 			);
+		} else if (summaryUnsupported) {
+			defaultLabel = t("defaultUnsupportedOption");
 		} else {
 			defaultLabel = t("defaultHostOption");
 		}
@@ -344,10 +360,13 @@ function RolloverSection({
 			{ value: "default" as const, label: defaultLabel },
 			...PROVIDER_SUMMARIES.map((option) => ({
 				value: option,
-				label: t(SUMMARY_MESSAGE_KEYS[option]),
+				label:
+					option === "auto" && autoUnsupported
+						? t("providerSummaryAutoUnsupported")
+						: t(SUMMARY_MESSAGE_KEYS[option]),
 			})),
 		];
-	}, [fileFallback, hostDefaults, t]);
+	}, [autoUnsupported, fileFallback, hostDefaults, summaryUnsupported, t]);
 
 	return (
 		<>
@@ -371,7 +390,11 @@ function RolloverSection({
 				/>
 				<PickRow<ProviderSummaryChoice>
 					data={{ "data-posthorse-setting": "providerSummary" }}
-					description={t("providerSummaryDescription")}
+					description={
+						summaryUnsupported
+							? t("providerSummaryUnsupportedDescription")
+							: t("providerSummaryDescription")
+					}
 					label={t("providerSummary")}
 					options={summaryOptions}
 					pending={pending}
@@ -495,9 +518,23 @@ function SettingsFields({
 		...(onDraft === undefined ? {} : { onDraft }),
 		...(onCommitField === undefined ? {} : { onCommitField }),
 	};
-	const incompleteBandNote = hasIncompleteBand(values, fileFallback) ? (
-		<RowNote data={{ "data-posthorse-incomplete-band": "" }}>{t("incompleteBandNote")}</RowNote>
-	) : null;
+	const remindersUnsupported =
+		hostDefaults !== undefined && hostDefaults.softReminderThreshold === undefined;
+	const incompleteBand = !remindersUnsupported && hasIncompleteBand(values, fileFallback);
+	let reminderNote: ReactElement | null = null;
+	if (remindersUnsupported) {
+		reminderNote = (
+			<RowNote data={{ "data-posthorse-reminders-unsupported": "" }}>
+				{t("remindersUnsupportedNote")}
+			</RowNote>
+		);
+	} else if (incompleteBand) {
+		reminderNote = (
+			<RowNote data={{ "data-posthorse-incomplete-band": "" }}>
+				{t("incompleteBandNote")}
+			</RowNote>
+		);
+	}
 
 	return (
 		<Stack
@@ -507,12 +544,13 @@ function SettingsFields({
 			data-posthorse-settings=""
 			gap="xxSmall"
 		>
-			<RowNote>{t("settingsHelp")}</RowNote>
 			{hasFileFallback(fileFallback) ? (
 				<RowNote data={{ "data-posthorse-file-fallback": "" }}>
-					{t("fileFallbackNote")}
+					{t("settingsHelpWithFile")}
 				</RowNote>
-			) : null}
+			) : (
+				<RowNote>{t("settingsHelp")}</RowNote>
+			)}
 
 			<RolloverSection
 				error={groupError("rollover")}
@@ -546,7 +584,7 @@ function SettingsFields({
 				heading={t("groupReminders")}
 				hostDefaults={hostDefaults}
 				mode={mode}
-				note={incompleteBandNote}
+				note={reminderNote}
 				pending={pending}
 				values={values}
 				{...numericHandlers}
@@ -631,7 +669,7 @@ export function PosthorseSettingsView({
 	};
 
 	const commitField = (field: NumericField): void => {
-		const raw = drafts[field] ?? formatInputValue(values[field]);
+		const raw = drafts[field] ?? formatPosthorseNumericInput(values[field]);
 		const parsed = parsePosthorseNumericInput(field, raw);
 		const group = NUMERIC_GROUPS[field];
 		if (!parsed.ok) {
@@ -661,7 +699,17 @@ export function PosthorseSettingsView({
 							runPatch(patch, group);
 						},
 						onDraft: (field, text) => {
-							setDrafts((current) => ({ ...current, [field]: text }));
+							const committed = formatPosthorseNumericInput(values[field]);
+							setDrafts((current) => {
+								if (text === committed) {
+									if (!Object.hasOwn(current, field)) {
+										return current;
+									}
+									const { [field]: _removed, ...rest } = current;
+									return rest;
+								}
+								return { ...current, [field]: text };
+							});
 							setProblem((current) =>
 								current?.group === NUMERIC_GROUPS[field] ? undefined : current,
 							);

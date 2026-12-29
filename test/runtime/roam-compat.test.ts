@@ -372,6 +372,16 @@ await test("Chord builds the worker and web facets, and renders registered trans
 		assert.equal(render(settingsPage.title), "Posthorse settings");
 		assert.ok(settingsPage.title !== undefined);
 		assert.equal(api.renderMessage(settingsPage.title, german), "Posthorse-Einstellungen");
+		const enT = messages.in(language);
+		const deT = messages.in(german);
+		assert.equal(enT("hostDefaultTokens", 16_384), "Host default (16,384)");
+		assert.equal(deT("hostDefaultTokens", 16_384), "Host-Standard (16.384)");
+		assert.equal(enT("fromFileTokens", 64_000), "posthorse.json: 64,000");
+		assert.equal(deT("fromFileTokens", 64_000), "posthorse.json: 64.000");
+		assert.equal(enT("hostDefaultFraction", 0.9), "Host default (0.9)");
+		assert.equal(deT("hostDefaultFraction", 0.9), "Host-Standard (0,9)");
+		assert.equal(deT("fromFileFraction", 0.85), "posthorse.json: 0,85");
+		assert.equal(deT("fraction", 0.85), "0,85");
 		const enEntry = messages.translations.find((entry) => entry.locale === "en");
 		const deEntry = messages.translations.find((entry) => entry.locale === "de");
 		assert.ok(enEntry !== undefined && deEntry !== undefined);
@@ -1953,11 +1963,11 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		applySettingsPatch,
 		Compaction,
 		DEFAULT_POSTHORSE_SETTINGS,
+		formatPosthorseNumericInput,
 		mergeCompactionSettings,
 		parsePosthorseNumericInput,
 		PosthorseSettingsStateSchema,
 	} = await import("../../roam/own.ts");
-	const { compactionApplied } = await import("../../roam/worker.ts");
 
 	// All-null overrides preserve file fallback untouched.
 	const fileFallback = {
@@ -2061,6 +2071,21 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		key: "invalidBandFraction",
 	});
 
+	// Tiny fractions format without scientific notation and round-trip cleanly through the parser.
+	const tinyParsed = parsePosthorseNumericInput("softReminderThreshold", "0.0000001");
+	assert.deepEqual(tinyParsed, { ok: true, value: 1e-7 });
+	const tinyFormatted = formatPosthorseNumericInput(tinyParsed.value);
+	assert.equal(tinyFormatted, "0.0000001");
+	assert.deepEqual(parsePosthorseNumericInput("softReminderThreshold", tinyFormatted), {
+		ok: true,
+		value: 1e-7,
+	});
+	assert.deepEqual(parsePosthorseNumericInput("softReminderThreshold", "1e-7"), {
+		ok: true,
+		value: 1e-7,
+	});
+	assert.equal(formatPosthorseNumericInput(2.5e-8), "0.000000025");
+
 	// Whole-number token parser accepts consistently grouped EN/DE counts and rejects decimals or mixed/malformed groups.
 	assert.deepEqual(parsePosthorseNumericInput("reserveTokens", "64,000"), {
 		ok: true,
@@ -2094,42 +2119,6 @@ await test("PosthorseSettingsKind helpers merge nullable overrides over posthors
 		ok: false,
 		key: "invalidPositiveInt",
 	});
-
-	// Readiness comparison works structurally even when a host composes HarnessSettings.compaction into a fresh object.
-	const hook = () => ({ key: "k", entry: { kind: "posthorse.reminder", data: {} } });
-	const expectedCompaction = {
-		enabled: true,
-		reserveTokens: 48_000,
-		providerSummary: "auto",
-		softReminder: { threshold: 0.85, band: { maxTokens: 32_000, fraction: 0.1 }, hook },
-	};
-	assert.equal(
-		compactionApplied(
-			{
-				...expectedCompaction,
-				softReminder: {
-					...expectedCompaction.softReminder,
-					band: { ...expectedCompaction.softReminder.band },
-				},
-			},
-			expectedCompaction,
-		),
-		true,
-	);
-	assert.equal(
-		compactionApplied({ ...expectedCompaction, reserveTokens: 64_000 }, expectedCompaction),
-		false,
-	);
-	assert.equal(
-		compactionApplied(
-			{
-				...expectedCompaction,
-				softReminder: { ...expectedCompaction.softReminder, threshold: 0.9 },
-			},
-			expectedCompaction,
-		),
-		false,
-	);
 });
 
 await test("PosthorseSettingsKind overrides posthorse.json live, supports workspace overrides, persists across restart, and obeys pi.json policy locks", async (roam) => {
@@ -2206,7 +2195,14 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 					read.hostDefaults.value.backgroundTokens,
 					roam.durable.DEFAULT_COMPACTION_POLICY.backgroundTokens,
 				);
-				assert.equal(read.hostDefaults.value.softReminderThreshold, 0.9);
+				assert.equal(
+					read.hostDefaults.value.softReminderThreshold,
+					"providerSummary" in roam.durable.DEFAULT_COMPACTION_POLICY ? 0.9 : undefined,
+				);
+				assert.equal(
+					read.hostDefaults.value.supportsAutoProviderSummary,
+					Reflect.get(roam.durable, "SUPPORTS_AUTO_PROVIDER_SUMMARY") === true,
+				);
 				await roam.api.until(
 					read.fileFallback,
 					(value) => value.reserveTokens === 64_000,
@@ -2381,16 +2377,77 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 			{ principal },
 		);
 
-		// pi.json policy value push and lock withhold edit and block conflicting writes at commit.
-		const policyValue = { reserveTokens: 50_000, providerSummary: "window" as const };
-		const kinds = { [PosthorseSettingsKind.name]: { value: policyValue, lock: true } };
-		await writeFile(join(server.dataDir, "pi.json"), JSON.stringify({ kinds }), {
-			mode: 0o600,
-		});
+		// pi.json policy value push and lock withhold edit, block conflicting writes at commit,
+		// and never transiently leak posthorse.json fallback into a running worker while gating.
+		await server.host.root(
+			async (rootCtx) => {
+				const edit = roam.api.withTicks(
+					await rootCtx.get(PosthorseSettingsKind.contract, seed),
+					"edit",
+				);
+				assert.ok(edit);
+				await edit.configure({ enabled: false, reserveTokens: 48_000 }, rootCtx);
+			},
+			ctx,
+			{ principal },
+		);
+		harness = await testHarness(
+			server,
+			{ plugins: [plugin, builtInPlugin("providers"), builtInPlugin("mentions")] },
+			ctx,
+		);
+		await harness.harness(ctx);
+		const lockedSettings = await harness.host.registry(HarnessSettings, ctx);
 		await roam.api.until(
-			await server.host.registry(PolicySnapshots, ctx),
-			(now) => now?.locked.has(PosthorseSettingsKind.name) === true,
-			within("Posthorse policy lock", ctx),
+			lockedSettings,
+			(value) =>
+				value.compaction?.enabled === false && value.compaction.reserveTokens === 48_000,
+			within("pre-lock seed applied", ctx),
+		);
+		const observedDuringLock: Array<{
+			readonly enabled?: boolean | undefined;
+			readonly reserveTokens?: number | undefined;
+		}> = [];
+		const settingsWatch = await lockedSettings.watch(ctx);
+		try {
+			settingsWatch.start(async (call) => {
+				if (call.kind === "value") {
+					observedDuringLock.push({
+						enabled: call.value.compaction?.enabled,
+						reserveTokens: call.value.compaction?.reserveTokens,
+					});
+				}
+			});
+			const policyValue = {
+				enabled: false,
+				reserveTokens: 50_000,
+				providerSummary: "window" as const,
+			};
+			const kinds = { [PosthorseSettingsKind.name]: { value: policyValue, lock: true } };
+			await writeFile(join(server.dataDir, "pi.json"), JSON.stringify({ kinds }), {
+				mode: 0o600,
+			});
+			await roam.api.until(
+				await server.host.registry(PolicySnapshots, ctx),
+				(now) => now?.locked.has(PosthorseSettingsKind.name) === true,
+				within("Posthorse policy lock", ctx),
+			);
+			await roam.api.until(
+				lockedSettings,
+				(value) =>
+					value.compaction?.enabled === false &&
+					value.compaction.reserveTokens === 50_000,
+				within("locked policy applied to worker", ctx),
+			);
+		} finally {
+			await settingsWatch.stop();
+		}
+		assert.equal(
+			observedDuringLock.some(
+				(entry) => entry.enabled === true || entry.reserveTokens === 64_000,
+			),
+			false,
+			`Unexpected transient posthorse.json fallback during lock apply: ${JSON.stringify(observedDuringLock)}`,
 		);
 		await server.host.root(
 			async (rootCtx) => {
@@ -2398,6 +2455,7 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 				assert.equal(roam.api.withTicks(ref, "edit"), undefined);
 				const read = roam.api.withTicks(ref, "read");
 				assert.ok(read);
+				assert.equal(read.enabled.value, false);
 				assert.equal(read.reserveTokens.value, 50_000);
 				assert.equal(read.providerSummary.value, "window");
 				assert.equal(read.backgroundTokens.value, 0);
@@ -2416,6 +2474,7 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 			});
 		}, ctx);
 
+		assert.deepEqual(harness.errors, []);
 		assert.deepEqual(server.errors, []);
 	} finally {
 		await teardownRoamTest(harness, server, bounded, tempRoot);

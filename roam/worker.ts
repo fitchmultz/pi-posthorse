@@ -14,7 +14,7 @@ import {
 	SessionHarness,
 	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { ESTIMATED_IMAGE_CHARS, isRecord } from "../src/core-contracts.ts";
+import { ESTIMATED_IMAGE_CHARS } from "../src/core-contracts.ts";
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { hostContextPrimitives, supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
@@ -94,49 +94,6 @@ const supportsAuto = supportsAutoProviderSummary(piRoamWorker);
 // The installed host's declarations may predate reminders or automatic summary selection.
 type SharedCompaction = Omit<CompactionValue, "providerSummary" | "softReminder">;
 
-function sameSoftReminder(a: unknown, b: unknown): boolean {
-	if (a === b) {
-		return true;
-	}
-	if (!isRecord(a) || !isRecord(b)) {
-		return false;
-	}
-	const aBand = isRecord(a.band) ? a.band : undefined;
-	const bBand = isRecord(b.band) ? b.band : undefined;
-	return (
-		a.threshold === b.threshold &&
-		a.hook === b.hook &&
-		aBand?.maxTokens === bBand?.maxTokens &&
-		aBand?.fraction === bBand?.fraction
-	);
-}
-
-const COMPACTION_SCALAR_KEYS = [
-	"enabled",
-	"reserveTokens",
-	"keepRecentTokens",
-	"backgroundTokens",
-	"providerSummary",
-] as const;
-
-/**
- * Compare Posthorse's contributed compaction fields structurally: hosts that compose
- * `HarnessSettings.compaction` by subfields return a fresh object instead of keeping identity.
- */
-export function compactionApplied(actual: unknown, expected: unknown): boolean {
-	if (actual === expected) {
-		return true;
-	}
-	const actualObj = isRecord(actual) ? actual : undefined;
-	const expectedObj = isRecord(expected) ? expected : undefined;
-	for (const key of COMPACTION_SCALAR_KEYS) {
-		if (actualObj?.[key] !== expectedObj?.[key]) {
-			return false;
-		}
-	}
-	return sameSoftReminder(actualObj?.softReminder, expectedObj?.softReminder);
-}
-
 function harnessSettings({ providerSummary, softReminder, ...base }: CompactionValue) {
 	if (!("providerSummary" in piRoamWorker.DEFAULT_COMPACTION_POLICY)) {
 		// Official Durable supports the token settings, but not provider summaries or reminders.
@@ -203,24 +160,40 @@ export default defineFacet((host) => {
 		const initial = harnessSettings(mergeCompactionSettings(fileFallback, thingSettings));
 		const wanted = part.writable<{
 			readonly version: number;
-			readonly settings: { readonly compaction?: SharedCompaction };
-		}>({ version: 0, settings: initial });
+			readonly fileFallback: CompactionValue;
+			readonly thingSettings: PosthorseSettingsState | undefined;
+		}>({ version: 0, fileFallback, thingSettings });
 		const contribution = part.writable<{ readonly compaction?: SharedCompaction }>(initial);
 		const published = part.writable(0);
 		part.contribute(HarnessSettings, contribution);
-		const settings = part.registry(HarnessSettings);
 
 		const enqueue = (): number => {
 			targetVersion += 1;
 			wanted.set({
 				version: targetVersion,
-				settings: harnessSettings(mergeCompactionSettings(fileFallback, thingSettings)),
+				fileFallback,
+				thingSettings,
 			});
 			return targetVersion;
 		};
 
-		part.on(wanted, ({ value }) => {
-			contribution.set(value.settings);
+		part.on(wanted, async ({ value }, ctx) => {
+			if (value.thingSettings !== undefined) {
+				contribution.set(
+					harnessSettings(
+						mergeCompactionSettings(value.fileFallback, value.thingSettings),
+					),
+				);
+				published.set(value.version);
+				return;
+			}
+			// Never leak posthorse.json over a gated or locked PosthorseSettingsKind policy.
+			if (value.version > 0) {
+				const allow = await fileConfig.allowFileFallback({}, ctx);
+				if (allow && value.version === targetVersion) {
+					contribution.set(harnessSettings(value.fileFallback));
+				}
+			}
 			published.set(value.version);
 		});
 		part.on(fileConfig.compaction, ({ value }) => {
@@ -248,12 +221,6 @@ export default defineFacet((host) => {
 			return {
 				ready: async (ctx) => {
 					await until(published, (current) => current >= version, ctx);
-					await until(
-						settings,
-						(value) =>
-							compactionApplied(value.compaction, contribution.value.compaction),
-						ctx,
-					);
 				},
 				again: againWhen<
 					string | number | boolean | null,
