@@ -680,32 +680,14 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			render(cards.get("get_context_remaining")?.value.card.summary?.(1, "later").message),
 			"checked context budget",
 		);
-		assert.match(
-			check(
-				"new_context",
-				{ handoff: "Read task.md.\nThen run the checks." },
-				"Reset requested.",
-				"agent",
-				"Requesting a fresh context",
-				"Requested a fresh context",
-			),
-			/<article\b.*Handoff.*Read task\.md\.\nThen run the checks\..*<\/article>/su,
-		);
-		assert.match(
-			check(
-				"new_context",
-				{},
-				"Reset requested.",
-				"agent",
-				"Requesting a fresh context",
-				"Requested a fresh context",
-			),
-			/No handoff provided/u,
-		);
 		for (const [locale, copy] of [
 			[
 				language,
 				{
+					requestingContext: "Requesting a fresh context",
+					requestedContext: "Requested a fresh context",
+					handoffHeading: "Handoff",
+					noHandoff: "No handoff provided",
 					searchingHistory: "Searching history for upload",
 					searchedHistory: "Searched history for upload",
 					twoMatches: "2 matches",
@@ -723,6 +705,10 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			[
 				german,
 				{
+					requestingContext: "Neuer Kontext wird angefordert",
+					requestedContext: "Neuen Kontext angefordert",
+					handoffHeading: "Übergabe",
+					noHandoff: "Keine Übergabe angegeben",
 					searchingHistory: "Verlauf wird nach upload durchsucht",
 					searchedHistory: "Verlauf nach upload durchsucht",
 					twoMatches: "2 Treffer",
@@ -739,6 +725,29 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			],
 		] as const) {
 			activeLanguage.set(locale);
+			const handoff = check(
+				"new_context",
+				{ handoff: "Read task.md.\nThen run the checks." },
+				"Reset requested.",
+				"agent",
+				copy.requestingContext,
+				copy.requestedContext,
+			);
+			assert.match(
+				handoff,
+				/<article\b.*>Read task\.md\.\nThen run the checks\.<.*<\/article>/su,
+			);
+			assert.ok(handoff.includes(`>${copy.handoffHeading}<`), handoff);
+			const emptyHandoff = check(
+				"new_context",
+				{},
+				"Reset requested.",
+				"agent",
+				copy.requestingContext,
+				copy.requestedContext,
+			);
+			assert.ok(emptyHandoff.includes(`>${copy.noHandoff}<`), emptyHandoff);
+
 			const search = check(
 				"history",
 				{ operation: "search", query: "upload", offset: 1_018 },
