@@ -3148,6 +3148,89 @@ await test("beforeRequest preserves Posthorse recovery record alongside provider
 				BACKGROUND_CONTEXT,
 			);
 			assert.deepEqual(secondInjected?.messages[3], injectedMsg);
+
+			// 2b. Tool exchange spanning the boundary (assistant toolCall before providerSummaryBoundary,
+			//     toolResult immediately after it): synthetic user recovery MUST NOT split toolCall/toolResult!
+			const splitToolMessages: Message[] = [
+				leadSystem,
+				fauxAssistantMessage([fauxToolCall("read", { path: "src/a.ts" }, { id: "tc-1" })], {
+					stopReason: "toolUse",
+				}),
+				boundarySystem,
+				{
+					role: "toolResult",
+					toolCallId: "tc-1",
+					toolName: "read",
+					content: [{ type: "text", text: "file contents" }],
+					isError: false,
+					timestamp: 2_600,
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: "AFTER_TOOL_RESULT_TURN" }],
+					timestamp: 3_000,
+				},
+			];
+			const splitInjected = await beforeRequestHandler(
+				{ messages: splitToolMessages },
+				liveApi,
+				BACKGROUND_CONTEXT,
+			);
+			assert.ok(splitInjected !== undefined);
+			assert.equal(splitInjected.messages.length, 6);
+			// Index 3 must stay the toolResult (adjacent to boundary/toolCall), recovery at index 4, next user at index 5!
+			assert.equal(splitInjected.messages[3]?.role, "toolResult");
+			assert.equal(splitInjected.messages[4]?.role, "user");
+			assert.ok(
+				JSON.stringify(splitInjected.messages[4].content).includes(AUTO_HANDOFF_PREFIX),
+			);
+			assert.ok(
+				JSON.stringify(splitInjected.messages[5]?.content).includes(
+					"AFTER_TOOL_RESULT_TURN",
+				),
+			);
+
+			// Also verify native-fallback path (no providerSummaryBoundary) never splits toolCall/toolResult
+			// when retainedNonSystemCount lands between assistant(toolCall) and its toolResult.
+			const nativeSplitMessages: Message[] = [
+				{ role: "system", content: "", timestamp: 2_500 },
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: `${DURABLE_SUMMARY_PREFIX}Native summary${DURABLE_SUMMARY_SUFFIX}`,
+						},
+					],
+					timestamp: 2_500,
+				},
+				fauxAssistantMessage([fauxToolCall("read", { path: "src/a.ts" }, { id: "tc-2" })], {
+					stopReason: "toolUse",
+				}),
+				{
+					role: "toolResult",
+					toolCallId: "tc-2",
+					toolName: "read",
+					content: [{ type: "text", text: "file contents" }],
+					isError: false,
+					timestamp: 2_600,
+				},
+			];
+			const nativeSplitInjected = await beforeRequestHandler(
+				{ messages: nativeSplitMessages },
+				liveApi,
+				BACKGROUND_CONTEXT,
+			);
+			assert.ok(nativeSplitInjected !== undefined);
+			assert.equal(nativeSplitInjected.messages.length, 5);
+			assert.equal(nativeSplitInjected.messages[2]?.role, "assistant");
+			assert.equal(nativeSplitInjected.messages[3]?.role, "toolResult");
+			assert.equal(nativeSplitInjected.messages[4]?.role, "user");
+			assert.ok(
+				JSON.stringify(nativeSplitInjected.messages[4].content).includes(
+					AUTO_HANDOFF_PREFIX,
+				),
+			);
 		};
 		faux.setResponses([fauxAssistantMessage("window turn done")]);
 		const windowTurn = await root.submit(
@@ -4415,6 +4498,90 @@ await test("buildDurableRecoveryRecord enriches working set, tool outcomes, and 
 	assert.ok(
 		wsSectionLen > 450,
 		`expected working set to spill into unused outcomes budget (>450 chars), got ${wsSectionLen}:\n${spilloverSummary}`,
+	);
+
+	// Many touched files + 1 long failing test under tight budget:
+	// Outcomes/failures must be packed BEFORE expanding working set so the failing test is NEVER dropped
+	// just to show extra file paths.
+	const longFailureText = `LONG_TEST_FAILURE: assertion mismatch in checkout pipeline ${"detail ".repeat(22).trim()}`;
+	const failureVsFilesMessages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: "Fix checkout tests" }],
+			timestamp: 700,
+		},
+		{
+			role: "assistant",
+			content: [
+				...manyFilesCalls,
+				fauxToolCall(
+					"bash",
+					{ command: "npm test -- checkout.test.ts" },
+					{ id: "mf-fail" },
+				),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 701,
+		},
+		...manyFilesCalls.map<DurableMessage>((call, idx) => ({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: "edit",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 702 + idx,
+		})),
+		{
+			role: "toolResult",
+			toolCallId: "mf-fail",
+			toolName: "bash",
+			content: [{ type: "text", text: longFailureText }],
+			isError: true,
+			timestamp: 730,
+		},
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "investigating failure" }],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 731,
+		},
+	];
+	// Header + input + scope is ~520 chars; maxChars: 840 leaves ~320 chars for files + failure,
+	// so half (~160 chars) is smaller than the ~235-char failure line, forcing outcome prioritization.
+	const failureVsFiles = buildDurableRecoveryRecord({
+		entries: [],
+		messages: failureVsFilesMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+		maxChars: 840,
+	});
+	assert.ok(failureVsFiles.length <= 840);
+	assert.ok(
+		failureVsFiles.includes("LONG_TEST_FAILURE: assertion mismatch in checkout pipeline"),
+		`expected long failing test to survive ahead of extra file paths, got:\n${failureVsFiles}`,
 	);
 });
 

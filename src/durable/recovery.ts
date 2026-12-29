@@ -351,6 +351,29 @@ function sectionCost(text: string | undefined): number {
 	return text === undefined || text === "" ? 0 : text.length + 2;
 }
 
+function packPrioritizingOutcomes(
+	rich: ReturnType<typeof analyzeDurableRichContext>,
+	remaining: number,
+	half: number,
+	fullOut: string | undefined,
+): readonly string[] {
+	const outHalfBudget = Math.min(MAX_TOOL_OUTCOMES_CHARS, Math.max(0, half - 2));
+	const initialOut =
+		(outHalfBudget > 0 ? rich.packToolOutcomes(outHalfBudget) : undefined) ?? fullOut;
+	const wsBudget = Math.min(
+		MAX_WORKING_SET_CHARS,
+		Math.max(0, remaining - sectionCost(initialOut) - 2),
+	);
+	const ws = wsBudget > 0 ? rich.packWorkingSet(wsBudget) : undefined;
+	const finalOutBudget = Math.min(
+		MAX_TOOL_OUTCOMES_CHARS,
+		Math.max(0, remaining - sectionCost(ws) - 2),
+	);
+	const finalOut =
+		(finalOutBudget > 0 ? rich.packToolOutcomes(finalOutBudget) : undefined) ?? initialOut;
+	return [ws, finalOut].filter((value): value is string => value !== undefined);
+}
+
 function packWorkingSetAndOutcomes(
 	rich: ReturnType<typeof analyzeDurableRichContext>,
 	remaining: number,
@@ -370,29 +393,19 @@ function packWorkingSetAndOutcomes(
 		return [fullWs, fullOut].filter((value): value is string => value !== undefined);
 	}
 	const half = Math.floor(remaining / 2);
-	if (wsCost <= half) {
-		const outBudget = Math.min(MAX_TOOL_OUTCOMES_CHARS, Math.max(0, remaining - wsCost - 2));
-		const out = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
-		return [fullWs, out].filter((value): value is string => value !== undefined);
-	}
 	if (outCost <= half) {
 		const wsBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, remaining - outCost - 2));
 		const ws = wsBudget > 0 ? rich.packWorkingSet(wsBudget) : undefined;
 		return [ws, fullOut].filter((value): value is string => value !== undefined);
 	}
-	const wsHalfBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, half - 2));
-	const initialWs = wsHalfBudget > 0 ? rich.packWorkingSet(wsHalfBudget) : undefined;
-	const outBudget = Math.min(
-		MAX_TOOL_OUTCOMES_CHARS,
-		Math.max(0, remaining - sectionCost(initialWs) - 2),
-	);
-	const finalOut = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
-	const finalWsBudget = Math.min(
-		MAX_WORKING_SET_CHARS,
-		Math.max(0, remaining - sectionCost(finalOut) - 2),
-	);
-	const finalWs = finalWsBudget > 0 ? rich.packWorkingSet(finalWsBudget) : initialWs;
-	return [finalWs, finalOut].filter((value): value is string => value !== undefined);
+	if (wsCost <= half) {
+		const outBudget = Math.min(MAX_TOOL_OUTCOMES_CHARS, Math.max(0, remaining - wsCost - 2));
+		const out = outBudget > 0 ? rich.packToolOutcomes(outBudget) : undefined;
+		if (out !== undefined || fullOut === undefined) {
+			return [fullWs, out].filter((value): value is string => value !== undefined);
+		}
+	}
+	return packPrioritizingOutcomes(rich, remaining, half, fullOut);
 }
 
 function packRichSections(

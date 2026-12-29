@@ -384,13 +384,30 @@ function skipLeadingSystemAndStandIn(messages: readonly Message[]): number {
 	return index;
 }
 
+function advancePastToolResults(messages: readonly Message[], start: number): number {
+	let index = start;
+	for (;;) {
+		let probe = index;
+		while (probe < messages.length && messages[probe]?.role === "system") {
+			probe += 1;
+		}
+		if (messages[probe]?.role !== "toolResult") {
+			return index;
+		}
+		index = probe + 1;
+		while (index < messages.length && messages[index]?.role === "toolResult") {
+			index += 1;
+		}
+	}
+}
+
 function recoveryInsertionIndex(
 	messages: readonly Message[],
 	retainedNonSystemCount: number,
 ): number {
 	const boundary = findProviderSummaryBoundary(messages);
 	if (boundary >= 0) {
-		return boundary + 1;
+		return advancePastToolResults(messages, boundary + 1);
 	}
 	let index = skipLeadingSystemAndStandIn(messages);
 	let skipped = 0;
@@ -400,7 +417,7 @@ function recoveryInsertionIndex(
 		}
 		index += 1;
 	}
-	return index;
+	return advancePastToolResults(messages, index);
 }
 
 async function buildCachedProviderRecovery(
