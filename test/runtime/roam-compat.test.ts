@@ -691,7 +691,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				{
 					user: "User",
 					assistant: "Assistant",
-					more: "More results available",
+					more: "More results available (offset 1020)",
 					noMatches: "No matching history entries",
 					noMatchesOnPage: "No matches on this page (2,222 total)",
 					pageRange: "Characters 5–8 of 2,222",
@@ -702,7 +702,7 @@ await test("Chord builds the worker and web facets, and renders registered trans
 				{
 					user: "Nutzer",
 					assistant: "Assistent",
-					more: "Weitere Ergebnisse verfügbar",
+					more: "Weitere Ergebnisse verfügbar (Offset 1020)",
 					noMatches: "Keine passenden Verlaufseinträge",
 					noMatchesOnPage: "Keine Treffer auf dieser Seite (2.222 insgesamt)",
 					pageRange: "Zeichen 5–8 von 2.222",
@@ -713,8 +713,8 @@ await test("Chord builds the worker and web facets, and renders registered trans
 			const t = messages.in(locale);
 			const search = check(
 				"history",
-				{ op: "search", query: "upload" },
-				"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=2 to continue.]",
+				{ op: "search", query: "upload", offset: 1_018 },
+				"- #42 [user]: upload a new test file\n- #38 [assistant]: upload succeeded\n[More matches available. Pass offset=1020 to continue.]",
 				"search",
 				t("searchingHistory", "upload"),
 				t("searchedHistory", "upload"),

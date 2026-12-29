@@ -88,6 +88,7 @@ export const messages = posthorse.messages({
 			id === "" ? "Read history entry" : `Read history entry ${id}`,
 		historyMatches: (n: number) => `${formatNumber(n)} ${n === 1 ? "match" : "matches"}`,
 		historyResults: "History search results",
+		moreHistoryMatches: (offset: string) => `More results available (offset ${offset})`,
 		noHistoryMatches: "No matching history entries",
 		noHistoryMatchesOnPage: (n: number) => `No matches on this page (${formatNumber(n)} total)`,
 		historyRole: (role: string) => historyRoles.get(role)?.en ?? role,
@@ -259,6 +260,7 @@ export const messages = posthorse.messages({
 			id === "" ? "Verlaufseintrag gelesen" : `Verlaufseintrag ${id} gelesen`,
 		historyMatches: (n: number) => `${formatNumber(n)} Treffer`,
 		historyResults: "Treffer im Verlauf",
+		moreHistoryMatches: (offset: string) => `Weitere Ergebnisse verfügbar (Offset ${offset})`,
 		noHistoryMatches: "Keine passenden Verlaufseinträge",
 		noHistoryMatchesOnPage: (n: number) =>
 			`Keine Treffer auf dieser Seite (${formatNumber(n)} insgesamt)`,

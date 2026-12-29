@@ -415,17 +415,17 @@ function historyLabel(call: CardCall, running: boolean): Label {
 
 function historySearchPage(output: string) {
 	if (/^No history entries match "[\s\S]*"\.$/u.test(output)) {
-		return { hits: [], more: false };
+		return { hits: [] };
 	}
 	const total = /^No matches at offset [\d,]+ \(([\d,]+) total\)\.$/u.exec(output)?.[1];
 	if (total !== undefined) {
-		return { hits: [], more: false, total: count(total) };
+		return { hits: [], total: count(total) };
 	}
 	const lines = output.split("\n");
-	const more = /^\[More matches available\. Pass offset=\d+ to continue\.\]$/u.test(
+	const nextOffset = /^\[More matches available\. Pass offset=(\d+) to continue\.\]$/u.exec(
 		lines.at(-1) ?? "",
-	);
-	if (more) {
+	)?.[1];
+	if (nextOffset !== undefined) {
 		lines.pop();
 	}
 	const hits = [];
@@ -436,7 +436,7 @@ function historySearchPage(output: string) {
 		}
 		hits.push({ id, role, excerpt });
 	}
-	return hits.length === 0 ? undefined : { hits, more };
+	return hits.length === 0 ? undefined : { hits, nextOffset };
 }
 
 function historyEntry(call: ToolCall) {
@@ -498,7 +498,9 @@ function HistorySearchDetail({ call }: { call: ToolCall }) {
 					))}
 				</ul>
 			)}
-			{page.more && <footer className={styles.meta}>{t("more")}</footer>}
+			{page.nextOffset !== undefined && (
+				<footer className={styles.meta}>{t("moreHistoryMatches", page.nextOffset)}</footer>
+			)}
 		</HistoryFileCard>
 	);
 }
