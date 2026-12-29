@@ -152,67 +152,72 @@ function applyEntryContribution(
 }
 
 function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId, ContextEdit> {
-	const edits = new Map<EntryId, ContextEdit>();
+	const entriesWithEdits: EntryRecord[] = [];
 	for (const group of groups) {
 		for (const entry of group) {
-			for (const edit of entry.edits ?? []) {
-				edits.set(edit.target, edit);
+			if (entry.edits !== undefined && entry.edits.length > 0) {
+				entriesWithEdits.push(entry);
 			}
+		}
+	}
+	entriesWithEdits.sort((left, right) => left.id - right.id);
+	const edits = new Map<EntryId, ContextEdit>();
+	for (const entry of entriesWithEdits) {
+		for (const edit of entry.edits ?? []) {
+			edits.set(edit.target, edit);
 		}
 	}
 	return edits;
 }
 
-async function scanCompactedPrefix(
+/**
+ * Walk the active window immediately preceding `head` in Durable's exact head-pointer semantics:
+ * when a prior head marker (`pi.compaction` / `pi.reset`) is encountered, continue walking back
+ * to `prior.head` so entries from its retained tail that are now leaving active context are kept,
+ * while ignoring nested older head markers and stopping before `prior.head`.
+ */
+async function scanActiveCompactionWindow(
 	api: HookApi,
-	firstKept: EntryId,
+	head: EntryRecord & { readonly head: EntryId },
 	context: PosthorseContext,
-): Promise<readonly EntryRecord[]> {
-	const reversed: EntryRecord[] = [];
+): Promise<{
+	readonly compacted: readonly EntryRecord[];
+	readonly retained: readonly EntryRecord[];
+}> {
+	const compactedReversed: EntryRecord[] = [];
+	const retainedReversed: EntryRecord[] = [];
+	let priorFirstKept: EntryId | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
 		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
 		for (const entry of page.items) {
-			if (entry.id >= firstKept) {
+			if (entry.id >= head.id) {
 				continue;
 			}
-			reversed.push(entry);
+			if (priorFirstKept !== undefined && entry.id < priorFirstKept) {
+				return {
+					compacted: compactedReversed.reverse(),
+					retained: retainedReversed.reverse(),
+				};
+			}
 			if (entry.head !== undefined) {
-				return reversed.reverse();
+				if (priorFirstKept === undefined) {
+					priorFirstKept = entry.head;
+					compactedReversed.push(entry);
+				}
+				continue;
+			}
+			if (entry.id >= head.head) {
+				retainedReversed.push(entry);
+			} else {
+				compactedReversed.push(entry);
 			}
 		}
 		if (page.next === undefined) {
-			return reversed.reverse();
-		}
-		cursor = page.next;
-	}
-}
-
-async function scanRetainedEntries(
-	api: HookApi,
-	firstKept: EntryId,
-	headId: EntryId,
-	context: PosthorseContext,
-): Promise<readonly EntryRecord[]> {
-	const retained: EntryRecord[] = [];
-	let cursor: Cursor | undefined;
-	for (;;) {
-		const page = await api.entries(
-			{ order: "ascending", minEntryId: firstKept },
-			SCAN_PAGE_SIZE,
-			cursor,
-			context,
-		);
-		for (const entry of page.items) {
-			if (entry.id >= headId) {
-				return retained;
-			}
-			if (entry.head === undefined) {
-				retained.push(entry);
-			}
-		}
-		if (page.next === undefined) {
-			return retained;
+			return {
+				compacted: compactedReversed.reverse(),
+				retained: retainedReversed.reverse(),
+			};
 		}
 		cursor = page.next;
 	}
@@ -313,14 +318,14 @@ async function buildCachedProviderRecovery(
 	roamInputHelpers: RoamInputHelpers | undefined,
 	context: PosthorseContext,
 ): Promise<{ readonly entry: CachedProviderRecovery; readonly cacheable: boolean }> {
-	const [compactedEntries, retainedEntries, postCut, notesIndex] = await Promise.all([
-		scanCompactedPrefix(api, head.head, context),
-		scanRetainedEntries(api, head.head, head.id, context),
+	const [window, postCut, notesIndex] = await Promise.all([
+		scanActiveCompactionWindow(api, head, context),
 		loadPostCutEditEntries(api, head.head, context),
 		composition.notesAvailable && negotiated.registerNotesTool
 			? loadNotesIndexSnapshot(api, docs, head.head, context)
 			: Promise.resolve(undefined),
 	]);
+	const { compacted: compactedEntries, retained: retainedEntries } = window;
 	const edits = collectEdits([compactedEntries, retainedEntries, postCut.entries]);
 	const compactedMessages = compactedEntries.flatMap((entry) =>
 		applyEntryContribution(entry, edits.get(entry.id)),

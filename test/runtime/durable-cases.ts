@@ -3157,13 +3157,125 @@ await test("beforeRequest preserves Posthorse recovery record alongside provider
 		await windowTurn.wait(BACKGROUND_CONTEXT);
 		assert.equal(ranWindowChecks, true);
 
-		// 3. Provider-summary-failure -> native text fallback (no providerSummary stored on head,
-		//    generic DURABLE_SUMMARY_PREFIX in head.model) STILL gets Posthorse companion recovery live!
+		// 3. Second rollover with provider-summary-failure -> native text fallback (no providerSummary stored on head2,
+		//    generic DURABLE_SUMMARY_PREFIX in head2.model):
+		//    - Must inject Posthorse companion recovery live.
+		//    - Must walk back through rollover #1's retained tail (retainedEntry + tool touches/errors) that is now
+		//      leaving active context for the first time, plus entries between rollover #1 and rollover #2.
+		//    - Must NOT leak entries already compacted before rollover #1 (OWNER_INTENT_BEFORE_PROVIDER_SUMMARY).
 		onLiveBeforeRequest = undefined;
 		await root.commit(async (tx) => {
 			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "ROLLOVER_1_RETAINED_TAIL_INTENT" }],
+						timestamp: 3_100,
+					},
+				],
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.assistant",
+				model: [
+					{
+						role: "assistant",
+						content: [
+							fauxToolCall(
+								"edit",
+								{ path: "src/retained-tail-target.ts" },
+								{ id: "rt-edit" },
+							),
+							fauxToolCall("bash", { command: "npm test" }, { id: "rt-bash" }),
+						],
+						api: "faux",
+						provider: "faux",
+						model: "faux-1",
+						usage: {
+							input: 10,
+							output: 10,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 20,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: 3_110,
+					},
+				],
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.toolResult",
+				model: [
+					{
+						role: "toolResult",
+						toolCallId: "rt-edit",
+						toolName: "edit",
+						content: [{ type: "text", text: "updated" }],
+						isError: false,
+						timestamp: 3_120,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "rt-bash",
+						toolName: "bash",
+						content: [{ type: "text", text: "RETAINED_TAIL_FAILURE: checksum error" }],
+						isError: true,
+						timestamp: 3_121,
+					},
+				],
+			});
+		}, BACKGROUND_CONTEXT);
+		// Commit rollover #1 keeping the new retained-tail entries alive, then an entry between rollovers,
+		// then rollover #2 (native text fallback) cutting past both rollover #1's retained tail and the new turn.
+		const entriesBeforeR1 = await allEntries(root);
+		const r1RetainedStart = entriesBeforeR1.find(
+			(entry) =>
+				entry.kind === "pi.user" &&
+				JSON.stringify(entry.model).includes("ROLLOVER_1_RETAINED_TAIL_INTENT"),
+		);
+		assert.ok(r1RetainedStart !== undefined);
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
 				kind: CompactionEntry.kind,
-				head: retainedEntry.id,
+				head: r1RetainedStart.id,
+				data: {
+					reason: "threshold",
+					providerSummary: [
+						{
+							type: "providerSummary",
+							provider: "openai-responses",
+							mode: "window",
+							boundaryEntry: r1RetainedStart.id,
+							payload,
+							leadingDeclarations: [],
+						},
+					],
+				},
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "BETWEEN_ROLLOVERS_OWNER_INTENT" }],
+						timestamp: 3_500,
+					},
+				],
+			});
+			const secondRetained = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "ROLLOVER_2_KEPT_TAIL" }],
+						timestamp: 3_800,
+					},
+				],
+			});
+			await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: secondRetained.id,
 				model: [
 					{
 						role: "user",
@@ -3199,8 +3311,16 @@ await test("beforeRequest preserves Posthorse recovery record alongside provider
 		);
 		assert.ok(companion !== undefined, "expected companion recovery on native fallback");
 		const fallbackText = JSON.stringify(companion.content);
-		assert.ok(fallbackText.includes("OWNER_INTENT_BEFORE_PROVIDER_SUMMARY"), fallbackText);
+		assert.ok(fallbackText.includes("ROLLOVER_1_RETAINED_TAIL_INTENT"), fallbackText);
+		assert.ok(fallbackText.includes("src/retained-tail-target.ts"), fallbackText);
+		assert.ok(fallbackText.includes("RETAINED_TAIL_FAILURE: checksum error"), fallbackText);
+		assert.ok(fallbackText.includes("BETWEEN_ROLLOVERS_OWNER_INTENT"), fallbackText);
 		assert.ok(fallbackText.includes("plan.md"), fallbackText);
+		assert.equal(
+			fallbackText.includes("OWNER_INTENT_BEFORE_PROVIDER_SUMMARY"),
+			false,
+			`must not leak entries compacted before rollover #1:\n${fallbackText}`,
+		);
 		assert.ok(
 			liveFallbackMessages.some(
 				(message) =>
