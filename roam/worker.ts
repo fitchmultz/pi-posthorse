@@ -187,9 +187,10 @@ export default defineFacet((host) => {
 		};
 
 		part.on(wanted, ({ value }) => {
-			if (value.settings !== undefined) {
-				contribution.set(value.settings);
+			if (value.settings === undefined) {
+				return;
 			}
+			contribution.set(value.settings);
 			published.set(value.version);
 		});
 		part.on(fileConfig.compaction, ({ value }) => {

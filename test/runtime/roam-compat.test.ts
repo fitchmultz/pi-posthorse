@@ -20,6 +20,7 @@ import type {
 	ToolCardEntry,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { TestHarness, TestServer } from "@earendil-works/pi-roam/v1/testing";
+import type { ThingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { peerSkipReason, versionAtLeast } from "../pi-loader.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
@@ -2561,5 +2562,159 @@ await test("PosthorseSettingsKind overrides posthorse.json live, supports worksp
 		assert.deepEqual(server.errors, []);
 	} finally {
 		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
+await test("worker thingHarness ready() stays pending while policy fallback is held and resolves once settled", async (roam) => {
+	const { api } = roam;
+	const { ids, testServer } = roam.testing;
+	const { AgentKind } = await import("@earendil-works/pi-roam/v1/sessions");
+	const { HarnessPlugins, HarnessSettings, SessionHarness, ThingHarnessParts } =
+		await import("@earendil-works/pi-roam/v1/worker/harness");
+	const { PosthorseFileSettings, PosthorseSettingsKind } = await import("../../roam/own.ts");
+	const { default: workerFacet } = await import("../../roam/worker.ts");
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-hold-"));
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	const workspaceId = ids.workspace("hold-test");
+	const agentThingId = ids.thing("hold-agent", AgentKind);
+	let objects: Parameters<NonNullable<ThingHarness["part"]>>[1] | undefined;
+	let setFallback:
+		| ((
+				next:
+					| { readonly kind: "hold" }
+					| {
+							readonly kind: "apply";
+							readonly compaction: { enabled?: boolean; reserveTokens?: number };
+					  },
+		  ) => void)
+		| undefined;
+	let server: TestServer | undefined;
+	try {
+		server = await testServer(
+			{
+				dataDir: tempRoot,
+				plugins: [],
+				facets: [
+					{
+						name: "pi.harness",
+						facet: api.defineFacet((registry) => {
+							api.contribute(registry, "test.harness.objects", (part) => {
+								objects = {
+									here: part.get(api.Workspace, { workspace: workspaceId }),
+									agent: part.get(AgentKind.contract, {
+										workspace: workspaceId,
+										thing: agentThingId,
+									}),
+									given: async () => "not-given" as const,
+								};
+							});
+							registry.serve(HarnessPlugins, {
+								compose: (table, context) =>
+									api.collectedByKey(
+										table,
+										(item) => item.name,
+										(conflict) => context.report(conflict),
+									),
+							});
+							registry.serve(HarnessSettings, {
+								compose: (table) => {
+									const compaction = table.find(
+										(item) => item.value.compaction !== undefined,
+									)?.value.compaction;
+									return compaction === undefined ? {} : { compaction };
+								},
+							});
+							registry.serve(SessionHarness, {
+								compose: () => undefined,
+							});
+							registry.serve(ThingHarnessParts, {
+								compose: (table, context) =>
+									api.collectedByKey(
+										table,
+										(entry) => entry.kind,
+										(conflict) => context.report(conflict),
+									),
+							});
+						}),
+					},
+					{
+						name: "posthorse.server",
+						facet: api.defineFacet((registry) => {
+							registry.serve(
+								PosthorseFileSettings,
+								(_params, _principal, _admitted, own) => {
+									const compactionState = own.writable<{
+										readonly enabled?: boolean;
+										readonly reserveTokens?: number;
+									}>({});
+									const fallbackState = own.writable<
+										| { readonly kind: "hold" }
+										| {
+												readonly kind: "apply";
+												readonly compaction: {
+													readonly enabled?: boolean;
+													readonly reserveTokens?: number;
+												};
+										  }
+									>({ kind: "hold" });
+									setFallback = (next) => {
+										fallbackState.set(next);
+									};
+									return {
+										compaction: own.derive(
+											[compactionState],
+											([value]) => value,
+										),
+										fallback: own.derive([fallbackState], ([value]) => value),
+									};
+								},
+								{ admit: () => api.constant(api.allow({})) },
+							);
+						}),
+					},
+					{ name: "posthorse", facet: workerFacet },
+				],
+			},
+			ctx,
+		);
+
+		const parts = await server.host.registry(ThingHarnessParts, ctx);
+		await api.until(parts, (table) => table.has(PosthorseSettingsKind.name), ctx);
+		const entry = parts.value.get(PosthorseSettingsKind.name)?.value;
+		assert.ok(entry?.part);
+		assert.ok(objects);
+
+		const settings = await server.host.registry(HarnessSettings, ctx);
+		const applied = entry.part([], objects);
+		const ready = applied.ready;
+		assert.ok(ready);
+
+		let readySettled = false;
+		const readyPromise = (async () => {
+			await ready(ctx);
+			readySettled = true;
+		})();
+		await new Promise<void>((done) => {
+			setTimeout(done, 40);
+		});
+		assert.equal(
+			readySettled,
+			false,
+			"ready() must remain pending while policy fallback is held",
+		);
+
+		assert.ok(setFallback);
+		setFallback({
+			kind: "apply",
+			compaction: { enabled: false, reserveTokens: 50_000 },
+		});
+		await readyPromise;
+		assert.equal(readySettled, true);
+		assert.equal(settings.value.compaction?.enabled, false);
+		assert.equal(settings.value.compaction.reserveTokens, 50_000);
+		assert.deepEqual(server.errors, []);
+	} finally {
+		await teardownRoamTest(undefined, server, bounded, tempRoot);
 	}
 });
