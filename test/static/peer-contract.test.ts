@@ -5,6 +5,8 @@ import {
 	DURABLE_SUMMARY_PREFIX,
 	DURABLE_SUMMARY_SUFFIX,
 	MAX_SEARCH_LIMIT,
+	PROVIDER_SUMMARY_MODES,
+	isProviderSummaryMode,
 	stripDurableSummaryEnvelope,
 	validateRelativeNotePath,
 } from "../../src/core-contracts.ts";
@@ -22,16 +24,32 @@ await test("the v1 protocol rejects unknown hosts, versions, and malformed capab
 	assert.equal(POSTHORSE_CAPABILITIES_REQUEST, "pi-posthorse:capabilities:request");
 	assert.equal(POSTHORSE_CAPABILITIES_REPLY, "pi-posthorse:capabilities:reply");
 	const base = createDefaultPeerCapabilities("coding-agent");
+	const sparseToolNames = ["search", "read"];
+	sparseToolNames.length = 3;
 	for (const value of [
 		null,
 		{},
 		{ ...base, protocol: "posthorse-peer@2" },
 		{ ...base, hostKind: "unknown" },
 		{ ...base, history: { owner: "host", toolNames: [1] } },
+		{ ...base, history: { owner: "host", toolNames: sparseToolNames } },
+		{ ...base, history: { owner: "host", toolNames: [""] } },
+		{ ...base, history: { owner: "host", toolNames: [" \t"] } },
+		{ ...base, history: { owner: "host", toolNames: ["read"], codeModeNamespace: " " } },
 		{ ...base, compaction: { providerSummary: "maybe" } },
 		{ ...base, handoff: { owner: "host", toolName: "reset" } },
+		{ ...base, handoff: { owner: "host", toolName: "\t", mode: "direct" } },
 		{ ...base, notes: { owner: "unexpected" } },
+		{ ...base, notes: { owner: "host", toolName: "" } },
+		{ ...base, sectionKey: " " },
 		{ ...base, contextBudget: { enabled: 1 } },
+		{ ...base, contextBudget: { contextWindow: 0 } },
+		{ ...base, contextBudget: { contextWindow: -100 } },
+		{ ...base, contextBudget: { contextWindow: 100.5 } },
+		{ ...base, contextBudget: { reserveTokens: -1 } },
+		{ ...base, contextBudget: { reserveTokens: 1.5 } },
+		{ ...base, contextBudget: { keepRecentTokens: -1 } },
+		{ ...base, contextBudget: { keepRecentTokens: 1.5 } },
 	]) {
 		assert.throws(() => assertSupportedPeerProtocol(value), /Posthorse peer/u);
 		assert.throws(
@@ -39,6 +57,12 @@ await test("the v1 protocol rejects unknown hosts, versions, and malformed capab
 			/Posthorse peer/u,
 		);
 	}
+	assert.doesNotThrow(() =>
+		assertSupportedPeerProtocol({
+			...base,
+			contextBudget: { contextWindow: 100, reserveTokens: 0, keepRecentTokens: 0 },
+		}),
+	);
 });
 
 await test("coding-agent owns the four tools; only it may persist a provider block", () => {
@@ -62,6 +86,13 @@ await test("coding-agent owns the four tools; only it may persist a provider blo
 	assert.equal(
 		negotiatePosthorseComposition({ ...base, compaction: { providerSummary: "unsupported" } })
 			.providerSummaryEnabled,
+		false,
+	);
+	assert.equal(
+		negotiatePosthorseComposition({
+			...base,
+			compaction: { mode: "off", providerSummary: "persist-block" },
+		}).providerSummaryEnabled,
 		false,
 	);
 	for (const hostKind of ["durable", "roam", "coding-agent-tool-host"] as const) {
@@ -113,6 +144,16 @@ await test("Roam delegates context, Durable accepts host ownership, and tool hos
 	}
 });
 
+await test("negotiated history delegates are independent of the peer input", () => {
+	const toolNames = ["search", "read"];
+	const negotiated = negotiatePosthorseComposition({
+		...createDefaultPeerCapabilities("coding-agent"),
+		history: { owner: "host", toolNames },
+	});
+	toolNames.splice(0, 2, "replacement");
+	assert.deepEqual(negotiated.historyDelegateTools, ["search", "read"]);
+});
+
 await test("portable paths exclude private scopes, metadata, and non-relative spellings", () => {
 	assert.equal(DEFAULT_SEARCH_LIMIT, 20);
 	assert.equal(MAX_SEARCH_LIMIT, 100);
@@ -133,11 +174,15 @@ await test("portable paths exclude private scopes, metadata, and non-relative sp
 		"a//b",
 		"a/",
 		".forks/a",
+		"a/.FORKS/b",
 		"a/.posthorse-secret",
+		"a/.POSTHORSE-secret",
+		"a/\ud800.md",
+		"a/\udc00.md",
 	]) {
 		assert.equal(validateRelativeNotePath(path).ok, false, JSON.stringify(path));
 	}
-	for (const path of ["active/plan ①.md", "K:note", "ſ:note"]) {
+	for (const path of ["active/plan ①.md", "active/🚀.md", "K:note", "ſ:note"]) {
 		assert.deepEqual(validateRelativeNotePath(path), { ok: true, path });
 	}
 });
@@ -146,7 +191,26 @@ await test("only a complete Durable summary envelope is removed", () => {
 	const body = " text\n</summary>\n";
 	const text = `${DURABLE_SUMMARY_PREFIX}${body}${DURABLE_SUMMARY_SUFFIX}`;
 	assert.deepEqual(stripDurableSummaryEnvelope(text), { wrapped: true, body });
-	for (const raw of [body, `${DURABLE_SUMMARY_PREFIX}partial`, `${text} trailing`]) {
+	assert.deepEqual(
+		stripDurableSummaryEnvelope(`${DURABLE_SUMMARY_PREFIX}${DURABLE_SUMMARY_SUFFIX}`),
+		{ wrapped: true, body: "" },
+	);
+	for (const raw of [
+		body,
+		`${DURABLE_SUMMARY_PREFIX}partial`,
+		`${DURABLE_SUMMARY_PREFIX}</summary>`,
+		`${text} trailing`,
+	]) {
 		assert.deepEqual(stripDurableSummaryEnvelope(raw), { wrapped: false, body: raw });
+	}
+});
+
+await test("provider-summary settings recognize only the four host modes", () => {
+	assert.deepEqual(PROVIDER_SUMMARY_MODES, ["off", "auto", "prefix", "window"]);
+	for (const value of PROVIDER_SUMMARY_MODES) {
+		assert.equal(isProviderSummaryMode(value), true);
+	}
+	for (const value of ["on", "Auto", "", null, undefined, true, 1]) {
+		assert.equal(isProviderSummaryMode(value), false);
 	}
 });

@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { MIN_PAGE_CHARS, prepareHistoryArguments } from "../../src/core-contracts.ts";
 import { forkScope } from "../../src/note-scopes.ts";
+import { PageReservations } from "../../src/paging.ts";
+import { pageEnd } from "../../src/text-boundaries.ts";
 import { requireValue, record, stringValue } from "../harness.ts";
 import { Check } from "typebox/value";
 import {
@@ -19,6 +22,25 @@ import {
 	run,
 	usageContext,
 } from "../posthorse-helpers.ts";
+
+await test("page ends clamp to the text and advance by a whole code point", () => {
+	for (const [text, start, requestedEnd, expected] of [
+		["a🚀", 0, 0, 1],
+		["🚀", 0, 0, 2],
+		["🚀", 0, 1, 2],
+		["a🚀b", 0, 2, 1],
+		["a", 0, 0, 1],
+		["abcdef", 5, 2, 6],
+		["a", 0, -5, 1],
+		["🚀", -3, 12, 2],
+		["a", 5, 1, 1],
+		["", 0, 0, 0],
+	] as const) {
+		const end = pageEnd(text, start, requestedEnd);
+		assert.equal(end, expected, JSON.stringify({ text, start, requestedEnd }));
+		assert.ok(text.slice(Math.max(0, start), end).isWellFormed());
+	}
+});
 
 await test("notes and history page whole code points with lossless continuation offsets", async (t) => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "unicode-pages-")));
@@ -665,6 +687,28 @@ await test("past-end offsets on notes list, search, read, and history read retur
 			toolText(await run(tools, "notes", { op: "list", offset: listBodyLen }, context)),
 			`Offset ${listBodyLen} is at or past the end (${listBodyLen} chars); no more entries. Restart with offset 0.`,
 		);
+		const pastList = await run(
+			tools,
+			"notes",
+			{ op: "list", offset: listBodyLen + 10 },
+			context,
+		);
+		assert.equal(pastList.details, undefined);
+		assert.equal(
+			toolText(pastList),
+			`Offset ${listBodyLen + 10} is at or past the end (${listBodyLen} chars); no more entries. Restart with offset 0.`,
+		);
+		const emptySearch = await run(
+			tools,
+			"notes",
+			{ op: "search", query: "unmatched", offset: 10 },
+			context,
+		);
+		assert.equal(emptySearch.details, undefined);
+		assert.equal(
+			toolText(emptySearch),
+			"Offset 10 is at or past the end (0 chars); no more entries. Restart with offset 0.",
+		);
 
 		const searched = toolText(
 			await run(tools, "notes", { op: "search", query: "hello" }, context),
@@ -740,6 +784,44 @@ await test("past-end offsets on notes list, search, read, and history read retur
 	}
 });
 
+await test("a tightly budgeted notes search reserves space for its final truncation notice", async () => {
+	const { context: base } = await setup();
+	const context = usageContext(base, 100_000, 99_000, 16_384, false);
+	const pages = new PageReservations(() => 0);
+	const body = "a.md:1: ".padEnd(MIN_PAGE_CHARS, "a");
+	const notice = "\n[Search truncated at offset 40,000; refine the query to see more matches.]";
+	const page = {
+		kind: "notes-search" as const,
+		rows: [body],
+		notices: [],
+		skipped: 0,
+		maxRows: 20,
+		empty: "No notes match.",
+		offsetLimit: 40_000,
+		truncated: true,
+		more: true,
+	};
+	const first = pages.notes(context, { ...page, offset: 0 });
+	assert.equal(first.details?.kind, "notes-search");
+	assert.equal(first.details.truncated, true);
+	assert.equal(first.details.more, true);
+	const end = MIN_PAGE_CHARS - notice.length;
+	assert.deepEqual(first.details.page, { offset: 0, end, total: body.length });
+	assert.deepEqual(first.content, [
+		{
+			type: "text",
+			text: `${body.slice(0, end)}\n[chars 0-${end}; more matches follow; continue with offset ${end}]`,
+		},
+	]);
+
+	const final = pages.notes(context, { ...page, offset: end });
+	assert.equal(final.details?.kind, "notes-search");
+	assert.equal(final.details.truncated, true);
+	assert.equal(final.details.more, undefined);
+	assert.deepEqual(final.details.page, { offset: end, end: body.length, total: body.length });
+	assert.deepEqual(final.content, [{ type: "text", text: `${body.slice(end)}${notice}` }]);
+});
+
 await test("notes, history, and new_context tool schemas disallow unknown extra properties", async () => {
 	const { toolDefinitions } = await setup();
 	const byName = new Map(toolDefinitions.map((tool) => [tool.name, tool]));
@@ -771,4 +853,10 @@ await test("notes, history, and new_context tool schemas disallow unknown extra 
 		assert.equal(Check(schema, valid), true, `${name} accepts valid input`);
 		assert.equal(Check(schema, invalid), false, `${name} rejects extra properties`);
 	}
+	const history = requireValue(byName.get("history")?.parameters);
+	const args = { op: "search", query: "needle", operation: undefined };
+	assert.equal(Check(history, args), false);
+	const prepared = prepareHistoryArguments(args);
+	assert.deepEqual(prepared, { op: "search", query: "needle" });
+	assert.equal(Check(history, prepared), true);
 });

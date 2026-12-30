@@ -17,9 +17,45 @@ export function caret(expanded: boolean): "▸" | "▾" {
 	return expanded ? "▾" : "▸";
 }
 
+function stripControlStrings(value: string): string {
+	// Find the last terminators once so a run of unterminated openers cannot rescan the suffix.
+	const lastST = Math.max(value.lastIndexOf("\x1b\\"), value.lastIndexOf("\x9c"));
+	const lastBell = value.lastIndexOf("\x07");
+	const lastEnd = Math.max(lastST, lastBell);
+	if (lastEnd < 0) {
+		return value;
+	}
+	let result = "";
+	let from = 0;
+	let start = -1;
+	let acceptsBell = false;
+	for (const { 0: token, index } of value.matchAll(/\x1b[\]_PX^\\]|[\x07\x90\x98\x9c-\x9f]/g)) {
+		if (index > lastEnd) {
+			break;
+		}
+		const st = token === "\x1b\\" || token === "\x9c";
+		if (st || token === "\x07") {
+			if (start >= 0 && (st || acceptsBell)) {
+				result += value.slice(from, start);
+				from = index + token.length;
+				start = -1;
+			}
+		} else if (start < 0) {
+			// In addition to ST, terminals accept BEL for OSC and APC.
+			acceptsBell = /^(?:\x1b[\]_]|[\x9d\x9f])$/.test(token);
+			if (index < lastST || (acceptsBell && index < lastBell)) {
+				start = index;
+			}
+		}
+	}
+	return result + value.slice(from);
+}
+
 export function clean(value: string): string {
-	// Tool previews must not execute terminal controls or Unicode interlinear annotations.
-	return stripTerminalSequences(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\ufff9-\ufffb]/g, "");
+	return stripControlStrings(value.toWellFormed()).replace(
+		/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\p{Bidi_Control}\ufff9-\ufffb]/gu,
+		"",
+	);
 }
 
 export function argsOf(value: unknown): Readonly<Record<string, unknown>> {
@@ -50,7 +86,8 @@ export function textOf(content: unknown): string {
 }
 
 export function textBlock(text: string, theme: Theme, color: OutputColor = "toolOutput"): Text {
-	return new Text(text.length > 0 ? theme.fg(color, clean(text)) : "", 0, 0);
+	const cleaned = clean(text);
+	return new Text(cleaned.length > 0 ? theme.fg(color, cleaned) : "", 0, 0);
 }
 
 /**
@@ -67,14 +104,17 @@ export function leadingRows(
 	const head = clean(text)
 		.split("\n", count + 1)
 		.join("\n");
+	if (head.length === 0) {
+		return () => [];
+	}
 	const segments = graphemes.segment(head);
 	const wrap = (width: number): readonly string[] => {
 		for (let limit = (count + 1) * width + 1024; ; limit *= 2) {
 			// pi-tui wraps greedily by grapheme, so text cut between graphemes wraps like the
 			// whole text in every row but its last.
 			const end = segments.containing(limit)?.index ?? head.length;
-			const prefix = theme.fg(color, head.slice(0, end));
-			const rows = new Text(text.length > 0 ? prefix : "", 0, 0).render(width);
+			const rows =
+				end > 0 ? new Text(theme.fg(color, head.slice(0, end)), 0, 0).render(width) : [];
 			if (end === head.length || rows.length > count) {
 				return rows;
 			}
