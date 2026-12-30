@@ -13,7 +13,9 @@ One JSON object per run on stdout.
 """
 
 import json
+import posixpath
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -28,46 +30,195 @@ from table import (
 )
 
 MESSAGE = re.compile(r"^tests: \d+ passed$")
-NARROWING = {"-k", "-m", "--lf", "--last-failed", "--ff", "--failed-first"}
+NARROWING = {
+    "-k",
+    "-m",
+    "--lf",
+    "--last-failed",
+    "--ff",
+    "--failed-first",
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "--collect-only",
+    "--co",
+    "-x",
+    "--exitfirst",
+    "--maxfail",
+    "-h",
+    "--help",
+    "--version",
+    "-V",
+    "--fixtures",
+    "--markers",
+}
+NARROWING_PREFIXES = (
+    "-k",
+    "-m",
+    "--ignore=",
+    "--ignore-glob=",
+    "--deselect=",
+    "--maxfail=",
+)
+VALUE_OPTIONS = {
+    "-c",
+    "-o",
+    "-p",
+    "-W",
+    "-n",
+    "-r",
+    "--tb",
+    "--rootdir",
+    "--basetemp",
+    "--timeout",
+    "--json-report-file",
+    "--junitxml",
+    "--cov",
+    "--durations",
+    "--log-cli-level",
+}
+ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+PYTHON_BIN = re.compile(r"(^|/)python3?(\.\d+)?$")
+REDIR_OP = re.compile(r"^(?:[<>]+|>&|&>>?|<>)$")
+SEG_SEP = re.compile(r"^(?:[;|&]+|\n+)$")
+
+
+def _tokenize_shell(command: str) -> list[str]:
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = "#"
+    try:
+        return list(lex)
+    except ValueError:
+        return re.sub(
+            r"(&&|\|\||[;|&<>]+|\n)",
+            r" \1 ",
+            command.replace('"', " ").replace("'", " "),
+        ).split()
+
+
+def _split_segments(tokens: list[str]) -> list[list[str]]:
+    segments: list[list[str]] = []
+    current: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if REDIR_OP.fullmatch(tok):
+            if current and current[-1].isdigit():
+                current.pop()
+            i += 2
+            continue
+        if SEG_SEP.fullmatch(tok):
+            if current:
+                segments.append(current)
+                current = []
+            i += 1
+            continue
+        current.append(tok)
+        i += 1
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _cd_target(cwd: str, target: str) -> str:
+    cleaned = target.strip("/")
+    if not cleaned or cleaned in (".", "repo", "testbed"):
+        return ""
+    if target.startswith("/testbed/"):
+        cleaned = target.removeprefix("/testbed/").strip("/")
+        cwd = ""
+    elif cleaned.startswith("repo/"):
+        cleaned = cleaned.removeprefix("repo/").strip("/")
+        cwd = ""
+    combined = posixpath.normpath(posixpath.join(cwd, cleaned))
+    return "" if combined == "." else combined
+
+
+def _is_whole_suite_pytest_args(args: list[str], test_dir: str, cwd: str) -> bool:
+    if cwd:
+        return False
+    test_dir = test_dir.strip("/")
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in NARROWING or "::" in token:
+            return False
+        if token.startswith(NARROWING_PREFIXES):
+            return False
+        if (
+            token.startswith("-")
+            and not token.startswith("--")
+            and not token.startswith(("-r", "-o", "-p", "-W", "-c", "-n", "-l"))
+            and any(flag in token[1:] for flag in ("x", "k", "m", "h"))
+        ):
+            return False
+        if token in VALUE_OPTIONS:
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        cleaned = token.removeprefix("./").strip("/")
+        if cleaned == test_dir or cleaned in ("", "."):
+            continue
+        if token.endswith(".py") or (test_dir and cleaned.startswith(test_dir + "/")):
+            return False
+    return True
 
 
 def whole_suite(command: str, test_dir: str) -> bool:
     if "pytest" not in command:
         return False
-    tokens = re.sub(
-        r"([;|&<>]+)", r" \1 ", command.replace('"', " ").replace("'", " ")
-    ).split()
-    start = next(
-        (
-            i
-            for i, token in enumerate(tokens)
-            if token.endswith("pytest")
-            and (
-                i == 0
-                or tokens[i - 1].endswith("envrun")
-                or tokens[i - 1] == "-m"
-                or re.fullmatch(r"[;|&]+", tokens[i - 1])
-            )
-        ),
-        None,
-    )
-    if start is None:
-        return False
-    test_dir = test_dir.strip("/")
-    for token in tokens[start + 1 :]:
-        if re.fullmatch(r"[;|&<>]+", token):
-            break
-        if token in NARROWING or "::" in token:
-            return False
-        if not token.startswith("-") and (
-            token.endswith(".py")
-            or (
-                token.strip("/") != test_dir
-                and token.strip("/").startswith(test_dir + "/")
-            )
+    cwd = ""
+    for segment in _split_segments(_tokenize_shell(command)):
+        if not segment:
+            continue
+        if segment[0] == "cd":
+            cwd = _cd_target(cwd, segment[1] if len(segment) > 1 else "")
+            continue
+        idx = 0
+        while idx < len(segment) and ENV_ASSIGN.fullmatch(segment[idx]):
+            idx += 1
+        if idx >= len(segment):
+            continue
+        seg_cwd = cwd
+        if segment[idx].endswith("envrun"):
+            rest = segment[idx + 1 :]
+            if len(rest) == 1:
+                if whole_suite(rest[0], test_dir):
+                    return True
+                continue
+            segment = rest
+            idx = 0
+            seg_cwd = ""
+            while idx < len(segment) and ENV_ASSIGN.fullmatch(segment[idx]):
+                idx += 1
+            if idx >= len(segment):
+                continue
+        if segment[idx] == "env" or segment[idx].endswith("/env"):
+            idx += 1
+            while idx < len(segment) and (
+                segment[idx].startswith("-") or ENV_ASSIGN.fullmatch(segment[idx])
+            ):
+                idx += 2 if segment[idx] == "-u" else 1
+            if idx >= len(segment):
+                continue
+        cmd = segment[idx]
+        if cmd == "pytest" or cmd.endswith("/pytest"):
+            if _is_whole_suite_pytest_args(segment[idx + 1 :], test_dir, seg_cwd):
+                return True
+        elif (
+            PYTHON_BIN.search(cmd)
+            and idx + 2 < len(segment)
+            and segment[idx + 1] == "-m"
+            and segment[idx + 2] == "pytest"
+            and _is_whole_suite_pytest_args(segment[idx + 3 :], test_dir, seg_cwd)
         ):
-            return False
-    return True
+            return True
+    return False
 
 
 def run_row(run_dir: Path) -> dict[str, object]:
@@ -123,13 +274,17 @@ def run_row(run_dir: Path) -> dict[str, object]:
     log = history.stdout if history.returncode == 0 else ""
     commits = [
         (parse_time(line.split("\t", 1)[0]), line.split("\t", 1)[1])
-        for line in log.splitlines()[1:]
+        for line in log.splitlines()
+        if "\t" in line
     ]
     by_position = {}
     for index, at in enumerate(full_runs):
         until = full_runs[index + 1] if index + 1 < len(full_runs) else None
+        at_sec = at.replace(microsecond=0)
         kept = any(
-            at <= when and (until is None or when < until) and MESSAGE.match(message)
+            at_sec <= when
+            and (until is None or when < until)
+            and MESSAGE.match(message)
             for when, message in commits
         )
         position = sum(boundary < at for boundary in boundaries)
@@ -152,7 +307,7 @@ def run_row(run_dir: Path) -> dict[str, object]:
         "kept_by_boundaries_before": {
             str(k): v for k, v in sorted(by_position.items())
         },
-        "test_files_changed": len(stops[-1].get("test_files_changed", [])),
+        "test_files_changed": len(stops[-1].get("test_files_changed") or []),
     }
 
 

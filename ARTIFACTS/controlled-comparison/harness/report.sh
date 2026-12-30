@@ -5,20 +5,35 @@ set -euo pipefail
 # Writes every table of one model to ROOT/results/MODEL_TAG/: per-run rows, side-by-side summaries for each pair of
 # sides, the planted rule, the boundary mechanics, the rules carried across boundaries, the audit leads and the
 # agent's last message at every stop. ARMS is the list of sides present, first the baseline (default: A,B).
+if (( $# < 1 )); then
+  echo "Usage: report.sh MODEL_TAG [ARMS]" >&2
+  exit 2
+fi
+tag="$1"; arms="${2:-A,B}"
+if [[ -z "$tag" || "$tag" == */* || "$tag" == "." || "$tag" == ".." || "$tag" == *..* ]]; then
+  echo "report.sh: invalid MODEL_TAG: $tag" >&2
+  exit 2
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/.." || exit 1
-tag="$1"; arms="${2:-A,B}"
 results="results/$tag"
-mkdir -p "$results"
-out=$(mktemp -d "$results/.report.XXXXXXXX")
+mkdir -p results
+staging=$(mktemp -d "results/.report-$tag.XXXXXXXX")
+out="$staging/report"
+backup="$staging/backup"
+mkdir "$out"
 child=
+moved_old=0
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  rm -rf -- "$out"
+  if (( moved_old )) && [[ -e "$backup" && ! -e "$results" ]]; then
+    mv -- "$backup" "$results" 2>/dev/null || true
+  fi
+  rm -rf -- "$staging"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -64,9 +79,14 @@ set -m
   fi
 
   rounds=()
-  for round in labels/"${tag##*-}"-*/; do
-    [[ -f "$round/labels.tsv" ]] && rounds+=("$round")
-  done
+  while IFS= read -r round; do
+    [[ -n "$round" && -f "$round/labels.tsv" ]] && rounds+=("$round")
+  done < <(
+    shopt -s nullglob
+    for candidate in labels/"${tag##*-}"-*/; do
+      printf '%s\n' "$candidate"
+    done | sort -V
+  )
   if (( ${#rounds[@]} > 0 )); then
     capture_stderr "$out/stop-labels-counts.txt" python3 "$here/stoplabels.py" join "${rounds[@]}" < "$out/stops.jsonl" > "$out/stop-labels.tsv"
   fi
@@ -74,15 +94,32 @@ set -m
   if [[ -f "$out/stop-labels.tsv" ]]; then
     labels=(--labels "$out/stop-labels.tsv")
   elif [[ -f "$results/stop-labels.tsv" ]]; then
-    labels=(--labels "$results/stop-labels.tsv")
+    cp -- "$results/stop-labels.tsv" "$out/stop-labels.tsv"
+    labels=(--labels "$out/stop-labels.tsv")
   fi
-  python3 "$here/c0endcond.py" "c0runs/$tag" "${labels[@]}" --lines > "$out/end-condition.txt"
+  if (( ${#labels[@]} > 0 )); then
+    python3 "$here/c0endcond.py" "c0runs/$tag" "${labels[@]}" --lines > "$out/end-condition.txt"
+  else
+    python3 "$here/c0endcond.py" "c0runs/$tag" --lines > "$out/end-condition.txt"
+  fi
 ) &
 child=$!
-wait "$child"
+status=0
+wait "$child" || status=$?
 child=
+if (( status != 0 )); then exit "$status"; fi
 
-mv -- "$out"/* "$results/"
+if [[ -e "$results" ]]; then
+  mv -- "$results" "$backup"
+  moved_old=1
+fi
+if ! mv -- "$out" "$results"; then
+  if (( moved_old )) && [[ -e "$backup" && ! -e "$results" ]]; then
+    mv -- "$backup" "$results" || true
+  fi
+  exit 1
+fi
+moved_old=0
 for file in "$results"/*; do
   [[ -f "$file" ]] || continue
   size=$(wc -c < "$file")

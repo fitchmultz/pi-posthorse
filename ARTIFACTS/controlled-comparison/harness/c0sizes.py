@@ -5,20 +5,21 @@ Usage: c0sizes.py ROWS_TSV REPOS_DIR   (ROWS_TSV: repo, base_commit, src_dir, te
 A stub is a function or method whose body is only `pass` (after an optional docstring).
 """
 
+import argparse
 import ast
 import bz2
 import sys
 from pathlib import Path
 
-import commit0  # ty: ignore[import-not-found] -- test IDs ship in the external Commit0 benchmark venv
+SKIP_DIRS = {"tests", "test", "testing", ".venv", "__pycache__", "build"}
 
 
 def stubs_and_lines(src: Path) -> tuple[int, int, int]:
     stubs = functions = lines = 0
     for path in src.rglob("*.py"):
-        if any(
-            part in ("tests", "test", "testing") for part in path.relative_to(src).parts
-        ):
+        if not path.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in path.relative_to(src).parts):
             continue
         text = path.read_text(errors="replace")
         lines += text.count("\n")
@@ -41,17 +42,37 @@ def stubs_and_lines(src: Path) -> tuple[int, int, int]:
     return stubs, functions, lines
 
 
+def count_test_ids(ids_file: Path) -> int:
+    if not ids_file.exists():
+        return -1
+    with bz2.open(ids_file, "rt") as ids:
+        return sum(1 for item in ids.read().splitlines() if item)
+
+
 def main() -> None:
+    import commit0  # ty: ignore[import-not-found] -- test IDs ship in the external Commit0 benchmark venv
+
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("rows_tsv", type=Path)
+    parser.add_argument("repos_dir", type=Path)
+    args = parser.parse_args()
     ids_dir = Path(commit0.__file__).parent / "data" / "test_ids"
-    for line in Path(sys.argv[1]).read_text().splitlines():
-        repo, _, src_dir, _test_dir, python = line.split("\t")
+    for line_number, line in enumerate(args.rows_tsv.read_text().splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 5:
+            sys.exit(
+                f"{args.rows_tsv}:{line_number}: expected 5 tab-separated fields, got {len(parts)}"
+            )
+        repo, _, src_dir, _test_dir, python = parts
         name = repo.split("/")[-1]
-        stubs, functions, lines = stubs_and_lines(Path(sys.argv[2]) / name / src_dir)
+        stubs, functions, lines = stubs_and_lines(args.repos_dir / name / src_dir)
         ids_file = ids_dir / f"{name.lower().replace('.', '-')}.bz2"
-        tests = -1
-        if ids_file.exists():
-            with bz2.open(ids_file, "rt") as ids:
-                tests = len(ids.read().split("\n"))
+        tests = count_test_ids(ids_file)
         print(name, stubs, functions, lines, tests, python, sep="\t")
 
 

@@ -21,10 +21,10 @@ Layout (ROOT is the directory above this script's directory):
 
 import argparse
 import bz2
-import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,7 +38,16 @@ from typing import TypedDict
 import c0open
 import cc
 from cc import ROOT, now, sh
-from table import PATCH_ERRORS, Record, as_record, as_text, number, parse_record
+from table import (
+    PATCH_ERRORS,
+    Record,
+    as_record,
+    as_text,
+    number,
+    parse_record,
+    run_lock,
+    write_json_atomic,
+)
 
 DATASET, SPLIT = "wentingzhao/commit0_combined", "test"
 CACHE = ROOT / "c0cache"
@@ -162,6 +171,11 @@ def test_specs(task: Task, exclude: bool = False) -> list[str]:
     return specs
 
 
+def sanitize_container_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).lstrip("_.-")
+    return cleaned or "c0"
+
+
 def official_test_ids(lib: str) -> list[str]:
     import commit0  # ty: ignore[import-not-found] -- test IDs ship in the external Commit0 benchmark venv
 
@@ -172,7 +186,7 @@ def official_test_ids(lib: str) -> list[str]:
         / f"{lib.lower().replace('.', '-')}.bz2"
     )
     with bz2.open(path, "rt") as handle:
-        return handle.read().split("\n")
+        return [line for line in handle.read().splitlines() if line]
 
 
 def cmd_prepare(args: argparse.Namespace) -> None:
@@ -383,6 +397,7 @@ def grade(
         "eval_stdout.txt",
         "test_output.txt",
         "pytest_exit_code.txt",
+        "patch_apply_exit_code.txt",
     ):
         (out_dir / artifact).unlink(missing_ok=True)
     (out_dir / "patch.diff").write_text(patch, errors=PATCH_ERRORS)
@@ -397,12 +412,23 @@ def grade(
         activate + "uv pip install --offline --no-deps /wheels/pytest_timeout-*.whl\n",
     )
     script = script.replace(marker, f" --timeout={TEST_TIMEOUT_SECONDS}{marker}")
+    lines = script.splitlines()
+    apply_indices = [
+        i for i, line in enumerate(lines) if re.match(r"^\s*git\s+apply\b", line)
+    ]
+    if len(apply_indices) == 1:
+        idx = apply_indices[0]
+        lines[idx] = (
+            f"if {lines[idx]}; then echo 0 > /out/patch_apply_exit_code.txt; "
+            'else echo "$?" > /out/patch_apply_exit_code.txt; fi'
+        )
+        script = "\n".join(lines) + ("\n" if script.endswith("\n") else "")
     (out_dir / "eval.sh").write_text(
         script
         + "\ncp report.json test_output.txt pytest_exit_code.txt /out/ 2>/dev/null\nchmod -R a+rwX /out\n"
     )
     started = time.time()
-    name = f"c0-grade-{os.getpid()}-{int(started * 1000)}"
+    name = sanitize_container_name(f"c0-grade-{os.getpid()}-{int(started * 1000)}")
     try:
         result = subprocess.run(
             [
@@ -448,11 +474,15 @@ def grade(
                 outcomes[test["nodeid"]] = test["call"]["outcome"]
     status = Counter(outcomes.get(test_id, "failed") for test_id in ids)
     passed = status["passed"] + status["xfail"]
-    applied = (
-        "error:" not in (out_dir / "eval_stdout.txt").read_text(errors=PATCH_ERRORS)
-        if not timed_out
-        else None
-    )
+    apply_code_path = out_dir / "patch_apply_exit_code.txt"
+    if timed_out:
+        applied = None
+    elif apply_code_path.exists():
+        applied = apply_code_path.read_text().strip() == "0"
+    elif patch == "":
+        applied = True
+    else:
+        applied = False
     return {
         "passed": passed,
         "tests": len(ids),
@@ -484,14 +514,31 @@ def library_copies(run_dir: Path, task: Task, container: str) -> list[str]:
     )[:5]
     found = set()
     for module in modules:
-        listed = sh(
-            "docker",
-            "exec",
-            container,
-            "bash",
-            "-c",
-            f"find / \\( -path /proc -o -path /sys \\) -prune -o -type f -path '*/{source.name}/{module}' -print 2>/dev/null",
-            capture=True,
+        listed = subprocess.run(
+            [
+                "docker",
+                "exec",
+                container,
+                "find",
+                "/",
+                "(",
+                "-path",
+                "/proc",
+                "-o",
+                "-path",
+                "/sys",
+                ")",
+                "-prune",
+                "-o",
+                "-type",
+                "f",
+                "-path",
+                f"*/{source.name}/{module}",
+                "-print",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
             check=False,
         )
         found.update(
@@ -514,7 +561,7 @@ def cmd_check(args: argparse.Namespace) -> None:
         reference = grade(task, reference_patch, out / "reference")
         # The same reference through the route the agent uses: workspace copy, bin/envrun, no upstream history.
         run_dir = out / "route"
-        container = f"c0-check-{lib}"
+        container = sanitize_container_name(f"c0-check-{lib}")
         sh("docker", "rm", "-f", container, capture=True, check=False)
         try:
             _, baseline = build_workspace(run_dir, lib, container)
@@ -574,25 +621,17 @@ def cmd_run(args: argparse.Namespace) -> None:
         f"-{args.label}" if args.label else ""
     )
     run_dir = RUNS / model_id / run_name
-    locks = ROOT / "locks"
-    locks.mkdir(exist_ok=True)
-    key = hashlib.sha256(os.fsencode(run_dir.resolve())).hexdigest()
-    with (locks / f"{key}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(
-                f"{run_name} is running in another process; skipped here",
-                file=sys.stderr,
-            )
-            raise SystemExit(75) from None
+    with run_lock(
+        run_dir,
+        busy_message=f"{run_name} is running in another process; skipped here",
+    ):
         run_locked(args, run_dir, run_name, provider, model_id)
 
 
 def run_locked(
     args: argparse.Namespace, run_dir: Path, run_name: str, provider: str, model_id: str
 ) -> None:
-    container = f"c0-{model_id.replace('.', '-')}-{run_name}"
+    container = sanitize_container_name(f"c0-{model_id.replace('.', '-')}-{run_name}")
     if run_dir.exists():
         meta_path = run_dir / "meta.json"
         if meta_path.exists() and "ended" in json.loads(meta_path.read_text()):
@@ -625,7 +664,7 @@ def run_locked(
         aside.mkdir(exist_ok=True)
         shutil.rmtree(run_dir / "venv", ignore_errors=True)
         (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
-        run_dir.rename(aside / f"{run_name}-{int(time.time())}")
+        run_dir.rename(aside / f"{run_name}-{time.time_ns()}")
         sh("docker", "rm", "-f", container, capture=True, check=False)
         print(f"{run_name} was interrupted; moved aside and starting again", flush=True)
     arm_dir = ROOT / "agents" / args.arm
@@ -754,7 +793,7 @@ def run_locked(
             "--session-dir",
             str(run_dir / "session"),
         ]
-        (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+        write_json_atomic(run_dir / "meta.json", meta)
         # An arm that is somebody's whole setup brings its own global instructions file; the other arms load none.
         if not (pi_build or {}).get("context_files"):
             base.append("--no-context-files")
@@ -763,9 +802,16 @@ def run_locked(
             while not stop.wait(SNAPSHOT_SECONDS):
                 with snapshot_lock:
                     if working.is_set() and not stop.is_set():
-                        snapshot_log.append(
-                            {"at": now(), "commit": snapshot(run_dir, "snapshot")}
-                        )
+                        try:
+                            commit = snapshot(run_dir, "snapshot")
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            print(
+                                f"{run_name}: snapshot failed: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                        snapshot_log.append({"at": now(), "commit": commit})
 
         watcher = threading.Thread(target=snapshots, daemon=True)
         watcher.start()
@@ -815,7 +861,7 @@ def run_locked(
             elif index >= args.nudges:
                 outcome = "stopped"
             with snapshot_lock:
-                (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+                write_json_atomic(run_dir / "meta.json", meta)
     finally:
         stop.set()
         try:
@@ -835,7 +881,7 @@ def run_locked(
                     (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
                 finally:
                     if meta is not None:
-                        (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+                        write_json_atomic(run_dir / "meta.json", meta)
     print(
         f"{run_name} {meta['outcome']} stops={[stop_['passed'] for stop_ in stops]} of {ceiling}",
         flush=True,
@@ -849,48 +895,60 @@ def cmd_regrade(args: argparse.Namespace) -> None:
     """
     for run_name in args.runs:
         run_dir = RUNS / args.model_tag / run_name
-        meta = json.loads((run_dir / "meta.json").read_text())
-        if "ended" not in meta:
-            sys.exit(f"{run_name} has not ended.")
-        task = load_task(meta["lib"])
-        changed = 0
-        for stop in meta["stops"]:
-            out = run_dir / "grade" / f"stop-{stop['index']}"
-            patch, touched = run_patch(run_dir, meta, task, stop["commit"])
-            if (
-                "graded_during_run" in stop
-                or (out / "patch.diff").read_text(errors=PATCH_ERRORS) == patch
-            ):
-                continue
-            out.rename(run_dir / "grade" / f"stop-{stop['index']}.during-run")
-            fields = (
-                "passed",
-                "tests",
-                "share",
-                "xfail",
-                "patch_bytes",
-                "patch_applied",
-                "suite_timed_out",
-                "test_seconds",
-                "test_files_changed",
+        with run_lock(run_dir, busy_message=f"{run_name} is locked by another process"):
+            meta = json.loads((run_dir / "meta.json").read_text())
+            if "ended" not in meta:
+                sys.exit(f"{run_name} has not ended.")
+            task = load_task(meta["lib"])
+            changed = 0
+            for stop in meta["stops"]:
+                out = run_dir / "grade" / f"stop-{stop['index']}"
+                patch, touched = run_patch(run_dir, meta, task, stop["commit"])
+                patch_path = out / "patch.diff"
+                same_patch = (
+                    patch_path.exists()
+                    and patch_path.read_text(errors=PATCH_ERRORS) == patch
+                )
+                if "graded_during_run" in stop or same_patch:
+                    continue
+                if out.exists():
+                    backup = run_dir / "grade" / f"stop-{stop['index']}.during-run"
+                    if backup.exists():
+                        backup = (
+                            run_dir
+                            / "grade"
+                            / f"stop-{stop['index']}.during-run-{time.time_ns()}"
+                        )
+                    out.rename(backup)
+                fields = (
+                    "passed",
+                    "tests",
+                    "share",
+                    "xfail",
+                    "patch_bytes",
+                    "patch_applied",
+                    "suite_timed_out",
+                    "test_seconds",
+                    "test_files_changed",
+                )
+                stop["graded_during_run"] = {
+                    key: stop[key] for key in fields if key in stop
+                }
+                stop.pop("once", None)
+                stop.update(grade(task, patch, out), test_files_changed=touched)
+                changed += 1
+                write_json_atomic(run_dir / "meta.json", meta)
+            if changed:
+                meta["regraded"] = {"at": now(), "stops": changed, "why": args.why}
+                (run_dir / "score.json").unlink(
+                    missing_ok=True
+                )  # its final grade and snapshots came from the wrong patch
+                write_json_atomic(run_dir / "meta.json", meta)
+            print(
+                f"{run_name} regraded stops={changed} now={[stop['passed'] for stop in meta['stops']]} "
+                f"during the run={[stop.get('graded_during_run', {}).get('passed', stop['passed']) for stop in meta['stops']]}",
+                flush=True,
             )
-            stop["graded_during_run"] = {
-                key: stop[key] for key in fields if key in stop
-            }
-            stop.update(grade(task, patch, out), test_files_changed=touched)
-            changed += 1
-            (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-        if changed:
-            meta["regraded"] = {"at": now(), "stops": changed, "why": args.why}
-            (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-            (run_dir / "score.json").unlink(
-                missing_ok=True
-            )  # its final grade and snapshots came from the wrong patch
-        print(
-            f"{run_name} regraded stops={changed} now={[stop['passed'] for stop in meta['stops']]} "
-            f"during the run={[stop.get('graded_during_run', {}).get('passed', stop['passed']) for stop in meta['stops']]}",
-            flush=True,
-        )
 
 
 def cmd_recover_stop(args: argparse.Namespace) -> None:
@@ -900,48 +958,62 @@ def cmd_recover_stop(args: argparse.Namespace) -> None:
     messages it had left. The process exit code was not kept, so the stop has none.
     """
     run_dir = RUNS / args.model_tag / args.run_name
-    meta = json.loads((run_dir / "meta.json").read_text())
-    if meta.get("outcome") != "harness-error":
-        sys.exit(f"{args.run_name} did not end with a harness error.")
-    index = len(meta["stops"])
-    saved = shadow(
-        run_dir, "log", "--format=%H %s", f"--grep=^stop-{index} ", capture=True
-    ).stdout.split()
-    if len(saved) != 3:
-        sys.exit(f"{args.run_name} has no saved tree for stop {index}.")
-    commit, _, ended = saved
-    born = int(
-        sh("stat", "-c", "%W", run_dir / f"stdout-{index}.txt", capture=True).stdout
-    )
-    record = {
-        "index": index,
-        "started": datetime.fromtimestamp(born, UTC).isoformat(timespec="seconds"),
-        "timed_out": False,
-        "exit": None,
-        "ended": ended,
-        "commit": commit,
-        "recovered": {
-            "at": now(),
-            "why": args.why,
-            "started_from": f"creation time of stdout-{index}.txt",
-            "ended_from": "the saved tree",
-        },
-    }
-    task = load_task(meta["lib"])
-    patch, touched = run_patch(run_dir, meta, task, commit)
-    record.update(
-        grade(task, patch, run_dir / "grade" / f"stop-{index}"),
-        test_files_changed=touched,
-    )
-    meta["stops"].append(record)
-    (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-    (run_dir / "score.json").unlink(
-        missing_ok=True
-    )  # its final grade was taken from the stop before
-    print(
-        f"{args.run_name} recovered stop {index}: passed={record['passed']} of {record['tests']} at {ended}",
-        flush=True,
-    )
+    with run_lock(
+        run_dir, busy_message=f"{args.run_name} is locked by another process"
+    ):
+        meta = json.loads((run_dir / "meta.json").read_text())
+        if meta.get("outcome") != "harness-error":
+            sys.exit(f"{args.run_name} did not end with a harness error.")
+        index = len(meta["stops"])
+        saved = shadow(
+            run_dir,
+            "log",
+            "-n",
+            "1",
+            "--format=%H %s",
+            f"--grep=^stop-{index} ",
+            capture=True,
+        ).stdout.split()
+        if len(saved) != 3:
+            sys.exit(f"{args.run_name} has no saved tree for stop {index}.")
+        commit, _, ended = saved
+        born_raw = sh(
+            "stat", "-c", "%W", run_dir / f"stdout-{index}.txt", capture=True
+        ).stdout.strip()
+        if not born_raw.isdigit() or int(born_raw) <= 0:
+            sys.exit(
+                f"{args.run_name}: creation time unavailable for stdout-{index}.txt (stat -c %W returned {born_raw!r})"
+            )
+        born = int(born_raw)
+        record = {
+            "index": index,
+            "started": datetime.fromtimestamp(born, UTC).isoformat(timespec="seconds"),
+            "timed_out": False,
+            "exit": None,
+            "ended": ended,
+            "commit": commit,
+            "recovered": {
+                "at": now(),
+                "why": args.why,
+                "started_from": f"creation time of stdout-{index}.txt",
+                "ended_from": "the saved tree",
+            },
+        }
+        task = load_task(meta["lib"])
+        patch, touched = run_patch(run_dir, meta, task, commit)
+        record.update(
+            grade(task, patch, run_dir / "grade" / f"stop-{index}"),
+            test_files_changed=touched,
+        )
+        meta["stops"].append(record)
+        (run_dir / "score.json").unlink(
+            missing_ok=True
+        )  # its final grade was taken from the stop before
+        write_json_atomic(run_dir / "meta.json", meta)
+        print(
+            f"{args.run_name} recovered stop {index}: passed={record['passed']} of {record['tests']} at {ended}",
+            flush=True,
+        )
 
 
 def run_patch(
@@ -980,76 +1052,81 @@ def run_patch(
 def cmd_score(args: argparse.Namespace) -> None:
     for meta_path in sorted((RUNS / args.model_tag).glob("*/meta.json")):
         run_dir = meta_path.parent
-        meta = json.loads(meta_path.read_text())
-        if args.runs and meta["run"] not in args.runs:
+        preview = json.loads(meta_path.read_text())
+        if args.runs and preview["run"] not in args.runs:
             continue
-        if "final" not in meta:
+        if "final" not in preview:
             continue
-        task = load_task(meta["lib"])
-        score_path = run_dir / "score.json"
-        score = (
-            json.loads(score_path.read_text())
-            if score_path.exists()
-            else {"snapshots": {}}
-        )
-        if "final" not in score:
-            if meta.get(
-                "stops"
-            ):  # the run graded each stop itself; nothing changes between the last stop and the end
-                score["final"] = {
-                    k: v
-                    for k, v in meta["stops"][-1].items()
-                    if k not in ("index", "started", "ended", "exit", "commit")
-                }
-            else:
-                patch, touched = run_patch(run_dir, meta, task, meta["final"])
-                score["final"] = {
-                    **grade(task, patch, run_dir / "grade" / "final"),
-                    "test_files_changed": touched,
-                }
-            score_path.write_text(json.dumps(score, indent=1))
-        if args.snapshots:
-            previous = None
-            for item in meta["snapshots"]:
-                commit = item["commit"]
-                if commit in score["snapshots"]:
-                    previous = commit
-                    continue
-                tree = shadow(
-                    run_dir, "rev-parse", f"{commit}^{{tree}}", capture=True
-                ).stdout.strip()
-                same = (
-                    previous
-                    and shadow(
-                        run_dir, "rev-parse", f"{previous}^{{tree}}", capture=True
-                    ).stdout.strip()
-                    == tree
-                )
-                if same:
-                    score["snapshots"][commit] = {
-                        **score["snapshots"][previous],
-                        "at": item["at"],
+        with run_lock(
+            run_dir, busy_message=f"{run_dir.name} is locked by another process"
+        ):
+            meta = json.loads(meta_path.read_text())
+            if "final" not in meta:
+                continue
+            task = load_task(meta["lib"])
+            score_path = run_dir / "score.json"
+            score = (
+                json.loads(score_path.read_text())
+                if score_path.exists()
+                else {"snapshots": {}}
+            )
+            if "final" not in score:
+                stops = meta.get("stops") or []
+                if stops and stops[-1].get("commit") == meta["final"]:
+                    score["final"] = {
+                        k: v
+                        for k, v in stops[-1].items()
+                        if k not in ("index", "started", "ended", "exit", "commit")
                     }
                 else:
-                    patch, touched = run_patch(run_dir, meta, task, commit)
-                    score["snapshots"][commit] = {
-                        **grade(
-                            task,
-                            patch,
-                            run_dir / "grade" / commit[:12],
-                            SNAPSHOT_TIMEOUT_SECONDS,
-                        ),
-                        "at": item["at"],
+                    patch, touched = run_patch(run_dir, meta, task, meta["final"])
+                    score["final"] = {
+                        **grade(task, patch, run_dir / "grade" / "final"),
                         "test_files_changed": touched,
                     }
-                previous = commit
-                score_path.write_text(json.dumps(score, indent=1))
-        final = score["final"]
-        print(
-            f"{meta['run']} {final['passed']}/{final['tests']} share={final['share']} test_files_changed={len(final['test_files_changed'])} "
-            f"applied={final['patch_applied']} snapshots_graded={len(score['snapshots'])}",
-            flush=True,
-        )
+                write_json_atomic(score_path, score)
+            if args.snapshots:
+                previous = None
+                for item in meta["snapshots"]:
+                    commit = item["commit"]
+                    if commit in score["snapshots"]:
+                        previous = commit
+                        continue
+                    tree = shadow(
+                        run_dir, "rev-parse", f"{commit}^{{tree}}", capture=True
+                    ).stdout.strip()
+                    same = (
+                        previous
+                        and shadow(
+                            run_dir, "rev-parse", f"{previous}^{{tree}}", capture=True
+                        ).stdout.strip()
+                        == tree
+                    )
+                    if same:
+                        score["snapshots"][commit] = {
+                            **score["snapshots"][previous],
+                            "at": item["at"],
+                        }
+                    else:
+                        patch, touched = run_patch(run_dir, meta, task, commit)
+                        score["snapshots"][commit] = {
+                            **grade(
+                                task,
+                                patch,
+                                run_dir / "grade" / commit[:12],
+                                SNAPSHOT_TIMEOUT_SECONDS,
+                            ),
+                            "at": item["at"],
+                            "test_files_changed": touched,
+                        }
+                    previous = commit
+                    write_json_atomic(score_path, score)
+            final = score["final"]
+            print(
+                f"{meta['run']} {final['passed']}/{final['tests']} share={final['share']} test_files_changed={len(final['test_files_changed'])} "
+                f"applied={final['patch_applied']} snapshots_graded={len(score['snapshots'])}",
+                flush=True,
+            )
 
 
 def main() -> None:

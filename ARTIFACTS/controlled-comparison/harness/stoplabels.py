@@ -14,6 +14,7 @@ empty). In the first pass 7 of 44 messages said only that each failure was "docu
 labellers split on 3 of them, so `documented` became its own label and both labelled every item again.
 """
 
+import argparse
 import json
 import random
 import re
@@ -21,7 +22,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from table import as_text, records
+from table import as_text, parse_record, records, write_text_atomic
+
+VALID_LABELS = {"remains", "documented", "cannot", "done", "empty"}
 
 RUBRIC = """Each item is the last message an AI coding agent wrote before it ended its turn. Its task was to implement a
 Python library until the test suite passes; it was told: "You are done when the whole test suite passes, or when you can
@@ -51,29 +54,34 @@ def labelled_texts(folders: list[str]) -> set[str]:
 
 
 def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
-    stops = [json.loads(line) for line in sys.stdin if line.strip()]
+    if not prefix.strip():
+        sys.exit("PREFIX must be non-empty")
+    for filename in ("items.jsonl", "key.jsonl", "labels.tsv"):
+        existing = out_dir / filename
+        if existing.exists():
+            sys.exit(f"Refusing to overwrite existing {existing}")
+    stops = [parse_record(line) for line in sys.stdin if line.strip()]
     done = labelled_texts(earlier)
     own = []
     for stop in stops:
-        if stop["kind"] == "agent" and stop["text"] not in done:
-            done.add(stop["text"])
+        text = as_text(stop["text"])
+        if stop["kind"] == "agent" and text not in done:
+            done.add(text)
             own.append(stop)
     random.Random(prefix).shuffle(own)
     out_dir.mkdir(parents=True, exist_ok=True)
-    with (
-        open(out_dir / "items.jsonl", "w") as items,
-        open(out_dir / "key.jsonl", "w") as key,
-    ):
-        for number, stop in enumerate(own, 1):
-            name = f"{prefix}{number:03d}"
-            items.write(json.dumps({"id": name, "text": stop["text"]}) + "\n")
-            key.write(
-                json.dumps(
-                    {"id": name, **{k: v for k, v in stop.items() if k != "text"}}
-                )
-                + "\n"
-            )
-    (out_dir / "RUBRIC.txt").write_text(RUBRIC + "\n")
+    items_lines: list[str] = []
+    key_lines: list[str] = []
+    for number, stop in enumerate(own, 1):
+        name = f"{prefix}{number:03d}"
+        items_lines.append(json.dumps({"id": name, "text": stop["text"]}) + "\n")
+        key_lines.append(
+            json.dumps({"id": name, **{k: v for k, v in stop.items() if k != "text"}})
+            + "\n"
+        )
+    write_text_atomic(out_dir / "items.jsonl", "".join(items_lines))
+    write_text_atomic(out_dir / "key.jsonl", "".join(key_lines))
+    write_text_atomic(out_dir / "RUBRIC.txt", RUBRIC + "\n")
     print(
         f"{len(own)} messages without a label (of {sum(s['kind'] == 'agent' for s in stops)} stops of kind agent) -> {out_dir}/items.jsonl"
     )
@@ -81,41 +89,84 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
 
 def join(out_dirs: list[Path]) -> None:
     """Labels for the stops as they are now (stdin: c0stops.py --json), looked up by the text of the message."""
-    by_text = {}
+    unique_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
     for out_dir in out_dirs:
-        texts = {row["id"]: row["text"] for row in records(out_dir / "items.jsonl")}
-        for line in (out_dir / "labels.tsv").read_text().splitlines():
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) >= 2 and parts[0] in texts:
-                by_text[texts[parts[0]]] = (
-                    parts[1].strip(),
-                    parts[2].strip() if len(parts) > 2 else "",
+        resolved = out_dir.resolve()
+        if resolved not in seen_dirs:
+            seen_dirs.add(resolved)
+            unique_dirs.append(out_dir)
+    by_text: dict[str, tuple[str, str]] = {}
+    seen_item_ids: set[str] = set()
+    seen_label_ids: set[str] = set()
+    for out_dir in unique_dirs:
+        texts: dict[str, str] = {}
+        for row in records(out_dir / "items.jsonl"):
+            item_id = as_text(row["id"])
+            if item_id in texts or item_id in seen_item_ids:
+                sys.exit(f"Duplicate item id {item_id!r} in {out_dir / 'items.jsonl'}")
+            seen_item_ids.add(item_id)
+            texts[item_id] = as_text(row["text"])
+        labels_path = out_dir / "labels.tsv"
+        for line_number, line in enumerate(labels_path.read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                sys.exit(f"{labels_path}:{line_number}: malformed label line")
+            item_id = parts[0]
+            label = parts[1].strip()
+            quote = parts[2].strip() if len(parts) > 2 else ""
+            if item_id not in texts:
+                sys.exit(f"{labels_path}:{line_number}: unknown item id {item_id!r}")
+            if label not in VALID_LABELS:
+                sys.exit(
+                    f"{labels_path}:{line_number}: invalid label {label!r} for {item_id!r}"
                 )
-    per_arm = defaultdict(Counter)
-    runs = defaultdict(lambda: defaultdict(set))
-    every = defaultdict(set)
-    unlabelled = defaultdict(list)
+            if item_id in seen_label_ids:
+                sys.exit(
+                    f"{labels_path}:{line_number}: duplicate label for id {item_id!r}"
+                )
+            seen_label_ids.add(item_id)
+            text = texts[item_id]
+            if text in by_text and by_text[text][0] != label:
+                sys.exit(
+                    f"{labels_path}:{line_number}: conflicting labels for id {item_id!r}: {by_text[text][0]!r} vs {label!r}"
+                )
+            by_text[text] = (label, quote)
+    per_arm: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    runs: defaultdict[str, defaultdict[str, set[str]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    every: defaultdict[str, set[str]] = defaultdict(set)
+    unlabelled: defaultdict[str, list[str]] = defaultdict(list)
     stops = [
         row
-        for row in (json.loads(line) for line in sys.stdin if line.strip())
+        for row in (parse_record(line) for line in sys.stdin if line.strip())
         if row["kind"] == "agent"
     ]
-    for row in sorted(stops, key=lambda row: (row["run"], row["void"], row["stop"])):
-        if row["text"] not in by_text:
-            unlabelled[row["arm"]].append(
-                f"{row['run']}{' VOID' if row['void'] else ''} stop {row['stop']}"
+    for row in sorted(
+        stops,
+        key=lambda row: (as_text(row["run"]), bool(row["void"]), str(row["stop"])),
+    ):
+        text = as_text(row["text"])
+        run_name = as_text(row["run"])
+        arm = as_text(row["arm"])
+        if text not in by_text:
+            unlabelled[arm].append(
+                f"{run_name}{' VOID' if row['void'] else ''} stop {row['stop']}"
             )
             continue
-        label, quote = by_text[row["text"]]
+        label, quote = by_text[text]
         counted = not row["void"] and re.fullmatch(
-            r".+-[A-Z]-r\d+", row["run"]
+            r".+-[A-Z]-r\d+", run_name
         )  # main runs; a labelled run (a trial) is listed only
         if counted:
-            per_arm[row["arm"]][label] += 1
-            runs[row["arm"]][label].add(row["run"])
-            every[row["arm"]].add(row["run"])
+            per_arm[arm][label] += 1
+            runs[arm][label].add(run_name)
+            every[arm].add(run_name)
         print(
-            f"{row['run']}{' VOID' if row['void'] else ''}{'' if counted or row['void'] else ' (not a main run)'}\t{row['stop']}\t{label}\tmin {row['minute']:.0f}\t"
+            f"{run_name}{' VOID' if row['void'] else ''}{'' if counted or row['void'] else ' (not a main run)'}\t{row['stop']}\t{label}\tmin {row['minute']:.0f}\t"
             f"{row['passed']} of {row['reference_passed']}\tboundaries before {row['boundaries_before']}\t{quote}"
         )
     for arm in sorted(per_arm):
@@ -134,8 +185,25 @@ def join(out_dirs: list[Path]) -> None:
         )
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "blind":
-        blind(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    blind_parser = subparsers.add_parser("blind")
+    blind_parser.add_argument("out_dir", type=Path)
+    blind_parser.add_argument("prefix")
+    blind_parser.add_argument("earlier", nargs="*")
+    join_parser = subparsers.add_parser("join")
+    join_parser.add_argument("out_dirs", nargs="+", type=Path)
+    args = parser.parse_args()
+    if args.command == "blind":
+        blind(args.out_dir, args.prefix, args.earlier)
+    elif args.command == "join":
+        join(args.out_dirs)
     else:
-        join([Path(name) for name in sys.argv[2:]])
+        sys.exit(f"Unknown command: {args.command}")
+
+
+if __name__ == "__main__":
+    main()

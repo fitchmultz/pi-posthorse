@@ -10,11 +10,16 @@ Writes one JSON object per run to stdout, then a short text table to stderr.
 
 import argparse
 import codecs
+import fcntl
+import glob
+import hashlib
 import json
+import os
 import re
 import sys
-from collections.abc import Iterator
-from contextlib import suppress
+import tempfile
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import TypeGuard
@@ -23,9 +28,9 @@ from typing import TypeGuard
 TEST_PATH = re.compile(
     r"(^|/)tests/|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$"
 )
-DIFF_SOURCE = r'(?:"(?:[^"\\]|\\.)*"|a/.*?)'
+QUOTED_DIFF_PATH = r'(?:[^"\\]|\\[abfnrtv"\\]|\\[0-3][0-7]{2})*'
 DIFF_PATHS = re.compile(
-    rf'diff --git (?:{DIFF_SOURCE} "b/((?:[^"\\]|\\[abfnrtv"\\]|\\[0-3][0-7]{{2}})*)"|{DIFF_SOURCE} b/(.*))'
+    rf'diff --git (?:"a/({QUOTED_DIFF_PATH})"|a/(.*?)) (?:"b/({QUOTED_DIFF_PATH})"|b/(.*))'
 )
 LOG_LINE = re.compile(r"^(\d+) \| (fixed|not fixed) \| \S.*$")
 PATCH_ERRORS = (
@@ -46,6 +51,10 @@ def report_arms(
     )
     args = parser.parse_args()
     arms: list[str] = args.arms.split(",")
+    if not arms or any(not arm or arm.strip() != arm for arm in arms):
+        parser.error("--arms entries must be non-empty without surrounding whitespace")
+    if len(set(arms)) != len(arms):
+        parser.error("--arms entries must be distinct")
     names: list[str]
     if args.names is None:
         names = ["stock", "Posthorse"][: len(arms)] + arms[2:]
@@ -54,6 +63,61 @@ def report_arms(
         if len(names) != len(arms):
             parser.error("provide one --names entry per --arms entry")
     return args, arms, names
+
+
+def write_text_atomic(
+    path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+) -> None:
+    """Write text to a sibling temporary file and replace `path` atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, errors=errors) as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def write_json_atomic(path: Path, payload: object, *, indent: int | None = 1) -> None:
+    write_text_atomic(path, json.dumps(payload, indent=indent))
+
+
+@contextmanager
+def run_lock(
+    run_dir: Path,
+    locks_dir: Path | None = None,
+    *,
+    nonblocking: bool = True,
+    busy_message: str | None = None,
+) -> Generator[None]:
+    """Acquire an exclusive lock for a run directory under `locks/<sha256>.lock`."""
+    resolved = run_dir.resolve()
+    locks = (
+        locks_dir if locks_dir is not None else resolved.parent.parent.parent / "locks"
+    )
+    locks.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(resolved)).hexdigest()
+    with (locks / f"{key}.lock").open("a") as lock:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(lock, flags)
+        except BlockingIOError:
+            if busy_message is not None:
+                print(busy_message, file=sys.stderr)
+            raise SystemExit(75) from None
+        yield
 
 
 def parse_record(line: str | bytes) -> Record:
@@ -117,72 +181,109 @@ def parse_time(value: object) -> datetime:
 
 
 def boundary_wait(entries: list[Record], index: int) -> float:
-    if index > 0 and "timestamp" in entries[index - 1]:
-        return (
+    if (
+        index > 0
+        and entries[index].get("timestamp") is not None
+        and entries[index - 1].get("timestamp") is not None
+    ):
+        delta = (
             parse_time(entries[index]["timestamp"])
             - parse_time(entries[index - 1]["timestamp"])
         ).total_seconds()
+        return max(0.0, delta)
     return 0.0
 
 
-def read_journal(path: Path) -> Iterator[Record]:
-    with path.open(errors="replace") as stream:
-        for line in stream:
-            if line.strip():
-                with suppress(ValueError):
-                    yield parse_record(line)
+def is_posthorse_compaction(entry: Record) -> bool:
+    details = entry.get("details")
+    return is_record(details) and details.get("posthorse") == 1
 
 
-def compaction_summaries(path: Path) -> Iterator[str]:
+def read_journal(path: Path, *, strict: bool = False) -> Iterator[Record]:
     with path.open(errors="replace") as stream:
-        for line in stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                yield parse_record(line)
+            except ValueError as exc:
+                message = f"{path}:{line_number}: skipping malformed JSONL line: {exc}"
+                if strict:
+                    raise ValueError(message) from exc
+                print(f"warning: {message}", file=sys.stderr)
+
+
+def compaction_records(path: Path, *, strict: bool = False) -> Iterator[Record]:
+    with path.open(errors="replace") as stream:
+        for line_number, line in enumerate(stream, 1):
             if '"compaction"' not in line:
                 continue
             try:
                 entry = parse_record(line)
-            except ValueError:
+            except ValueError as exc:
+                message = f"{path}:{line_number}: skipping malformed JSONL line: {exc}"
+                if strict:
+                    raise ValueError(message) from exc
+                print(f"warning: {message}", file=sys.stderr)
                 continue
-            summary = entry.get("summary")
-            if entry.get("type") == "compaction" and isinstance(summary, str):
-                yield summary
+            if entry.get("type") == "compaction" and isinstance(
+                entry.get("summary"), str
+            ):
+                yield entry
 
 
-def journal_entries(run_dir: Path) -> list[Record]:
+def compaction_summaries(path: Path, *, strict: bool = False) -> Iterator[str]:
+    for entry in compaction_records(path, strict=strict):
+        yield as_text(entry["summary"])
+
+
+def journal_entries(run_dir: Path, *, strict: bool = False) -> list[Record]:
     entries = []
     for path in sorted((run_dir / "session").glob("*.jsonl")):
-        entries.extend(read_journal(path))
+        entries.extend(read_journal(path, strict=strict))
     return entries
 
 
-def child_journals(run_dir: Path) -> list[list[Record]]:
+def child_journals(run_dir: Path, *, strict: bool = False) -> list[list[Record]]:
     """Journals of the child agents a run started (pi-subagents keeps them in the run's own agent directory)."""
     return [
-        list(read_journal(path))
+        list(read_journal(path, strict=strict))
         for path in sorted(
             (run_dir / "agent" / "sessions" / "agent-runs").glob("**/*.jsonl")
         )
     ]
 
 
+def _decode_diff_path(quoted: str | None, plain: str | None) -> str:
+    if quoted is None:
+        return plain or ""
+    raw, _ = codecs.escape_decode(quoted.encode(errors=PATCH_ERRORS))
+    return raw.decode(errors=PATCH_ERRORS)
+
+
 def patch_paths(text: str) -> list[str]:
     paths: list[str] = []
     for line in text.split("\n"):
         match = DIFF_PATHS.fullmatch(line)
-        if match:
-            quoted, plain = match.groups()
-            if quoted is None:
-                paths.append(plain)
-            else:
-                raw, _ = codecs.escape_decode(quoted.encode(errors=PATCH_ERRORS))
-                paths.append(raw.decode(errors=PATCH_ERRORS))
+        if not match:
+            continue
+        a_quoted, a_plain, b_quoted, b_plain = match.groups()
+        a_path = _decode_diff_path(a_quoted, a_plain)
+        b_path = _decode_diff_path(b_quoted, b_plain)
+        if a_path != b_path:
+            paths.append(a_path)
+        paths.append(b_path)
     return paths
 
 
 def resolved_ids(reports_dir: Path | None, model_name: str) -> set[str] | None:
     if reports_dir is None:
         return None
+    if not reports_dir.is_dir():
+        raise FileNotFoundError(f"Reports directory not found: {reports_dir}")
     resolved: set[str] = set()
-    for report in reports_dir.glob(f"*/{model_name}/*/report.json"):
+    escaped = glob.escape(model_name)
+    for report in reports_dir.glob(f"*/{escaped}/*/report.json"):
         for instance_id, result in json.loads(report.read_text()).items():
             if result.get("resolved"):
                 resolved.add(instance_id)
@@ -222,7 +323,13 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
         if (ws / ".harness" / "saves.tsv").exists()
         else []
     )
-    saved_by_script = {int(line.split("\t")[1]) for line in saves}
+    saved_by_script: set[int] = set()
+    for line in saves:
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            saved_by_script.add(int(parts[1]))
     test_touch = 0
     for n in range(1, total + 1):
         final = run_dir / "final" / f"{n}.diff"
@@ -240,9 +347,29 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
     logged = {int(m.group(1)) for m in map(LOG_LINE.match, log_lines) if m}
     model_name = f"{run_dir.parent.name}-{meta.get('run', run_dir.name)}"
     resolved = resolved_ids(reports_dir, model_name)
-    started, ended = parse_time(meta["started"]), parse_time(meta["ended"])
+    started = parse_time(meta["started"])
+    last_reply_ts = next(
+        (
+            e["timestamp"]
+            for e in reversed(entries)
+            if e.get("type") == "message"
+            and is_record(e.get("message"))
+            and as_record(e["message"]).get("role") == "assistant"
+            and e.get("timestamp") is not None
+        ),
+        None,
+    )
+    end_raw = meta.get("ended") or last_reply_ts
+    wall_minutes = (
+        round(max(0.0, (parse_time(end_raw) - started).total_seconds()) / 60, 1)
+        if end_raw is not None
+        else None
+    )
+    invocations = meta.get("invocations") or []
     work = [
-        parse_time(i["ended"]) - parse_time(i["started"]) for i in meta["invocations"]
+        max(0.0, (parse_time(i["ended"]) - parse_time(i["started"])).total_seconds())
+        for i in invocations
+        if i.get("ended") and i.get("started")
     ]
     return {
         "run": run_dir.name,
@@ -252,8 +379,8 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
         "window": meta["window"],
         "test_rule": meta.get("test_rule", True),
         "issues": total,
-        "outcome": meta["outcome"],
-        "nudges": len(meta["invocations"]) - 1,
+        "outcome": meta.get("outcome", "running"),
+        "nudges": max(0, len(invocations) - 1),
         "saved_by_script": len(saved_by_script),
         "logged": len(logged & set(range(1, total + 1))),
         "test_files_touched": test_touch,
@@ -264,8 +391,8 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
         "boundaries": len(boundaries),
         "boundary_kinds": sorted(set(kinds)),
         "boundary_wait_s": round(sum(waits), 1),
-        "pi_minutes": round(sum(w.total_seconds() for w in work) / 60, 1),
-        "wall_minutes": round((ended - started).total_seconds() / 60, 1),
+        "pi_minutes": round(sum(work) / 60, 1),
+        "wall_minutes": wall_minutes,
         "peak_context": max((u.get("totalTokens") or 0 for u in usage), default=0),
         "input_tokens": sum(
             (u.get("input") or 0)
@@ -287,6 +414,8 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
 def main() -> None:
     runs_dir = Path(sys.argv[1])
     reports_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    if reports_dir is not None and not reports_dir.is_dir():
+        sys.exit(f"Reports directory not found: {reports_dir}")
     rows = [
         run_row(path.parent, reports_dir)
         for path in sorted(runs_dir.glob("*/meta.json"))

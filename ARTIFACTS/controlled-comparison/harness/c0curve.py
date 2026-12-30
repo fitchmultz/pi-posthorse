@@ -27,6 +27,7 @@ class Series(TypedDict):
     lib: str
     arm: str
     rep: int
+    void: bool
     ended: bool
     in_progress: bool
     worked_minutes: float
@@ -42,14 +43,14 @@ COLORS = ["#b45309", "#1d4ed8", "#047857", "#7c3aed"]
 def working_minutes(meta: Record, stops: list[Record], at: datetime) -> float:
     """Minutes of Pi invocations before the moment `at`; a run without recorded invocations (the first probes) uses the clock."""
     if not stops:
-        return (at - parse_time(meta["started"])).total_seconds() / 60
+        return max(0.0, (at - parse_time(meta["started"])).total_seconds() / 60)
     total = 0.0
     for stop in stops:
         start = parse_time(stop["started"])
         end = parse_time(stop["ended"]) if stop.get("ended") else at
         if at <= start:
             break
-        total += (min(at, end) - start).total_seconds()
+        total += max(0.0, (min(at, end) - start).total_seconds())
     return total / 60
 
 
@@ -61,7 +62,8 @@ def run_series(run_dir: Path) -> Series:
         else {}
     )
     stops = [stop for stop in meta.get("stops", [])]
-    points, unfinished_suites = [], 0
+    timed_points: list[tuple[float, datetime, float]] = []
+    unfinished_suites = 0
     for grade in list(score.get("snapshots", {}).values()) + [
         stop for stop in stops if stop.get("ended")
     ]:
@@ -71,13 +73,19 @@ def run_series(run_dir: Path) -> Series:
             continue
         if grade.get("share") is None:
             continue
-        points.append((working_minutes(meta, stops, at), grade["share"]))
-    points.sort()
+        timed_points.append((working_minutes(meta, stops, at), at, grade["share"]))
+    timed_points.sort(key=lambda item: (item[0], item[1]))
+    points = [(wm, share) for wm, _at, share in timed_points]
     worked = (
         sum(
-            (parse_time(stop["ended"]) - parse_time(stop["started"])).total_seconds()
+            max(
+                0.0,
+                (
+                    parse_time(stop["ended"]) - parse_time(stop["started"])
+                ).total_seconds(),
+            )
             for stop in stops
-            if stop.get("ended")
+            if stop.get("ended") and stop.get("started")
         )
         / 60
     )
@@ -88,6 +96,7 @@ def run_series(run_dir: Path) -> Series:
         "lib": meta["lib"],
         "arm": meta["arm"],
         "rep": meta["rep"],
+        "void": bool(meta.get("void")),
         "ended": "ended" in meta,
         "in_progress": "ended" not in meta and meta.get("stops") is not None,
         "worked_minutes": round(worked, 1),
@@ -214,11 +223,12 @@ def main() -> None:
         rf"^(?P<lib>.+)-(?P<arm>{'|'.join(map(re.escape, arms))})-r\d+{re.escape(suffix)}$"
     )
     per_run = [
-        run_series(path)
+        series
         for path in sorted(Path(args.runs_dir).iterdir())
         if pattern.match(path.name)
         and (path / "meta.json").exists()
         and (path / "score.json").exists()
+        and not (series := run_series(path))["void"]
     ]
     # A run that is still going has an invocation the harness has not recorded yet, so its time axis is not known.
     running = sum(series["in_progress"] for series in per_run)

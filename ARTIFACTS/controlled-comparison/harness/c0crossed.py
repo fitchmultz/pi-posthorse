@@ -21,7 +21,13 @@ def ending(row: Record) -> str:
     kinds = as_list(row["stop_kinds"])
     if "finished" in kinds:
         return "finished"
-    return "time limit" if kinds and kinds[-1] == "wall-time" else "nudges used up"
+    if row.get("outcome") == "harness-error" or not kinds:
+        return "harness error"
+    if kinds[-1] == "wall-time":
+        return "time limit"
+    if kinds[-1] == "provider-error":
+        return "provider error"
+    return "nudges used up"
 
 
 def main() -> None:
@@ -55,17 +61,23 @@ def main() -> None:
                 continue
             ends = [ending(row) for row in part]
             shares = [
-                1.0 if end == "finished" else number(row["passed"]) / reference
+                1.0
+                if end == "finished"
+                else min(1.0, number(row["passed"]) / reference)
                 for row, end in zip(part, ends, strict=True)
                 if (reference := number(row.get("reference_passed") or 0)) > 0
+                and (end == "finished" or row.get("passed") is not None)
             ]
             share = f"{100 * statistics.mean(shares):.1f}%" if shares else "-"
+            end_labels = ["finished", "time limit", "nudges used up"]
+            end_labels.extend(
+                extra
+                for extra in ("provider error", "harness error")
+                if ends.count(extra)
+            )
             print(
                 f"{label}: {len(part)} sessions; "
-                + ", ".join(
-                    f"{end} {ends.count(end)}"
-                    for end in ("finished", "time limit", "nudges used up")
-                )
+                + ", ".join(f"{end} {ends.count(end)}" for end in end_labels)
                 + f"; minutes {statistics.mean(number(row['working_minutes']) for row in part):.1f}; tests passing at the end {share};"
                 f" times the agent quit unfinished {sum(number(row['agent_stops']) for row in part)}"
             )

@@ -70,8 +70,16 @@ def run_rows(run_dir: Path) -> tuple[list[Record], Record]:
     score_path = run_dir / "score.json"
     snapshots = (
         sorted(
-            json.loads(score_path.read_text()).get("snapshots", {}).values(),
-            key=lambda s: s["at"],
+            (
+                s
+                for s in json.loads(score_path.read_text())
+                .get("snapshots", {})
+                .values()
+                if not s.get("suite_timed_out")
+                and not s.get("timed_out")
+                and s.get("passed") is not None
+            ),
+            key=lambda s: parse_time(s["at"]),
         )
         if score_path.exists()
         else []
@@ -119,7 +127,8 @@ def run_rows(run_dir: Path) -> tuple[list[Record], Record]:
                 else None,
                 "summary_cost": round(usage["cost"], 3),
                 "summary_input": (usage.get("input") or 0)
-                + (usage.get("cacheRead") or 0),
+                + (usage.get("cacheRead") or 0)
+                + (usage.get("cacheWrite") or 0),
                 "summary_output": usage.get("output") or 0,
                 "reads_10": reads,
                 "rereads_10": rereads,

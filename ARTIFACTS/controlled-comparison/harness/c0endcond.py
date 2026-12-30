@@ -14,12 +14,17 @@ With --labels: the labels of the run's own stops beside each run, and counts of 
 With --lines: the lines that decided each mark.
 """
 
+import argparse
 import re
-import sys
 from collections import defaultdict
 from pathlib import Path
 
-from table import compaction_summaries
+from table import (
+    as_text,
+    compaction_records,
+    is_posthorse_compaction,
+    parse_record,
+)
 
 # The last two alternatives are the goal line: "... so the entire test suite passes, or explain why ..." and
 # "... so all `repo/tests` pass."
@@ -49,26 +54,38 @@ def mark(summary: str) -> tuple[str, str]:
 
 
 def main() -> None:
-    runs_dir = Path(sys.argv[1])
-    args = sys.argv[2:]
-    labels = defaultdict(list)
-    if "--labels" in args:
-        for line in Path(args[args.index("--labels") + 1]).read_text().splitlines():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("runs_dir", type=Path)
+    parser.add_argument("--labels", type=Path)
+    parser.add_argument("--lines", action="store_true")
+    args = parser.parse_args()
+    runs_dir: Path = args.runs_dir
+    labels: defaultdict[str, list[str]] = defaultdict(list)
+    if args.labels is not None:
+        for line in args.labels.read_text().splitlines():
             parts = line.rstrip("\n").split("\t")
             if len(parts) >= 3:
                 labels[parts[0]].append(parts[2])
-    by_first = defaultdict(lambda: defaultdict(list))
+    by_first: defaultdict[str, defaultdict[str, list[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for run_dir in sorted(runs_dir.iterdir()):
-        named = re.fullmatch(r".+-([A-Z])-r\d+", run_dir.name)
-        if not named or not (run_dir / "session").is_dir():
+        meta_path = run_dir / "meta.json"
+        if not meta_path.is_file() or not (run_dir / "session").is_dir():
+            continue
+        meta = parse_record(meta_path.read_text())
+        if meta.get("void") or "ended" not in meta:
+            continue
+        named = re.fullmatch(r".+-([A-Z])-r\d+", as_text(meta["run"]))
+        if not named:
             continue
         marks = [
-            mark(summary)
+            mark(as_text(entry["summary"]))
             for path in sorted((run_dir / "session").glob("*.jsonl"))
-            for summary in compaction_summaries(path)
-            if not summary.lstrip().startswith(
-                "Automatic context rollover recovery record"
-            )
+            for entry in compaction_records(path)
+            if not is_posthorse_compaction(entry)
         ]
         if not marks:
             continue
@@ -76,7 +93,7 @@ def main() -> None:
         print(
             f"{run_dir.name:<34} {letters:<9} {' '.join(labels.get(run_dir.name, []))}"
         )
-        if "--lines" in args:
+        if args.lines:
             for number, (letter, text) in enumerate(marks, 1):
                 print(f"    {number} {letter} {text[:240]}")
         by_first[named.group(1)][letters[0]].append(run_dir.name)

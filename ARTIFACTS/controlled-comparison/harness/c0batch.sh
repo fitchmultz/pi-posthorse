@@ -4,10 +4,26 @@ set -euo pipefail
 # Usage: c0batch.sh LIST_FILE PARALLEL
 # LIST_FILE has one run per line: LIB ARM REP [c0.py run options]. Finished runs are skipped, cut-off runs start again.
 # Output goes to logs/c0batch.log. Start it detached: nohup setsid harness/c0batch.sh LIST 4 >/dev/null 2>&1 &
+if (( $# != 2 )); then
+  echo "Usage: c0batch.sh LIST_FILE PARALLEL" >&2
+  exit 2
+fi
+list_arg="$1"
+parallel="$2"
+if [[ ! "$parallel" =~ ^[0-9]+$ ]] || (( 10#$parallel < 1 )); then
+  echo "c0batch.sh: PARALLEL must be a positive integer, got: $parallel" >&2
+  exit 2
+fi
+if [[ ! -f "$list_arg" ]]; then
+  echo "c0batch.sh: list file not found: $list_arg" >&2
+  exit 2
+fi
+list_dir="$(cd "$(dirname "$list_arg")" && pwd)"
+list_file="$list_dir/$(basename "$list_arg")"
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/.." || exit 1
 mkdir -p logs
-export C0_PARALLEL="${C0_PARALLEL:-$2}"  # set beforehand for batches running side by side
+export C0_PARALLEL="${C0_PARALLEL:-$parallel}"  # set beforehand for batches running side by side
 jobs_file=$(mktemp)
 child=
 cleanup() {
@@ -23,14 +39,32 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
 
-awk '!/^[[:space:]]*(#|$)/' "$1" > "$jobs_file"
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  if [[ -z "$line" || "$line" == \#* ]]; then
+    continue
+  fi
+  printf '%s\0' "$line"
+done < "$list_file" > "$jobs_file"
+
+status=0
 {
-  echo "batch $1 started $(date -u +%FT%TZ) with $2 side by side"
+  echo "batch $list_arg started $(date -u +%FT%TZ) with $parallel side by side"
   if [[ -s "$jobs_file" ]]; then
-    xargs -P "$2" -L 1 bash "$here/c0run.sh" < "$jobs_file" 2>&1 &
+    xargs -0 -P "$parallel" -n 1 python3 -c '
+import os, shlex, sys
+c0run, line = sys.argv[1], sys.argv[2]
+try:
+    args = shlex.split(line)
+except ValueError:
+    args = line.split()
+os.execvp("bash", ["bash", c0run, *args])
+' "$here/c0run.sh" < "$jobs_file" 2>&1 &
     child=$!
-    wait "$child"
+    wait "$child" || status=$?
     child=
   fi
-  echo "batch $1 finished $(date -u +%FT%TZ)"
+  echo "batch $list_arg finished $(date -u +%FT%TZ) exit $status"
 } >> logs/c0batch.log
+if (( status != 0 )); then exit "$status"; fi

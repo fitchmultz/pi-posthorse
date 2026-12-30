@@ -65,5 +65,7 @@ set -m
   done
 ) &
 child=$!
-wait "$child"
+status=0
+wait "$child" || status=$?
 child=
+if (( status != 0 )); then exit "$status"; fi

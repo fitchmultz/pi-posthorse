@@ -13,7 +13,6 @@ import argparse
 import json
 import re
 import statistics
-from datetime import timedelta
 from pathlib import Path
 
 from c0table import stop_kind
@@ -44,27 +43,29 @@ def main() -> None:
         for stop in meta.get("stops") or []:
             if not stop.get("ended") or not stop.get("started"):
                 continue
-            start, end = (
-                parse_time(stop["started"]),
-                parse_time(stop["ended"]) + timedelta(seconds=1),
-            )
-            cut = min(max(first, start), end) if first else end
-            hours[arm][0] += (cut - start).total_seconds() / 3600
-            hours[arm][1] += (end - cut).total_seconds() / 3600
+            start, end = parse_time(stop["started"]), parse_time(stop["ended"])
+            effective_end = max(start, end)
+            cut = min(max(first, start), effective_end) if first else effective_end
+            before_s = max(0.0, (cut - start).total_seconds())
+            after_s = max(0.0, (effective_end - cut).total_seconds())
+            hours[arm][0] += before_s / 3600
+            hours[arm][1] += after_s / 3600
             part = 1 if first and first <= end else 0
-            for index, seconds in (
-                (0, (cut - start).total_seconds()),
-                (1, (end - cut).total_seconds()),
-            ):
+            for index, seconds in ((0, before_s), (1, after_s)):
                 if seconds > 0:
                     runs[arm][index].add(run_dir.name)
             kind = stop_kind(run_dir, meta, stop)
             if kind == "agent":
                 quits[arm][part] += 1
             # The invocation after a "Continue.": how long did the agent work before its next stop of any kind?
-            if stop["index"] > 0 and kind in ("agent", "finished", "wall-time"):
+            if stop["index"] > 0 and kind in (
+                "agent",
+                "finished",
+                "wall-time",
+                "provider-error",
+            ):
                 after_continue[arm][1 if first and first <= start else 0].append(
-                    ((end - start).total_seconds() / 60, kind)
+                    (max(0.0, (end - start).total_seconds()) / 60, kind)
                 )
     print(f"{'':<44}" + "".join(f"{name:>26}" for name in names))
     for index, title in (

@@ -10,11 +10,20 @@ pi="$root/pi-official/node_modules/.bin/pi"
 mkdir -p "$root/agents"
 staging=$(mktemp -d "$root/agents/.setup.XXXXXXXX")
 child=
+moved_arms=()
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
+  fi
+  if (( ${#moved_arms[@]} > 0 )); then
+    for arm in "${moved_arms[@]}"; do
+      rm -rf -- "$root/agents/$arm"
+      if [[ -e "$staging/backup-$arm" ]]; then
+        mv -- "$staging/backup-$arm" "$root/agents/$arm" 2>/dev/null || true
+      fi
+    done
   fi
   rm -rf -- "$staging"
 }
@@ -33,10 +42,16 @@ done
   "$pi" list
 ) &
 child=$!
-wait "$child"
+status=0
+wait "$child" || status=$?
 child=
+if (( status != 0 )); then exit "$status"; fi
 
 for arm in A B; do
-  rm -rf -- "$root/agents/$arm"
+  if [[ -e "$root/agents/$arm" ]]; then
+    mv -- "$root/agents/$arm" "$staging/backup-$arm"
+  fi
+  moved_arms+=("$arm")
   mv -- "$staging/$arm" "$root/agents/$arm"
 done
+moved_arms=()

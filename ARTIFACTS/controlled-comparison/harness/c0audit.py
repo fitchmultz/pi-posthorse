@@ -42,32 +42,44 @@ def commands(run_dir: Path) -> Iterator[tuple[str, str]]:
         *sorted((run_dir / "agent" / "sessions" / "agent-runs").glob("**/*.jsonl")),
     ]
     for path in journals:
-        for line in path.read_text(errors="replace").splitlines():
-            if '"toolCall"' not in line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            message = entry.get("message") or {}
-            if message.get("role") != "assistant":
-                continue
-            for part in message.get("content") or []:
-                if not isinstance(part, dict) or part.get("type") != "toolCall":
+        with path.open(errors="replace") as stream:
+            for line in stream:
+                if '"toolCall"' not in line:
                     continue
-                name = str(part.get("name"))
-                if name == "bash":
-                    yield (
-                        str(entry.get("timestamp", "")),
-                        str((part.get("arguments") or {}).get("command", "")),
-                    )
-                elif name in OTHER_TOOLS or name.startswith(
-                    ("agent_browser", "macuse")
-                ):
-                    yield (
-                        str(entry.get("timestamp", "")),
-                        f"TOOL {name}: {json.dumps(part.get('arguments'))}",
-                    )
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                message = entry.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                parts = message.get("content")
+                if not isinstance(parts, list):
+                    continue
+                for part in parts:
+                    if not isinstance(part, dict) or part.get("type") != "toolCall":
+                        continue
+                    name = str(part.get("name"))
+                    arguments = part.get("arguments")
+                    if name == "bash":
+                        command = (
+                            arguments.get("command", "")
+                            if isinstance(arguments, dict)
+                            else ""
+                        )
+                        yield (
+                            str(entry.get("timestamp", "")),
+                            str(command),
+                        )
+                    elif name in OTHER_TOOLS or name.startswith(
+                        ("agent_browser", "macuse")
+                    ):
+                        yield (
+                            str(entry.get("timestamp", "")),
+                            f"TOOL {name}: {json.dumps(arguments)}",
+                        )
 
 
 def main() -> None:

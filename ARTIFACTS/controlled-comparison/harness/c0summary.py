@@ -44,22 +44,56 @@ def share(passed: object, row: Record, finished: bool) -> float | None:
     return min(1.0, number(passed) / reference)
 
 
+def _once_kind(
+    kind: object, passed_once: object, passed_official: object, reference: float
+) -> object:
+    if reference > 0 and number(passed_once) >= reference:
+        return "finished"
+    if (
+        kind == "finished"
+        and reference > 0
+        and passed_official is not None
+        and number(passed_once) < number(passed_official)
+    ):
+        return "agent"
+    return kind
+
+
 def enrich(row: Record, once_requested: bool) -> Record:
     kinds = as_list(row["stop_kinds"])
     once = as_list(row.get("passed_once_at_stops") or [])
     row = row.copy()
-    row["graded_once"] = once_requested and bool(once) and None not in once
+    row["graded_once"] = (
+        once_requested and bool(once) and len(once) == len(kinds) and None not in once
+    )
+    effective_kinds = list(kinds)
     if row["graded_once"]:
+        reference = number(row.get("reference_passed") or 0)
+        official_stops = as_list(row.get("passed_at_stops") or [])
+        if len(official_stops) != len(once):
+            official_stops = [None] * len(once)
+        effective_kinds = [
+            _once_kind(kind, passed_once, passed_official, reference)
+            for kind, passed_once, passed_official in zip(
+                kinds, once, official_stops, strict=True
+            )
+        ]
         own_at = next(
-            (i for i, kind in enumerate(kinds) if kind != "provider-error"), None
+            (i for i, kind in enumerate(effective_kinds) if kind != "provider-error"),
+            None,
         )
         row.update(
+            stop_kinds=effective_kinds,
+            agent_stops=effective_kinds.count("agent"),
+            provider_error_stops=effective_kinds.count("provider-error"),
+            first_own_stop_kind=None if own_at is None else effective_kinds[own_at],
             passed=once[-1],
             passed_at_first_own_stop=None if own_at is None else once[own_at],
         )
     finished_first = row["first_own_stop_kind"] == "finished"
-    finished = "finished" in kinds
-    spent = as_record(row.get("spent_to_finish") or {})
+    finished = "finished" in effective_kinds
+    spent_raw = row.get("spent_to_finish")
+    spent = as_record(spent_raw) if spent_raw is not None else {}
     return {
         **row,
         "finished": finished,
@@ -72,15 +106,17 @@ def enrich(row: Record, once_requested: bool) -> Record:
         # What the run used until it finished, or until it ended unfinished. The harness sends "Continue." to a
         # finished run when one expected failure keeps it below the reference count; that work is not counted.
         "minutes_used": row["minutes_to_finish"]
-        if finished
+        if finished and row.get("minutes_to_finish") is not None
         else row["working_minutes"],
-        "cost_used": spent["cost"] if finished else row["cost"],
-        "output_used": spent["output_tokens"] if finished else row["output_tokens"],
+        "cost_used": spent["cost"] if finished and "cost" in spent else row["cost"],
+        "output_used": spent["output_tokens"]
+        if finished and "output_tokens" in spent
+        else row["output_tokens"],
         "fresh_input_used": spent["uncached_input_tokens"]
-        if finished
+        if finished and "uncached_input_tokens" in spent
         else row["uncached_input_tokens"],
         "cached_input_used": spent["cache_read_tokens"]
-        if finished
+        if finished and "cache_read_tokens" in spent
         else row["cache_read_tokens"],
     }
 
@@ -106,9 +142,12 @@ def by_library(
 
 def paired(rows: list[Record], key: str, first: str, second: str) -> list[Pair]:
     """(library, repetition) pairs that have the value on both sides."""
-    index = {
-        (as_text(r["lib"]), int(number(r["rep"])), as_text(r["arm"])): r for r in rows
-    }
+    index: dict[tuple[str, int, str], Record] = {}
+    for r in rows:
+        k = (as_text(r["lib"]), int(number(r["rep"])), as_text(r["arm"]))
+        if k in index:
+            raise ValueError(f"Duplicate run for {k[0]}-{k[2]}-r{k[1]}")
+        index[k] = r
     out: list[Pair] = []
     for (lib, rep, arm), row in sorted(index.items()):
         other = index.get((lib, rep, second))
@@ -158,8 +197,8 @@ def main() -> None:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--json", action="store_true")
     args, arms, names = report_arms(parser)
-    if len(arms) != 2 or not all(arms):
-        parser.error("--arms must specify two arms")
+    if len(arms) != 2 or not all(arms) or arms[0] == arms[1]:
+        parser.error("--arms must specify two distinct arms")
     first, second = arms
     first_name, second_name = names
     rows = []

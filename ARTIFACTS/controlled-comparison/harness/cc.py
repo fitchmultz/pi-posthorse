@@ -22,6 +22,8 @@ Layout (ROOT is the directory above this script's directory):
 """
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -36,7 +38,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO, TypedDict
 
-from table import PATCH_ERRORS, Record, as_list, as_record, as_text, parse_record
+from table import (
+    PATCH_ERRORS,
+    Record,
+    as_list,
+    as_record,
+    as_text,
+    parse_record,
+    write_json_atomic,
+    write_text_atomic,
+)
 
 
 class Issue(TypedDict):
@@ -138,7 +149,11 @@ case "${{1:-}}" in
 esac
 mkdir -p "$here/patches" "$here/.harness"
 git -C "$here/repos/$1" add -A
-git -C "$here/repos/$1" diff --cached "$baseline" > "$here/patches/$1.diff"
+tmp="$(mktemp "$here/patches/.$1.diff.XXXXXX")"
+trap 'rm -f -- "$tmp"' EXIT
+git -C "$here/repos/$1" diff --cached "$baseline" > "$tmp"
+mv -f -- "$tmp" "$here/patches/$1.diff"
+trap - EXIT
 printf '%s\\t%s\\t%s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$(wc -c < "$here/patches/$1.diff")" >> "$here/.harness/saves.tsv"
 echo "Saved patches/$1.diff ($(wc -l < "$here/patches/$1.diff") lines)."
 """
@@ -224,6 +239,8 @@ def dataset_rows() -> dict[str, Record]:
 
 
 def load_queue(name: str, limit: int | None = None) -> tuple[Record, list[str]]:
+    if limit is not None and limit <= 0:
+        raise ValueError(f"--issues must be positive, got {limit}")
     queues = [
         as_record(q)
         for q in as_list(parse_record((ROOT / "queues.json").read_text())["queues"])
@@ -236,7 +253,7 @@ def load_queue(name: str, limit: int | None = None) -> tuple[Record, list[str]]:
     ids = [
         as_text(as_record(issue)["instance_id"]) for issue in as_list(queue["issues"])
     ]
-    return queue, ids[:limit] if limit else ids
+    return queue, ids[:limit] if limit is not None else ids
 
 
 def script_parts(eval_script: str) -> dict[str, list[str]]:
@@ -272,31 +289,36 @@ def ensure_cache(row: Record) -> str:
     """Pull the issue's image and copy its /testbed out once. Returns the baseline commit."""
     cache = cache_dir(as_text(row["instance_id"]))
     marker = cache / "baseline"
-    if marker.exists():
-        return marker.read_text().strip()
-    if cache.exists():
-        shutil.rmtree(cache)
-    cache.mkdir(parents=True)
-    image = as_text(row["image"])
-    sh("docker", "pull", "-q", image, capture=True)
-    repo = cache / "testbed"
-    copy_image_checkout(image, repo)
-    if git(repo, "status", "--porcelain", capture=True).stdout.strip():
-        git(repo, "add", "-A")
-        git(
-            repo,
-            "-c",
-            "user.name=cc",
-            "-c",
-            "user.email=cc@localhost",
-            "commit",
-            "-q",
-            "-m",
-            "cc baseline",
-        )
-    baseline = git(repo, "rev-parse", "HEAD", capture=True).stdout.strip()
-    marker.write_text(baseline + "\n")
-    return baseline
+    locks = ROOT / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(cache.resolve())).hexdigest()
+    with (locks / f"cache-{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if marker.exists():
+            return marker.read_text().strip()
+        if cache.exists():
+            shutil.rmtree(cache)
+        cache.mkdir(parents=True)
+        image = as_text(row["image"])
+        sh("docker", "pull", "-q", image, capture=True)
+        repo = cache / "testbed"
+        copy_image_checkout(image, repo)
+        if git(repo, "status", "--porcelain", capture=True).stdout.strip():
+            git(repo, "add", "-A")
+            git(
+                repo,
+                "-c",
+                "user.name=cc",
+                "-c",
+                "user.email=cc@localhost",
+                "commit",
+                "-q",
+                "-m",
+                "cc baseline",
+            )
+        baseline = git(repo, "rev-parse", "HEAD", capture=True).stdout.strip()
+        write_text_atomic(marker, baseline + "\n")
+        return baseline
 
 
 def start_issue(prefix: str, n: int, row: Record, repo_dir: Path) -> Issue:
@@ -543,12 +565,17 @@ def network_files(run_dir: Path, provider: str) -> Path:
         lines += [f"{address} {host}" for address in addresses]
     (out / "hosts").write_text("\n".join(lines) + "\n")
     nsswitch = Path("/etc/nsswitch.conf").read_text().splitlines()
-    (out / "nsswitch.conf").write_text(
-        "\n".join(
-            "hosts: files" if line.startswith("hosts:") else line for line in nsswitch
-        )
-        + "\n"
-    )
+    has_hosts = False
+    rewritten: list[str] = []
+    for line in nsswitch:
+        if line.startswith("hosts:"):
+            rewritten.append("hosts: files")
+            has_hosts = True
+        else:
+            rewritten.append(line)
+    if not has_hosts:
+        rewritten.append("hosts: files")
+    (out / "nsswitch.conf").write_text("\n".join(rewritten) + "\n")
     (out / "resolv.conf").write_text("")
     return out
 
@@ -634,7 +661,21 @@ def sandbox(
 
 
 def saved_count(ws: Path, total: int) -> int:
-    return sum((ws / "patches" / f"{n}.diff").exists() for n in range(1, total + 1))
+    logged: set[int] = set()
+    saves_path = ws / ".harness" / "saves.tsv"
+    if saves_path.exists():
+        for line in saves_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].isdigit():
+                logged.add(int(parts[1]))
+    count = 0
+    for n in range(1, total + 1):
+        patch = ws / "patches" / f"{n}.diff"
+        if patch.is_file() and (patch.stat().st_size > 0 or n in logged):
+            count += 1
+    return count
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -745,7 +786,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 outcome = "wall-time"
             elif stalls >= STALL_LIMIT:
                 outcome = "stalled"
-            (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+            write_json_atomic(run_dir / "meta.json", meta)
     finally:
         try:
             (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
@@ -757,7 +798,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     meta.update(
                         ended=now(), outcome=outcome or "harness-error", saved=saved
                     )
-                    (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+                    write_json_atomic(run_dir / "meta.json", meta)
     print(
         f"{run_name} {meta['outcome']} saved={saved}/{len(ids)} invocations={len(meta['invocations'])}",
         flush=True,
@@ -767,13 +808,16 @@ def cmd_run(args: argparse.Namespace) -> None:
 def cmd_predictions(args: argparse.Namespace) -> None:
     out_dir = ROOT / "predictions" / args.model_tag
     out_dir.mkdir(parents=True, exist_ok=True)
-    by_file = {}
+    by_file: dict[str, list[dict[str, str]]] = {}
     for meta_path in sorted((ROOT / "runs" / args.model_tag).glob("*/meta.json")):
         meta = json.loads(meta_path.read_text())
-        name = meta["run"]
+        name = as_text(meta["run"])
+        if name in by_file:
+            sys.exit(f"Duplicate run name {name!r} in {meta_path}")
+        by_file[name] = []
         for issue in meta["issues"]:
             patch = meta_path.parent / "ws" / "patches" / f"{issue['n']}.diff"
-            by_file.setdefault(name, []).append(
+            by_file[name].append(
                 {
                     "instance_id": issue["instance_id"],
                     "model_name_or_path": f"{args.model_tag}-{name}",
@@ -785,7 +829,7 @@ def cmd_predictions(args: argparse.Namespace) -> None:
             )
     for name, predictions in by_file.items():
         path = out_dir / f"{name}.jsonl"
-        path.write_text("".join(json.dumps(p) + "\n" for p in predictions))
+        write_text_atomic(path, "".join(json.dumps(p) + "\n" for p in predictions))
         print(
             path,
             len(predictions),
@@ -823,6 +867,8 @@ def main() -> None:
     predictions.add_argument("model_tag")
     predictions.set_defaults(run=cmd_predictions)
     args = parser.parse_args()
+    if args.command == "run" and args.issues is not None and args.issues <= 0:
+        parser.error("--issues must be a positive integer")
     args.run(args)
 
 

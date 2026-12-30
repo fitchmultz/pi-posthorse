@@ -22,24 +22,24 @@ from table import (
     usage_of,
 )
 
-REFERENCE: dict[str, set[str]] = {}
+REFERENCE: dict[tuple[Path, str], set[str]] = {}
 CLEAN = {"passed", "xfailed", "xpassed", "skipped"}
 
 
 def reference_passed_ids(run_dir: Path, lib: str) -> set[str]:
     """Tests the reference implementation passes in the grading container (from `c0.py check`)."""
-    if lib not in REFERENCE:
+    root = run_dir.parent.parent.resolve()
+    key = (root, lib)
+    if key not in REFERENCE:
         report = json.loads(
-            (
-                run_dir.parent.parent / "_check" / lib / "reference" / "report.json"
-            ).read_text()
+            (root / "_check" / lib / "reference" / "report.json").read_text()
         )
-        REFERENCE[lib] = {
+        REFERENCE[key] = {
             test["nodeid"]
             for test in report["tests"]
             if test["outcome"] in ("passed", "xpassed")
         }
-    return REFERENCE[lib]
+    return REFERENCE[key]
 
 
 def unfinished_tests(run_dir: Path, meta: Record, stop: Record) -> int | None:
@@ -68,8 +68,14 @@ def stop_kind(run_dir: Path, meta: Record, stop: Record) -> str:
     wall-time: the harness cut it with failing tests left. provider-error: Pi exited on a request the provider
     rejected. agent: the agent ended its turn with failing tests left.
     """
-    if stop.get("passed") is not None and number(stop["passed"]) >= number(
-        meta.get("reference_passed", stop.get("tests", 0))
+    ref = meta.get("reference_passed")
+    if ref is None:
+        ref = stop.get("tests")
+    if (
+        stop.get("passed") is not None
+        and ref is not None
+        and number(ref) > 0
+        and number(stop["passed"]) >= number(ref)
     ):
         return "finished"
     if stop.get("timed_out"):
@@ -112,22 +118,23 @@ def run_row(run_dir: Path) -> Record:
     boundaries = [
         (i, e) for i, e in enumerate(entries) if e.get("type") == "compaction"
     ]
-    waits, summary_cost, kinds = [], 0.0, []
-    summary_input = summary_output = 0
+    waits, kinds = [], []
+    own_summaries = []
     for index, entry in boundaries:
         details = entry.get("details")
         if not isinstance(details, dict):
             details = {}
         kinds.append("posthorse" if details.get("posthorse") == 1 else "stock")
         waits.append(boundary_wait(entries, index))
-        summary_usage = usage_of(entry)
-        summary_cost += summary_usage["cost"]
-        summary_input += (
-            (summary_usage.get("input") or 0)
-            + (summary_usage.get("cacheRead") or 0)
-            + (summary_usage.get("cacheWrite") or 0)
-        )
-        summary_output += summary_usage.get("output") or 0
+        own_summaries.append(usage_of(entry))
+    all_summaries = own_summaries + child_summaries
+    all_usage = usage + all_summaries
+    summary_cost = sum(u["cost"] for u in all_summaries)
+    summary_input = sum(
+        (u.get("input") or 0) + (u.get("cacheRead") or 0) + (u.get("cacheWrite") or 0)
+        for u in all_summaries
+    )
+    summary_output = sum(u.get("output") or 0 for u in all_summaries)
     commands = [
         as_text(as_record(c["arguments"]).get("command", ""))
         for e in replies + child_replies
@@ -141,16 +148,16 @@ def run_row(run_dir: Path) -> Record:
                 tools[c["name"]] = tools.get(c["name"], 0) + 1
     score_path = run_dir / "score.json"
     stops = meta.get("stops", [])
-    final = (
-        json.loads(score_path.read_text()).get("final", {})
-        if score_path.exists()
-        else (stops[-1] if stops else {})
+    score_final = (
+        json.loads(score_path.read_text()).get("final") if score_path.exists() else None
     )
+    final = score_final or (stops[-1] if stops else {})
     ended = meta.get("ended")
     last = replies[-1]["timestamp"] if replies else None
     end_time = ended or last
     minutes = (
-        (parse_time(end_time) - parse_time(meta["started"])).total_seconds() / 60
+        max(0.0, (parse_time(end_time) - parse_time(meta["started"])).total_seconds())
+        / 60
         if end_time
         else None
     )
@@ -158,9 +165,14 @@ def run_row(run_dir: Path) -> Record:
     # Time the agent had: the Pi invocations only, without the grading between them.
     working = (
         sum(
-            (parse_time(stop["ended"]) - parse_time(stop["started"])).total_seconds()
+            max(
+                0.0,
+                (
+                    parse_time(stop["ended"]) - parse_time(stop["started"])
+                ).total_seconds(),
+            )
             for stop in stops
-            if stop.get("ended")
+            if stop.get("ended") and stop.get("started")
         )
         / 60
     )
@@ -172,20 +184,28 @@ def run_row(run_dir: Path) -> Record:
         (i for i, kind in enumerate(stop_kinds) if kind != "provider-error"), None
     )
 
-    def working_until(index: int) -> float:
+    def working_until(index: int) -> float | None:
+        if not stops[index].get("ended"):
+            return None
         return round(
             sum(
-                (
-                    parse_time(stop["ended"]) - parse_time(stop["started"])
-                ).total_seconds()
+                max(
+                    0.0,
+                    (
+                        parse_time(stop["ended"]) - parse_time(stop["started"])
+                    ).total_seconds(),
+                )
                 for stop in stops[: index + 1]
+                if stop.get("ended") and stop.get("started")
             )
             / 60,
             1,
         )
 
-    def spent_until(index: int) -> dict[str, float]:
+    def spent_until(index: int) -> dict[str, float] | None:
         """Tokens and list-price cost of every request up to the end of one stop, summary requests included."""
+        if not stops[index].get("ended"):
+            return None
         limit = parse_time(stops[index]["ended"]).timestamp() + 1
         total = {
             "cost": 0.0,
@@ -252,19 +272,10 @@ def run_row(run_dir: Path) -> Record:
         "working_minutes": round(working, 1),
         "minutes_to_finish": None
         if finished_at is None
-        else round(
-            sum(
-                (
-                    parse_time(stop["ended"]) - parse_time(stop["started"])
-                ).total_seconds()
-                for stop in stops[: finished_at + 1]
-            )
-            / 60,
-            1,
-        ),
-        "uncached_input_tokens": sum(u.get("input") or 0 for u in usage),
-        "cache_read_tokens": sum(u.get("cacheRead") or 0 for u in usage),
-        "cache_write_tokens": sum(u.get("cacheWrite") or 0 for u in usage),
+        else working_until(finished_at),
+        "uncached_input_tokens": sum(u.get("input") or 0 for u in all_usage),
+        "cache_read_tokens": sum(u.get("cacheRead") or 0 for u in all_usage),
+        "cache_write_tokens": sum(u.get("cacheWrite") or 0 for u in all_usage),
         "summary_input_tokens": summary_input,
         "summary_output_tokens": summary_output,
         "run": meta["run"],
@@ -285,15 +296,20 @@ def run_row(run_dir: Path) -> Record:
         ],
         "minutes_at_stops": [
             round(
-                (
-                    parse_time(stop["ended"]) - parse_time(meta["started"])
-                ).total_seconds()
+                max(
+                    0.0,
+                    (
+                        parse_time(stop["ended"]) - parse_time(meta["started"])
+                    ).total_seconds(),
+                )
                 / 60,
                 1,
             )
+            if stop.get("ended")
+            else None
             for stop in stops
         ],
-        "test_files_changed": len(final.get("test_files_changed", []))
+        "test_files_changed": len(final.get("test_files_changed") or [])
         if final
         else None,
         "replies": len(replies),
@@ -306,7 +322,9 @@ def run_row(run_dir: Path) -> Record:
         "child_agents": len(children),
         "child_replies": len(child_replies),
         "child_cost": round(child_cost, 2),
-        "child_output_tokens": sum(u.get("output") or 0 for u in child_usage),
+        "child_output_tokens": sum(
+            u.get("output") or 0 for u in child_usage + child_summaries
+        ),
         "child_boundaries": sum(
             1 for journal in children for e in journal if e.get("type") == "compaction"
         ),
@@ -317,13 +335,10 @@ def run_row(run_dir: Path) -> Record:
             (u.get("input") or 0)
             + (u.get("cacheRead") or 0)
             + (u.get("cacheWrite") or 0)
-            for u in usage
+            for u in all_usage
         ),
-        "output_tokens": sum(u.get("output") or 0 for u in usage),
-        "cost": round(
-            sum(u["cost"] for u in usage + child_summaries) + summary_cost,
-            2,
-        ),
+        "output_tokens": sum(u.get("output") or 0 for u in all_usage),
+        "cost": round(sum(u["cost"] for u in all_usage), 2),
         "summary_cost": round(summary_cost, 2),
         "tools": tools,
         "direct_docker_or_pip": [

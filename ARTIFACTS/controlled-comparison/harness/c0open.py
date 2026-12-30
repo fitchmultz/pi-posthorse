@@ -41,18 +41,19 @@ class Session:
 
 
 def alive(pattern: str) -> bool:
-    return (
-        subprocess.run(
-            ["pgrep", "-f", pattern], capture_output=True, check=False
-        ).returncode
-        == 0
-    )
+    result = subprocess.run(["pgrep", "-f", pattern], capture_output=True, check=False)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    detail = result.stderr.decode(errors="replace").strip()
+    raise RuntimeError(f"pgrep -f failed with exit {result.returncode}: {detail}")
 
 
 def rpc_lines(fd: int, exited: threading.Event) -> Iterator[bytes]:
     """Drain Pi's final events without waiting for a worker that inherited stdout."""
     pending = bytearray()
-    while True:
+    while not exited.is_set():
         if not select.select([fd], [], [], 0.25)[0]:
             if exited.is_set():
                 return
@@ -85,7 +86,11 @@ def unfinished_work(run_dir: Path) -> list[str]:
     """
     waiting = []
     for job in (run_dir / "session").glob("background-commands/*/*"):
-        state = read_json(job / "state.json") or {"status": "starting"}
+        state = (
+            read_json(job / "control" / "state.json")
+            or read_json(job / "state.json")
+            or {"status": "starting"}
+        )
         if state.get("status") in UNFINISHED_JOB and alive(f"{re.escape(str(job))}$"):
             waiting.append(f"job {job.name[:8]}")
     for launch_path in (run_dir / "agent" / "sessions" / "agent-runs").glob(
@@ -95,7 +100,11 @@ def unfinished_work(run_dir: Path) -> list[str]:
             continue
         launch = read_json(launch_path) or {}
         root_id = launch.get("rootId")
-        if isinstance(root_id, str) and root_id and alive(f" {re.escape(root_id)} "):
+        if (
+            isinstance(root_id, str)
+            and root_id
+            and alive(f" {re.escape(root_id)}( |$)")
+        ):
             waiting.append(f"child {launch_path.parent.name[:8]}")
     return waiting
 
@@ -241,7 +250,10 @@ def invocation(
             with suppress(OSError):
                 stdin.close()
     failed = (
-        seen.refused or seen.stop_reason in ("error", "aborted") or seen.settled == 0
+        seen.refused
+        or seen.stop_reason in ("error", "aborted", "length")
+        or seen.settled == 0
+        or (not timed_out and code != 0)
     )
     return {
         "exit": code if timed_out else (1 if failed else 0),

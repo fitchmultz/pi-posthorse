@@ -6,29 +6,57 @@ Renames c0runs/MODEL_TAG/RUN to RUN-SUFFIX and records {"why", "directory_rename
 The tables leave void runs out and list them with the reason. Nothing is deleted.
 """
 
+import argparse
 import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from table import run_lock, write_json_atomic
+
+
+def validate_segment(name: str, value: str) -> str:
+    if not value or "/" in value or "\\" in value or value == "." or ".." in value:
+        sys.exit(f"Invalid {name}: {value!r}")
+    return value
+
 
 def main() -> None:
-    tag, run, suffix = sys.argv[1:4]
-    why = sys.argv[sys.argv.index("--why") + 1]
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("tag")
+    parser.add_argument("run")
+    parser.add_argument("suffix")
+    parser.add_argument("--why", required=True)
+    args = parser.parse_args()
+    tag = validate_segment("MODEL_TAG", args.tag)
+    run = validate_segment("RUN", args.run)
+    suffix = validate_segment("SUFFIX", args.suffix)
     source = Path("c0runs") / tag / run
     target = source.with_name(f"{run}-{suffix}")
-    meta = json.loads((source / "meta.json").read_text())
-    if "ended" not in meta:
-        sys.exit(f"{run} has not ended")
-    if target.exists():
-        sys.exit(f"{target} exists")
-    meta["void"] = {
-        "why": why,
-        "directory_renamed_from": run,
-        "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%MZ"),
-    }
-    (source / "meta.json").write_text(json.dumps(meta, indent=1))
-    source.rename(target)
+    with run_lock(source, busy_message=f"{run} is locked by another process"):
+        meta_path = source / "meta.json"
+        if not meta_path.is_file():
+            sys.exit(f"{source} has no meta.json")
+        meta = json.loads(meta_path.read_text())
+        if "ended" not in meta:
+            sys.exit(f"{run} has not ended")
+        if "void" in meta:
+            sys.exit(f"{run} is already void")
+        if target.exists():
+            sys.exit(f"{target} exists")
+        meta["void"] = {
+            "why": args.why,
+            "directory_renamed_from": run,
+            "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%MZ"),
+        }
+        source.rename(target)
+        try:
+            write_json_atomic(target / "meta.json", meta)
+        except BaseException:
+            target.rename(source)
+            raise
     print(f"{run} -> {target.name}")
 
 

@@ -15,9 +15,11 @@ grade/stop-N.once/.
 
 import json
 import sys
+from pathlib import Path
 
 import c0
-from table import PATCH_ERRORS
+import cc
+from table import PATCH_ERRORS, run_lock, write_json_atomic
 
 TWICE = {"networkx"}
 
@@ -27,11 +29,25 @@ def once(task: c0.Task) -> c0.Task:
     if task["lib"] not in TWICE:
         sys.exit(f"{task['lib']}: Commit0's command already runs each test once.")
     line = next(
-        part for part in task["eval_script"].splitlines() if "--json-report" in part
+        (part for part in task["eval_script"].splitlines() if "--json-report" in part),
+        None,
     )
-    if "--pyargs" not in line or "{test_ids}" not in line:
+    if line is None or "--pyargs" not in line or "{test_ids}" not in line:
         sys.exit(f"{task['lib']}: Commit0's test command changed shape: {line}")
     return {**task, "test_dir": ""}
+
+
+def passed_test_ids(report_path: Path, ids: list[str]) -> set[str]:
+    outcomes: dict[str, str] = {}
+    if report_path.exists():
+        for test in json.loads(report_path.read_text()).get("tests", []):
+            if test.get("call") is not None:
+                outcomes[test["nodeid"]] = test["call"]["outcome"]
+    return {
+        test_id
+        for test_id in ids
+        if outcomes.get(test_id, "failed") in ("passed", "xfail")
+    }
 
 
 def cmd_check(lib: str) -> None:
@@ -39,53 +55,62 @@ def cmd_check(lib: str) -> None:
     out = c0.RUNS / "_check" / lib / "once"
     patch = (c0.CACHE / lib / "reference.diff").read_text(errors=PATCH_ERRORS)
     result = c0.grade(once(task), patch, out)
-    twice = json.loads((c0.RUNS / "_check" / lib / "check.json").read_text())[
-        "reference"
-    ]["passed"]
+    check_dir = c0.RUNS / "_check" / lib
+    twice = json.loads((check_dir / "check.json").read_text())["reference"]["passed"]
+    ids = c0.official_test_ids(lib)
+    once_ids = passed_test_ids(out / "report.json", ids)
+    twice_ids = passed_test_ids(check_dir / "reference" / "report.json", ids)
     print(
         f"{lib} reference: once={result['passed']} twice={twice} of {result['tests']} ({result['test_seconds']}s)",
         flush=True,
     )
-    if result["passed"] != twice:
+    if result["passed"] != twice or once_ids != twice_ids:
         sys.exit(
-            f"{lib}: the finished library passes a different number of tests in one pass."
+            f"{lib}: the finished library does not pass the same set of tests in one pass."
         )
 
 
 def cmd_grade(model_tag: str, run_names: list[str]) -> None:
     for run_name in run_names:
         run_dir = c0.RUNS / model_tag / run_name
-        meta = json.loads((run_dir / "meta.json").read_text())
-        if "ended" not in meta:
-            sys.exit(f"{run_name} has not ended.")
-        task = c0.load_task(meta["lib"])
-        for stop in meta["stops"]:
-            if "once" in stop:
-                continue
-            patch, _ = c0.run_patch(run_dir, meta, task, stop["commit"])
-            result = c0.grade(
-                once(task), patch, run_dir / "grade" / f"stop-{stop['index']}.once"
+        with run_lock(run_dir, busy_message=f"{run_name} is locked by another process"):
+            meta = json.loads((run_dir / "meta.json").read_text())
+            if "ended" not in meta:
+                sys.exit(f"{run_name} has not ended.")
+            task = c0.load_task(meta["lib"])
+            for stop in meta["stops"]:
+                patch, _ = c0.run_patch(run_dir, meta, task, stop["commit"])
+                once_dir = run_dir / "grade" / f"stop-{stop['index']}.once"
+                patch_file = once_dir / "patch.diff"
+                if (
+                    "once" in stop
+                    and patch_file.exists()
+                    and patch_file.read_text(errors=PATCH_ERRORS) == patch
+                ):
+                    continue
+                stop.pop("once", None)
+                result = c0.grade(once(task), patch, once_dir)
+                stop["once"] = {
+                    key: result[key]
+                    for key in (
+                        "passed",
+                        "tests",
+                        "share",
+                        "xfail",
+                        "patch_applied",
+                        "suite_timed_out",
+                        "test_seconds",
+                    )
+                }
+                write_json_atomic(run_dir / "meta.json", meta)
+            print(
+                f"{run_name} once={[stop['once']['passed'] for stop in meta['stops']]} official={[stop['passed'] for stop in meta['stops']]}",
+                flush=True,
             )
-            stop["once"] = {
-                key: result[key]
-                for key in (
-                    "passed",
-                    "tests",
-                    "share",
-                    "xfail",
-                    "patch_applied",
-                    "suite_timed_out",
-                    "test_seconds",
-                )
-            }
-            (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-        print(
-            f"{run_name} once={[stop['once']['passed'] for stop in meta['stops']]} official={[stop['passed'] for stop in meta['stops']]}",
-            flush=True,
-        )
 
 
 if __name__ == "__main__":
+    cc.install_signal_handlers()
     if len(sys.argv) == 3 and sys.argv[1] == "check":
         cmd_check(sys.argv[2])
     elif len(sys.argv) >= 4 and sys.argv[1] == "grade":

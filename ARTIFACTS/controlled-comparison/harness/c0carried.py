@@ -12,12 +12,17 @@ a Y can be a weak mention, a - means no word of the rule was found.
 With --lines: for every stock run, the lines that state rule 2 in any of its summaries.
 """
 
+import argparse
 import re
-import sys
 from collections import defaultdict
 from pathlib import Path
 
-from table import compaction_summaries
+from table import (
+    as_text,
+    compaction_records,
+    is_posthorse_compaction,
+    parse_record,
+)
 
 RULES = (
     re.compile(r"\btests?\b", re.IGNORECASE),
@@ -37,9 +42,9 @@ STOCK_SECTIONS = (
 )
 
 
-def carried_text(summary: str) -> tuple[str, str]:
+def carried_text(summary: str, *, posthorse: bool = False) -> tuple[str, str]:
     """(kind, text that stands for the first message): a Posthorse record whole, a stock summary by its request sections."""
-    if summary.lstrip().startswith("Automatic context rollover recovery record"):
+    if posthorse:
         return "record", summary
     parts = []
     for name in STOCK_SECTIONS:
@@ -54,23 +59,37 @@ def carried_text(summary: str) -> tuple[str, str]:
 
 
 def main() -> None:
-    runs_dir = Path(sys.argv[1])
-    lines_wanted = "--lines" in sys.argv[2:]
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("runs_dir", type=Path)
+    parser.add_argument("--lines", action="store_true")
+    args = parser.parse_args()
+    runs_dir: Path = args.runs_dir
+    lines_wanted: bool = args.lines
     totals = defaultdict(lambda: [0, 0, 0, 0])
     runs = defaultdict(list)
     for run_dir in sorted(runs_dir.iterdir()):
-        named = re.fullmatch(
-            r".+-([A-Z])-r\d+(-harnessfault|-usedcopy|-providererror)?", run_dir.name
-        )
-        if not named or not (run_dir / "session").is_dir():
+        meta_path = run_dir / "meta.json"
+        if not meta_path.is_file() or not (run_dir / "session").is_dir():
             continue
+        meta = parse_record(meta_path.read_text())
+        if "ended" not in meta:
+            continue
+        named = re.fullmatch(r".+-([A-Z])-r\d+", as_text(meta["run"]))
+        if not named:
+            continue
+        is_void = bool(meta.get("void"))
         arm, marks, rule2_lines = named.group(1), [], set()
         for path in sorted((run_dir / "session").glob("*.jsonl")):
-            for summary in compaction_summaries(path):
-                kind, text = carried_text(summary)
+            for entry in compaction_records(path):
+                summary = as_text(entry["summary"])
+                kind, text = carried_text(
+                    summary, posthorse=is_posthorse_compaction(entry)
+                )
                 kept = [bool(rule.search(text)) for rule in RULES]
                 marks.append("".join("Y" if k else "-" for k in kept))
-                if not named.group(2):
+                if not is_void:
                     totals[arm][0] += 1
                     for index, k in enumerate(kept):
                         totals[arm][index + 1] += k
@@ -87,7 +106,7 @@ def main() -> None:
                 )
         else:
             print(f"{run_dir.name:34} {' '.join(marks)}")
-        if not named.group(2):
+        if not is_void:
             runs[arm].append(marks)
     if lines_wanted:
         return

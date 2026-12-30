@@ -15,6 +15,7 @@ if command -v mise >/dev/null 2>&1 && node_root=$(mise where node); then
 fi
 model="${MODEL:-openai-codex/gpt-6.1-sol}"
 
+filtered_err=$(mktemp)
 child=
 cleanup() {
   trap '' INT TERM HUP
@@ -22,6 +23,7 @@ cleanup() {
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
+  rm -f -- "$filtered_err"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -31,11 +33,16 @@ set -m
 
 # Keep stdout live and filter only warnings from stderr. Own the whole pipeline.
 (
-  commit0/.venv/bin/python "$here/c0.py" run "$lib" "$arm" "$rep" "$model" "$@" 2>&1 1>&3 |
-    awk 'tolower($0) !~ /warning/ {print; fflush()}' >&2
+  commit0/.venv/bin/python "$here/c0.py" run "$lib" "$arm" "$rep" "$model" "$@" 2>&1 1>&3 3>&- |
+    awk -v filtered="$filtered_err" 'tolower($0) ~ /warning/ { print > filtered; fflush(); next } { print; fflush() }' 3>&- >&2
 ) 3>&1 &
 child=$!
 status=0
 wait "$child" || status=$?
 child=
-if (( status != 0 && status != 75 )); then exit "$status"; fi
+if (( status != 0 && status != 75 )); then
+  if [[ -s "$filtered_err" ]]; then
+    cat "$filtered_err" >&2
+  fi
+  exit "$status"
+fi
