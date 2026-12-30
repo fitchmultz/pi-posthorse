@@ -3470,9 +3470,10 @@ await test(
 		}
 	},
 );
-await test("a release that cannot rename or remove its claim leaves its owner marker intact", async (t) => {
+await test("the same process can publish again after a failed claim release", async (t) => {
 	const { cwd } = temporaryNotes(t);
 	const claim = join(cwd, "publication.update-claim");
+	const target = join(cwd, "published.md");
 	const { rename, rmdir } = fsPromises;
 	const denied = Object.assign(new Error("claim is in use"), { code: "EACCES" });
 	const renames = t.mock.method(
@@ -3497,7 +3498,10 @@ await test("a release that cannot rename or remove its claim leaves its owner ma
 	);
 	syncBuiltinESMExports();
 	try {
-		assert.equal(await withPublicationClaim(claim, async () => {}), true);
+		assert.equal(
+			await withPublicationClaim(claim, async () => writeFileSync(target, "first")),
+			true,
+		);
 		assert.deepEqual(
 			readdirSync(claim).map((name) => name.split("-")[0]),
 			[String(process.pid)],
@@ -3507,6 +3511,12 @@ await test("a release that cannot rename or remove its claim leaves its owner ma
 		removals.mock.restore();
 		syncBuiltinESMExports();
 	}
+	assert.equal(
+		await withPublicationClaim(claim, async () => writeFileSync(target, "second")),
+		true,
+	);
+	assert.equal(readFileSync(target, "utf8"), "second");
+	assert.equal(existsSync(claim), false);
 });
 
 await test("a vanished copy source cannot unlink an already published private or checkout note", async (t) => {

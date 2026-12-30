@@ -18,12 +18,12 @@ import {
 	utimes,
 	writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { matchesStat, type StatCache } from "./bounded-cache.ts";
+import { BoundedCache, matchesStat, type StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
 import {
 	APPEND_METADATA_PREFIX,
@@ -463,6 +463,16 @@ async function tryClaim(claim: string, attempt: ClaimAttempt): Promise<string | 
 	return installClaim(claim, attempt.start);
 }
 
+const abandonedOwnerTokens = new BoundedCache<string, true>({ maxEntries: 1024 });
+
+async function canTakeOverMutationClaim(
+	claim: string,
+	marker: string,
+	attempt: ClaimAttempt,
+): Promise<boolean> {
+	return abandonedOwnerTokens.get(marker) ?? (await deadPublisher(claim, marker, attempt));
+}
+
 async function tryMutationClaim(claim: string, attempt: ClaimAttempt): Promise<string | undefined> {
 	const owner = `${process.pid}-${randomUUID()}`;
 	const info = await lstat(claim).catch(ignoreMissingPath);
@@ -477,15 +487,16 @@ async function tryMutationClaim(claim: string, attempt: ClaimAttempt): Promise<s
 			if (
 				markers.length !== 1 ||
 				marker === undefined ||
-				!(await deadPublisher(claim, marker, attempt))
+				!(await canTakeOverMutationClaim(claim, marker, attempt))
 			) {
 				return undefined;
 			}
-			// Only one reaper can rename this exact dead owner's marker. Renaming the
+			// Only one contender can rename this exact previous owner's marker. Renaming the
 			// directory itself here could instead steal a live successor's claim.
 			const start = attempt.start === "" ? "unknown" : hash("sha256", attempt.start);
 			const successor = join(claim, `${owner}-${start}`);
 			await rename(join(claim, marker), successor);
+			abandonedOwnerTokens.delete(marker);
 			return successor;
 		} catch (error) {
 			ignoreMissingPath(error);
@@ -613,7 +624,7 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 		throw error;
 	}
 }
-async function releaseMutationClaim(claim: string): Promise<void> {
+async function releaseMutationClaim(claim: string, marker: string): Promise<void> {
 	const released = publicationTemporaryPath(claim);
 	for (let attempt = 0; ; attempt++) {
 		try {
@@ -622,8 +633,11 @@ async function releaseMutationClaim(claim: string): Promise<void> {
 		} catch (error) {
 			const code = errorCode(error);
 			if (attempt >= 4 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) {
-				// Keep the marker in place if the directory cannot move. Another process
-				// can recover a marked claim after its owner exits, unlike an empty one.
+				// Leave the marker on disk for other processes. This process can
+				// take over this exact token now that its publisher has finished.
+				if (code !== "ENOENT" && code !== "ENOTDIR") {
+					abandonedOwnerTokens.set(basename(marker), true);
+				}
 				return;
 			}
 			await setTimeout(10 * (attempt + 1));
@@ -650,7 +664,7 @@ export async function withPublicationClaim(
 			await publish();
 			return true;
 		} finally {
-			await releaseMutationClaim(claim);
+			await releaseMutationClaim(claim, marker);
 		}
 	}
 	try {
