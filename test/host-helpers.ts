@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempDisposableSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -33,7 +39,13 @@ import { createPosthorse } from "../index.ts";
 import { isRecord, REMINDER_TYPE } from "../src/contracts.ts";
 import { textOf as plainTextOf } from "../src/ui/text.ts";
 import { retainFile, retainSession } from "./fixture-files.ts";
-import { ISOLATED_LOADER_FLAGS, record, requireValue } from "./harness.ts";
+import {
+	fixtureTempRoot,
+	ISOLATED_LOADER_FLAGS,
+	record,
+	requireValue,
+	setFixtureEnv,
+} from "./harness.ts";
 
 export type TranscriptMessages = TranscriptContext["messages"];
 
@@ -175,9 +187,27 @@ export interface HostFixture {
 
 const agentDirRestorations = new WeakMap<TestContext, DisposableStack>();
 
+/** Isolate one native test process, including children spawned by the SDK. */
+export function isolateNativeEnvironment(): DisposableStack {
+	using cleanup = new DisposableStack();
+	const root = cleanup.use(mkdtempDisposableSync(join(fixtureTempRoot, "pph-")));
+	const home = join(root.path, "home");
+	const temp = join(root.path, "tmp");
+	const agent = join(root.path, "agent");
+	for (const directory of [home, temp, agent]) {
+		mkdirSync(directory);
+	}
+	for (const key of ["HOME", "USERPROFILE"]) {
+		setFixtureEnv(cleanup, key, home);
+	}
+	for (const key of ["TMPDIR", "TEMP", "TMP"]) {
+		setFixtureEnv(cleanup, key, temp);
+	}
+	setFixtureEnv(cleanup, "PI_CODING_AGENT_DIR", agent);
+	return cleanup.move();
+}
+
 export function isolateAgentDir(t: TestContext, agentDir: string): void {
-	const previous = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = agentDir;
 	let stack = agentDirRestorations.get(t);
 	if (stack === undefined) {
 		const created = new DisposableStack();
@@ -185,13 +215,7 @@ export function isolateAgentDir(t: TestContext, agentDir: string): void {
 		t.after(() => created.dispose());
 		stack = created;
 	}
-	stack.defer(() => {
-		if (previous === undefined) {
-			delete process.env.PI_CODING_AGENT_DIR;
-		} else {
-			process.env.PI_CODING_AGENT_DIR = previous;
-		}
-	});
+	setFixtureEnv(stack, "PI_CODING_AGENT_DIR", agentDir);
 }
 
 function createHostFaux(options: HostFixtureOptions): ReturnType<typeof fauxProvider> {
@@ -324,10 +348,10 @@ export async function hostFixture(
 	t: TestContext,
 	options: HostFixtureOptions = {},
 ): Promise<HostFixture> {
-	const temp = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-host-")));
 	const cleanup = new AsyncDisposableStack();
 	t.after(() => cleanup.disposeAsync());
-	cleanup.defer(() => rmSync(temp, { recursive: true, force: true }));
+	const directory = cleanup.use(mkdtempDisposableSync(join(tmpdir(), "posthorse-host-")));
+	const temp = realpathSync(directory.path);
 	t.diagnostic(`isolated fixture: ${temp}`);
 	const cwd = options.cwd ?? join(temp, "project");
 	const agentDir = join(temp, "agent");

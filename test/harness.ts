@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempDisposableSync } from "node:fs";
+import { existsSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,10 +17,26 @@ import { isRecord, type CompactionPolicy } from "../src/contracts.ts";
 import { fixtureResult } from "./results.ts";
 
 // Each test file runs in its own process. Managers without getAgentDir use Pi's environment.
-const agent = mkdtempDisposableSync(join(tmpdir(), "posthorse-agent-"));
-export const fixtureAgentDir = agent.path;
-process.env.PI_CODING_AGENT_DIR = fixtureAgentDir;
-process.once("exit", () => agent.remove());
+export const fixtureTempRoot =
+	process.platform !== "win32" && existsSync("/tmp") ? "/tmp" : tmpdir();
+const fixtureEnvironment = new DisposableStack();
+export const fixtureAgentDir = fixtureEnvironment.use(
+	mkdtempDisposableSync(join(fixtureTempRoot, "posthorse-agent-")),
+).path;
+setFixtureEnv(fixtureEnvironment, "PI_CODING_AGENT_DIR", fixtureAgentDir);
+process.once("exit", () => fixtureEnvironment.dispose());
+
+export function setFixtureEnv(stack: DisposableStack, key: string, value: string): void {
+	const previous = process.env[key];
+	process.env[key] = value;
+	stack.defer(() => {
+		if (previous === undefined) {
+			delete process.env[key];
+		} else {
+			process.env[key] = previous;
+		}
+	});
+}
 
 export const ISOLATED_LOADER_FLAGS = {
 	noExtensions: true,
@@ -98,24 +114,33 @@ export async function executeFixtureTool(
 			context,
 		);
 	}
-	const value: unknown = await Reflect.apply(definition.execute.bind(definition), undefined, [
-		id,
-		prepared,
-		options.signal,
-		undefined,
-		context,
-	]);
-	for (const handler of extension.handlers.get("tool_execution_end") ?? []) {
-		await handler(
-			{
-				type: "tool_execution_end",
-				toolCallId: id,
-				toolName: name,
-				result: value,
-				isError: false,
-			},
+	let value: unknown;
+	let isError = true;
+	try {
+		value = await Reflect.apply(definition.execute.bind(definition), undefined, [
+			id,
+			prepared,
+			options.signal,
+			undefined,
 			context,
-		);
+		]);
+		isError = isRecord(value) && value.isError === true;
+	} catch (error) {
+		value = error;
+		throw error;
+	} finally {
+		for (const handler of extension.handlers.get("tool_execution_end") ?? []) {
+			await handler(
+				{
+					type: "tool_execution_end",
+					toolCallId: id,
+					toolName: name,
+					result: value,
+					isError,
+				},
+				context,
+			);
+		}
 	}
 	return fixtureResult(value);
 }

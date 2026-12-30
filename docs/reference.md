@@ -5,7 +5,7 @@ For a quick start, see the [README](../README.md).
 
 ## Install
 
-Posthorse supports Node.js `>=26.13.1` (tested and supported) and Pi `>=1.9.0`. Node.js 24 installs are not blocked, but Node 24 has no support guarantee and zero CI testing. macOS and Linux are qualified in CI on Node 26; Android/Termux and Windows are supported on a best-effort basis (file an issue or PR for Windows bugs).
+The Posthorse coding-agent extension supports Pi `>=1.9.0` and Node.js `>=26.13.1`. The Durable and Roam integrations require Pi `>=1.12.0`, and Roam requires Node.js `>=26.15.1`. Node.js 24 installs are allowed, but Node 24 has no support guarantee and is not tested in CI. CI qualifies macOS and Linux on current Node.js 26.x releases; Android/Termux and Windows support is best-effort (file an issue or PR for bugs).
 
 ```bash
 pi install npm:pi-posthorse                        # from npm
