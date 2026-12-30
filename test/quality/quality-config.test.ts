@@ -628,6 +628,17 @@ await test("configuration policy validates workflow pinning, release qualificati
 					uses: "fitchmultz/.github/.github/workflows/helper.yml@experiment",
 				});
 				assert.match(checkConfiguration(project.root)[0] ?? "", /track @main/u);
+
+				const guarded = configurationFixture();
+				try {
+					change(guarded.root, QUALIFICATION, ["jobs", "quality", "if"], false);
+					assert.match(
+						checkConfiguration(guarded.root)[0] ?? "",
+						/jobs\.quality must run unconditionally/u,
+					);
+				} finally {
+					guarded.dispose();
+				}
 			} finally {
 				project.dispose();
 			}
@@ -689,6 +700,24 @@ await test("configuration policy validates workflow pinning, release qualificati
 					checkConfiguration(project.root)[0] ?? "",
 					/jobs\.checks\.with\.automation-ref/u,
 				);
+
+				const shadowed = configurationFixture();
+				try {
+					change(shadowed.root, CI, ["jobs", "receipt", "env", "LANES"], REQUIRED_LANES);
+					change(
+						shadowed.root,
+						CI,
+						["jobs", "receipt", "steps", 0, "env", "LANES"],
+						JSON.stringify([{ os: "ubuntu-26.04", host: "static", node: "26" }]),
+					);
+					const problems = checkConfiguration(shadowed.root);
+					assert.ok(
+						problems.some((p) => /must declare env\.LANES in only one place/u.test(p)),
+					);
+					assert.ok(problems.some((p) => /LANES must match/u.test(p)));
+				} finally {
+					shadowed.dispose();
+				}
 			} finally {
 				project.dispose();
 			}

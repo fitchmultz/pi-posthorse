@@ -189,9 +189,17 @@ function releaseQualificationProblems(config: Configuration): string[] {
 		QUALIFICATION,
 		"shared workflows resolve their own SHA",
 	);
-	const allSteps = jobEntries(config).flatMap(([, job]) => stepEntries(job).map(([, s]) => s));
+	const qualityJob = field(config, "jobs", "quality");
+	if (!objectValue(qualityJob)) {
+		problems.push(`${QUALIFICATION}: expected jobs.quality`);
+		return problems;
+	}
+	if (field(qualityJob, "if") !== undefined) {
+		problems.push(`${QUALIFICATION}:jobs.quality must run unconditionally without an if guard`);
+	}
+	const qualitySteps = stepEntries(qualityJob).map(([, step]) => step);
 	for (const command of ["npm run check:assets", "npm run check:static"] as const) {
-		const matchingSteps = allSteps.filter((step) => stepRunsCommand(step, command));
+		const matchingSteps = qualitySteps.filter((step) => stepRunsCommand(step, command));
 		if (matchingSteps.length === 0) {
 			problems.push(`${QUALIFICATION}: must retain a step running ${command}`);
 		} else if (!matchingSteps.some((step) => field(step, "if") === undefined)) {
@@ -200,7 +208,7 @@ function releaseQualificationProblems(config: Configuration): string[] {
 			);
 		}
 	}
-	const controlSteps = allSteps.filter((step) =>
+	const controlSteps = qualitySteps.filter((step) =>
 		stepRunsCommand(step, "bash scripts/release-quality-controls.sh"),
 	);
 	if (controlSteps.length === 0) {
@@ -239,19 +247,30 @@ function releaseCiCallerProblems(config: Configuration): string[] {
 		),
 	);
 }
-function extractReceiptLanes(ci: Configuration): unknown {
+function extractReceiptLanes(ci: Configuration): {
+	readonly value: unknown;
+	readonly duplicateProblems: readonly string[];
+} {
 	const receipt = field(ci, "jobs", "receipt");
-	const jobLanes = field(receipt, "env", "LANES");
-	if (jobLanes !== undefined) {
-		return jobLanes;
-	}
-	for (const [, step] of stepEntries(receipt)) {
+	const found: { readonly path: string; readonly value: unknown }[] = [];
+	for (const [index, step] of stepEntries(receipt)) {
 		const stepLanes = field(step, "env", "LANES");
 		if (stepLanes !== undefined) {
-			return stepLanes;
+			found.push({ path: `jobs.receipt.steps[${index}].env.LANES`, value: stepLanes });
 		}
 	}
-	return undefined;
+	const jobLanes = field(receipt, "env", "LANES");
+	if (jobLanes !== undefined) {
+		found.push({ path: "jobs.receipt.env.LANES", value: jobLanes });
+	}
+	const duplicateProblems =
+		found.length > 1
+			? [
+					`${CI}:jobs.receipt must declare env.LANES in only one place; found ${found.map((entry) => entry.path).join(", ")}`,
+				]
+			: [];
+	// Step-level env overrides job-level env in GitHub Actions, so inspect step declarations first.
+	return { value: found[0]?.value, duplicateProblems };
 }
 function parseJsonString(
 	value: unknown,
@@ -267,12 +286,13 @@ function parseJsonString(
 	}
 }
 function lanesAgreementProblems(ci: Configuration, release: Configuration): string[] {
-	const ciLanes = parseJsonString(extractReceiptLanes(ci), `${CI}:jobs.receipt env.LANES`);
+	const receiptLanes = extractReceiptLanes(ci);
+	const ciLanes = parseJsonString(receiptLanes.value, `${CI}:jobs.receipt env.LANES`);
 	const releaseLanes = parseJsonString(
 		field(release, "jobs", "coverage", "with", "required-lanes"),
 		`${RELEASE}:jobs.coverage.with.required-lanes`,
 	);
-	const problems: string[] = [];
+	const problems: string[] = [...receiptLanes.duplicateProblems];
 	if (!ciLanes.ok) {
 		problems.push(ciLanes.problem);
 	}

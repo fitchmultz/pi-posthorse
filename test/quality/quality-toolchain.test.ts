@@ -7,6 +7,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -314,6 +315,72 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 				readFileSync(join(root, "dist/index.js"), "utf8"),
 				"export const previous = true;\n",
 			);
+			assert.deepEqual(
+				readdirSync(root).filter((name) => name.startsWith(".dist-")),
+				[],
+			);
+		},
+	);
+
+	await t.test(
+		"unsupported dist export condition such as default is rejected before staging",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-build-default-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({
+					exports: {
+						".": { types: "./index.ts", import: "./dist/index.js" },
+						"./contract": {
+							types: "./src/peer-contract.ts",
+							default: "./dist/contract.js",
+						},
+					},
+				}),
+			);
+			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
+			mkdirSync(join(root, "src"), { recursive: true });
+			writeFileSync(join(root, "src/peer-contract.ts"), "export const contract = 1;\n");
+
+			await assert.rejects(
+				() =>
+					build(
+						{
+							build: async () => {
+								throw new Error("should not invoke esbuild");
+							},
+						},
+						root,
+					),
+				/Export \.\/contract uses unsupported dist export condition default/u,
+			);
+		},
+	);
+
+	await t.test(
+		"swapped dist inherits normal umask permissions instead of mkdtemp 0700 mode",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-build-mode-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
+			const referenceDir = join(root, "umask-reference");
+			mkdirSync(referenceDir);
+			const expectedMode = statSync(referenceDir).mode & 0o777;
+
+			await build(await import("esbuild"), root);
+			const distMode = statSync(join(root, "dist")).mode & 0o777;
+			assert.equal(distMode, expectedMode);
+			if ((expectedMode & 0o077) !== 0) {
+				assert.notEqual(distMode, 0o700);
+			}
 			assert.deepEqual(
 				readdirSync(root).filter((name) => name.startsWith(".dist-")),
 				[],
