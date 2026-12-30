@@ -876,4 +876,37 @@ await test("carried summarized guidance is preserved when a provider summary blo
 		{ at: 2, text: "guidance B" },
 		{ at: 2, text: "guidance C" },
 	]);
+
+	// When an intervening post-switch entry sits between c1 and u1 (inside the held prefix),
+	// carried guidance still lands at held (outside the held prefix) and subsequent updates
+	// clamp to >= held while preserving order.
+	const projectionWithIntervening = [
+		{ sourceEntry: { type: "compaction", id: "c1" }, messages: [lead] },
+		{ sourceEntry: { type: "custom", id: "post-switch" }, messages: [] },
+		{ sourceEntry: { type: "message", id: "u1" }, messages: [nextUser] },
+	];
+	const withIntervening = resolveGuidancePlacement(
+		messages,
+		{
+			sessionManager: {
+				...manager,
+				buildSessionProjection: () => ({ entries: projectionWithIntervening, messages }),
+			},
+		},
+		{
+			anchorId: undefined,
+			firstPostAnchorId: "u1",
+			leading: "guidance A",
+			current: "guidance C",
+			updates: [
+				{ entryId: "summarized-switch", text: "guidance B" },
+				{ entryId: "post-switch", text: "guidance C" },
+			],
+		},
+	);
+	assert.equal(withIntervening.leading, "guidance A");
+	assert.deepEqual(withIntervening.insertions, [
+		{ at: 2, text: "guidance B" },
+		{ at: 2, text: "guidance C" },
+	]);
 });

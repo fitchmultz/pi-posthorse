@@ -244,9 +244,10 @@ function collectUpdateInsertions(
 		}
 	}
 	if (carried !== undefined && !carriedInserted) {
-		const first = insertions[0];
-		const at = first === undefined ? held : Math.min(held, first.at);
-		insertions.unshift({ at, text: carried });
+		return [
+			{ at: held, text: carried },
+			...insertions.map((item) => ({ at: Math.max(held, item.at), text: item.text })),
+		];
 	}
 	return insertions;
 }
