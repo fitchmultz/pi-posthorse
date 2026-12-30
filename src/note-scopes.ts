@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
@@ -9,6 +9,7 @@ import { errorCode, type EntryLike, type Immutable } from "./contracts.ts";
 import {
 	hasWindowsDrivePrefix,
 	isFullyQualifiedWindowsPath,
+	pathComparisonKey,
 	platformPath,
 	samePath,
 	isManagedForksPath,
@@ -22,7 +23,10 @@ export { CONFIG_DIR_NAME };
 export const NOTES_BINDING = "posthorse-notes-scope";
 export const NOTES_TOUCH = "posthorse-note-touch";
 export const FORKS_DIR = ".forks";
-const FORK_SCOPE_PATTERN = new RegExp(`^${RegExp.escape(FORKS_DIR)}/[^/\\\\]+/notes$`, "u");
+const FORK_SCOPE_PATTERN = new RegExp(
+	`^${RegExp.escape(FORKS_DIR)}/(?!\\.{1,2}/)(?!\\.staging-)[^/\\\\]+/notes$`,
+	"u",
+);
 const ownerSchema = Type.Object({ id: Type.String(), timestamp: Type.String() });
 const scopeSchema = Type.Object({ root: Type.String(), scope: Type.String() });
 const addressSchema = Type.Object({ ...scopeSchema.properties, path: Type.String() });
@@ -102,6 +106,64 @@ export function addressIn(scope: NoteScope, path: string): NoteAddress {
 export function sameScope(left: NoteScope, right: NoteScope): boolean {
 	return samePath(left.root, right.root) && left.scope === right.scope;
 }
+function isForeignWindowsRoot(path: string): boolean {
+	return process.platform !== "win32" && (hasWindowsDrivePrefix(path) || path.startsWith("\\\\"));
+}
+function sameResolvedPath(left: string, right: string, caseInsensitive: boolean): boolean {
+	const normalize = (value: string) => {
+		const key = pathComparisonKey(value);
+		const nfc = process.platform === "darwin" ? key.normalize("NFC") : key;
+		return caseInsensitive ? nfc.toLowerCase() : nfc;
+	};
+	return normalize(left) === normalize(right);
+}
+export function safeCanonicalPath(path: string, paths?: Map<string, string>): string {
+	try {
+		return canonicalPath(path, paths);
+	} catch (error) {
+		const code = errorCode(error);
+		if (
+			code === "ENOENT" ||
+			code === "ENOTDIR" ||
+			code === "ELOOP" ||
+			code === "EACCES" ||
+			code === "EPERM"
+		) {
+			return path;
+		}
+		throw error;
+	}
+}
+export function sameCanonicalScope(
+	left: NoteScope,
+	right: NoteScope,
+	paths?: Map<string, string>,
+): boolean {
+	if (left.scope !== right.scope) {
+		return false;
+	}
+	if (samePath(left.root, right.root)) {
+		return true;
+	}
+	if (isForeignWindowsRoot(left.root) || isForeignWindowsRoot(right.root)) {
+		return samePath(left.root, right.root, "win32");
+	}
+	const leftCanonical = safeCanonicalPath(left.root, paths);
+	const rightCanonical = safeCanonicalPath(right.root, paths);
+	const caseInsensitive =
+		isCaseInsensitiveNotesRoot(leftCanonical) || isCaseInsensitiveNotesRoot(rightCanonical);
+	return sameResolvedPath(leftCanonical, rightCanonical, caseInsensitive);
+}
+export function canonicalScopeKey(scope: NoteScope, paths?: Map<string, string>): string {
+	if (isForeignWindowsRoot(scope.root)) {
+		return JSON.stringify([pathComparisonKey(scope.root, "win32"), scope.scope]);
+	}
+	const canonical = safeCanonicalPath(scope.root, paths);
+	const key = pathComparisonKey(canonical);
+	const nfc = process.platform === "darwin" ? key.normalize("NFC") : key;
+	const folded = isCaseInsensitiveNotesRoot(canonical) ? nfc.toLowerCase() : nfc;
+	return JSON.stringify([folded, scope.scope]);
+}
 /**
  * Relative note-path key for ownership and seed lookups. The volume probe handles
  * case-insensitive macOS APFS trees; Windows is always case-insensitive.
@@ -111,6 +173,10 @@ export function noteOwnershipKey(
 	caseInsensitive: boolean,
 	platform: NodeJS.Platform = process.platform,
 ): string {
+	if (platform === "darwin") {
+		const normalized = relativePath.normalize("NFC");
+		return caseInsensitive ? normalized.toLowerCase().normalize("NFC") : normalized;
+	}
 	return caseInsensitive ? relativePath.toLowerCase() : noteLookupKey(relativePath, platform);
 }
 const caseSensitivity = new BoundedCache<string, boolean>({ maxEntries: 64 });
@@ -120,27 +186,76 @@ function swapAsciiCase(text: string): string {
 		return String.fromCharCode(code >= 65 && code <= 90 ? code + 32 : code - 32);
 	});
 }
+function probeDirectoryCaseInsensitive(directory: string): boolean | undefined {
+	let entries: readonly string[];
+	try {
+		entries = readdirSync(directory);
+	} catch {
+		return undefined;
+	}
+	for (const name of entries) {
+		if (name === "." || name === "..") {
+			continue;
+		}
+		const alternate = swapAsciiCase(name);
+		if (alternate === name) {
+			continue;
+		}
+		let info: ReturnType<typeof statSync>;
+		let other: ReturnType<typeof statSync>;
+		try {
+			info = statSync(join(directory, name), { throwIfNoEntry: false });
+			if (info === undefined) {
+				continue;
+			}
+			other = statSync(join(directory, alternate), { throwIfNoEntry: false });
+		} catch {
+			continue;
+		}
+		return other !== undefined && other.dev === info.dev && other.ino === info.ino;
+	}
+	return undefined;
+}
+function probeFallbackDirectory(directory: string | undefined): boolean {
+	return directory === undefined ? false : (probeDirectoryCaseInsensitive(directory) ?? false);
+}
+function probeMountBoundary(
+	current: string,
+	isDirectory: boolean,
+	fallbackDirectory: string | undefined,
+): boolean {
+	const insideMount = isDirectory ? probeDirectoryCaseInsensitive(current) : undefined;
+	return insideMount ?? probeFallbackDirectory(fallbackDirectory);
+}
 function probeCaseInsensitive(root: string): boolean {
 	let current = resolve(root);
+	let fallbackDirectory: string | undefined;
 	for (;;) {
 		const parent = dirname(current);
 		if (parent === current) {
-			return false;
+			return probeFallbackDirectory(fallbackDirectory);
 		}
 		const info = statSync(current, { throwIfNoEntry: false });
 		if (info !== undefined) {
+			const parentInfo = statSync(parent, { throwIfNoEntry: false });
+			if (parentInfo === undefined || parentInfo.dev !== info.dev) {
+				return probeMountBoundary(current, info.isDirectory(), fallbackDirectory);
+			}
 			const name = basename(current);
 			const alternate = swapAsciiCase(name);
 			if (alternate !== name) {
 				const other = statSync(join(parent, alternate), { throwIfNoEntry: false });
 				return other !== undefined && other.dev === info.dev && other.ino === info.ino;
 			}
+			if (fallbackDirectory === undefined && info.isDirectory()) {
+				fallbackDirectory = current;
+			}
 		}
 		current = parent;
 	}
 }
 export function isCaseInsensitiveNotesRoot(root: string): boolean {
-	if (process.platform === "win32") {
+	if (process.platform === "win32" || hasWindowsDrivePrefix(root) || root.startsWith("\\\\")) {
 		return true;
 	}
 	const key = resolve(root);
@@ -152,8 +267,16 @@ export function isCaseInsensitiveNotesRoot(root: string): boolean {
 	caseSensitivity.set(key, probed);
 	return probed;
 }
-export function inside(directory: string, path: string): boolean {
-	const part = relative(directory, path);
+export function inside(
+	directory: string,
+	path: string,
+	caseInsensitive = process.platform === "win32",
+): boolean {
+	const normalize = (value: string) => {
+		const nfc = process.platform === "darwin" ? value.normalize("NFC") : value;
+		return caseInsensitive ? nfc.toLowerCase() : nfc;
+	};
+	const part = relative(normalize(directory), normalize(path));
 	return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part));
 }
 function isDisallowedNoteInput(path: string, platform: NodeJS.Platform): boolean {
@@ -161,6 +284,36 @@ function isDisallowedNoteInput(path: string, platform: NodeJS.Platform): boolean
 		return true;
 	}
 	return platform === "win32" && hasWindowsDrivePrefix(path);
+}
+function isReservedForksSegment(
+	slashPath: string,
+	platform: NodeJS.Platform,
+	caseInsensitive: boolean,
+): boolean {
+	if (isManagedForksPath(slashPath, caseInsensitive ? "win32" : platform)) {
+		return true;
+	}
+	if (platform !== "win32") {
+		return false;
+	}
+	const first = slashPath.split("/")[0] ?? "";
+	const colon = first.indexOf(":");
+	const base = (colon === -1 ? first : first.slice(0, colon)).replace(/[. ]+$/u, "");
+	return base.toLowerCase() === FORKS_DIR;
+}
+export function isRootNoteFolder(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (path === ".") {
+		return true;
+	}
+	if (isDisallowedNoteInput(path, platform) || path.split(/[/\\]/u).includes("..")) {
+		return false;
+	}
+	const api = platformPath(platform);
+	const base = platform === "win32" ? "C:\\" : "/";
+	return api.relative(base, api.resolve(base, path)) === "";
 }
 export function noteRelative(
 	path: string,
@@ -176,7 +329,7 @@ export function noteRelative(
 	if (
 		path.split(/[/\\]/u).includes("..") ||
 		normalized === "" ||
-		isManagedForksPath(normalized, caseInsensitive ? "win32" : platform)
+		isReservedForksSegment(normalized, platform, caseInsensitive)
 	) {
 		throw new Error(
 			`Invalid note path ${JSON.stringify(path)}: must stay outside managed .forks paths and inside its scope.`,
@@ -207,8 +360,11 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 		const paths = new Map<string, string>();
 		const targetDirectory = canonicalPath(scopeDirectory(scope), paths);
 		const resolved = resolve(path);
+		if (sameResolvedPath(canonicalPath(resolved, paths), targetDirectory, caseInsensitive)) {
+			return ".";
+		}
 		const matched = ancestorsOf(resolved).find((ancestor) =>
-			samePath(canonicalPath(ancestor, paths), targetDirectory),
+			sameResolvedPath(canonicalPath(ancestor, paths), targetDirectory, caseInsensitive),
 		);
 		if (matched !== undefined) {
 			return noteRelative(relative(matched, resolved), process.platform, caseInsensitive);
@@ -258,16 +414,18 @@ export function notePath(
 	path: string,
 	paths = new Map<string, string>(),
 ): string {
+	const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
 	const directory = scopeDirectory(scope);
-	const target = join(
-		directory,
-		noteRelative(path, process.platform, isCaseInsensitiveNotesRoot(scope.root)),
-	);
+	const target =
+		path === "."
+			? directory
+			: join(directory, noteRelative(path, process.platform, caseInsensitive));
 	const canonical = canonicalPath(target, paths);
 	const escapesPrivate =
-		scope.scope !== "" && !inside(canonicalPath(directory, paths), canonical);
+		scope.scope !== "" && !inside(canonicalPath(directory, paths), canonical, caseInsensitive);
 	const entersManaged =
-		scope.scope === "" && inside(canonicalPath(forksDirectory(scope.root), paths), canonical);
+		scope.scope === "" &&
+		inside(canonicalPath(forksDirectory(scope.root), paths), canonical, caseInsensitive);
 	if (escapesPrivate || entersManaged) {
 		throw new NoteAliasEscape(
 			`Note path leaves its scope through a filesystem alias: ${target}`,
@@ -282,7 +440,12 @@ export function noteMutationTarget(
 ): { readonly path: string; readonly canonicalTarget: string; readonly targetHash: string } {
 	// Keep the requested spelling for receipts, but serialize and recover by physical target.
 	const paths = new Map<string, string>();
-	const path = notePath(scope, relativePath, paths);
+	const normalized = noteRelative(
+		relativePath,
+		process.platform,
+		isCaseInsensitiveNotesRoot(scope.root),
+	);
+	const path = notePath(scope, normalized, paths);
 	const original = canonicalPath(path, paths);
 	let canonicalTarget = original;
 	// realpath stops at a missing destination. Follow dangling links before creation
@@ -317,20 +480,30 @@ export function noteMutationTarget(
 	return { path, canonicalTarget, targetHash };
 }
 function validScope(scope: NoteScope): boolean {
-	return isAbsolute(scope.root) && (scope.scope === "" || FORK_SCOPE_PATTERN.test(scope.scope));
-}
-function validSeed(seed: NoteSeed): boolean {
 	return (
-		validNoteName(seed.path) &&
-		validScope(seed.source) &&
-		validScope(seed.lineage) &&
-		validNoteName(seed.source.path) &&
-		validNoteName(seed.lineage.path)
+		(isAbsolute(scope.root) || isFullyQualifiedWindowsPath(scope.root)) &&
+		(scope.scope === "" || FORK_SCOPE_PATTERN.test(scope.scope))
 	);
 }
-function validNoteName(path: string): boolean {
+function validSeed(seed: NoteSeed, ownerRoot: string): boolean {
+	return (
+		validNoteName(seed.path, ownerRoot) &&
+		validScope(seed.source) &&
+		validScope(seed.lineage) &&
+		validNoteName(seed.source.path, seed.source.root) &&
+		validNoteName(seed.lineage.path, seed.lineage.root)
+	);
+}
+function validNoteName(path: string, root?: string): boolean {
+	const windowsRoot =
+		root !== undefined && (hasWindowsDrivePrefix(root) || root.startsWith("\\\\"));
+	const platform: NodeJS.Platform = windowsRoot ? "win32" : process.platform;
+	const caseInsensitive =
+		windowsRoot ||
+		platform === "win32" ||
+		(root !== undefined && isCaseInsensitiveNotesRoot(root));
 	try {
-		return noteRelative(path) === path;
+		return noteRelative(path, platform, caseInsensitive) === path;
 	} catch {
 		return false;
 	}
@@ -339,8 +512,8 @@ function validFork(binding: ForkBinding): boolean {
 	return (
 		binding.scope === forkScope(binding.owner) &&
 		(binding.source === null || validScope(binding.source)) &&
-		binding.seeds.every(validSeed) &&
-		binding.absent.every(validNoteName)
+		binding.seeds.every((seed) => validSeed(seed, binding.root)) &&
+		binding.absent.every((path) => validNoteName(path, binding.root))
 	);
 }
 export function parseBinding(value: unknown): NoteBinding | undefined {
@@ -392,8 +565,8 @@ export function touchRecords(entries: readonly EntryLike[]): NoteTouchRecord[] {
 		return entry.data.files.every(
 			(file) =>
 				validScope(file) &&
-				validNoteName(file.path) &&
-				(file.seed === undefined || validSeed(file.seed)),
+				validNoteName(file.path, file.root) &&
+				(file.seed === undefined || validSeed(file.seed, file.root)),
 		)
 			? [entry.data]
 			: [];
@@ -410,12 +583,13 @@ export function seedsOf(
 	const seeds = new Map(
 		binding.kind === "fork" ? binding.seeds.map((seed) => [keyOf(seed.path), seed]) : [],
 	);
+	const canonicalPaths = new Map<string, string>();
 	for (const record of records) {
 		if (!sameOwner(record.owner, binding.owner)) {
 			continue;
 		}
 		for (const file of record.files) {
-			if (file.seed !== undefined && sameScope(file, binding)) {
+			if (file.seed !== undefined && sameCanonicalScope(file, binding, canonicalPaths)) {
 				seeds.set(keyOf(file.path), file.seed);
 			}
 		}
@@ -435,33 +609,52 @@ export function ownedPaths(
 			? [...binding.absent.map(keyOf), ...binding.seeds.map((seed) => keyOf(seed.path))]
 			: [],
 	);
+	const canonicalPaths = new Map<string, string>();
+	const matchesBinding = (file: NoteScope): boolean =>
+		platform === process.platform
+			? sameCanonicalScope(binding, file, canonicalPaths)
+			: file.scope === binding.scope && samePath(binding.root, file.root, platform);
 	for (const record of records) {
 		if (!sameOwner(record.owner, binding.owner)) {
 			continue;
 		}
 		for (const file of record.files) {
-			if (file.kind !== "read" && sameScope(binding, file)) {
+			if (file.kind !== "read" && matchesBinding(file)) {
 				paths.add(keyOf(file.path));
 			}
 		}
 	}
 	return paths;
 }
+function isUncSlashPath(slash: string): boolean {
+	return /^\/\/[^/]+\/[^/]+(?:\/|$)/u.test(slash);
+}
+function normalizeDirectoryPrefix(directory: string): string {
+	return toPosixSlashes(directory).replace(/\/+$/u, "");
+}
 /** Pure longest-prefix matching is also used for historical paths on unavailable filesystems. */
 function matchSingleNoteDirectory(
 	slash: string,
 	directory: string,
 	platform: NodeJS.Platform,
+	caseInsensitive?: boolean,
 ): string | undefined {
-	const normalized = toPosixSlashes(directory).replace(/\/+$/u, "");
+	const normalized = normalizeDirectoryPrefix(directory);
 	const prefix = `${normalized}/`;
-	const foldCase =
-		platform === "win32" || hasWindowsDrivePrefix(slash) || hasWindowsDrivePrefix(normalized);
+	const windowsContext =
+		platform === "win32" ||
+		hasWindowsDrivePrefix(slash) ||
+		hasWindowsDrivePrefix(normalized) ||
+		isUncSlashPath(slash) ||
+		isUncSlashPath(normalized);
+	const foldCase = caseInsensitive ?? windowsContext;
 	if (!samePlatformText(slash.slice(0, prefix.length), prefix, foldCase ? "win32" : platform)) {
 		return undefined;
 	}
-	const part = slash.slice(prefix.length);
-	return part === "" || isArchivedManagedForksPath(part, slash, foldCase ? "win32" : platform)
+	const part = slash.slice(prefix.length).replace(/^\/+/u, "");
+	return part === "" ||
+		isArchivedManagedForksPath(part, slash, foldCase ? "win32" : platform) ||
+		isReservedForksSegment(part, windowsContext ? "win32" : platform, foldCase)
 		? undefined
 		: part;
 }
@@ -469,10 +662,17 @@ export function matchNoteDirectory(
 	path: string,
 	directories: readonly string[],
 	platform: NodeJS.Platform = process.platform,
+	caseInsensitive?: boolean,
 ): { readonly directory: string; readonly path: string } | undefined {
 	const slash = toPosixSlashes(path);
-	for (const directory of directories.toSorted((a, b) => b.length - a.length)) {
-		const part = matchSingleNoteDirectory(slash, directory, platform);
+	const ordered = directories
+		.map((directory) => ({
+			directory,
+			normalizedLength: normalizeDirectoryPrefix(directory).length,
+		}))
+		.toSorted((a, b) => b.normalizedLength - a.normalizedLength);
+	for (const { directory } of ordered) {
+		const part = matchSingleNoteDirectory(slash, directory, platform, caseInsensitive);
 		if (part !== undefined) {
 			return { directory, path: part };
 		}
@@ -505,26 +705,34 @@ export function resolveNoteScopes(scopes: readonly NoteScope[]): readonly Resolv
 function matchResolvedTarget(
 	target: string,
 	resolvedScopes: readonly ResolvedNoteScope[],
-	directories: readonly string[],
 ): NoteAddress | null | undefined {
-	const match = matchNoteDirectory(target, directories);
-	const candidate =
-		match === undefined
-			? undefined
-			: resolvedScopes.find((item) => samePath(item.canonicalDirectory, match.directory));
-	if (match !== undefined && candidate !== undefined) {
-		if (
-			isCaseInsensitiveNotesRoot(candidate.scope.root) &&
-			isManagedForksPath(match.path, "win32")
-		) {
-			return null;
+	const slash = toPosixSlashes(target);
+	const ordered = resolvedScopes
+		.map((item) => ({
+			item,
+			caseInsensitive: isCaseInsensitiveNotesRoot(item.scope.root),
+			normalizedLength: normalizeDirectoryPrefix(item.canonicalDirectory).length,
+		}))
+		.toSorted((a, b) => b.normalizedLength - a.normalizedLength);
+	for (const { item, caseInsensitive } of ordered) {
+		const part = matchSingleNoteDirectory(
+			slash,
+			item.canonicalDirectory,
+			process.platform,
+			caseInsensitive,
+		);
+		if (part !== undefined) {
+			if (caseInsensitive && isManagedForksPath(part, "win32")) {
+				return null;
+			}
+			return addressIn(item.scope, part);
 		}
-		return addressIn(candidate.scope, match.path);
 	}
 	if (
-		resolvedScopes.some(
-			(item) =>
-				item.canonicalForksDir !== undefined && inside(item.canonicalForksDir, target),
+		ordered.some(
+			({ item, caseInsensitive }) =>
+				item.canonicalForksDir !== undefined &&
+				inside(item.canonicalForksDir, target, caseInsensitive),
 		)
 	) {
 		return null;
@@ -539,9 +747,8 @@ export function addressOfResolved(
 	if (resolvedScopes.length === 0) {
 		return undefined;
 	}
-	const directories = resolvedScopes.map((item) => item.canonicalDirectory);
 	for (const target of [canonicalTarget ?? canonicalPath(path), resolve(path)]) {
-		const matched = matchResolvedTarget(target, resolvedScopes, directories);
+		const matched = matchResolvedTarget(target, resolvedScopes);
 		if (matched !== undefined) {
 			return matched ?? undefined;
 		}

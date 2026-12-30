@@ -21,6 +21,7 @@ import {
 	statSync,
 	unlinkSync,
 	writeFileSync,
+	type BigIntStats,
 } from "node:fs";
 import {
 	access,
@@ -41,7 +42,7 @@ import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cach
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { availableAgentDir, requireAgentDir } from "./host.ts";
-import { CONFIG_DIR_NAME } from "./note-scopes.ts";
+import { CONFIG_DIR_NAME, isCaseInsensitiveNotesRoot } from "./note-scopes.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";
 
 const resolveGitPackagePath: unknown = Reflect.get(sdk, "resolveGitPackagePath");
@@ -123,6 +124,9 @@ export function isAppendMetadataName(name: string): boolean {
 }
 export function isHiddenNoteName(name: string): boolean {
 	return isPublicationTemporaryName(name) || isAppendMetadataName(name);
+}
+export function hasHiddenNoteSegment(path: string): boolean {
+	return path.split(/[/\\]/u).some((segment) => segment !== "" && isHiddenNoteName(segment));
 }
 export function publicationTemporaryPath(target: string): string {
 	return join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
@@ -382,20 +386,31 @@ function lexicalGitWorktreeRoot(cwd: string): string | undefined {
 }
 export function gitWorktreeRoot(cwd: string): string | undefined {
 	const lexical = lexicalGitWorktreeRoot(cwd);
-	if (lexical !== undefined) {
-		return lexical;
-	}
 	let resolved: string;
 	try {
 		resolved = realpathSync(cwd);
 	} catch (error) {
 		const code = errorCode(error);
-		if (code === "ENOENT" || code === "ENOTDIR") {
-			return undefined;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+			return lexical;
 		}
 		throw error instanceof Error ? error : new Error(String(error));
 	}
-	return samePath(resolved, cwd) ? undefined : lexicalGitWorktreeRoot(resolved);
+	if (samePath(resolved, cwd)) {
+		return lexical;
+	}
+	const physical = lexicalGitWorktreeRoot(resolved);
+	if (lexical === undefined) {
+		return physical;
+	}
+	if (physical === undefined) {
+		return lexical;
+	}
+	try {
+		return samePath(realpathSync(lexical), realpathSync(physical)) ? lexical : physical;
+	} catch {
+		return lexical;
+	}
 }
 /** Conventional repos share the primary checkout; separate Git directories own their shared root. */
 function notesRoot(root: string): string {
@@ -403,7 +418,7 @@ function notesRoot(root: string): string {
 		return gitRoot(root, join(root, ".git"));
 	} catch (error) {
 		const code = errorCode(error);
-		if (code === "ENOENT" || code === "ENOTDIR") {
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
 			return root;
 		}
 		throw error instanceof Error ? error : new Error(String(error));
@@ -427,36 +442,70 @@ function packageInstallPath(root: string): string {
 	}
 	return install;
 }
-function packageRelativePath(installs: string, root: string): string | undefined {
-	const path = relative(installs, root);
-	return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)
-		? path
-		: undefined;
+function packageRelativePath(
+	installs: string,
+	root: string,
+	caseInsensitive = process.platform === "win32",
+): string | undefined {
+	if (!caseInsensitive) {
+		const path = relative(installs, root);
+		return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)
+			? path
+			: undefined;
+	}
+	const resolvedInstalls = resolve(installs);
+	const resolvedRoot = resolve(root);
+	const path = relative(resolvedInstalls.toLowerCase(), resolvedRoot.toLowerCase());
+	if (path === "" || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+		return undefined;
+	}
+	const depth = path.split(sep).length;
+	const rootParts = resolvedRoot.split(sep);
+	return rootParts.slice(rootParts.length - depth).join(sep);
 }
-type PackageStore = { readonly destination: string; readonly previous: string | undefined };
+type PackageStore = { readonly destination: string; readonly previous: readonly string[] };
 function packageStore(
 	installs: string,
 	checkout: string,
 	pinned: string,
-	directory: (path: string) => string,
+	directory: (path: string, foldCase: boolean) => string,
+	caseInsensitive = isCaseInsensitiveNotesRoot(installs),
 ): PackageStore | undefined {
 	const install = packageInstallPath(checkout);
-	const path = packageRelativePath(installs, install);
+	const path = packageRelativePath(installs, install, caseInsensitive);
 	if (path === undefined) {
 		return;
 	}
+	const destination = directory(path, caseInsensitive);
+	const previous: string[] = [];
+	const pushPrevious = (candidate: string) => {
+		if (
+			!samePath(candidate, destination) &&
+			!previous.some((item) => samePath(item, candidate))
+		) {
+			previous.push(candidate);
+		}
+	};
+	if (caseInsensitive) {
+		pushPrevious(directory(path, false));
+	}
 	// Older versions keyed notes by the pinned generation, even when cwd uses the live symlink.
 	const logicalRoot = checkout === pinned ? install : packageInstallPath(pinned);
-	const previous =
-		logicalRoot === pinned ? undefined : packageRelativePath(realpathSync(installs), pinned);
-	return {
-		destination: directory(path),
-		previous: previous === undefined ? undefined : directory(previous),
-	};
+	if (logicalRoot !== pinned) {
+		const canonicalInstalls = existsSync(installs) ? realpathSync(installs) : installs;
+		const priorPath = packageRelativePath(canonicalInstalls, pinned, caseInsensitive);
+		if (priorPath !== undefined) {
+			pushPrevious(directory(priorPath, false));
+			if (caseInsensitive) {
+				pushPrevious(directory(priorPath, true));
+			}
+		}
+	}
+	return { destination, previous };
 }
 function projectPackageNotes(root: string, cwd: string): PackageStore | undefined {
 	// Ordinary projects cannot be package installs. Avoid probing every ancestor again.
-	if (!cwd.includes(CONFIG_DIR_NAME)) {
+	if (!cwd.toLowerCase().includes(CONFIG_DIR_NAME.toLowerCase())) {
 		return undefined;
 	}
 	let moved: PackageStore | undefined;
@@ -466,24 +515,49 @@ function projectPackageNotes(root: string, cwd: string): PackageStore | undefine
 		if (existsSync(join(dir, ".git")) && samePath(realpathSync(dir), root)) {
 			checkout = dir;
 		}
-		if (basename(dir) !== "git" || basename(dirname(dir)) !== CONFIG_DIR_NAME) {
+		const dirName = basename(dir);
+		const parentDir = dirname(dir);
+		const parentName = basename(parentDir);
+		if (
+			dirName.toLowerCase() !== "git" ||
+			parentName.toLowerCase() !== CONFIG_DIR_NAME.toLowerCase()
+		) {
+			continue;
+		}
+		const caseInsensitive = isCaseInsensitiveNotesRoot(parentDir);
+		if (!caseInsensitive && (dirName !== "git" || parentName !== CONFIG_DIR_NAME)) {
 			continue;
 		}
 		moved =
-			packageStore(dir, checkout, root, (path) => {
-				// Flat full keys keep arbitrary Git URL prefix paths out of one another's note stores.
-				const key = hash("sha256", path.replaceAll(sep, "/"), "hex");
-				return join(realpathSync(dirname(dir)), "package-notes", key, "notes");
-			}) ?? moved;
+			packageStore(
+				dir,
+				checkout,
+				root,
+				(path, foldCase) => {
+					// Flat full keys keep arbitrary Git URL prefix paths out of one another's note stores.
+					const normalized = path.replaceAll(sep, "/");
+					const key = hash(
+						"sha256",
+						foldCase ? normalized.toLowerCase() : normalized,
+						"hex",
+					);
+					return join(realpathSync.native(parentDir), "package-notes", key, "notes");
+				},
+				caseInsensitive,
+			) ?? moved;
 	}
 	// The outermost package container also protects packages installed inside another package.
 	return moved;
 }
 function isPiCheckout(checkout: string): boolean {
 	const path = pathComparisonKey(checkout);
+	const folded = isCaseInsensitiveNotesRoot(checkout) ? path.toLowerCase() : path;
+	const configDir = isCaseInsensitiveNotesRoot(checkout)
+		? CONFIG_DIR_NAME.toLowerCase()
+		: CONFIG_DIR_NAME;
 	return (
-		path.includes(`${sep}${join(CONFIG_DIR_NAME, "agent", "git")}${sep}`) ||
-		path.includes(`${sep}${join(CONFIG_DIR_NAME, "git")}${sep}`) ||
+		folded.includes(`${sep}${join(configDir, "agent", "git")}${sep}`) ||
+		folded.includes(`${sep}${join(configDir, "git")}${sep}`) ||
 		packageInstallPath(checkout) !== checkout
 	);
 }
@@ -507,12 +581,13 @@ function packageNotes(
 	}
 	const agentDir = requireAgentDir(dir);
 	const installs = join(agentDir, "git");
-	const global = packageStore(
-		existsSync(installs) ? realpathSync(installs) : installs,
-		root,
-		root,
-		(path) => join(agentDir, "notes", path),
-	);
+	const canonicalInstalls = existsSync(installs) ? realpathSync(installs) : installs;
+	const globalDir = (path: string) => join(agentDir, "notes", path);
+	const global =
+		packageStore(canonicalInstalls, root, root, globalDir) ??
+		(samePath(canonicalInstalls, installs)
+			? undefined
+			: packageStore(installs, root, root, globalDir));
 	return (
 		global ??
 		projectPackageNotes(root, cwd) ??
@@ -565,17 +640,36 @@ function writeNewCheckoutFile(source: string, destination: string): void {
 		closeSync(input);
 	}
 }
-function copyCheckoutFile(local: string, moved: string): void {
+function sameCheckoutSnapshot(left: Readonly<BigIntStats>, right: Readonly<BigIntStats>): boolean {
+	return (
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs &&
+		left.ctimeNs === right.ctimeNs
+	);
+}
+function copyCheckoutFile(local: string, moved: string, original: Readonly<BigIntStats>): boolean {
 	const temporary = publicationTemporaryPath(moved);
 	// Own the staging file before the copy can fail, even before it opens its destination.
 	const staging = openSync(temporary, "wx");
 	try {
 		closeSync(staging);
 		copyFileSync(local, temporary);
+		// Verify the source snapshot did not change during the copy before publishing.
+		const afterCopy = lstatSync(local, { bigint: true });
+		if (!sameCheckoutSnapshot(original, afterCopy)) {
+			return false;
+		}
+		const staged = lstatSync(temporary, { bigint: true });
+		if (staged.size !== original.size) {
+			return false;
+		}
 		// Some destination volumes do not support even same-directory hard links.
 		if (!tryLinkNote(temporary, moved)) {
 			writeNewCheckoutFile(temporary, moved);
 		}
+		return true;
 	} finally {
 		try {
 			rmSync(temporary, { force: true });
@@ -589,16 +683,11 @@ function mergeCheckoutFile(local: string, moved: string): void {
 		const linked = tryLinkNote(local, moved);
 		// The link identifies the published inode. A copy needs a snapshot before staging.
 		const original = lstatSync(linked ? moved : local, { bigint: true });
-		if (!linked) {
-			copyCheckoutFile(local, moved);
+		if (!linked && !copyCheckoutFile(local, moved, original)) {
+			return;
 		}
 		const current = lstatSync(local, { bigint: true });
-		if (
-			current.dev === original.dev &&
-			current.ino === original.ino &&
-			current.size === original.size &&
-			current.mtimeNs === original.mtimeNs
-		) {
+		if (sameCheckoutSnapshot(current, original)) {
 			unlinkSync(local);
 		}
 	} catch (error) {
@@ -620,12 +709,17 @@ function moveCheckoutNotes(local: string, moved: string): void {
 			if (code === "ENOENT") {
 				return;
 			}
+			const windowsContention =
+				process.platform === "win32" && (code === "EPERM" || code === "EACCES");
 			if (code === "EXDEV") {
 				mkdirSync(moved, { recursive: true });
-			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
+			} else if (code !== "EEXIST" && code !== "ENOTEMPTY" && !windowsContention) {
 				throw error;
 			}
 			destination = lstatSync(moved, { throwIfNoEntry: false });
+			if (windowsContention && destination?.isDirectory() !== true) {
+				throw error;
+			}
 		}
 	}
 	if (destination?.isDirectory() === true) {
@@ -637,9 +731,16 @@ function mergeCheckoutNotes(local: string, moved: string): void {
 		for (const entry of readdirSync(local, { withFileTypes: true })) {
 			const source = join(local, entry.name);
 			const target = join(moved, entry.name);
-			if (entry.isDirectory()) {
+			let isDir = entry.isDirectory();
+			let isFile = entry.isFile();
+			if (!isDir && !isFile && !entry.isSymbolicLink()) {
+				const info = lstatSync(source, { throwIfNoEntry: false });
+				isDir = info?.isDirectory() === true;
+				isFile = info?.isFile() === true;
+			}
+			if (isDir) {
 				moveCheckoutNotes(source, target);
-			} else if (entry.isFile() && !isPublicationTemporaryName(entry.name)) {
+			} else if (isFile && !isPublicationTemporaryName(entry.name)) {
 				mergeCheckoutFile(source, target);
 			}
 		}
@@ -672,8 +773,8 @@ export function notesDir(cwd: string, agentDir = availableAgentDir()): string {
 	if (store === undefined) {
 		return local;
 	}
-	if (store.previous !== undefined) {
-		migrateDir(store.previous, store.destination);
+	for (const previous of store.previous) {
+		migrateDir(previous, store.destination);
 	}
 	migrateDir(local, store.destination);
 	return store.destination;

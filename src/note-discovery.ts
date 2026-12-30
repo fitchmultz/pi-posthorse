@@ -1,13 +1,20 @@
 import { isAscii } from "node:buffer";
-import { readFile, readdir, stat } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import type { Dirent } from "node:fs";
+import { lstat, open, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesStat } from "./bounded-cache.ts";
-import { MAX_NOTE_BYTES, MAX_PAGE_CHARS, presentText, type EntryLike } from "./contracts.ts";
-import { ignoreMissingPath, isBinary, isHiddenNoteName } from "./files.ts";
+import {
+	MAX_NOTE_BYTES,
+	MAX_PAGE_CHARS,
+	errorCode,
+	presentText,
+	type EntryLike,
+} from "./contracts.ts";
+import { hasHiddenNoteSegment, ignoreMissingPath, isBinary, isHiddenNoteName } from "./files.ts";
 import { excerptAround } from "./message-text.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
-import { noteLookupKey, pathComparisonKey, samePath } from "./paths.ts";
+import { noteLookupKey, pathComparisonKey } from "./paths.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import type { NoteFile } from "./note-inventory.ts";
 import { fileDigest, fileIdentity, mapBatch, readManifest } from "./note-snapshots.ts";
@@ -16,8 +23,10 @@ import {
 	canonicalPath,
 	forksDirectory,
 	isCaseInsensitiveNotesRoot,
+	isRootNoteFolder,
 	noteOwnershipKey,
 	noteRelative,
+	sameCanonicalScope,
 	sameScope,
 	scopeDirectory,
 	scopesOf,
@@ -48,44 +57,137 @@ type DigestCache = {
 	readonly digest: string;
 	readonly revision: number;
 };
+function compareCodeUnits(left: string, right: string): number {
+	if (left < right) {
+		return -1;
+	}
+	return left > right ? 1 : 0;
+}
+function compareDiscoveredNotes(a: DiscoveredNote, b: DiscoveredNote): number {
+	const mtime = b.mtimeMs - a.mtimeMs;
+	if (mtime !== 0) {
+		return mtime;
+	}
+	const pathOrder = compareCodeUnits(a.address.path, b.address.path);
+	if (pathOrder !== 0) {
+		return pathOrder;
+	}
+	const scopeOrder = compareCodeUnits(
+		pathComparisonKey(scopeDirectory(a.address)),
+		pathComparisonKey(scopeDirectory(b.address)),
+	);
+	return scopeOrder !== 0 ? scopeOrder : compareCodeUnits(a.path, b.path);
+}
+function ignoreUnsearchableNote(error: unknown): undefined {
+	const code = errorCode(error);
+	if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EISDIR" && code !== "ELOOP") {
+		throw error instanceof Error ? error : new Error(String(error));
+	}
+}
+function manifestMatchesProjectRoot(
+	manifestRoot: string,
+	sessionRoot: string,
+	paths: Map<string, string>,
+): boolean {
+	try {
+		if (
+			sameCanonicalScope(
+				{ root: manifestRoot, scope: "" },
+				{ root: sessionRoot, scope: "" },
+				paths,
+			)
+		) {
+			return true;
+		}
+		// Reject manifests whose root cannot be canonicalized cleanly (e.g. symlink loops).
+		canonicalPath(manifestRoot, paths);
+		return false;
+	} catch {
+		return false;
+	}
+}
 async function projectScopes(
 	session: SessionNotes,
 	notice: (message: string) => void,
+	signal?: AbortSignal,
 ): Promise<ScopeInventory[]> {
+	const paths = new Map<string, string>();
 	const scopes: ScopeInventory[] = [
 		{ scope: { root: session.binding.root, scope: "" }, manifest: undefined },
 	];
+	const appendOwnBinding = () => {
+		if (!scopes.some(({ scope }) => sameCanonicalScope(scope, session.binding, paths))) {
+			scopes.push({
+				scope: session.binding,
+				manifest: session.binding.kind === "fork" ? session.binding : undefined,
+			});
+		}
+	};
 	const directory = forksDirectory(session.binding.root);
-	const entries =
-		(await readdir(directory, { withFileTypes: true }).catch(ignoreMissingPath)) ?? [];
+	let entries: readonly Dirent[];
+	try {
+		entries =
+			(await readdir(directory, { withFileTypes: true }).catch(ignoreMissingPath)) ?? [];
+	} catch (error) {
+		signal?.throwIfAborted();
+		notice(
+			`Cross-session notes unavailable: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		appendOwnBinding();
+		return scopes;
+	}
 	const candidates = entries.filter(
 		(entry) =>
-			!entry.name.startsWith(".staging-") && !(entry.isFile() && entry.name === ".DS_Store"),
+			!entry.name.startsWith(".staging-") &&
+			!isHiddenNoteName(entry.name) &&
+			!(entry.isFile() && entry.name === ".DS_Store"),
 	);
-	const manifests = await mapBatch(candidates, async (entry) => ({
-		entry,
-		manifest: entry.isDirectory()
-			? await readManifest(join(directory, entry.name, "notes"), session.manifests)
-			: undefined,
-	}));
-	for (const { entry, manifest } of manifests) {
-		const path = join(directory, entry.name);
+	const manifests = await mapBatch(candidates, async (entry) => {
+		const entryPath = join(directory, entry.name);
+		let isDirectory = entry.isDirectory();
+		if (!isDirectory && !entry.isFile() && !entry.isSymbolicLink()) {
+			const info = await lstat(entryPath).catch(ignoreMissingPath);
+			if (info === undefined) {
+				return { entryPath, manifest: undefined, vanished: true };
+			}
+			isDirectory = info.isDirectory();
+		}
+		if (!isDirectory) {
+			const exists = (await lstat(entryPath).catch(ignoreMissingPath)) !== undefined;
+			return { entryPath, manifest: undefined, vanished: !exists };
+		}
+		let manifest: ForkBinding | undefined;
+		try {
+			manifest = await readManifest(join(entryPath, "notes"), session.manifests);
+		} catch {
+			signal?.throwIfAborted();
+			return { entryPath, manifest: undefined, vanished: false };
+		}
+		if (manifest === undefined) {
+			const exists = (await lstat(entryPath).catch(ignoreMissingPath)) !== undefined;
+			return { entryPath, manifest: undefined, vanished: !exists };
+		}
+		return { entryPath, manifest, vanished: false };
+	});
+	for (const { entryPath, manifest, vanished } of manifests) {
+		if (vanished) {
+			continue;
+		}
 		if (
 			manifest === undefined ||
-			(!samePath(manifest.root, session.binding.root) &&
-				!samePath(canonicalPath(manifest.root), canonicalPath(session.binding.root)))
+			!manifestMatchesProjectRoot(manifest.root, session.binding.root, paths)
 		) {
-			notice(`Not indexed: unmanaged or incomplete notes data at ${path}.`);
-		} else {
-			scopes.push({ scope: manifest, manifest });
+			notice(`Not indexed: unmanaged or incomplete notes data at ${entryPath}.`);
+			continue;
+		}
+		const normalizedScope: NoteScope = sameCanonicalScope(manifest, session.binding, paths)
+			? session.binding
+			: manifest;
+		if (!scopes.some(({ scope }) => sameCanonicalScope(scope, normalizedScope, paths))) {
+			scopes.push({ scope: normalizedScope, manifest });
 		}
 	}
-	if (!scopes.some(({ scope }) => sameScope(scope, session.binding))) {
-		scopes.push({
-			scope: session.binding,
-			manifest: session.binding.kind === "fork" ? session.binding : undefined,
-		});
-	}
+	appendOwnBinding();
 	return scopes;
 }
 function noteKey(address: NoteAddress, paths: Map<string, string>): string {
@@ -113,7 +215,7 @@ function targetLength(address: NoteAddress): number {
 	return TARGET_OVERHEAD + escapedLength(scopeDirectory(address)) + escapedLength(address.path);
 }
 function noteMode(note: DiscoveredNote, session: SessionNotes): string {
-	return sameScope(note.address, session.binding) ? "current" : "read-only";
+	return sameCanonicalScope(note.address, session.binding) ? "current" : "read-only";
 }
 /** Exact UTF-16 length of the label without serializing all the off-page selectors. */
 export function noteLabelLength(
@@ -316,6 +418,45 @@ function collectNoteHits(
 	}
 	return hits === 0 ? "none" : "matches";
 }
+type SearchRead =
+	| { readonly kind: "ok"; readonly bytes: Buffer }
+	| { readonly kind: "oversized" }
+	| { readonly kind: "skip" };
+async function readSearchableNote(
+	path: string,
+	signal: AbortSignal | undefined,
+): Promise<SearchRead> {
+	const handle = await open(path, "r").catch(ignoreUnsearchableNote);
+	if (handle === undefined) {
+		return { kind: "skip" };
+	}
+	try {
+		signal?.throwIfAborted();
+		const info = await handle.stat();
+		if (!info.isFile()) {
+			return { kind: "skip" };
+		}
+		if (info.size > MAX_NOTE_BYTES) {
+			return { kind: "oversized" };
+		}
+	} catch (error) {
+		signal?.throwIfAborted();
+		ignoreUnsearchableNote(error);
+		return { kind: "skip" };
+	} finally {
+		await handle.close().catch(() => {
+			/* Preserve the search read outcome if closing fails. */
+		});
+	}
+	const bytes = await readFile(path, { signal }).catch(ignoreUnsearchableNote);
+	if (bytes === undefined) {
+		return { kind: "skip" };
+	}
+	if (bytes.length > MAX_NOTE_BYTES) {
+		return { kind: "oversized" };
+	}
+	return { kind: "ok", bytes };
+}
 // Keep no note content. Discovery replaces these keys on any file/lineage change.
 const lastMiss = new WeakMap<DiscoveredNote, string>();
 /** Keep one extra match to prove the page has a continuation. */
@@ -332,7 +473,7 @@ export async function searchNoteInventory(
 ): Promise<NoteSearchHits> {
 	const notes = inventory.files;
 	const filter = searchFilter(query);
-	const skipped = notes.filter((note) => note.size > MAX_NOTE_BYTES).length;
+	let skipped = notes.filter((note) => note.size > MAX_NOTE_BYTES).length;
 	const state: SearchState = {
 		rows: [],
 		length: -1,
@@ -349,18 +490,28 @@ export async function searchNoteInventory(
 		const batch = await Promise.all(
 			notes.slice(start, start + SEARCH_BATCH).map(async (note) => {
 				if (note.size > MAX_NOTE_BYTES || lastMiss.get(note) === filter.lower) {
-					return { note, bytes: undefined };
+					return { note, result: { kind: "skip" } as const };
 				}
-				const bytes = await readFile(note.path, { signal }).catch(ignoreMissingPath);
-				return { note, bytes };
+				return { note, result: await readSearchableNote(note.path, signal) };
 			}),
 		);
-		for (const { note, bytes } of batch) {
+		for (const { note, result } of batch) {
 			signal?.throwIfAborted();
-			if (bytes === undefined) {
+			if (result.kind === "oversized") {
+				skipped++;
 				continue;
 			}
-			const outcome = collectNoteHits(session, inventory.labeled, note, bytes, filter, state);
+			if (result.kind === "skip") {
+				continue;
+			}
+			const outcome = collectNoteHits(
+				session,
+				inventory.labeled,
+				note,
+				result.bytes,
+				filter,
+				state,
+			);
 			if (outcome === "none") {
 				lastMiss.set(note, filter.lower);
 			} else if (outcome === "stop") {
@@ -382,23 +533,38 @@ async function readReference(
 	signal: AbortSignal | undefined,
 	reference: NonNullable<ReturnType<SessionNotes["referenceResolver"]>>,
 ): Promise<DiscoveredNote | undefined> {
-	if (isHiddenNoteName(basename(path))) {
+	if (hasHiddenNoteSegment(path)) {
 		return;
 	}
 	const target = await session.access(path, { signal, reference });
-	if (target.kind === "own" || isHiddenNoteName(basename(canonicalPath(target.path)))) {
+	if (target.kind === "own") {
+		return;
+	}
+	const resolved = await realpath(target.path).catch(ignoreUnsearchableNote);
+	if (resolved === undefined || hasHiddenNoteSegment(resolved)) {
 		return;
 	}
 	const info = await stat(target.path).catch(ignoreMissingPath);
 	if (info?.isFile() !== true) {
 		return;
 	}
+	let seed: NoteSeed | undefined;
+	if (target.address.scope !== "") {
+		const manifest = await readManifest(scopeDirectory(target.address), session.manifests);
+		if (manifest !== undefined) {
+			const caseInsensitive = isCaseInsensitiveNotesRoot(target.address.root);
+			const key = noteOwnershipKey(target.address.path, caseInsensitive);
+			seed = manifest.seeds.find(
+				(item) => noteOwnershipKey(item.path, caseInsensitive) === key,
+			);
+		}
+	}
 	return {
 		...fileIdentity(info),
 		path: target.path,
 		address: target.address,
-		lineage: target.address,
-		seed: undefined,
+		lineage: seed?.lineage ?? target.address,
+		seed,
 		copies: [],
 	};
 }
@@ -450,6 +616,7 @@ export class NoteDiscovery {
 			// Adoption republishes the entire manifest, including unchanged seeds.
 			if (
 				prior !== undefined &&
+				sameScope(prior.address, scope) &&
 				(prior.seed === seed || isDeepStrictEqual(prior.seed, seed))
 			) {
 				return prior;
@@ -487,71 +654,82 @@ export class NoteDiscovery {
 	async #digest(
 		note: DiscoveredNote,
 		session: SessionNotes,
-		options: ComparisonOptions,
-	): Promise<string | undefined> {
-		const { signal } = options;
-		const revision = session.revision(note.path);
-		const known = this.#knownDigest(note, revision);
-		if (known !== undefined) {
-			return known;
-		}
+		signal: AbortSignal | undefined,
+	): Promise<
+		| { readonly kind: "digest"; readonly digest: string }
+		| { readonly kind: "missing" }
+		| { readonly kind: "unavailable"; readonly notice?: string | undefined }
+	> {
 		try {
+			const revision = session.revision(note.path);
+			const known = this.#knownDigest(note, revision);
+			if (known !== undefined) {
+				return { kind: "digest", digest: known };
+			}
 			const digest = await fileDigest(note.path, signal);
 			if (!matchesStat(note, await stat(note.path))) {
-				return;
+				return { kind: "unavailable" };
 			}
 			this.#digests.set(note, { digest, revision });
-			return digest;
+			return { kind: "digest", digest };
 		} catch (error) {
 			signal?.throwIfAborted();
-			options.notice(
-				`Duplicate comparison unavailable for ${noteReadTarget(note.address)}: ${error instanceof Error ? error.message : String(error)}. Copies remain separate.`,
-			);
-			return;
+			if (errorCode(error) === "ENOENT") {
+				return { kind: "missing" };
+			}
+			return {
+				kind: "unavailable",
+				notice: `Duplicate comparison unavailable for ${noteReadTarget(note.address)}: ${error instanceof Error ? error.message : String(error)}. Copies remain separate.`,
+			};
 		}
 	}
-	async #compare(
-		group: readonly DiscoveredNote[],
-		first: DiscoveredNote,
-		session: SessionNotes,
+	#assembleGroup(
+		slot: {
+			readonly first: DiscoveredNote;
+			readonly group: readonly DiscoveredNote[];
+			readonly preferred: readonly DiscoveredNote[];
+		},
+		outcomes: ReadonlyMap<
+			DiscoveredNote,
+			| { readonly kind: "digest"; readonly digest: string }
+			| { readonly kind: "missing" }
+			| { readonly kind: "unavailable"; readonly notice?: string | undefined }
+		>,
 		options: ComparisonOptions,
-	) {
-		const matches = new Map<string, DiscoveredNote>();
-		const preferred = group.toSorted(
-			(a, b) =>
-				Number(sameScope(b.address, session.binding)) -
-				Number(sameScope(a.address, session.binding)),
-		);
-		const results = await mapBatch(preferred, async (file) => {
-			const fileNotices: string[] = [];
-			const digest = await this.#digest(file, session, {
-				...options,
-				notice: (text) => {
-					fileNotices.push(text);
-				},
-			});
-			return { file, digest, fileNotices };
-		});
-		for (const { file, digest, fileNotices } of results) {
-			fileNotices.forEach(options.notice);
-			// Only same-lineage, same-size candidates need content comparison.
-			const previous = digest === undefined ? undefined : matches.get(digest);
-			if (previous === undefined || digest === undefined) {
-				matches.set(digest ?? noteKey(file.address, options.paths), file);
+	): readonly DiscoveredNote[] {
+		const collapsed: DiscoveredNote[] = [];
+		const byDigest = new Map<string, number>();
+		let allClean = true;
+		for (const file of slot.preferred) {
+			const outcome = outcomes.get(file);
+			if (outcome === undefined || outcome.kind === "missing") {
+				allClean = false;
+				continue;
+			}
+			if (outcome.kind === "unavailable") {
+				allClean = false;
+				if (outcome.notice !== undefined) {
+					options.notice(outcome.notice);
+				}
+				collapsed.push(file);
+				continue;
+			}
+			const existingIndex = byDigest.get(outcome.digest);
+			if (existingIndex === undefined) {
+				byDigest.set(outcome.digest, collapsed.length);
+				collapsed.push(file);
 			} else {
-				matches.set(digest, {
-					...previous,
-					copies: [...previous.copies, file.address],
-				});
+				const previous = collapsed[existingIndex];
+				if (previous !== undefined) {
+					collapsed[existingIndex] = {
+						...previous,
+						copies: [...previous.copies, file.address],
+					};
+				}
 			}
 		}
-		const collapsed = [...matches.values()];
-		if (
-			results.every(
-				({ digest, fileNotices }) => digest !== undefined && fileNotices.length === 0,
-			)
-		) {
-			this.#groups.set(first, { members: group, selected: collapsed });
+		if (allClean) {
+			this.#groups.set(slot.first, { members: slot.group, selected: collapsed });
 		}
 		return collapsed;
 	}
@@ -575,11 +753,21 @@ export class NoteDiscovery {
 			const key = noteKey(file.lineage, options.paths);
 			return lineages.has(key) ? `${key}\0${file.size}` : file;
 		});
-		const selected: DiscoveredNote[] = [];
+		type PendingGroup = {
+			readonly kind: "pending";
+			readonly first: DiscoveredNote;
+			readonly group: readonly DiscoveredNote[];
+			readonly preferred: readonly DiscoveredNote[];
+		};
+		type Slot =
+			| { readonly kind: "ready"; readonly files: readonly DiscoveredNote[] }
+			| PendingGroup;
+		const slots: Slot[] = [];
+		const toDigest: DiscoveredNote[] = [];
 		for (const group of groups.values()) {
 			const first = group[0];
 			if (group.length === 1 || first === undefined) {
-				selected.push(...group);
+				slots.push({ kind: "ready", files: group });
 				continue;
 			}
 			const cached = this.#groups.get(first);
@@ -588,10 +776,30 @@ export class NoteDiscovery {
 				cached.members.length === group.length &&
 				group.every((member, index) => cached.members[index] === member)
 			) {
-				selected.push(...cached.selected);
+				slots.push({ kind: "ready", files: cached.selected });
 				continue;
 			}
-			selected.push(...(await this.#compare(group, first, session, options)));
+			const preferred = group.toSorted(
+				(a, b) =>
+					Number(sameCanonicalScope(b.address, session.binding, options.paths)) -
+					Number(sameCanonicalScope(a.address, session.binding, options.paths)),
+			);
+			slots.push({ kind: "pending", first, group, preferred });
+			toDigest.push(...preferred);
+		}
+		const outcomes = new Map(
+			await mapBatch(
+				toDigest,
+				async (file) => [file, await this.#digest(file, session, options.signal)] as const,
+			),
+		);
+		const selected: DiscoveredNote[] = [];
+		for (const slot of slots) {
+			selected.push(
+				...(slot.kind === "ready"
+					? slot.files
+					: this.#assembleGroup(slot, outcomes, options)),
+			);
 		}
 		return selected;
 	}
@@ -624,12 +832,21 @@ export class NoteDiscovery {
 			),
 		});
 		const paths = new Set(touches.map((touch) => touch.notePath));
+		const caseInsensitive = isCaseInsensitiveNotesRoot(session.binding.root);
 		const requested = presentText(options.path);
 		const folder =
-			requested === undefined || requested === "." ? undefined : noteRelative(requested);
-		const candidates = [...paths].filter(
-			(path) => folder === undefined || path === folder || path.startsWith(`${folder}/`),
-		);
+			requested === undefined || isRootNoteFolder(requested)
+				? undefined
+				: noteRelative(requested, process.platform, caseInsensitive);
+		const folderKey =
+			folder === undefined ? undefined : noteOwnershipKey(folder, caseInsensitive);
+		const candidates = [...paths].filter((path) => {
+			if (folderKey === undefined) {
+				return true;
+			}
+			const pathKey = noteOwnershipKey(path, caseInsensitive);
+			return pathKey === folderKey || pathKey.startsWith(`${folderKey}/`);
+		});
 		if (candidates.length === 0) {
 			return [];
 		}
@@ -676,7 +893,7 @@ export class NoteDiscovery {
 		const requestedScope = options.scope;
 		const [scopes, references] = await Promise.all([
 			requestedScope === undefined
-				? projectScopes(session, notice)
+				? projectScopes(session, notice, options.signal)
 				: (async () => {
 						const selected = await session.selectScopeInventory(requestedScope);
 						return [{ scope: selected.scope, manifest: selected.manifest }];
@@ -694,8 +911,10 @@ export class NoteDiscovery {
 			});
 			return { inventory, files, scopeNotices };
 		});
+		const paths = new Map<string, string>();
 		const labeled =
-			scopes.length > 1 || scopes.some(({ scope }) => !sameScope(scope, session.binding));
+			scopes.length > 1 ||
+			scopes.some(({ scope }) => !sameCanonicalScope(scope, session.binding, paths));
 		notices.push(...scoped.flatMap((group) => group.scopeNotices));
 		// Never memoize transient notices, including failures from duplicate comparisons.
 		const cacheable = () => references.length === 0 && notices.length === 0;
@@ -704,7 +923,6 @@ export class NoteDiscovery {
 			return { directory, files: previous, notices, labeled };
 		}
 		const files = scoped.flatMap((group) => this.#scopedFiles(group));
-		const paths = new Map<string, string>();
 		if (references.length > 0) {
 			const keys = new Set(files.map((file) => noteKey(file.address, paths)));
 			for (const reference of references) {
@@ -719,7 +937,7 @@ export class NoteDiscovery {
 			options.scope === undefined
 				? await this.#collapse(files, session, { ...options, notice, paths })
 				: files;
-		selected.sort((a, b) => b.mtimeMs - a.mtimeMs);
+		selected.sort(compareDiscoveredNotes);
 		if (cacheable()) {
 			this.#last = {
 				session,

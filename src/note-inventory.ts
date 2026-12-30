@@ -1,16 +1,17 @@
 import type { Stats } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { BoundedCache, matchesStat } from "./bounded-cache.ts";
 import { errorCode, presentText } from "./contracts.ts";
-import { isHiddenNoteName } from "./files.ts";
+import { hasHiddenNoteSegment, isHiddenNoteName } from "./files.ts";
 import {
-	canonicalPath,
 	forksDirectory,
 	inside,
 	isCaseInsensitiveNotesRoot,
+	isRootNoteFolder,
 	noteOwnershipKey,
 	notePath,
+	safeCanonicalPath,
 	scopeDirectory,
 	type NoteIdentity,
 	type NoteScope,
@@ -29,6 +30,12 @@ function ignoreMissingOrLoop(error: unknown): undefined {
 }
 function statIfPresent(path: string) {
 	return stat(path).catch(ignoreMissingOrLoop);
+}
+function compareCodeUnits(left: string, right: string): number {
+	if (left < right) {
+		return -1;
+	}
+	return left > right ? 1 : 0;
 }
 
 type Entry = {
@@ -72,22 +79,26 @@ class ScopeInventory {
 	readonly #files = new Map<string, NoteFile>();
 	readonly #listings = new BoundedCache<string, Listing>({ maxEntries: 64 });
 	readonly #caseInsensitive: boolean;
+	#generation = 0;
 
 	constructor(caseInsensitive: boolean) {
 		this.#caseInsensitive = caseInsensitive;
+	}
+
+	get generation(): number {
+		return this.#generation;
 	}
 
 	#key(path: string): string {
 		return noteOwnershipKey(path, this.#caseInsensitive);
 	}
 
-	// A recorded edit must replace even a file whose filesystem timestamps did not tick.
-	// Ancestor views compare their ordered leaves, including this new object, on the next walk.
+	// A recorded edit must replace even a file whose filesystem timestamps did not tick,
+	// and must not skip clearing ancestor listings that may not have included a single-file read.
 	invalidate(root: string, path: string, deleted: boolean): void {
-		const known = this.#files.delete(this.#key(path));
-		if (known && !deleted) {
-			return;
-		}
+		this.#generation++;
+		const fileKey = this.#key(path);
+		this.#files.delete(fileKey);
 		// An unlisted leaf may have created several missing directories. Refresh the
 		// first cached parent even on filesystems with coarse directory timestamps.
 		let refreshNames = true;
@@ -96,7 +107,12 @@ class ScopeInventory {
 			this.#listings.delete(key);
 			const directory = this.#directories.get(key);
 			if (refreshNames && directory !== undefined) {
-				directory.identity = undefined;
+				if (
+					deleted ||
+					!directory.entries.some((entry) => this.#key(entry.path) === fileKey)
+				) {
+					directory.identity = undefined;
+				}
 				refreshNames = false;
 			}
 			if (key === this.#key(root) || parent === dirname(parent)) {
@@ -135,28 +151,33 @@ class ScopeInventory {
 		if (prior?.identity !== undefined && matchesStat(prior.identity, info)) {
 			return prior.entries;
 		}
+		const generation = this.#generation;
 		const names = await readdir(directory, { withFileTypes: true });
 		const entries = names
 			.filter((entry) => !isHiddenNoteName(entry.name))
 			.map((entry) => ({
 				path: join(directory, entry.name),
-				alias: entry.isSymbolicLink(),
+				// DT_UNKNOWN dirents (XFS/NFS/FUSE) have all type predicates false; treat them as aliases.
+				alias: entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory()),
 				folder: entry.isDirectory(),
 			}));
-		if (prior !== undefined) {
-			const current = new Set(entries.map((entry) => this.#key(entry.path)));
-			for (const entry of prior.entries) {
-				if (!current.has(this.#key(entry.path))) {
-					this.remove(entry.path);
+		if (this.#generation === generation) {
+			if (prior !== undefined) {
+				const current = new Set(entries.map((entry) => this.#key(entry.path)));
+				for (const entry of prior.entries) {
+					if (!current.has(this.#key(entry.path))) {
+						this.remove(entry.path);
+					}
 				}
 			}
+			this.#directories.set(key, { identity: fileIdentity(info), entries });
 		}
-		this.#directories.set(key, { identity: fileIdentity(info), entries });
 		return entries;
 	}
 
 	/** With no links or name changes we can batch stats across folder boundaries. */
 	async revalidate(target: string, signal: AbortSignal | undefined) {
+		const generation = this.#generation;
 		const prior = this.#listings.get(this.#key(target));
 		if (prior === undefined || !(await validate(prior.directories, signal, matchesStat))) {
 			return;
@@ -173,23 +194,32 @@ class ScopeInventory {
 			}
 			return true;
 		});
-		if (!complete) {
+		if (!complete || this.#generation !== generation) {
 			return;
 		}
 		signal?.throwIfAborted();
 		return changed === undefined
 			? prior.sorted
-			: this.listing(target, changed, prior.directories);
+			: this.listing(target, changed, prior.directories, generation);
 	}
 
 	listing(
 		target: string,
 		ordered: readonly NoteFile[],
 		directories: readonly NoteFile[],
+		generation = this.#generation,
 	): readonly NoteFile[] {
-		const sorted = ordered.toSorted((a, b) => b.mtimeMs - a.mtimeMs);
-		// Alias targets and transient notices must be resolved on every walk.
+		const sorted = ordered.toSorted((a, b) => {
+			const mtime = b.mtimeMs - a.mtimeMs;
+			if (mtime !== 0) {
+				return mtime;
+			}
+			const keyOrder = compareCodeUnits(this.#key(a.path), this.#key(b.path));
+			return keyOrder !== 0 ? keyOrder : compareCodeUnits(a.path, b.path);
+		});
+		// Alias targets, concurrent invalidations, and transient notices must not cache listings.
 		if (
+			this.#generation === generation &&
 			directories.length > 0 &&
 			directories.every(
 				({ path }) =>
@@ -215,13 +245,14 @@ type WalkState = {
 	readonly signal: AbortSignal | undefined;
 };
 function allowedTarget(scope: NoteScope, notice: (text: string) => void) {
+	const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
 	if (scope.scope === "") {
-		const managed = canonicalPath(forksDirectory(scope.root));
-		return (path: string) => !inside(managed, path);
+		const managed = safeCanonicalPath(forksDirectory(scope.root));
+		return (path: string) => !inside(managed, path, caseInsensitive);
 	}
-	const root = canonicalPath(scopeDirectory(scope));
+	const root = safeCanonicalPath(scopeDirectory(scope));
 	return (path: string) => {
-		if (inside(root, path)) {
+		if (inside(root, path, caseInsensitive)) {
 			return true;
 		}
 		notice(`Not indexed: alias outside private notes scope (${path}).`);
@@ -238,7 +269,7 @@ async function walk(directory: string, info: NoteIdentity, state: WalkState): Pr
 		state.cache.remove(directory);
 		return;
 	}
-	if (state.ancestors.has(root) || !state.allowed(root)) {
+	if (state.ancestors.has(root) || hasHiddenNoteSegment(root) || !state.allowed(root)) {
 		return;
 	}
 	const entries = await state.cache.entries(directory, info).catch(ignoreMissingOrLoop);
@@ -270,25 +301,46 @@ async function visit(entries: readonly Entry[], state: WalkState): Promise<void>
 			} else if (current.isDirectory()) {
 				await walk(entry.path, current, state);
 				break;
-			} else if (current.isFile() && (!entry.alias || visibleAlias(entry.path, state))) {
+			} else if (
+				current.isFile() &&
+				(!entry.alias || (await visibleAlias(entry.path, state)))
+			) {
 				state.files.push(state.cache.file(entry.path, current));
 			}
 		}
 	}
 }
 
-function visibleAlias(path: string, state: WalkState): boolean {
-	const target = canonicalPath(path);
-	return !isHiddenNoteName(basename(target)) && state.allowed(target);
+async function visibleAlias(path: string, state: WalkState): Promise<boolean> {
+	const target = await realpath(path).catch(ignoreMissingOrLoop);
+	return target !== undefined && !hasHiddenNoteSegment(target) && state.allowed(target);
+}
+
+async function resolveSingleFile(
+	target: string,
+	info: Readonly<Stats>,
+	cache: ScopeInventory,
+	signal: AbortSignal | undefined,
+): Promise<readonly NoteFile[]> {
+	if (!info.isFile()) {
+		return [];
+	}
+	const resolved = await realpath(target).catch(ignoreMissingOrLoop);
+	signal?.throwIfAborted();
+	if (resolved === undefined || hasHiddenNoteSegment(resolved)) {
+		cache.remove(target);
+		return [];
+	}
+	return [cache.file(target, info)];
 }
 
 export class NoteInventory {
 	readonly #scopes = new BoundedCache<string, ScopeInventory>({ maxEntries: 64 });
 
-	invalidate(scope: NoteScope, relative: string, deleted: boolean): void {
+	invalidate(scope: NoteScope, relativePath: string, deleted: boolean): void {
 		const directory = scopeDirectory(scope);
 		const key = noteOwnershipKey(directory, isCaseInsensitiveNotesRoot(scope.root));
-		this.#scopes.get(key)?.invalidate(directory, join(directory, relative), deleted);
+		this.#scopes.get(key)?.invalidate(directory, join(directory, relativePath), deleted);
 	}
 
 	async under(
@@ -301,9 +353,12 @@ export class NoteInventory {
 	): Promise<readonly NoteFile[]> {
 		const requested = presentText(folder);
 		const directory = scopeDirectory(scope);
-		const target =
-			requested === undefined || requested === "." ? directory : notePath(scope, requested);
-		if (isHiddenNoteName(basename(target))) {
+		const isRootFolder = requested === undefined || isRootNoteFolder(requested);
+		const target = isRootFolder ? directory : notePath(scope, requested);
+		if (
+			isHiddenNoteName(basename(target)) ||
+			(!isRootFolder && hasHiddenNoteSegment(relative(directory, target)))
+		) {
 			return [];
 		}
 		const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
@@ -314,6 +369,7 @@ export class NoteInventory {
 		if (cached !== undefined) {
 			return cached;
 		}
+		const generation = cache.generation;
 		const info = await statIfPresent(target);
 		options.signal?.throwIfAborted();
 		if (info === undefined) {
@@ -321,9 +377,7 @@ export class NoteInventory {
 			return [];
 		}
 		if (!info.isDirectory()) {
-			return !info.isFile() || isHiddenNoteName(basename(canonicalPath(target)))
-				? []
-				: [cache.file(target, info)];
+			return resolveSingleFile(target, info, cache, options.signal);
 		}
 		const state: WalkState = {
 			cache,
@@ -335,6 +389,6 @@ export class NoteInventory {
 		};
 		await walk(target, info, state);
 		options.signal?.throwIfAborted();
-		return cache.listing(target, state.files, state.directories);
+		return cache.listing(target, state.files, state.directories, generation);
 	}
 }
