@@ -1,7 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { join, relative as pathRelative } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BoundedCache, StatCache } from "./bounded-cache.ts";
-import type { EntryLike, ProjectedEntry } from "./contracts.ts";
+import { errorCode, type EntryLike, type ProjectedEntry } from "./contracts.ts";
 import { notesDir } from "./files.ts";
 import {
 	availableAgentDir,
@@ -115,7 +116,17 @@ function hasNotesPathSegment(resolvedPath: string): boolean {
 	return (
 		text.includes(`/${CONFIG_DIR_NAME}/notes/`) ||
 		text.includes(`/${FORKS_DIR}/`) ||
+		text.includes(`/${CONFIG_DIR_NAME}/agent/notes/`) ||
 		text.includes(`/${CONFIG_DIR_NAME}/package-notes/`)
+	);
+}
+export function isUnusableNotePath(error: unknown): boolean {
+	const code = errorCode(error);
+	return (
+		code === "ELOOP" ||
+		code === "EACCES" ||
+		code === "EPERM" ||
+		code === "ERR_INVALID_ARG_VALUE"
 	);
 }
 /**
@@ -129,6 +140,11 @@ type ResolveReference = (
 	path: string,
 	options?: { readonly includeDirectories?: boolean | undefined },
 ) => Promise<NoteAddress | undefined>;
+type NoteChange = {
+	readonly file: NoteTouchRecord["files"][number];
+	readonly target?: string | undefined;
+	readonly alias?: string | undefined;
+};
 export class SessionNotes {
 	readonly inventory = new NoteInventory();
 	readonly manifests = new StatCache<ForkBinding>(64);
@@ -191,7 +207,14 @@ export class SessionNotes {
 		);
 	}
 	revision(path: string): number {
-		return this.#revisions.get(canonicalPath(path)) ?? 0;
+		try {
+			return this.#revisions.get(canonicalPath(path)) ?? 0;
+		} catch (error) {
+			if (!isUnusableNotePath(error)) {
+				throw error;
+			}
+			return this.#revisions.get(path) ?? 0;
+		}
 	}
 	ownershipKey(path: string): string {
 		return noteOwnershipKey(path, this.#caseInsensitive);
@@ -204,7 +227,7 @@ export class SessionNotes {
 		return (
 			this.binding.kind === "project" ||
 			this.#owned.has(this.ownershipKey(path)) ||
-			existsSync(notePath(this.binding, path))
+			lstatSync(notePath(this.binding, path), { throwIfNoEntry: false }) !== undefined
 		);
 	}
 	record(files: NoteTouchRecord["files"], call: NoteCall, paths?: Map<string, string>): void {
@@ -216,19 +239,30 @@ export class SessionNotes {
 			path: noteRelative(file.path, process.platform, isCaseInsensitiveNotesRoot(file.root)),
 		}));
 		const resolved = paths ?? new Map<string, string>();
-		const changes = normalized.flatMap((file) => {
-			if (file.kind === "read" || !sameScope(file, this.binding)) {
+		const changes = normalized.flatMap<NoteChange>((file) => {
+			if (file.kind === "read") {
 				return [];
 			}
-			let target: string | undefined;
+			const directory = scopeDirectory(file);
 			try {
-				target = canonicalPath(notePath(file, file.path, resolved), resolved);
+				const target = canonicalPath(notePath(file, file.path, resolved), resolved);
+				const root = canonicalPath(directory, resolved);
+				return [
+					{
+						file,
+						target,
+						alias: inside(root, target) ? pathRelative(root, target) : undefined,
+					},
+				];
 			} catch (error) {
-				if (!(error instanceof NoteAliasEscape)) {
+				if (error instanceof NoteAliasEscape) {
+					return [{ file, target: undefined, alias: undefined }];
+				}
+				if (!isUnusableNotePath(error)) {
 					throw error;
 				}
+				return [{ file, target: join(directory, file.path), alias: undefined }];
 			}
-			return [{ file, target }];
 		});
 		this.#pi.appendEntry(NOTES_TOUCH, {
 			version: 1,
@@ -238,9 +272,15 @@ export class SessionNotes {
 			toolCallId: call.id,
 			files: normalized,
 		} satisfies NoteTouchRecord);
-		for (const { file, target } of changes) {
-			this.inventory.invalidate(this.binding, file.path, file.kind === "delete");
-			this.#owned.add(this.ownershipKey(file.path));
+		for (const { file, target, alias } of changes) {
+			const deleted = file.kind === "delete";
+			this.inventory.invalidate(file, file.path, deleted);
+			if (alias !== undefined && alias !== file.path) {
+				this.inventory.invalidate(file, alias, deleted);
+			}
+			if (sameScope(file, this.binding)) {
+				this.#owned.add(this.ownershipKey(file.path));
+			}
 			if (target !== undefined) {
 				this.#revisions.set(target, (this.#revisions.get(target) ?? 0) + 1);
 			}
@@ -371,6 +411,7 @@ export class SessionNotes {
 			readonly reference?: ResolveReference | undefined;
 		} = {},
 	): Promise<NoteAccess> {
+		options.signal?.throwIfAborted();
 		if (options.scope !== undefined) {
 			const scope = await this.selectScope(options.scope);
 			const relative = noteRelative(
@@ -393,8 +434,15 @@ export class SessionNotes {
 			};
 		}
 		const resolver =
-			options.reference ?? this.referenceResolver(await this.ancestorEntries(options.signal));
+			options.reference ??
+			this.referenceResolver(
+				await this.ancestorEntries(options.signal).catch(() => {
+					options.signal?.throwIfAborted();
+					return [];
+				}),
+			);
 		const reference = await resolver?.(relative, options);
+		options.signal?.throwIfAborted();
 		return reference === undefined
 			? {
 					kind: "own",
@@ -403,9 +451,9 @@ export class SessionNotes {
 				}
 			: { kind: "inherited", address: reference, path: notePath(reference, relative) };
 	}
-	async adopt(path: string, call: NoteCall): Promise<Adoption> {
+	async adopt(path: string, call: NoteCall, signal?: AbortSignal): Promise<Adoption> {
 		const relative = noteRelative(path, process.platform, this.#caseInsensitive);
-		const access = await this.access(relative, { includeDirectories: false });
+		const access = await this.access(relative, { includeDirectories: false, signal });
 		if (access.kind === "own") {
 			return "owned";
 		}
@@ -425,6 +473,9 @@ export class SessionNotes {
 			lineage: sourceSeed?.lineage ?? source,
 			anchors: [],
 		});
+		if (result.kind === "failed") {
+			throw result.error;
+		}
 		this.record(
 			[
 				{
@@ -548,7 +599,10 @@ export function createNotesRootResolver() {
 }
 export function createNotesStore(pi: NotesApi): NotesStore {
 	const sessions = new Map<string, SessionState>();
-	const calls = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
+	const calls = new BoundedCache<string, string>({
+		maxEntries: MAX_TRACKED_CALLS,
+		touchOnGet: true,
+	});
 	const resolveRoot = createNotesRootResolver();
 	// Without a directory owner, preserve a resumed session's explicitly different binding.
 	// A binding created here must never pin a checkout or symlink to its previous target.
@@ -571,11 +625,12 @@ export function createNotesStore(pi: NotesApi): NotesStore {
 	): string => {
 		selectOwner(ctx);
 		const queried = tracking ?? queryExecutionCwd(pi.events, ctx);
-		const root = resolveRoot(
-			queried.resolve(),
-			tracking === undefined ? undefined : "tracking",
-			availableAgentDir(ctx),
-		);
+		const cwd = queried.resolve();
+		const agentDir = availableAgentDir(ctx);
+		let root = resolveRoot(cwd, tracking === undefined ? undefined : "tracking", agentDir);
+		if (tracking !== undefined && !sessions.has(root)) {
+			root = resolveRoot(cwd, undefined, agentDir);
+		}
 		if (queried.active) {
 			return root;
 		}

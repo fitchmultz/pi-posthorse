@@ -573,15 +573,17 @@ await test("fork adoption reports a private copy left by failed source verificat
 	await child.session.navigateTree(otherBranch, { summarize: false });
 	const source = join(parent.cwd, ".pi", "notes", "changing.md");
 	const destination = join(directory, "changing.md");
-	const copyFile = fsPromises.copyFile;
-	const copy = t.mock.method(
+	const stat = fsPromises.stat;
+	let changed = false;
+	const verification = t.mock.method(
 		fsPromises,
-		"copyFile",
-		async (...args: Parameters<typeof copyFile>) => {
-			await copyFile(...args);
-			if (args[0] === source) {
+		"stat",
+		async (...args: Parameters<typeof stat>) => {
+			if (!changed && args[0] === source && existsSync(destination)) {
+				changed = true;
 				writeFileSync(source, "source changed after the copy");
 			}
+			return stat(...args);
 		},
 	);
 	syncBuiltinESMExports();
@@ -598,7 +600,7 @@ await test("fork adoption reports a private copy left by failed source verificat
 		assert.equal(readFileSync(destination, "utf8"), "original reference");
 		assert.equal(readFileSync(source, "utf8"), "source changed after the copy");
 	} finally {
-		copy.mock.restore();
+		verification.mock.restore();
 		syncBuiltinESMExports();
 	}
 	assert.match(

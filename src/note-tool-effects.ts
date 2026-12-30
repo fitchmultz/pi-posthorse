@@ -136,9 +136,13 @@ function committedAction(
 	file: Readonly<Record<string, unknown>>,
 	fallback: NoteAction,
 	path: string,
+	windows: boolean,
 ): NoteAction {
 	// modifiedFiles is path-qualified; a partly committed move can still have status "failed".
-	if (file.operation === "delete" || (file.operation === "move" && file.path === path)) {
+	if (file.operation === "move") {
+		return matchesPath(file.path, path, windows) ? "delete" : "create";
+	}
+	if (file.operation === "delete") {
 		return "delete";
 	}
 	if (file.bytesAfter === 0) {
@@ -150,12 +154,34 @@ function committedAction(
 		case "replace":
 		case "rewrite":
 			// A BOM-preserving empty replacement leaves bytesAfter === 3; preserve an explicit clear.
-			return fallback === "clear" ? "clear" : "write";
+			return fallback === "clear" && file.bytesAfter === 3 ? "clear" : "write";
 		case "patch":
 			return "edit";
 		default:
-			return fallback;
+			return fallback === "clear" && file.bytesAfter !== 3 ? "write" : fallback;
 	}
+}
+/** Receipt paths are lexical data; Durable need not have a filesystem or a working directory. */
+function receiptPathKey(path: string, windows: boolean): string {
+	const text = windows ? path.replaceAll("\\", "/").toLowerCase() : path;
+	const root = (windows ? /^(?:[a-z]:\/+|\/\/[^/]+\/[^/]+|\/+)/u : /^\/+/u).exec(text)?.[0] ?? "";
+	const parts: string[] = [];
+	for (const part of text.slice(root.length).split("/")) {
+		if (part === "" || part === ".") {
+			continue;
+		}
+		if (part !== "..") {
+			parts.push(part);
+		} else if (parts.length > 0 && parts.at(-1) !== "..") {
+			parts.pop();
+		} else if (root === "") {
+			parts.push(part);
+		}
+	}
+	return (root === "" ? "" : `${root.replace(/\/+$/u, "")}/`) + parts.join("/");
+}
+function matchesPath(candidate: unknown, key: string, windows: boolean): boolean {
+	return typeof candidate === "string" && receiptPathKey(candidate, windows) === key;
 }
 function committedOperations(
 	tool: string,
@@ -166,24 +192,39 @@ function committedOperations(
 	if (modified === undefined) {
 		return;
 	}
-	const files = (unknownArray(details.files) ?? []).filter(isRecord);
+	const files = unknownArray(details.files) ?? [];
 	return modified.flatMap((path) => {
 		if (typeof path !== "string") {
 			return [];
 		}
-		const sourceIndex = files.findIndex((value) => value.path === path);
-		const fileIndex =
-			sourceIndex === -1 ? files.findIndex((value) => value.moveTo === path) : sourceIndex;
+		const windows = /^(?:[a-z]:|\\\\)/iu.test(path);
+		const key = receiptPathKey(path, windows);
+		const fileIndex = files.findLastIndex(
+			(file) =>
+				isRecord(file) &&
+				(matchesPath(file.path, key, windows) ||
+					(file.operation === "move" && matchesPath(file.moveTo, key, windows))),
+		);
 		const file = files[fileIndex];
 		// Only write_files has a 1:1 receipt-index correspondence with parsed input operations
 		// (apply_patch expands a single move receipt into delete + create operations).
 		const matched =
-			operations.find((operation) => operation.path === path) ??
-			(tool === "write_files" ? operations[fileIndex] : undefined);
+			operations.findLast((operation) => matchesPath(operation.path, key, windows)) ??
+			(tool === "write_files" && files.length === operations.length
+				? operations[fileIndex]
+				: undefined);
 		const fallback = matched?.action ?? "edit";
-		const action = file === undefined ? fallback : committedAction(file, fallback, path);
+		const action = isRecord(file)
+			? committedAction(file, fallback, key, windows)
+			: unverifiedClear(fallback);
 		return [{ path, action }];
 	});
+}
+function unverifiedClear(action: NoteAction): NoteAction {
+	if (action === "clear") {
+		return "write";
+	}
+	return action === "create-empty" ? "create" : action;
 }
 /** pi-apply-edits reports committed paths even when a later publication failed. */
 export function verifiedNoteOperations(
