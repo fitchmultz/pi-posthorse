@@ -34,7 +34,9 @@ import {
 } from "../../src/provider-summary.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
+import { retentionCosts } from "../../src/retention-cost.ts";
 import { automaticRecovery } from "../../src/retention.ts";
+import { stripRetainedThinkingSignatures } from "../../src/rollover.ts";
 import {
 	deepFreeze,
 	fixturePolicy,
@@ -289,6 +291,36 @@ await test("the fresh tail budget charges opaque replay that the context filter 
 			false,
 		);
 		assert.equal(recovery?.firstKeptEntryId, first, api);
+	}
+});
+
+await test("stripped replay prices the same redacted thinking that the provider receives", (t) => {
+	const replay = t.mock.method(tokenEstimates, "replay");
+	for (const redacted of [true, false]) {
+		const original = assistantWithSignatures({
+			text: "Answer",
+			thinking: "Keep this reasoning",
+			thinkingSignature: "rs_original",
+		});
+		const assistant = {
+			...original,
+			content: original.content.map((part) =>
+				part.type === "thinking" ? Object.assign(part, { redacted }) : part,
+			),
+		};
+		const [expected] = stripRetainedThinkingSignatures([assistant]);
+		assert.ok(expected?.role === "assistant");
+		assert.deepEqual(expected.content, [
+			{ type: "thinking", thinking: "Keep this reasoning", redacted },
+			{ type: "text", text: "Answer" },
+		]);
+		const [cost] = retentionCosts([projectedMessage("assistant", assistant)], undefined);
+		assert.ok(Number.isFinite(cost?.strippedReplay));
+		assert.deepEqual(replay.mock.calls.at(-1)?.arguments[0], expected);
+		assert.equal(
+			assistant.content[0]?.type === "thinking" && assistant.content[0].thinkingSignature,
+			"rs_original",
+		);
 	}
 });
 

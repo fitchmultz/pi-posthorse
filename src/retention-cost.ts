@@ -3,6 +3,7 @@ import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord, type PolicyContext } from "./contracts.ts";
 import { tokenEstimates } from "./host.ts";
 import { journalMedia } from "./message-text.ts";
+import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 type Projection = readonly ProjectedSessionEntry[];
@@ -260,33 +261,11 @@ function staticCosts(
 			Array.isArray(message.content) &&
 			hasMedia(message)
 		) {
-			const text = message.content.filter((part) => isRecord(part) && part.type === "text");
+			const text = message.content.filter((part) => part.type === "text");
 			media += tokens - tokenEstimates.content({ ...message, content: text }, model);
 		}
 	}
 	return { content, media };
-}
-
-// These are the APIs whose thinking credentials the rollover context filter strips
-// when the retained tail is not backed by a provider summary block.
-const RESPONSES_APIS = new Set([
-	"openai-responses",
-	"openai-codex-responses",
-	"azure-openai-responses",
-]);
-function withoutResponsesThinking(message: AgentMessage): AgentMessage {
-	if (message.role !== "assistant" || !RESPONSES_APIS.has(message.api)) {
-		return message;
-	}
-	return {
-		...message,
-		content: message.content.flatMap((part): Assistant["content"] => {
-			if (part.type !== "thinking" || part.thinkingSignature === undefined) {
-				return [part];
-			}
-			return part.thinking === "" ? [] : [{ type: "thinking", thinking: part.thinking }];
-		}),
-	};
 }
 
 export type Costs = readonly {
@@ -329,7 +308,9 @@ export function retentionCosts(
 					return (
 						sum +
 						tokenEstimates.replay(
-							stripThinking ? withoutResponsesThinking(message) : message,
+							stripThinking && message.role === "assistant"
+								? stripResponsesThinkingSignatures(message)
+								: message,
 							model,
 						)
 					);
