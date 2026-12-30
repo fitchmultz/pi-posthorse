@@ -59,15 +59,31 @@ export type NegotiatedPosthorseComposition = {
 	readonly directTools: boolean;
 };
 
+function nonEmptyString(value: unknown): boolean {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
 function validHistory(history: unknown): boolean {
-	return (
-		history === undefined ||
-		(isRecord(history) &&
-			(history.owner === "host" || history.owner === "roam-context") &&
-			unknownArray(history.toolNames)?.every((name) => typeof name === "string") === true &&
-			(history.codeModeNamespace === undefined ||
-				typeof history.codeModeNamespace === "string"))
-	);
+	if (history === undefined) {
+		return true;
+	}
+	if (
+		!isRecord(history) ||
+		(history.owner !== "host" && history.owner !== "roam-context") ||
+		(history.codeModeNamespace !== undefined && !nonEmptyString(history.codeModeNamespace))
+	) {
+		return false;
+	}
+	const toolNames = unknownArray(history.toolNames);
+	if (toolNames === undefined) {
+		return false;
+	}
+	for (let index = 0; index < toolNames.length; index++) {
+		if (!Object.hasOwn(toolNames, index) || !nonEmptyString(toolNames[index])) {
+			return false;
+		}
+	}
+	return true;
 }
 
 function validNotes(notes: unknown): boolean {
@@ -75,7 +91,7 @@ function validNotes(notes: unknown): boolean {
 		notes === undefined ||
 		(isRecord(notes) &&
 			(notes.owner === "host" || notes.owner === "posthorse-docs") &&
-			(notes.toolName === undefined || typeof notes.toolName === "string"))
+			(notes.toolName === undefined || nonEmptyString(notes.toolName)))
 	);
 }
 
@@ -84,7 +100,7 @@ function validHandoff(handoff: unknown): boolean {
 		handoff === undefined ||
 		(isRecord(handoff) &&
 			(handoff.owner === "host" || handoff.owner === "roam-context") &&
-			typeof handoff.toolName === "string" &&
+			nonEmptyString(handoff.toolName) &&
 			(handoff.mode === "direct" || handoff.mode === "codemode") &&
 			(handoff.respectsSwitch === undefined || handoff.respectsSwitch === true))
 	);
@@ -105,13 +121,24 @@ function validCompaction(value: unknown): boolean {
 }
 
 function validBudget(value: unknown): boolean {
+	if (value === undefined) {
+		return true;
+	}
+	if (!isRecord(value)) {
+		return false;
+	}
+	const { enabled, contextWindow, reserveTokens, keepRecentTokens } = value;
 	return (
-		value === undefined ||
-		(isRecord(value) &&
-			(value.enabled === undefined || typeof value.enabled === "boolean") &&
-			["contextWindow", "reserveTokens", "keepRecentTokens"].every(
-				(key) => value[key] === undefined || Number.isFinite(value[key]),
-			))
+		(enabled === undefined || typeof enabled === "boolean") &&
+		(contextWindow === undefined ||
+			(typeof contextWindow === "number" &&
+				Number.isInteger(contextWindow) &&
+				contextWindow > 0)) &&
+		[reserveTokens, keepRecentTokens].every(
+			(tokens) =>
+				tokens === undefined ||
+				(typeof tokens === "number" && Number.isInteger(tokens) && tokens >= 0),
+		)
 	);
 }
 
@@ -142,7 +169,7 @@ export function assertSupportedPeerProtocol(
 		!validCompaction(peer.compaction) ||
 		!validBudget(peer.contextBudget) ||
 		(toolHostOnly !== undefined && typeof toolHostOnly !== "boolean") ||
-		(sectionKey !== undefined && typeof sectionKey !== "string")
+		(sectionKey !== undefined && !nonEmptyString(sectionKey))
 	) {
 		throw new Error("Invalid Posthorse peer capabilities.");
 	}
@@ -189,13 +216,14 @@ export function negotiatePosthorseComposition(peer: unknown): NegotiatedPosthors
 		providerSummaryEnabled:
 			!toolHost &&
 			peer.hostKind === "coding-agent" &&
+			compaction.mode !== "off" &&
 			compaction.providerSummary !== "unsupported",
 		compactionMode: toolHost ? "off" : (compaction.mode ?? "automatic"),
 		registerNotesTool: notes?.owner !== "host",
 		notesToolName: notes?.toolName ?? "notes",
 		registerHistoryTool: history === undefined,
 		historyToolName: "history",
-		historyDelegateTools: history?.toolNames ?? [],
+		historyDelegateTools: history === undefined ? [] : [...history.toolNames],
 		registerResetTool: !toolHost && handoff === undefined,
 		resetToolName: "new_context",
 		resetDelegateTool: handoff?.toolName,

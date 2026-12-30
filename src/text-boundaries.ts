@@ -5,8 +5,12 @@ export function codePointBoundary(text: string, offset: number): number {
 
 /** Offsets count UTF-16 units. A one-unit page still delivers a whole first code point. */
 export function pageEnd(text: string, start: number, requestedEnd: number): number {
-	const end = codePointBoundary(text, Math.min(text.length, requestedEnd));
-	return end === start && start < text.length ? start + 2 : end;
+	const from = Math.max(0, Math.min(text.length, start));
+	const requested = Math.max(0, Math.min(text.length, requestedEnd));
+	const end = Math.max(from, codePointBoundary(text, requested));
+	return end === from && from < text.length
+		? from + ((text.codePointAt(from) ?? 0) > 0xffff ? 2 : 1)
+		: end;
 }
 
 /** Map a lowercase match back to the original text when casing expands a character (e.g. İ). */
