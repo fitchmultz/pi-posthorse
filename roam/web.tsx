@@ -6,6 +6,7 @@ import {
 	sidePart,
 	toolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import { type ReactElement, useId } from "react";
 import { isRecord } from "../src/core-contracts.ts";
 import { PosthorseSessionCommands, registerContextCommands } from "./context-commands.tsx";
 import { messages } from "./messages.ts";
@@ -24,6 +25,37 @@ function reminderText(data: unknown): string | undefined {
 	return text === "" ? undefined : text;
 }
 
+export function CheckpointReminder({
+	entry,
+}: {
+	readonly entry: { readonly data: unknown };
+}): ReactElement {
+	const { t } = useMessages(messages);
+	const titleId = useId();
+	const data = entry.data;
+	const share =
+		isRecord(data) &&
+		typeof data.tokens === "number" &&
+		Number.isFinite(data.tokens) &&
+		data.tokens >= 0 &&
+		typeof data.contextWindow === "number" &&
+		Number.isFinite(data.contextWindow) &&
+		data.contextWindow > 0
+			? data.tokens / data.contextWindow
+			: NaN;
+	return (
+		<aside className={styles.reminder} data-selectable="" role="note" aria-labelledby={titleId}>
+			<header className={styles.receipt}>
+				<strong id={titleId}>{t("checkpoint")}</strong>
+				{Number.isFinite(share * 100) && (
+					<span className={styles.meta}>{t("usage", share)}</span>
+				)}
+			</header>
+			<span>{reminderText(data) ?? t("checkpointDetail")}</span>
+		</aside>
+	);
+}
+
 export default defineFacet((_host, self) => {
 	self.contribute(Translations, messages.translations);
 	registerContextCommands(self);
@@ -35,26 +67,7 @@ export default defineFacet((_host, self) => {
 		make: { component: PosthorseSettingsMake },
 		settings: { component: PosthorseSettingsView, read: SETTINGS_READ },
 	});
-	entryRenderer(self, posthorse.entry("reminder"), function CheckpointReminder({ entry }) {
-		const { t } = useMessages(messages);
-		const data: unknown = entry.data;
-		return (
-			<aside className={styles.reminder} data-selectable="">
-				<header className={styles.receipt}>
-					<strong>{t("checkpoint")}</strong>
-					{isRecord(data) &&
-						typeof data.tokens === "number" &&
-						typeof data.contextWindow === "number" &&
-						data.contextWindow > 0 && (
-							<span className={styles.meta}>
-								{t("usage", data.tokens / data.contextWindow)}
-							</span>
-						)}
-				</header>
-				<span>{reminderText(data) ?? t("checkpointDetail")}</span>
-			</aside>
-		);
-	});
+	entryRenderer(self, posthorse.entry("reminder"), CheckpointReminder);
 	toolCard(self, "notes", notesCard);
 	toolCard(self, "get_context_remaining", budgetCard);
 	toolCard(self, "new_context", newContextCard);

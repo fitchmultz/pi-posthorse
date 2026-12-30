@@ -75,7 +75,6 @@
 	max-inline-size: var(--semantic-dimension-size-max-width-text);
 	-webkit-user-select: text;
 	user-select: text;
-	overflow-x: auto;
 }
 
 .plain {
@@ -88,9 +87,13 @@
 	overflow-wrap: anywhere;
 }
 
-@media (width < 48rem) {
-	.text :has(> table) {
-		overflow-x: auto;
+.table {
+	min-inline-size: 0;
+	overflow-x: auto;
+}
+
+@container (width < 48rem) {
+	.table {
 		padding-inline-end: var(--semantic-dimension-space-padding-small);
 	}
 }
@@ -100,7 +103,8 @@
 }
 
 .text table :is(th, td) {
-	overflow-wrap: break-word;
+	min-inline-size: 6ch;
+	overflow-wrap: anywhere;
 }
 
 .text .task {
@@ -193,8 +197,8 @@
 .open:focus-visible,
 .row:focus-visible,
 .scroll:focus-visible,
-.list:focus-visible,
-.empty:focus-visible {
+.table:focus-visible,
+.list:focus-visible {
 	outline: var(--semantic-dimension-border-width-focus-halo) solid
 		var(--semantic-color-focus-halo);
 	outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-halo));
@@ -228,7 +232,7 @@
 	font-variant-numeric: tabular-nums;
 }
 
-@container (width < 18rem) {
+@container (width < 24rem) {
 	.metrics {
 		grid-template-columns: minmax(0, 1fr);
 	}
@@ -328,13 +332,5 @@
 			var(--semantic-dimension-space-padding-large) +
 				var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))
 		);
-	}
-}
-
-@media (width < 48rem) {
-	@container (width < 24rem) {
-		.metrics {
-			grid-template-columns: minmax(0, 1fr);
-		}
 	}
 }

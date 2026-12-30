@@ -2,6 +2,14 @@
 	.settings :global([data-posthorse-setting="enabled"]),
 	.settings :global([data-posthorse-setting="proactiveNewContext"]),
 	.settings :global([data-posthorse-setting="providerSummary"]) {
-		grid-template-columns: minmax(0, 1fr) max-content;
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.settings :global([data-posthorse-setting="enabled"]) > :last-child,
+	.settings :global([data-posthorse-setting="proactiveNewContext"]) > :last-child,
+	.settings :global([data-posthorse-setting="providerSummary"]) > :last-child {
+		justify-self: start;
+		min-inline-size: 0;
+		max-inline-size: 100%;
 	}
 }
