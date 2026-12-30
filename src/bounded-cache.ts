@@ -1,6 +1,6 @@
 import type { Stats } from "node:fs";
 
-export type BoundedCacheOptions<Value = unknown> = {
+type BoundedCacheOptions<Value = unknown> = {
 	readonly maxEntries: number;
 	readonly maxWeight?: number | undefined;
 	readonly weight?: ((value: Value) => number) | undefined;
@@ -62,13 +62,17 @@ export class BoundedCache<Key, Value> {
 	set(key: Key, value: Value): void {
 		this.#deleteEntry(key);
 		const weight = this.#entryWeight(value);
-		if (this.#maxWeight !== undefined && weight > this.#maxWeight) {
+		if (
+			!Number.isFinite(weight) ||
+			(this.#maxWeight !== undefined && weight > this.#maxWeight)
+		) {
 			return;
 		}
-		while (
-			this.#entries.size >= this.#maxEntries ||
-			(this.#maxWeight !== undefined && this.#totalWeight + weight > this.#maxWeight)
-		) {
+		const now = this.#ttlMs === undefined ? undefined : this.#now();
+		if (now !== undefined && this.#exceedsCapacity(weight)) {
+			this.#purgeExpired(now);
+		}
+		while (this.#exceedsCapacity(weight)) {
 			const oldest = this.#entries.keys().next();
 			if (oldest.done === true) {
 				break;
@@ -77,7 +81,8 @@ export class BoundedCache<Key, Value> {
 		}
 		this.#entries.set(key, {
 			value,
-			expiresAt: this.#ttlMs === undefined ? undefined : this.#now() + this.#ttlMs,
+			expiresAt:
+				now === undefined || this.#ttlMs === undefined ? undefined : now + this.#ttlMs,
 			weight,
 		});
 		this.#totalWeight += weight;
@@ -92,12 +97,30 @@ export class BoundedCache<Key, Value> {
 		this.#totalWeight = 0;
 	}
 
+	#exceedsCapacity(weight: number): boolean {
+		return (
+			this.#entries.size >= this.#maxEntries ||
+			(this.#maxWeight !== undefined && this.#totalWeight + weight > this.#maxWeight)
+		);
+	}
+
+	#purgeExpired(now: number): void {
+		for (const [existingKey, entry] of this.#entries) {
+			if (entry.expiresAt !== undefined && entry.expiresAt <= now) {
+				this.#deleteEntry(existingKey);
+			}
+		}
+	}
+
 	#entryWeight(value: Value): number {
 		if (this.#weight === undefined) {
 			return 1;
 		}
 		const weight = Math.ceil(this.#weight(value));
-		return Number.isFinite(weight) && weight > 0 ? weight : 1;
+		if (!Number.isFinite(weight)) {
+			return Infinity;
+		}
+		return weight > 0 ? weight : 1;
 	}
 
 	#deleteEntry(key: Key): boolean {

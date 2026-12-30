@@ -25,7 +25,7 @@ def main() -> None:
     # Runs that do not count (void) and runs that have not ended are left out, as in c0summary.py.
     rows = [
         row
-        for row in map(json.loads, sys.stdin)
+        for row in map(json.loads, filter(str.strip, sys.stdin))
         if pattern.match(row["run"]) and not row.get("void") and row.get("ended", True)
     ]
     print(f"{'':<34}" + "".join(f"{name:>30}" for name in names))

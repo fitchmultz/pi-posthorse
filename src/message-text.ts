@@ -157,6 +157,14 @@ export function toolCalls(content: unknown): ToolCallLike[] {
 export function nestedToolCalls(value: unknown): readonly unknown[] | undefined {
 	return isRecord(value) ? unknownArray(value.calls) : undefined;
 }
+export function nestedResultCalls(message: MessageLike): readonly unknown[] | undefined {
+	const details = isRecord(message.details) ? message.details : undefined;
+	return (
+		nestedToolCalls(message.nestedCalls) ??
+		unknownArray(details?.calls) ??
+		nestedToolCalls(details?.nestedCalls)
+	);
+}
 export function backgroundCodemodeCalls(entry: EntryLike): readonly unknown[] | undefined {
 	if (entry.type !== "custom_message" || entry.customType !== "codemode-background") {
 		return undefined;

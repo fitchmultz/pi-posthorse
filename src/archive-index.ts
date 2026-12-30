@@ -13,7 +13,8 @@ const MAX_ID_CHARS = 1024 * 1024;
 type Range = { readonly start: number; readonly end: number };
 type Row = Range & {
 	readonly state: HistoryState;
-	/** Edits may target a visible entry not named in their prefix. */
+	readonly id: string | undefined;
+	/** Target id for context edits, otherwise the entry's own id. */
 	readonly visibleId: string | undefined;
 	/** Messages spanning blocks can only be checked after reading the whole line. */
 	readonly echo: boolean | "check";
@@ -73,11 +74,13 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 	let ids = 0;
 	let start = 0;
 	const add = (entry: EntryLike, range: Range, bytes: Buffer | undefined) => {
-		ids += entry.id?.length ?? 0;
+		const visibleId = entry.type === "context_edit" ? entry.targetId : entry.id;
+		ids += (entry.id?.length ?? 0) + (visibleId !== entry.id ? (visibleId?.length ?? 0) : 0);
 		rows.set(range.start, {
 			...range,
 			state: project(entry),
-			visibleId: entry.type === "context_edit" ? undefined : entry.id,
+			id: entry.id,
+			visibleId,
 			echo: echoEligible(entry, bytes),
 		});
 		return ids <= MAX_ID_CHARS && rows.size <= MAX_INDEX_ROWS;
@@ -159,7 +162,11 @@ function rowReader(handle: FileHandle, size: number, signal?: AbortSignal) {
 }
 
 type Visit = {
-	readonly needed: (id: string | undefined, echo: boolean) => "all" | "echoes" | "done" | "skip";
+	readonly needed: (
+		id: string | undefined,
+		visibleId: string | undefined,
+		echo: boolean,
+	) => "all" | "echoes" | "done" | "skip";
 	readonly match: (item: WindowedEntry) => void;
 };
 function windowedLine(line: string, row: Row) {
@@ -177,7 +184,7 @@ async function newestMatches(
 		if (row === undefined) {
 			continue;
 		}
-		const needed = visit.needed(row.visibleId, row.echo !== false);
+		const needed = visit.needed(row.id, row.visibleId, row.echo !== false);
 		if (needed === "done") {
 			break;
 		}

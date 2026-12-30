@@ -10,7 +10,8 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 
 - `index.ts#createPosthorse` registers hooks, guidance, notes, and history. `src/rollover.ts#registerRollover` manages automatic boundaries and reset requests.
 - Follow `src/budget.ts` and `src/reminders.ts` for timing, `src/retained-tail.ts` and `src/recovery.ts` for the next window, and `src/provider-summary.ts` for optional host requests.
-- `src/notes.ts` → `src/note-store.ts` for durable files; `src/history.ts` → `src/history-search.ts` and `src/history-pages.ts` for journal retrieval. `src/new-context-command.ts` owns the shared idle `/new-context` and `/rollover` commands.
+- `src/notes.ts` → `src/note-store.ts` for filesystem notes; `src/history.ts` → `src/history-search.ts` and `src/history-pages.ts` for journal retrieval. `src/new-context-command.ts` owns the Pi coding agent's idle `/new-context` and `/rollover` commands.
+- `src/durable/index.ts` is the Durable entry point, `src/peer-contract.ts` negotiates capabilities and tool ownership, and `roam/` contains the Roam plugin.
 
 ## Documentation map
 
@@ -20,8 +21,8 @@ Install `pi-posthorse` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Appl
 
 ## Invariants and gotchas
 
-- Keep the complete public official-Pi path working and probe fork-only capabilities (such as `supportsProviderSummary` and background `codemode`) from the loaded host SDK rather than inferring from version strings.
-- Both idle commands use Pi's manual compaction hook. Claim only their one-shot tokens, never request a provider summary or delegate a claimed command to native summarization, and leave `/compact` alone.
+- Keep the complete public official-Pi path working. Probe the loaded host SDK for `supportsProviderSummary` rather than inferring from version strings. Recovery recognizes background `codemode` via journal entries with `customType: "codemode-background"`.
+- On the Pi coding agent, both idle commands use the manual compaction hook. Claim only their one-shot tokens, never request a provider summary or delegate a claimed command to native summarization, and leave `/compact` alone. In Roam, `/new-context` uses `conversation.reset` and `/rollover` claims a Durable compaction task.
 - Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md), [Strict Oxlint and Oxfmt](https://fitchhub.com/standards/oxlint-oxfmt.md), and [Python](https://fitchhub.com/standards/python.md) standards ([adoption record and local profiles](docs/quality.md)). Keep lint, compiler, and formatter suppressions out of JS/TS, including bulk lint baselines. Only dedicated negative type tests under `test/` may describe an expected compiler error. Python tool exceptions must name the rule and explain the harness contract inline.
 
 ## Verification

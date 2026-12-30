@@ -21,6 +21,7 @@ from pathlib import Path
 from table import (
     Record,
     as_record,
+    boundary_wait,
     content,
     journal_entries,
     parse_time,
@@ -109,10 +110,7 @@ def run_rows(run_dir: Path) -> tuple[list[Record], Record]:
                     (at - parse_time(meta["started"])).total_seconds() / 60, 1
                 ),
                 "reply": len(before),
-                "wait_s": round(
-                    (at - parse_time(entries[index - 1]["timestamp"])).total_seconds(),
-                    1,
-                ),
+                "wait_s": round(boundary_wait(entries, index), 1),
                 "context_before": entry.get("tokensBefore"),
                 "context_after": usage_of(as_record(after[0]["message"])).get(
                     "totalTokens"

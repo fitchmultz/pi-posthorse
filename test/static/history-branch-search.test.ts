@@ -219,3 +219,118 @@ await test("active branch search counts matches already in context with the same
 		false,
 	);
 });
+
+await test("empty originals and clearing edits are not vacuously skipped against non-empty visible text", async () => {
+	const emptyOriginal: EntryLike = {
+		type: "message",
+		id: "empty-user",
+		message: { role: "user", content: "" },
+	};
+	const nonEmptyReplacement: MessageLike = { role: "user", content: "updated body" };
+	const clearingEdit: EntryLike = {
+		type: "context_edit",
+		id: "clear-edit",
+		targetId: "empty-user",
+		replacement: { content: "" },
+	};
+	const customEntries: readonly EntryLike[] = [emptyOriginal, clearingEdit];
+	const customSource = (projected: readonly ProjectedEntry[]): HistorySource => ({
+		launchScope: scope,
+		agentDir: () => "/tmp",
+		projectScope: () => scope,
+		projection: () => projected,
+		branch: () => customEntries,
+		entry: (id) => customEntries.find((entry) => entry.id === id),
+	});
+
+	// Visible projection has non-empty text: empty original and clearing edit must NOT be skipped.
+	const nonEmptyVisible = await historyMatches(
+		customSource([{ sourceEntry: emptyOriginal, messages: [nonEmptyReplacement] }]),
+		{ op: "search", query: "user", limit: 10 },
+		undefined,
+		fail,
+	);
+	assert.equal(nonEmptyVisible.skipped, 0);
+	assert.deepEqual(
+		nonEmptyVisible.hits.map((hit) => hit.id),
+		["empty-user"],
+	);
+
+	const editMatch = await historyMatches(
+		customSource([{ sourceEntry: emptyOriginal, messages: [nonEmptyReplacement] }]),
+		{ op: "search", query: "context_edit", limit: 10 },
+		undefined,
+		fail,
+	);
+	assert.equal(editMatch.skipped, 0);
+	assert.deepEqual(
+		editMatch.hits.map((hit) => hit.id),
+		["clear-edit"],
+	);
+
+	// Visible projection is ALSO empty: empty original IS visible and skipped.
+	const emptyVisible = await historyMatches(
+		customSource([{ sourceEntry: emptyOriginal, messages: [{ role: "user", content: "" }] }]),
+		{ op: "search", query: "user", limit: 10 },
+		undefined,
+		fail,
+	);
+	assert.equal(emptyVisible.skipped, 1);
+	assert.deepEqual(emptyVisible.hits, []);
+});
+
+await test("mixed assistant messages starting with a recovery call retain priority 0 on label-only matches", () => {
+	const state = { windowId: "w1", delegated: false, userInput: false };
+	const mixedLeadingCall = toWindowedEntry(
+		{
+			type: "message",
+			id: "mixed-lead",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "rc-1",
+						name: "notes",
+						arguments: { op: "search", query: "secret recovery echo" },
+					},
+					{ type: "text", text: "Visible own assistant prose" },
+				],
+			},
+		},
+		state,
+	);
+	assert.ok(mixedLeadingCall);
+	const labelHit = historyHit(mixedLeadingCall, "assistant");
+	assert.ok(labelHit);
+	assert.equal(labelHit.priority, 0);
+	assert.doesNotMatch(labelHit.text, /secret recovery echo/u);
+	assert.match(labelHit.text, /Visible own assistant prose/u);
+
+	const echoOnlyHit = historyHit(mixedLeadingCall, "secret recovery echo");
+	assert.ok(echoOnlyHit);
+	assert.equal(echoOnlyHit.priority, 1);
+
+	const pureRecoveryCall = toWindowedEntry(
+		{
+			type: "message",
+			id: "pure-call",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "rc-2",
+						name: "history",
+						arguments: { op: "search", query: "anything" },
+					},
+				],
+			},
+		},
+		state,
+	);
+	assert.ok(pureRecoveryCall);
+	const pureLabelHit = historyHit(pureRecoveryCall, "assistant");
+	assert.ok(pureLabelHit);
+	assert.equal(pureLabelHit.priority, 1);
+});

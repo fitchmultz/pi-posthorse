@@ -24,7 +24,7 @@ export type ContextInput = Readonly<Omit<TestContext, "sessionManager">> & {
 type Handler = (event: Readonly<Record<string, unknown>>, context: ContextInput) => unknown;
 type Tool = {
 	readonly execute: (
-		id: string,
+		id: string | undefined,
 		params: Readonly<Record<string, unknown>>,
 		signal: AbortSignal | undefined,
 		context: ContextInput,
@@ -99,13 +99,11 @@ export function indexedBranch(
 				owned = {};
 				normalized.set(entry, owned);
 			}
+			const defaultParentId =
+				index > 0 ? (requireValue(branch[index - 1]).id ?? `fixture-${index - 1}`) : null;
 			Object.assign(owned, entry, {
 				id: entry.id ?? `fixture-${index}`,
-				parentId:
-					entry.parentId ??
-					(index > 0
-						? (requireValue(branch[index - 1]).id ?? `fixture-${index - 1}`)
-						: null),
+				parentId: entry.parentId !== undefined ? entry.parentId : defaultParentId,
 			});
 			return owned;
 		});
@@ -350,8 +348,9 @@ export function run(
 	params: Readonly<Record<string, unknown>>,
 	context: ContextInput,
 	signal: AbortSignal = new AbortController().signal,
+	id?: string,
 ): ReturnType<Tool["execute"]> {
-	return requireValue(tools.get(name)).execute("id", params, signal, context);
+	return requireValue(tools.get(name)).execute(id, params, signal, context);
 }
 
 export function notesIn(

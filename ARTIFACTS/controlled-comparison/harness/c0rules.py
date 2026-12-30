@@ -117,6 +117,7 @@ def run_row(run_dir: Path) -> dict[str, object]:
         ],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
     )
     log = history.stdout if history.returncode == 0 else ""

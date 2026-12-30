@@ -93,6 +93,12 @@ await test("quality-machinery paths require the controls", async (t) => {
 		"scripts/verify.ts",
 		".github/workflows/ci.yml",
 		"test/quality/quality-policy.test.ts",
+		"test/quality-support.ts",
+		"src/core-contracts.ts",
+		"src/contracts.ts",
+		"src/boundary.ts",
+		"test/pi-loader.ts",
+		"test/static/boundary.test.ts",
 	]) {
 		await t.test(path, () => {
 			const project = fixtureRepository();
@@ -234,10 +240,27 @@ await test("the CLI records the decision in workflow outputs", () => {
 	}
 });
 
+await test("test/quality/ prefix exclusion does not block unrelated test paths", () => {
+	const project = fixtureRepository();
+	try {
+		const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
+		const head = commit(project.root, { "test/quality-metrics.test.ts": "export {};\n" });
+		const plan = scopeReleaseQualityControls(
+			{ event: "pull_request", base, head },
+			project.root,
+		);
+		assert.equal(plan.controlsRequired, false);
+		assert.deepEqual([...plan.files], ["test/quality-metrics.test.ts"]);
+	} finally {
+		project.dispose();
+	}
+});
+
 await test("the CLI explains its usage and rejects a missing event", () => {
 	const help = spawnSync(process.execPath, [SCOPE, "--help"], { encoding: "utf8" });
 	assert.equal(help.status, 0, help.stderr);
 	assert.match(help.stdout, /Usage:/);
+	assert.match(help.stdout, /changelog\.d\/\*\*/);
 	const missing = spawnSync(process.execPath, [SCOPE], { encoding: "utf8" });
 	assert.equal(missing.status, 1);
 	assert.match(missing.stderr, /--event is required/);

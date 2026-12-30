@@ -30,6 +30,12 @@ set -m
       sleep 10
       continue
     fi
+    for seen_file in locks/memguard-kills-*; do
+      [[ -f "$seen_file" ]] || continue
+      if ! grep -Fxq -- "${seen_file#locks/memguard-kills-}" <<< "$ids"; then
+        rm -f -- "$seen_file"
+      fi
+    done
     while IFS= read -r id; do
       [[ -n "$id" ]] || continue
       line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
@@ -45,10 +51,12 @@ set -m
       events="/sys/fs/cgroup/system.slice/docker-$id.scope/memory.events"
       [[ -r "$events" ]] || continue
       kills=$(awk '$1=="oom_kill"{print $2}' "$events") || continue
-      seen_file="locks/memguard-kills-$name"
+      [[ "$kills" =~ ^[0-9]+$ ]] || continue
+      seen_file="locks/memguard-kills-$id"
       seen=0
       if [[ -f "$seen_file" ]]; then read -r seen < "$seen_file" || seen=0; fi
-      if (( ${kills:-0} > seen )); then
+      [[ "$seen" =~ ^[0-9]+$ ]] || seen=0
+      if (( 10#$kills > 10#$seen )); then
         echo "$(date -u +%FT%TZ) memory limit reached in $name: $kills processes ended so far" >> logs/memguard.log
         echo "$kills" > "$seen_file"
       fi

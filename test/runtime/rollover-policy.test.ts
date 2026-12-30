@@ -18,6 +18,7 @@ import {
 	executeFixtureTool,
 	fixturePolicy,
 	loadFixture,
+	nextToolCallId,
 	requireValue,
 	record,
 	stringValue,
@@ -510,8 +511,9 @@ for (const { contextWindow, reserve, remindAt } of [
 			assert.equal(messages.length, 0, "no reminder below the band");
 			assert.equal(branchReads, 0, "below-band turns must not fetch history");
 			tokens = remindAt;
-			await run(tools, "new_context", {}, context);
-			turnEnd(handlers, context, [{ toolName: "new_context", toolCallId: "id" }]);
+			const resetId = nextToolCallId();
+			await run(tools, "new_context", {}, context, undefined, resetId);
+			turnEnd(handlers, context, [{ toolName: "new_context", toolCallId: resetId }]);
 			assert.equal(messages.length, 0);
 			requireValue(handlers.get("turn_end"))(
 				{ message: { role: "assistant", stopReason: "error" }, toolResults: [] },
@@ -688,6 +690,7 @@ await test("each safety evaluation reads native usage and policy once, including
 		};
 		const guidance = await once(() => guidanceFor(handlers, context));
 		assert.match(guidance, /rollover line is 83,617 tokens used/);
+		let resetId = "";
 		for (known of [true, false]) {
 			for (const op of ["read", "list", "search"]) {
 				assert.match(
@@ -700,9 +703,19 @@ await test("each safety evaluation reads native usage and policy once, including
 					/state\.md|saved state/,
 				);
 			}
+			resetId = nextToolCallId();
 			assert.match(
 				toolText(
-					await once(() => run(tools, "new_context", { handoff: "continue" }, context)),
+					await once(() =>
+						run(
+							tools,
+							"new_context",
+							{ handoff: "continue" },
+							context,
+							undefined,
+							resetId,
+						),
+					),
 				),
 				/Requested/,
 			);
@@ -713,7 +726,7 @@ await test("each safety evaluation reads native usage and policy once, including
 				requireValue(handlers.get("turn_end"))(
 					{
 						message: { role: "assistant", stopReason: "toolUse" },
-						toolResults: [{ toolName: "new_context", toolCallId: "id" }],
+						toolResults: [{ toolName: "new_context", toolCallId: resetId }],
 						entries: [],
 						context: { pendingMessages: [] },
 					},
@@ -1165,9 +1178,10 @@ await test("a reminder before a native compaction does not suppress the next rem
 await test("new_context beside a failed sibling tool does not suppress the reminder", async () => {
 	const { handlers, messages, tools, context: base } = await setup();
 	const context = usageContext(base, 100_000, 76_000);
-	await run(tools, "new_context", {}, context);
+	const failedBatchId = nextToolCallId();
+	await run(tools, "new_context", {}, context, undefined, failedBatchId);
 	turnEnd(handlers, context, [
-		{ toolName: "new_context", toolCallId: "id" },
+		{ toolName: "new_context", toolCallId: failedBatchId },
 		{ toolName: "bash", isError: true },
 	]);
 	assert.equal(
@@ -1176,9 +1190,10 @@ await test("new_context beside a failed sibling tool does not suppress the remin
 		"Pi will not commit the boundary, so the checkpoint reminder still applies",
 	);
 	messages.length = 0;
-	await run(tools, "new_context", {}, context);
+	const okBatchId = nextToolCallId();
+	await run(tools, "new_context", {}, context, undefined, okBatchId);
 	turnEnd(handlers, context, [
-		{ toolName: "new_context", toolCallId: "id" },
+		{ toolName: "new_context", toolCallId: okBatchId },
 		{ toolName: "bash", isError: false },
 	]);
 	assert.equal(messages.length, 0, "a fully successful batch rolls over; no reminder needed");
@@ -1408,7 +1423,8 @@ await test("an aborted tool turn emits no checkpoint reminder", async () => {
 await test("explicit reset deferral names capacity rather than queued messages when none are pending", async () => {
 	const { handlers, tools, context } = await setup();
 	const pendingFree = usageContext(context, 100_000, 1000);
-	await run(tools, "new_context", { handoff: "continue" }, pendingFree);
+	const capacityId = nextToolCallId();
+	await run(tools, "new_context", { handoff: "continue" }, pendingFree, undefined, capacityId);
 	const constrained = {
 		...pendingFree,
 		getSystemPrompt: () => "s".repeat(400_000),
@@ -1417,7 +1433,7 @@ await test("explicit reset deferral names capacity rather than queued messages w
 		requireValue(handlers.get("turn_end"))(
 			{
 				message: { role: "assistant", stopReason: "toolUse" },
-				toolResults: [{ toolName: "new_context", toolCallId: "id" }],
+				toolResults: [{ toolName: "new_context", toolCallId: capacityId }],
 				entries: [],
 				continue: true,
 				outcome: "completed",
@@ -1433,12 +1449,13 @@ await test("explicit reset deferral names capacity rather than queued messages w
 	assert.match(stringValue(deferred.content), /too little fresh context capacity/);
 	assert.doesNotMatch(stringValue(deferred.content), /queued messages/);
 
-	await run(tools, "new_context", { handoff: "continue" }, pendingFree);
+	const queuedId = nextToolCallId();
+	await run(tools, "new_context", { handoff: "continue" }, pendingFree, undefined, queuedId);
 	const queued = record(
 		requireValue(handlers.get("turn_end"))(
 			{
 				message: { role: "assistant", stopReason: "toolUse" },
-				toolResults: [{ toolName: "new_context", toolCallId: "id" }],
+				toolResults: [{ toolName: "new_context", toolCallId: queuedId }],
 				entries: [],
 				continue: true,
 				outcome: "completed",

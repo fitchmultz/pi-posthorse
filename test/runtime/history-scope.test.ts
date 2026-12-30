@@ -20,6 +20,14 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { shortKey } from "../../src/message-text.ts";
 import { scopedSessionFiles } from "../../src/session-files.ts";
+import { membership } from "../../src/session-membership.ts";
+import {
+	encodedCwd,
+	headerReader,
+	isSubagentFile,
+	newestFirst,
+	resolveProjectLayout,
+} from "../../src/session-project-scope.ts";
 import { fixtureAgentDir, requireValue, record, stringValue } from "../harness.ts";
 import {
 	type TestContext,
@@ -1904,4 +1912,294 @@ await test("all-session history discovers cross-directory forks via stat-cached 
 		}
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+await test("cached sibling layout invalidates on ancestor rewrite, empty session ids are ignored, and newestFirst ties use code-unit order", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-imp091-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionsRoot = join(root, "sessions");
+	const projectA = join(root, "proj-a");
+	const projectB = join(root, "proj-b");
+	const dirA = join(sessionsRoot, encodedCwd(projectA));
+	const dirB = join(sessionsRoot, encodedCwd(projectB));
+	const runDir = join(sessionsRoot, "agent-runs", "fork-owner", "run-1");
+	mkdirSync(dirA, { recursive: true });
+	mkdirSync(dirB, { recursive: true });
+	mkdirSync(runDir, { recursive: true });
+
+	const grandparent = join(dirA, "gp.jsonl");
+	const owner = join(dirB, "fork-owner.jsonl");
+	const child = join(runDir, "child.jsonl");
+	const emptyIdFile = join(dirA, "empty-id.jsonl");
+	writeFileSync(
+		grandparent,
+		`${JSON.stringify({ type: "session", version: 3, id: "gp", cwd: projectA })}\n`,
+	);
+	writeFileSync(
+		owner,
+		`${JSON.stringify({ type: "session", version: 3, id: "fork-owner", cwd: projectB, parentSession: grandparent })}\n`,
+	);
+	writeFileSync(
+		child,
+		`${JSON.stringify({ type: "session", version: 3, id: "child", cwd: projectB })}\n`,
+	);
+	writeFileSync(
+		emptyIdFile,
+		`${JSON.stringify({ type: "session", version: 3, id: "", cwd: projectA })}\n`,
+	);
+
+	// Empty session id must be rejected by parseHeaderLine.
+	assert.equal(await headerReader()(emptyIdFile), undefined);
+
+	// Resolve and warm cached sibling layout (projectCwd comes from grandparent = projectA).
+	const firstLayout = await resolveProjectLayout(
+		{ dir: runDir, cwd: projectB, currentFile: child },
+		headerReader(),
+	);
+	assert.equal(firstLayout.projectCwd, resolve(projectA));
+	assert.ok(firstLayout.ancestorFiles.includes(resolve(grandparent)));
+
+	// Rewrite grandparent in-place (not the anchorFile!) to change its cwd to projectB.
+	const updatedCwd = join(root, "proj-updated");
+	writeFileSync(
+		grandparent,
+		`${JSON.stringify({ type: "session", version: 3, id: "gp", cwd: updatedCwd })}\n`,
+	);
+	utimesSync(grandparent, new Date(Date.now() + 5_000), new Date(Date.now() + 5_000));
+
+	const refreshedLayout = await resolveProjectLayout(
+		{ dir: runDir, cwd: projectB, currentFile: child },
+		headerReader(),
+	);
+	assert.equal(refreshedLayout.projectCwd, resolve(updatedCwd));
+
+	// Deterministic code-unit tie-breaking in newestFirst: "Z.jsonl" (0x5a) < "a.jsonl" (0x61).
+	const zFile = join(dirA, "Z.jsonl");
+	const aFile = join(dirA, "a.jsonl");
+	writeFileSync(zFile, "");
+	writeFileSync(aFile, "");
+	const sameTime = new Date(1_700_000_000_000);
+	utimesSync(zFile, sameTime, sameTime);
+	utimesSync(aFile, sameTime, sameTime);
+	const ordered = await newestFirst([aFile, zFile]);
+	assert.deepEqual(
+		ordered.map((item) => item.file),
+		[zFile, aFile],
+	);
+
+	// Fallback owner layout terminating at another run P must still fingerprint P so rewriting P
+	// to point to project A invalidates the cached layout immediately.
+	const parentRunDir = join(sessionsRoot, "agent-runs", "prior-owner", "run-0");
+	const childRun2Dir = join(sessionsRoot, "agent-runs", "fork-from-run", "run-1");
+	mkdirSync(parentRunDir, { recursive: true });
+	mkdirSync(childRun2Dir, { recursive: true });
+	const mainA = join(dirA, "main-a.jsonl");
+	const runP = join(parentRunDir, "run-p.jsonl");
+	const ownerB = join(dirB, "fork-from-run.jsonl");
+	const child2 = join(childRun2Dir, "child-2.jsonl");
+	writeFileSync(
+		mainA,
+		`${JSON.stringify({ type: "session", version: 3, id: "main-a", cwd: projectA })}\n`,
+	);
+	writeFileSync(
+		runP,
+		`${JSON.stringify({ type: "session", version: 3, id: "run-p", cwd: projectB })}\n`,
+	);
+	writeFileSync(
+		ownerB,
+		`${JSON.stringify({ type: "session", version: 3, id: "fork-from-run", cwd: projectB, parentSession: runP })}\n`,
+	);
+	writeFileSync(
+		child2,
+		`${JSON.stringify({ type: "session", version: 3, id: "child-2", cwd: projectB })}\n`,
+	);
+
+	const fallbackWarm = await resolveProjectLayout(
+		{ dir: childRun2Dir, cwd: projectB, currentFile: child2 },
+		headerReader(),
+	);
+	assert.equal(fallbackWarm.projectCwd, resolve(projectB));
+
+	// Rewrite traversed run P in place so it now descends from mainA (project A).
+	writeFileSync(
+		runP,
+		`${JSON.stringify({ type: "session", version: 3, id: "run-p", cwd: projectB, parentSession: mainA })}\n`,
+	);
+	utimesSync(runP, new Date(Date.now() + 10_000), new Date(Date.now() + 10_000));
+
+	const afterRunRewrite = await resolveProjectLayout(
+		{ dir: childRun2Dir, cwd: projectB, currentFile: child2 },
+		headerReader(),
+	);
+	assert.equal(afterRunRewrite.projectCwd, resolve(projectA));
+	assert.equal(afterRunRewrite.projectDir, resolve(dirA));
+});
+
+await test("membership preserves a main session forked from its own child run while excluding true parentSession cycles", async () => {
+	const projectCwd = "/tmp/posthorse-membership-proj";
+	const mainFile = "/tmp/posthorse-membership-sessions/main.jsonl";
+	const childRunFile = "/tmp/posthorse-membership-sessions/agent-runs/main-id/run-1/child.jsonl";
+	const cycleA = "/tmp/posthorse-membership-sessions/cycle-a.jsonl";
+	const cycleB = "/tmp/posthorse-membership-sessions/cycle-b.jsonl";
+
+	const headers = new Map([
+		[resolve(mainFile), { id: "main-id", cwd: projectCwd, parentSession: childRunFile }],
+		[resolve(childRunFile), { id: "child-id", cwd: "/tmp/other-cwd" }],
+		[resolve(cycleA), { id: "cycle-a", cwd: projectCwd, parentSession: cycleB }],
+		[resolve(cycleB), { id: "cycle-b", cwd: projectCwd, parentSession: cycleA }],
+	]);
+	const makeBelongs = () =>
+		membership({
+			cwd: projectCwd,
+			readHeader: async (file) => headers.get(resolve(file)),
+			ownerOf: (file) =>
+				resolve(file) === resolve(childRunFile)
+					? { kind: "file", file: mainFile }
+					: undefined,
+		});
+
+	// Starting from the main session first: main falls back to its own cwd (true), child inherits it (true).
+	const fromMain = makeBelongs();
+	assert.equal(await fromMain(mainFile), true);
+	assert.equal(await fromMain(childRunFile), true);
+
+	// Starting from the child run first: same result (order-independent).
+	const fromChild = makeBelongs();
+	assert.equal(await fromChild(childRunFile), true);
+	assert.equal(await fromChild(mainFile), true);
+
+	// True parentSession <-> parentSession cycle stays excluded.
+	const forCycle = makeBelongs();
+	assert.equal(await forCycle(cycleA), false);
+	assert.equal(await forCycle(cycleB), false);
+
+	// Multi-owner cycle (A -> runB -> B -> runA -> A, only A matches projectCwd) must be
+	// completely order-independent across all four starting journals.
+	const ownerA = "/tmp/posthorse-membership-sessions/multi-a.jsonl";
+	const ownerB = "/tmp/posthorse-membership-sessions/multi-b.jsonl";
+	const runA = "/tmp/posthorse-membership-sessions/agent-runs/multi-a/run-1/child.jsonl";
+	const runB = "/tmp/posthorse-membership-sessions/agent-runs/multi-b/run-1/child.jsonl";
+	const multiHeaders = new Map([
+		[resolve(ownerA), { id: "multi-a", cwd: projectCwd, parentSession: runB }],
+		[resolve(runB), { id: "run-b", cwd: "/tmp/other-cwd" }],
+		[resolve(ownerB), { id: "multi-b", cwd: "/tmp/other-cwd", parentSession: runA }],
+		[resolve(runA), { id: "run-a", cwd: "/tmp/other-cwd" }],
+	]);
+	const makeMulti = () =>
+		membership({
+			cwd: projectCwd,
+			readHeader: async (file) => multiHeaders.get(resolve(file)),
+			ownerOf: (file) => {
+				if (resolve(file) === resolve(runA)) {
+					return { kind: "file", file: ownerA };
+				}
+				if (resolve(file) === resolve(runB)) {
+					return { kind: "file", file: ownerB };
+				}
+				return;
+			},
+		});
+	const journals = [ownerA, runB, ownerB, runA] as const;
+	const byStart = await Promise.all(
+		journals.map(async (first) => {
+			const belongs = makeMulti();
+			await belongs(first);
+			return Promise.all(journals.map((file) => belongs(file)));
+		}),
+	);
+	for (const results of byStart) {
+		assert.deepEqual(results, [true, true, true, true]);
+	}
+});
+
+await test("EACCES/EPERM discovery errors in sibling or agent-runs dirs do not abort project history search", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-eacces-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionsRoot = join(root, "sessions");
+	const projectDir = join(sessionsRoot, encodedCwd(root));
+	const agentRunsDir = join(sessionsRoot, "agent-runs");
+	mkdirSync(projectDir, { recursive: true });
+	mkdirSync(agentRunsDir, { recursive: true });
+	const mainFile = join(projectDir, "main.jsonl");
+	writeFileSync(
+		mainFile,
+		`${JSON.stringify({ type: "session", version: 3, id: "main", cwd: root })}\n`,
+	);
+
+	const realReaddir = fsPromises.readdir.bind(fsPromises);
+	const spy = t.mock.method(
+		fsPromises,
+		"readdir",
+		async (...args: Parameters<typeof fsPromises.readdir>) => {
+			const target = String(args[0]);
+			if (target === sessionsRoot || target === agentRunsDir) {
+				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			}
+			return realReaddir(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		const found: string[] = [];
+		for await (const item of scopedSessionFiles({
+			dir: projectDir,
+			cwd: root,
+			currentFile: mainFile,
+			currentSessionId: "main",
+		})) {
+			found.push(item.file);
+		}
+		assert.deepEqual(found, [resolve(mainFile)]);
+
+		// Also verify agent-run sibling layout fallback ignores EPERM on sessionsRoot.
+		const childDir = join(agentRunsDir, "missing-owner", "run-1");
+		mkdirSync(childDir, { recursive: true });
+		const childFile = join(childDir, "child.jsonl");
+		writeFileSync(
+			childFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "child", cwd: root })}\n`,
+		);
+		const layout = await resolveProjectLayout(
+			{ dir: childDir, cwd: root, currentFile: childFile },
+			headerReader(),
+		);
+		assert.equal(layout.projectCwd, resolve(root));
+	} finally {
+		spy.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("ordinary sessions under an ancestor folder named agent-runs are not misclassified as subagent trees", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-ancestor-ar-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const projectCwd = join(root, "workspace");
+	const sessionsRoot = join(root, "agent-runs", ".pi", "sessions");
+	const projectDir = join(sessionsRoot, encodedCwd(projectCwd));
+	mkdirSync(projectDir, { recursive: true });
+	const mainFile = join(projectDir, "main.jsonl");
+	writeFileSync(
+		mainFile,
+		`${JSON.stringify({ type: "session", version: 3, id: "main", cwd: projectCwd })}\n`,
+	);
+
+	const layout = await resolveProjectLayout(
+		{ dir: projectDir, cwd: projectCwd, currentFile: mainFile },
+		headerReader(),
+	);
+	assert.equal(layout.projectDir, resolve(projectDir));
+	assert.equal(layout.sessionsRoot, resolve(sessionsRoot));
+	assert.equal(layout.currentRunOwnerId, undefined);
+	assert.equal(isSubagentFile(mainFile, layout), false);
+
+	const found: Array<{ file: string; subagent: boolean }> = [];
+	for await (const item of scopedSessionFiles({
+		dir: projectDir,
+		cwd: projectCwd,
+		currentFile: mainFile,
+		currentSessionId: "main",
+	})) {
+		found.push({ file: item.file, subagent: item.subagent });
+	}
+	assert.deepEqual(found, [{ file: resolve(mainFile), subagent: false }]);
 });

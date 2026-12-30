@@ -18,6 +18,7 @@ Definitions
   every test twice in one process and keeps the second result), that grade replaces the official one.
 """
 
+import argparse
 import json
 import random
 import re
@@ -25,37 +26,29 @@ import statistics
 import sys
 from collections.abc import Callable, Sequence
 
-from table import Record, as_list, as_record, as_text, number, parse_record
+from table import Record, as_list, as_record, as_text, number, parse_record, report_arms
 
 type Pair = tuple[str, int, float, float]
 
 NAME = re.compile(r"^(?P<lib>.+)-(?P<arm>[A-Za-z0-9]+)-r(?P<rep>\d+)$")
 
 
-def option(name: str, default: list[str]) -> list[str]:
-    return (
-        sys.argv[sys.argv.index(name) + 1].split(",") if name in sys.argv else default
-    )
-
-
-FIRST, SECOND = option("--arms", ["A", "B"])
-FIRST_NAME, SECOND_NAME = option("--names", ["stock", "Posthorse"])
-ONCE = "--once" in sys.argv
-
-
 def share(passed: object, row: Record, finished: bool) -> float | None:
+    reference = number(row.get("reference_passed") or 0)
+    if reference <= 0:
+        return None
     if finished:
         return 1.0
     if passed is None:
         return None
-    return min(1.0, number(passed) / number(row["reference_passed"]))
+    return min(1.0, number(passed) / reference)
 
 
-def enrich(row: Record) -> Record:
+def enrich(row: Record, once_requested: bool) -> Record:
     kinds = as_list(row["stop_kinds"])
     once = as_list(row.get("passed_once_at_stops") or [])
     row = row.copy()
-    row["graded_once"] = ONCE and bool(once) and None not in once
+    row["graded_once"] = once_requested and bool(once) and None not in once
     if row["graded_once"]:
         own_at = next(
             (i for i, kind in enumerate(kinds) if kind != "provider-error"), None
@@ -111,16 +104,16 @@ def by_library(
     return per_lib, mean(list(per_lib.values()))
 
 
-def paired(rows: list[Record], key: str) -> list[Pair]:
+def paired(rows: list[Record], key: str, first: str, second: str) -> list[Pair]:
     """(library, repetition) pairs that have the value on both sides."""
     index = {
         (as_text(r["lib"]), int(number(r["rep"])), as_text(r["arm"])): r for r in rows
     }
     out: list[Pair] = []
     for (lib, rep, arm), row in sorted(index.items()):
-        other = index.get((lib, rep, SECOND))
+        other = index.get((lib, rep, second))
         if (
-            arm == FIRST
+            arm == first
             and other is not None
             and row[key] is not None
             and other[key] is not None
@@ -161,13 +154,23 @@ def pct(value: float | None) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args, arms, names = report_arms(parser)
+    if len(arms) != 2 or not all(arms):
+        parser.error("--arms must specify two arms")
+    first, second = arms
+    first_name, second_name = names
     rows = []
     running = 0
     void = []
     for line in sys.stdin:
+        if not line.strip():
+            continue
         row = parse_record(line)
         name = NAME.match(as_text(row["run"]))
-        if not name or name["arm"] not in (FIRST, SECOND):
+        if not name or name["arm"] not in (first, second):
             continue
         if row.get(
             "void"
@@ -177,20 +180,20 @@ def main() -> None:
         if row["outcome"] == "running":
             running += 1
             continue
-        rows.append(enrich(row))
-    if "--json" in sys.argv:
+        rows.append(enrich(row, args.once))
+    if args.json:
         for row in rows:
             print(json.dumps(row))
         return
     libs = sorted({as_text(r["lib"]) for r in rows})
     print(
-        f"Runs ended: {len(rows)} ({FIRST_NAME} {sum(r['arm'] == FIRST for r in rows)}, {SECOND_NAME} {sum(r['arm'] == SECOND for r in rows)}); still running: {running}"
+        f"Runs ended: {len(rows)} ({first_name} {sum(r['arm'] == first for r in rows)}, {second_name} {sum(r['arm'] == second for r in rows)}); still running: {running}"
     )
     for row in void:
         print(
-            f"Not counted: {row['run']} ({FIRST_NAME if row['arm'] == FIRST else SECOND_NAME}): {row['void']}"
+            f"Not counted: {row['run']} ({first_name if row['arm'] == first else second_name}): {row['void']}"
         )
-    if ONCE:
+    if args.once:
         graded_once = [r for r in rows if r["graded_once"]]
         print(
             f"Graded with every test run once: {len(graded_once)} runs ({', '.join(sorted({as_text(r['lib']) for r in graded_once})) or 'none'}); the other runs have the official grade, which runs each test once"
@@ -298,9 +301,9 @@ def main() -> None:
             ),
         ),
     ]
-    print(f"{'':44}{FIRST_NAME:>24}{SECOND_NAME:>24}")
+    print(f"{'':44}{first_name:>24}{second_name:>24}")
     for label, value in lines:
-        print(f"{label:44}{value(FIRST):>24}{value(SECOND):>24}")
+        print(f"{label:44}{value(first):>24}{value(second):>24}")
     print()
     print(
         "## Runs that finished on both sides of a pair (same library, same repetition)"
@@ -310,25 +313,25 @@ def main() -> None:
         ("cost_to_finish", "List-price cost to finish", 2, " USD"),
         ("output_to_finish", "Output tokens to finish", 0, ""),
     ):
-        pairs = paired([r for r in rows if r["finished"]], key)
+        pairs = paired([r for r in rows if r["finished"]], key, first, second)
         if not pairs:
             print(f"{label}: no pair finished on both sides")
             continue
         a, b = [p[2] for p in pairs], [p[3] for p in pairs]
         faster = sum(y < x for x, y in zip(a, b, strict=True))
         print(
-            f"{label}: {len(pairs)} pairs. {FIRST_NAME} mean {fmt(mean(a), digits, unit)}, median {fmt(statistics.median(a), digits, unit)}; "
-            f"{SECOND_NAME} mean {fmt(mean(b), digits, unit)}, median {fmt(statistics.median(b), digits, unit)}; {SECOND_NAME} lower in {faster} of {len(pairs)}"
+            f"{label}: {len(pairs)} pairs. {first_name} mean {fmt(mean(a), digits, unit)}, median {fmt(statistics.median(a), digits, unit)}; "
+            f"{second_name} mean {fmt(mean(b), digits, unit)}, median {fmt(statistics.median(b), digits, unit)}; {second_name} lower in {faster} of {len(pairs)}"
         )
     print()
-    print(f"## Difference, {SECOND_NAME} minus {FIRST_NAME}, over pairs")
+    print(f"## Difference, {second_name} minus {first_name}, over pairs")
     for key, label, scale, unit in (
         ("share_first", "Tests passing when the agent first stopped", 100, " points"),
         ("share_end", "Tests passing at the end", 100, " points"),
         ("minutes_used", "Minutes, to finish or to the end", 1, " min"),
         ("cost_used", "List-price cost", 1, " USD"),
     ):
-        pairs = paired(rows, key)
+        pairs = paired(rows, key, first, second)
         result = bootstrap_difference(pairs)
         higher = sum(b > a for _l, _r, a, b in pairs)
         lower = sum(b < a for _l, _r, a, b in pairs)
@@ -338,11 +341,11 @@ def main() -> None:
         centre, low, high, count = result
         print(
             f"{label}: {scale * centre:+.1f}{unit} (95% interval {scale * low:+.1f} to {scale * high:+.1f}; {count} libraries, {len(pairs)} pairs; "
-            f"{SECOND_NAME} higher in {higher}, lower in {lower}, equal in {len(pairs) - higher - lower})"
+            f"{second_name} higher in {higher}, lower in {lower}, equal in {len(pairs) - higher - lower})"
         )
     print()
     print(
-        f"## Per library (mean of the repetitions that ended): {FIRST_NAME} | {SECOND_NAME}"
+        f"## Per library (mean of the repetitions that ended): {first_name} | {second_name}"
     )
     print(
         f"{'library':24}{'runs':>8}{'finished':>10}{'quit':>8}{'first stop':>18}{'at min':>14}{'end':>18}{'min':>14}{'USD':>14}{'bound.':>10}{'wait s':>12}"
@@ -357,7 +360,7 @@ def main() -> None:
                         if as_text(r["lib"]) == lib and r["arm"] == arm
                     )
                 )
-                for arm in (FIRST, SECOND)
+                for arm in (first, second)
             )
             for key in ("finished", "quit")
         ]
@@ -373,12 +376,12 @@ def main() -> None:
                         ]
                     )
                 )
-                for arm in (FIRST, SECOND)
+                for arm in (first, second)
             )
 
         count = "|".join(
             str(sum(as_text(r["lib"]) == lib and r["arm"] == arm for r in rows))
-            for arm in (FIRST, SECOND)
+            for arm in (first, second)
         )
         print(
             f"{lib:24}{count:>8}{cells[0]:>10}{cells[1]:>8}{both('share_first', pct):>18}{both('minutes_to_first_own_stop', fmt):>14}"

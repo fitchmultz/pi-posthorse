@@ -36,7 +36,8 @@ function isCorrectionText(text: string): boolean {
 }
 function isPriority(record: RecoveryRecord, lookup: BranchLookup): boolean {
 	return (
-		record.kind === "owner" && (lookup.answers.has(record.id) || isCorrectionText(record.text))
+		record.kind === "owner" &&
+		(lookup.answers.has(record.id) || isCorrectionText(record.ownerText ?? record.text))
 	);
 }
 function recordAllowance(maxChars: number): number {
@@ -449,6 +450,7 @@ function recoveryAncestry(
 ): {
 	readonly checkpoint?: EntryLike | undefined;
 	readonly carried: readonly RecoveryRecord[];
+	readonly rootMission: RecoveryRecord | undefined;
 	readonly earlierPriority: () => Iterable<RecoveryRecord>;
 	readonly skipped: readonly string[];
 } {
@@ -494,7 +496,6 @@ function recoveryAncestry(
 	}
 	const rootMission = findRootMission(windows, directivesAt, models, seen);
 	if (rootMission !== undefined) {
-		carried.unshift(rootMission);
 		seen.add(rootMission.id);
 	}
 	// The ordinary carry allowance can run out before the first window. Keep walking
@@ -515,6 +516,7 @@ function recoveryAncestry(
 	return {
 		checkpoint: chainsAncestry(reached) ? undefined : reached,
 		carried,
+		rootMission,
 		earlierPriority,
 		skipped: skipped.map((boundary) => boundary.id ?? "unknown"),
 	};
@@ -616,13 +618,17 @@ export function recoveryInputs(
 		),
 		lookup,
 	);
-	const { carried, checkpoint, skipped, earlierPriority } = recoveryAncestry(entries, lookup, {
-		current: [...discarded, ...kept],
-		currentBoundary,
-		windows,
-		retained,
-		maxChars,
-	});
+	const { carried, rootMission, checkpoint, skipped, earlierPriority } = recoveryAncestry(
+		entries,
+		lookup,
+		{
+			current: [...discarded, ...kept],
+			currentBoundary,
+			windows,
+			retained,
+			maxChars,
+		},
+	);
 	const { fixed, others } = anchors(discarded);
 	const directives = fixed.filter((record) => record.kind !== "coordination");
 	const directiveCost = directives.reduce((cost, record) => cost + previewCost(record), 0);
@@ -653,7 +659,11 @@ export function recoveryInputs(
 		used += promoted.used;
 		if (optionalLimit >= directiveCost) {
 			const coordination = fixed.filter((record) => record.kind === "coordination");
-			for (const record of [...coordination, ...carried.toReversed()]) {
+			const older = carried.toReversed();
+			if (rootMission !== undefined) {
+				older.unshift(rootMission);
+			}
+			for (const record of [...coordination, ...older]) {
 				const cost = previewCost(record);
 				if (used + cost <= optionalLimit) {
 					reserved.set(record, cost - 2);

@@ -24,6 +24,7 @@ export type RecoveryRecord = {
 	readonly kind: "owner" | "delegated" | "coordination";
 	readonly label: string;
 	readonly text: string;
+	readonly ownerText?: string | undefined;
 	readonly quote?: string | readonly string[] | undefined;
 	readonly supersededBy?: Supersession | undefined;
 	readonly maxChars?: number | undefined;
@@ -114,7 +115,10 @@ function requestText(source: RecordSource): Pick<RecoveryRecord, "text" | "quote
 	}
 	return callerText(raw, source.label === "owner input");
 }
-function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "text" | "quote"> {
+function recordBody(
+	source: RecordSource,
+	id: string,
+): Pick<RecoveryRecord, "text" | "ownerText" | "quote"> {
 	const { text, quote } = requestText(source);
 	const summary =
 		source.label === "owner answer via ask_question"
@@ -125,7 +129,11 @@ function recordBody(source: RecordSource, id: string): Pick<RecoveryRecord, "tex
 		quote === undefined
 			? "(non-text content; recover the entry from history)"
 			: "(no reply text)";
-	return { text: body === "" ? empty : body, quote };
+	return {
+		text: body === "" ? empty : body,
+		ownerText: source.kind === "owner" ? text : undefined,
+		quote,
+	};
 }
 export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
 	const source = recordSource(entry, origin);
