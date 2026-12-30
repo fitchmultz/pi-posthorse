@@ -2,10 +2,9 @@ export function isRecord(value: unknown): value is Readonly<Record<string, unkno
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type ImmutableTuple<T extends readonly unknown[]> = {
-	readonly [Key in keyof T]: Immutable<T[Key]>;
-};
+type ImmutableMembers<T> = { readonly [Key in keyof T]: Immutable<T[Key]> };
 
+/** Plain arrays short-circuit to `readonly Immutable<Item>[]` to avoid TS5114 on recursive message arrays. */
 export type Immutable<T> = T extends
 	| string
 	| number
@@ -18,12 +17,12 @@ export type Immutable<T> = T extends
 	? T
 	: T extends readonly (infer Item)[]
 		? "0" extends keyof T
-			? ImmutableTuple<T>
+			? ImmutableMembers<T>
 			: Item[] extends T
 				? readonly Immutable<Item>[]
-				: ImmutableTuple<T>
+				: ImmutableMembers<T>
 		: T extends object
-			? { readonly [Key in keyof T]: Immutable<T[Key]> }
+			? ImmutableMembers<T>
 			: T;
 
 export type CompactionPolicy = {
