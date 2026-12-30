@@ -2,6 +2,10 @@ export function isRecord(value: unknown): value is Readonly<Record<string, unkno
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+type ImmutableTuple<T extends readonly unknown[]> = {
+	readonly [Key in keyof T]: Immutable<T[Key]>;
+};
+
 export type Immutable<T> = T extends
 	| string
 	| number
@@ -12,8 +16,16 @@ export type Immutable<T> = T extends
 	| undefined
 	| ((...args: never[]) => unknown)
 	? T
-	: T extends readonly (infer Item)[]
-		? readonly Immutable<Item>[]
+	: T extends readonly unknown[]
+		? number extends T["length"]
+			? T extends readonly [infer Head, ...infer Tail]
+				? readonly [Immutable<Head>, ...ImmutableTuple<Tail>]
+				: T extends readonly [...infer Init, infer Last]
+					? readonly [...ImmutableTuple<Init>, Immutable<Last>]
+					: T extends readonly (infer Item)[]
+						? readonly Immutable<Item>[]
+						: readonly unknown[]
+			: ImmutableTuple<T>
 		: T extends object
 			? { readonly [Key in keyof T]: Immutable<T[Key]> }
 			: T;
@@ -309,7 +321,9 @@ export function validateRelativeNotePath(
 	if (
 		!rawPath.isWellFormed() ||
 		rawPath.trim() === "" ||
-		/\p{Cc}|\\|^\/|^[A-Za-z]:/u.test(rawPath)
+		/[\p{Cc}\p{Bidi_Control}\u200b\u2028\u2029\ufeff\ufff9-\ufffb]|\\|^\/|^[A-Za-z]:/u.test(
+			rawPath,
+		)
 	) {
 		return { ok: false, error: "Use a non-empty relative note path with forward slashes." };
 	}

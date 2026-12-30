@@ -63,6 +63,16 @@ function notesScopeDetail(name: ToolName, args: Readonly<Record<string, unknown>
 	return scope.length > 0 ? `Scope: ${scope}` : "";
 }
 
+function validWidth(width: number): boolean {
+	return Number.isFinite(width) && width >= 1;
+}
+
+function validCountArg(key: string, value: unknown): value is number {
+	return (
+		typeof value === "number" && Number.isInteger(value) && value >= (key === "limit" ? 1 : 0)
+	);
+}
+
 function callDetails(name: ToolName, args: Readonly<Record<string, unknown>>): string {
 	const scope =
 		name === "history" && args.op === "search"
@@ -75,9 +85,10 @@ function callDetails(name: ToolName, args: Readonly<Record<string, unknown>>): s
 	];
 	const offsets = labels.map(([key, label]) => {
 		const value = args[key];
-		return value === undefined
-			? ""
-			: `${label}: ${typeof value === "number" ? formatCount(value) : `[invalid ${key}]`}`;
+		if (value === undefined || value === null) {
+			return "";
+		}
+		return `${label}: ${validCountArg(key, value) ? formatCount(value) : `[invalid ${key}]`}`;
 	});
 	return [scope, ...offsets].filter((part) => part.length > 0).join(" · ");
 }
@@ -103,6 +114,9 @@ class CallHeader implements Component {
 	}
 
 	render(width: number): string[] {
+		if (!validWidth(width)) {
+			return [];
+		}
 		if (this.cached?.width === width) {
 			return this.cached.lines;
 		}
@@ -186,9 +200,9 @@ function resultColor(facts: ResultFacts): OutputColor {
 	return tokens !== undefined && tokens !== null ? "warning" : "toolOutput";
 }
 
-function noteReadBody(body: string): string {
+function noteReadBody(body: string, total?: number): string {
 	if (body.length === 0) {
-		return "Empty note";
+		return total !== undefined && total > 0 ? "" : "Empty note";
 	}
 	return body.trim().length === 0 ? "(whitespace only)" : body;
 }
@@ -199,7 +213,7 @@ function fullNoteRead(
 ): string {
 	const preview = notePreview(raw, display);
 	const body = preview?.body ?? raw;
-	const shown = noteReadBody(body);
+	const shown = noteReadBody(body, display?.total);
 	if (shown === body) {
 		return raw;
 	}
@@ -232,17 +246,19 @@ function previewBody(
 	}
 	if (trimmedNote !== undefined) {
 		return facts.display?.kind === "note-read"
-			? noteReadBody(trimmedNote.body)
+			? noteReadBody(trimmedNote.body, facts.display.total)
 			: trimmedNote.body;
 	}
 	const body = resultBody(facts);
 	// Old results have no spans. Only the preview sheds the known history prefix.
-	return facts.name === "history" && !facts.isError
-		? body.replace(
-				/^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\] (?:(?:\[[^\]\n]+\] )?\[chars \d+-\d+ of \d+\] )?/gm,
-				"",
-			)
-		: body;
+	if (facts.name !== "history" || facts.isError) {
+		return body;
+	}
+	const prefix =
+		facts.args.op === "read"
+			? /^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\] (?:(?:\[[^\]\n]+\] )?\[chars \d+-\d+ of \d+\] )?/u
+			: /^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\] (?:(?:\[[^\]\n]+\] )?\[chars \d+-\d+ of \d+\] )?/gmu;
+	return body.replace(prefix, "");
 }
 
 function attachmentSummary(facts: ResultFacts): string {
@@ -305,12 +321,17 @@ function expandedView(
 	);
 	const submission = submittedText(facts);
 	const submitted = textBlock(submission, theme);
-	return (width) => [
-		...full.render(width),
-		...attachment.render(width),
-		...footer.render(width),
-		...(submission.length > 0 ? ["", ...submitted.render(width)] : []),
-	];
+	return (width) => {
+		if (!validWidth(width)) {
+			return [];
+		}
+		return [
+			...full.render(width),
+			...attachment.render(width),
+			...footer.render(width),
+			...(submission.length > 0 ? ["", ...submitted.render(width)] : []),
+		];
+	};
 }
 
 function previewSource(
@@ -341,6 +362,9 @@ function fitSummaryRows(
 	width: number,
 	limit: number,
 ): { readonly rows: readonly string[]; readonly truncated: boolean } {
+	if (!validWidth(width)) {
+		return { rows: [], truncated: lines.length > 0 };
+	}
 	const entries = lines.map((line) => ({
 		priority: line.priority === true,
 		rows: textBlock(line.text, theme, color).render(width),
@@ -405,6 +429,9 @@ function collapsedView(
 		  }
 		| undefined;
 	return (width) => {
+		if (!validWidth(width)) {
+			return [];
+		}
 		if (cached?.width !== width) {
 			const fitted = fitSummaryRows(summary.lines, theme, color, width, summaryBudget);
 			cached = {

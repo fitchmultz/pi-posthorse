@@ -40,6 +40,7 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 		const expandHint = options.keyHint("app.tools.expand", "to expand");
 		let fullText: Text | undefined;
 		let previewText: ReturnType<typeof leadingRows> | undefined;
+		let expandable = false;
 		let cached:
 			| { readonly width: number; readonly lines: ReturnType<Component["render"]> }
 			| undefined;
@@ -50,6 +51,7 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 						inner,
 					);
 			const hidden = rows.length > PREVIEW_ROWS;
+			expandable = hidden;
 			const title = hidden ? `${caret(expanded)} Checkpoint reminder` : "Checkpoint reminder";
 			const heading = truncateToWidth(
 				theme.fg("customMessageLabel", theme.bold(clean(title))),
@@ -66,6 +68,7 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 		const content: Component = {
 			invalidate() {
 				fullText = undefined;
+				previewText = undefined;
 				cached = undefined;
 			},
 			render(width) {
@@ -94,7 +97,7 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 			return content;
 		}
 		return new MouseRegion(content, (event) => {
-			if (event.type !== "click" || event.button !== "left") {
+			if (event.type !== "click" || event.button !== "left" || !expandable) {
 				return;
 			}
 			view.expanded = !view.expanded;

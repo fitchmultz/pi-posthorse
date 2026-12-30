@@ -62,10 +62,10 @@ export function uniquePaths(
 
 /** Convert Git Bash, MSYS, Cygwin, and WSL drive paths (`/c/...`, `/mnt/c/...`) to native Windows paths. */
 export function normalizeWindowsShellPath(filePath: string): string {
-	if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) {
+	if (!filePath.startsWith("/") || filePath.startsWith("//")) {
 		return filePath;
 	}
-	const match = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/u.exec(filePath);
+	const match = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:[/\\](.*))?$/u.exec(filePath);
 	if (match?.[1] === undefined) {
 		return filePath;
 	}
@@ -73,13 +73,17 @@ export function normalizeWindowsShellPath(filePath: string): string {
 	return `${match[1].toUpperCase()}:\\${suffix}`;
 }
 
-/** Compare strings case-insensitively on Windows (or when either side carries a Windows drive prefix). */
+function hasWindowsPathContext(path: string): boolean {
+	return hasWindowsDrivePrefix(path) || /^(?:\\\\|\/\/)[^/\\]+[/\\][^/\\]+/u.test(path);
+}
+
+/** Compare strings case-insensitively on Windows (or when either side carries a Windows drive or UNC prefix). */
 export function samePlatformText(
 	left: string,
 	right: string,
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
-	return platform === "win32" || hasWindowsDrivePrefix(left) || hasWindowsDrivePrefix(right)
+	return platform === "win32" || hasWindowsPathContext(left) || hasWindowsPathContext(right)
 		? left.toLowerCase() === right.toLowerCase()
 		: left === right;
 }
@@ -93,7 +97,7 @@ export function isManagedForksPath(
 	return platform === "win32" ? first.toLowerCase() === ".forks" : first === ".forks";
 }
 
-/** True when `slashPath` enters `.forks` under `platform` or a Windows-drive-prefixed context path. */
+/** True when `slashPath` enters `.forks` under `platform` or a Windows drive/UNC context path. */
 export function isArchivedManagedForksPath(
 	slashPath: string,
 	contextPath: string,
@@ -101,7 +105,7 @@ export function isArchivedManagedForksPath(
 ): boolean {
 	return isManagedForksPath(
 		slashPath,
-		platform === "win32" || hasWindowsDrivePrefix(contextPath) ? "win32" : platform,
+		platform === "win32" || hasWindowsPathContext(contextPath) ? "win32" : platform,
 	);
 }
 

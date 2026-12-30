@@ -33,15 +33,31 @@ await test("the v1 protocol rejects unknown hosts, versions, and malformed capab
 		{ ...base, hostKind: "unknown" },
 		{ ...base, history: { owner: "host", toolNames: [1] } },
 		{ ...base, history: { owner: "host", toolNames: sparseToolNames } },
+		{ ...base, history: { owner: "host", toolNames: [] } },
 		{ ...base, history: { owner: "host", toolNames: [""] } },
 		{ ...base, history: { owner: "host", toolNames: [" \t"] } },
+		{ ...base, history: { owner: "host", toolNames: [" read "] } },
+		{ ...base, history: { owner: "host", toolNames: ["read\t"] } },
 		{ ...base, history: { owner: "host", toolNames: ["read"], codeModeNamespace: " " } },
+		{ ...base, history: { owner: "host", toolNames: ["read"], codeModeNamespace: " ns " } },
 		{ ...base, compaction: { providerSummary: "maybe" } },
 		{ ...base, handoff: { owner: "host", toolName: "reset" } },
 		{ ...base, handoff: { owner: "host", toolName: "\t", mode: "direct" } },
+		{ ...base, handoff: { owner: "host", toolName: " reset ", mode: "direct" } },
 		{ ...base, notes: { owner: "unexpected" } },
 		{ ...base, notes: { owner: "host", toolName: "" } },
+		{ ...base, notes: { owner: "posthorse-docs", toolName: " notes " } },
+		{ ...base, notes: { owner: "host", toolName: "docs\n" } },
 		{ ...base, sectionKey: " " },
+		{ ...base, sectionKey: " agent" },
+		{ ...base, sectionKey: "bad\nkey" },
+		{ ...base, notes: { owner: "posthorse-docs", toolName: "new_context" } },
+		{ ...base, notes: { owner: "posthorse-docs", toolName: "get_context_remaining" } },
+		{ ...base, notes: { owner: "posthorse-docs", toolName: "history" } },
+		{ ...base, handoff: { owner: "host", toolName: "notes", mode: "direct" } },
+		{ ...base, handoff: { owner: "host", toolName: "get_context_remaining", mode: "direct" } },
+		{ ...base, history: { owner: "host", toolNames: ["notes"] } },
+		{ ...base, history: { owner: "host", toolNames: ["read", "read"] } },
 		{ ...base, contextBudget: { enabled: 1 } },
 		{ ...base, contextBudget: { contextWindow: 0 } },
 		{ ...base, contextBudget: { contextWindow: -100 } },
@@ -61,6 +77,19 @@ await test("the v1 protocol rejects unknown hosts, versions, and malformed capab
 		assertSupportedPeerProtocol({
 			...base,
 			contextBudget: { contextWindow: 100, reserveTokens: 0, keepRecentTokens: 0 },
+		}),
+	);
+	assert.doesNotThrow(() =>
+		assertSupportedPeerProtocol({
+			...base,
+			handoff: { owner: "host", toolName: "new_context", mode: "direct" },
+		}),
+	);
+	assert.doesNotThrow(() =>
+		assertSupportedPeerProtocol({
+			...base,
+			notes: { owner: "host", toolName: "docs" },
+			handoff: { owner: "host", toolName: "notes", mode: "direct" },
 		}),
 	);
 });
@@ -133,12 +162,22 @@ await test("Roam delegates context, Durable accepts host ownership, and tool hos
 		createDefaultPeerCapabilities("coding-agent-tool-host"),
 		{ ...createDefaultPeerCapabilities("coding-agent"), toolHostOnly: true },
 		{ ...durable, toolHostOnly: true },
+		{
+			...createDefaultPeerCapabilities("coding-agent-tool-host"),
+			handoff: { owner: "host" as const, toolName: "reset", mode: "direct" as const },
+		},
+		{
+			...createDefaultPeerCapabilities("coding-agent"),
+			toolHostOnly: true,
+			handoff: { owner: "host" as const, toolName: "reset", mode: "direct" as const },
+		},
 	]) {
 		const result = negotiatePosthorseComposition(peer);
 		assert.equal(result.providerSummaryEnabled, false);
 		assert.equal(result.compactionMode, "off");
 		assert.equal(result.registerContextRemainingTool, false);
 		assert.equal(result.registerResetTool, false);
+		assert.equal(result.resetDelegateTool, undefined);
 		assert.equal(result.registerNotesTool, true);
 		assert.equal(result.registerHistoryTool, true);
 	}
@@ -179,6 +218,18 @@ await test("portable paths exclude private scopes, metadata, and non-relative sp
 		"a/.POSTHORSE-secret",
 		"a/\ud800.md",
 		"a/\udc00.md",
+		"\u202eexe.md",
+		"a\u200eb.md",
+		"a\u200fb.md",
+		"a\u061cb.md",
+		"a\u2066b.md",
+		"foo\u200bbar.md",
+		"a/b\u2028",
+		"a/b\u2029",
+		"\ufeffplan.md",
+		"a\ufff9b.md",
+		"a\ufffab.md",
+		"a\ufffbb.md",
 	]) {
 		assert.equal(validateRelativeNotePath(path).ok, false, JSON.stringify(path));
 	}

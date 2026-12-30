@@ -7,7 +7,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { MIN_PAGE_CHARS, prepareHistoryArguments } from "../../src/core-contracts.ts";
 import { forkScope } from "../../src/note-scopes.ts";
 import { PageReservations } from "../../src/paging.ts";
-import { pageEnd } from "../../src/text-boundaries.ts";
+import { codePointBoundary, pageEnd } from "../../src/text-boundaries.ts";
 import { requireValue, record, stringValue } from "../harness.ts";
 import { Check } from "typebox/value";
 import {
@@ -40,6 +40,26 @@ await test("page ends clamp to the text and advance by a whole code point", () =
 		assert.equal(end, expected, JSON.stringify({ text, start, requestedEnd }));
 		assert.ok(text.slice(Math.max(0, start), end).isWellFormed());
 	}
+	assert.equal(codePointBoundary("a🚀b", 2.5), 1);
+	assert.equal(codePointBoundary("a🚀b", Number.NaN), 0);
+	assert.equal(codePointBoundary("a🚀b", Number.NEGATIVE_INFINITY), 0);
+	assert.equal(Object.is(codePointBoundary("a🚀b", -0), 0), true);
+	for (const start of [0, 1, 2, 3, 2.5, Number.NaN]) {
+		const normalizedStart = codePointBoundary("a😀", Math.max(0, Math.min(3, start)));
+		for (const requestedEnd of [0, 1, 2, 3, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const end = pageEnd("a😀", start, requestedEnd);
+			const slice = "a😀".slice(normalizedStart, end);
+			assert.equal(slice.isWellFormed(), true, JSON.stringify({ start, requestedEnd, end }));
+			if (normalizedStart < "a😀".length) {
+				assert.ok(end > normalizedStart, JSON.stringify({ start, requestedEnd, end }));
+			}
+		}
+	}
+	assert.equal(pageEnd("a🚀", 2, 2), 3);
+	assert.equal(
+		"a🚀".slice(codePointBoundary("a🚀", 2), pageEnd("a🚀", 2, 2)).isWellFormed(),
+		true,
+	);
 });
 
 await test("notes and history page whole code points with lossless continuation offsets", async (t) => {
@@ -820,6 +840,100 @@ await test("a tightly budgeted notes search reserves space for its final truncat
 	assert.equal(final.details.more, undefined);
 	assert.deepEqual(final.details.page, { offset: end, end: body.length, total: body.length });
 	assert.deepEqual(final.content, [{ type: "text", text: `${body.slice(end)}${notice}` }]);
+});
+
+await test("PageReservations ignores non-finite usage readings and preserves diagnostics on past-end notes pages", async () => {
+	const { context: base } = await setup();
+	for (const badUsage of [Number.NaN, Number.POSITIVE_INFINITY]) {
+		const pages = new PageReservations(() => 0);
+		const readings = [1_000, badUsage, 1_000];
+		const sizes: number[] = [];
+		for (const tokens of readings) {
+			const ctx = {
+				...usageContext(base, 100_000, 1_000),
+				getContextUsage: () => ({ tokens, contextWindow: 100_000, percent: 1 }),
+			};
+			pages.deliver(ctx, {}, (chars) => {
+				sizes.push(chars);
+				return { content: [{ type: "text", text: "x".repeat(400) }], details: undefined };
+			});
+		}
+		assert.equal(sizes.length, 3);
+		for (const size of sizes) {
+			assert.equal(Number.isFinite(size), true);
+			assert.ok(size >= MIN_PAGE_CHARS && size <= 40_000);
+		}
+	}
+
+	const ctx = usageContext(base, 100_000, 1_000);
+	const pages = new PageReservations(() => 0);
+	const textOfResult = (result: ReturnType<PageReservations["notes"]>): string =>
+		result.content
+			.filter((part) => part.type === "text")
+			.map((part) => part.text)
+			.join("\n");
+	const warning = "[Not indexed: corrupted fork directory.]";
+	const searchAtZero = textOfResult(
+		pages.notes(ctx, {
+			kind: "notes-search",
+			rows: [],
+			notices: [warning],
+			skipped: 2,
+			maxRows: 20,
+			offset: 0,
+			empty: "No notes match.",
+		}),
+	);
+	const searchPastEnd = textOfResult(
+		pages.notes(ctx, {
+			kind: "notes-search",
+			rows: [],
+			notices: [warning],
+			skipped: 2,
+			maxRows: 20,
+			offset: 5,
+			empty: "No notes match.",
+		}),
+	);
+	for (const output of [searchAtZero, searchPastEnd]) {
+		assert.ok(output.includes("[Not searched: 2 notes over 1 MiB.]"));
+		assert.ok(output.includes(warning));
+	}
+	assert.ok(
+		searchPastEnd.endsWith(
+			"Offset 5 is at or past the end (0 chars); no more entries. Restart with offset 0.",
+		),
+	);
+	const cleanPastEnd = textOfResult(
+		pages.notes(ctx, {
+			kind: "notes-search",
+			rows: [],
+			notices: [],
+			skipped: 0,
+			maxRows: 20,
+			offset: 5,
+			empty: "No notes match.",
+		}),
+	);
+	assert.equal(
+		cleanPastEnd,
+		"Offset 5 is at or past the end (0 chars); no more entries. Restart with offset 0.",
+	);
+	const listPastEndWithWarning = textOfResult(
+		pages.notes(ctx, {
+			kind: "notes-list",
+			header: "Notes directory: /tmp/notes\n",
+			window: () => ({ start: 0, total: 0, rows: [] }),
+			notices: [warning],
+			maxRows: 100,
+			offset: 5,
+			empty: "(no notes yet)",
+		}),
+	);
+	assert.equal(
+		listPastEndWithWarning,
+		`${warning}\nOffset 5 is at or past the end (0 chars); no more entries. Restart with offset 0.`,
+	);
 });
 
 await test("notes, history, and new_context tool schemas disallow unknown extra properties", async () => {

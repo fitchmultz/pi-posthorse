@@ -1,12 +1,29 @@
 /** Move a UTF-16 cut back one unit only when it splits a surrogate pair. */
 export function codePointBoundary(text: string, offset: number): number {
-	return (text.codePointAt(offset - 1) ?? 0) > 0xffff ? offset - 1 : offset;
+	const pos = Number.isFinite(offset) ? Math.trunc(offset) : 0;
+	if (pos <= 0) {
+		return pos === 0 ? 0 : pos;
+	}
+	return (text.codePointAt(pos - 1) ?? 0) > 0xffff ? pos - 1 : pos;
+}
+
+function clampOffset(text: string, offset: number, fallback: number): number {
+	if (Number.isNaN(offset)) {
+		return fallback;
+	}
+	if (offset <= 0) {
+		return 0;
+	}
+	if (offset >= text.length) {
+		return text.length;
+	}
+	return Math.trunc(offset);
 }
 
 /** Offsets count UTF-16 units. A one-unit page still delivers a whole first code point. */
 export function pageEnd(text: string, start: number, requestedEnd: number): number {
-	const from = Math.max(0, Math.min(text.length, start));
-	const requested = Math.max(0, Math.min(text.length, requestedEnd));
+	const from = codePointBoundary(text, clampOffset(text, start, 0));
+	const requested = clampOffset(text, requestedEnd, from);
 	const end = Math.max(from, codePointBoundary(text, requested));
 	return end === from && from < text.length
 		? from + ((text.codePointAt(from) ?? 0) > 0xffff ? 2 : 1)

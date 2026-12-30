@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sessionIdentity, type SessionHost, type SessionIdentity } from "./host.ts";
+import { sessionEntry, type SessionHost, type SessionIdentity } from "./host.ts";
 
 /** A cached value with the session state it was computed from. */
 export type EpochValue<Value> = {
@@ -48,25 +48,36 @@ export function createEpochCache<Value>(
 		previous: EpochValue<Value> | undefined,
 	) => Value,
 ): EpochCache<Value> {
-	let cached: (EpochValue<Value> & { readonly manager: object }) | undefined;
+	let cached:
+		| (EpochValue<Value> & { readonly manager: object; readonly leafId: string | null })
+		| undefined;
 	return {
 		reset: () => {
 			cached = undefined;
 		},
 		read: (ctx) => {
 			const manager: object = ctx.sessionManager;
-			const identity = sessionIdentity(ctx.sessionManager);
+			const leafId = ctx.sessionManager.getLeafId();
+			const identity: SessionIdentity = {
+				sessionId: ctx.sessionManager.getSessionId(),
+				file: ctx.sessionManager.getSessionFile(),
+				leaf: sessionEntry(ctx.sessionManager, leafId),
+			};
 			const previous =
 				cached !== undefined &&
 				cached.manager === manager &&
 				sameSession(cached.identity, identity)
 					? cached
 					: undefined;
-			if (previous !== undefined && previous.identity.leaf === identity.leaf) {
+			if (
+				previous !== undefined &&
+				previous.leafId === leafId &&
+				previous.identity.leaf === identity.leaf
+			) {
 				return previous.value;
 			}
 			const value = compute(ctx, identity, previous);
-			cached = { manager, identity, value };
+			cached = { manager, leafId, identity, value };
 			return value;
 		},
 	};
