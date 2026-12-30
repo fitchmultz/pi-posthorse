@@ -976,6 +976,12 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 				[
 					QUALIFICATION,
 					["jobs", "quality", "steps", 2, "run"],
+					`${LOCKFILE_JQ_RUN}\r# || true`,
+					/lockfile jq registry and sha512 integrity check step/u,
+				],
+				[
+					QUALIFICATION,
+					["jobs", "quality", "steps", 2, "run"],
 					LOCKFILE_JQ_RUN.replace(
 						"))' package-lock.json",
 						") or true)' package-lock.json",

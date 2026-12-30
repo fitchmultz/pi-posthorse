@@ -362,7 +362,7 @@ function advanceShellChar(state: ShellScanState, ch: string): boolean {
 		state.atWordStart = false;
 		return true;
 	}
-	state.atWordStart = ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+	state.atWordStart = ch === " " || ch === "\t" || ch === "\n";
 	return true;
 }
 
