@@ -724,7 +724,6 @@ function branchOrder(entries: readonly EntryLike[], lookup: BranchLookup) {
 	return (a: RecoveryRecord, b: RecoveryRecord) => position(a) - position(b);
 }
 function orderedOptionalRecords(
-	coordination: readonly RecoveryRecord[],
 	carried: readonly RecoveryRecord[],
 	rootMission: RecoveryRecord | undefined,
 	carriedRoot: RecoveryRecord | undefined,
@@ -743,12 +742,27 @@ function orderedOptionalRecords(
 		}
 	}
 	return [
-		...coordination,
 		...(rootMission === undefined ? [] : [rootMission]),
 		...(pinnedRoot === undefined ? [] : [pinnedRoot]),
 		...carriedPriority,
 		...carriedRoutine,
 	];
+}
+function reservePreviews(
+	records: readonly RecoveryRecord[],
+	reserved: Map<RecoveryRecord, number>,
+	used: number,
+	optionalLimit: number,
+): number {
+	let total = used;
+	for (const record of records) {
+		const cost = previewCost(record);
+		if (total + cost <= optionalLimit) {
+			reserved.set(record, cost - 2);
+			total += cost;
+		}
+	}
+	return total;
 }
 function isSameEntry(a: RecoveryRecord, b: RecoveryRecord): boolean {
 	return (
@@ -897,18 +911,16 @@ export function recoveryInputs(
 		);
 		used += promoted.used;
 		if (optionalLimit >= directiveCost) {
-			const coordination = fixed.filter((record) => record.kind === "coordination");
+			used = reservePreviews(
+				fixed.filter((record) => record.kind === "coordination"),
+				reserved,
+				used,
+				optionalLimit,
+			);
 			const hasPromotedRoot =
 				rootMission !== undefined &&
 				promoted.records.some((record) => isSameEntry(record, rootMission));
 			if (hasPromotedRoot) {
-				for (const record of coordination) {
-					const cost = previewCost(record);
-					if (used + cost <= optionalLimit) {
-						reserved.set(record, cost - 2);
-						used += cost;
-					}
-				}
 				const replacement = reconcilePromotedRoot(
 					promoted,
 					rootMission,
@@ -922,19 +934,12 @@ export function recoveryInputs(
 				}
 			}
 			const optional = orderedOptionalRecords(
-				hasPromotedRoot ? [] : coordination,
 				carried,
 				hasPromotedRoot ? undefined : rootMission,
 				carriedRoot,
 				lookup,
 			);
-			for (const record of optional) {
-				const cost = previewCost(record);
-				if (used + cost <= optionalLimit) {
-					reserved.set(record, cost - 2);
-					used += cost;
-				}
-			}
+			used = reservePreviews(optional, reserved, used, optionalLimit);
 		}
 		const selected = [...reserved.keys(), ...promoted.records];
 		selected.sort(branchOrder(entries, lookup));
