@@ -353,7 +353,11 @@ async function removeOwnedCopy(output: FileHandle, destination: string): Promise
 		await unlink(destination);
 	}
 }
-async function writeNewNote(temporary: string, destination: string): Promise<void> {
+async function writeNewNote(
+	temporary: string,
+	destination: string,
+	onPublished: () => void,
+): Promise<void> {
 	const { handle, info } = await openRegularNote(temporary, true);
 	try {
 		// Only the exclusive open can arbitrate with writers outside our claim protocol.
@@ -368,26 +372,33 @@ async function writeNewNote(temporary: string, destination: string): Promise<voi
 			await output.close().catch(ignoreCleanupFailure);
 			throw error;
 		}
+		onPublished();
 		await output.close();
 	} finally {
 		await handle.close().catch(ignoreCleanupFailure);
 	}
 }
-async function publishNewNote(temporary: string, destination: string): Promise<void> {
+async function publishNewNote(
+	temporary: string,
+	destination: string,
+	onPublished: () => void,
+): Promise<void> {
 	try {
 		await link(temporary, destination);
 	} catch (error) {
 		if (!unsupportedNoteLink(error)) {
 			throw error;
 		}
-		await writeNewNote(temporary, destination);
+		return writeNewNote(temporary, destination, onPublished);
 	}
+	onPublished();
 }
 async function stageCopy(
 	source: string,
 	before: Stats,
 	destination: string,
 	mode: number,
+	onPublished: () => void,
 ): Promise<void> {
 	const { handle, info } = await openRegularNote(source);
 	try {
@@ -404,7 +415,7 @@ async function stageCopy(
 				await file.chmod(mode);
 				await file.utimes(before.atimeMs / 1000, before.mtimeMs / 1000);
 			},
-			(temporary) => publishNewNote(temporary, destination),
+			(temporary) => publishNewNote(temporary, destination, onPublished),
 		);
 	} finally {
 		await handle.close().catch(ignoreCleanupFailure);
@@ -415,7 +426,7 @@ async function copyNote(
 	destination: string,
 	writable = false,
 ): Promise<CopyResult> {
-	let published = false;
+	const publication = { published: false };
 	try {
 		const source = notePath(note.source, note.source.path);
 		const before = await stat(source);
@@ -426,8 +437,10 @@ async function copyNote(
 			before,
 			destination,
 			(before.mode & 0o777) | (writable ? 0o200 : 0),
+			() => {
+				publication.published = true;
+			},
 		);
-		published = true;
 		await syncDirectory(dirname(destination));
 		const after = await stat(source);
 		if (!matchesStat(before, after)) {
@@ -449,7 +462,7 @@ async function copyNote(
 		};
 	} catch (error) {
 		return {
-			kind: published ? "unverified" : "failed",
+			kind: publication.published ? "unverified" : "failed",
 			error: error instanceof Error ? error : new Error(String(error)),
 		};
 	}

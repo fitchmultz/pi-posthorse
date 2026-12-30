@@ -805,6 +805,50 @@ await test("fallback adoption never overwrites a concurrent writer and cleans up
 	assert.equal(existsSync(target), false);
 });
 
+await test("fallback adoption reports a synced private copy left by a close failure", async (t) => {
+	const { cwd, root } = workspace(t);
+	const binding = forkBinding(SessionManager.inMemory(cwd), root);
+	const source = { root, scope: "", path: "task.md" };
+	const target = join(root, binding.scope, source.path);
+	writeFileSync(join(root, source.path), "inherited");
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	const failure = Object.assign(new Error("close I/O failure"), { code: "EIO" });
+	const { open } = fsPromises;
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (args[0] === target && args[1] === "wx") {
+			const sync = handle.sync.bind(handle);
+			const close = handle.close.bind(handle);
+			let synced = false;
+			handle.sync = async () => {
+				await sync();
+				synced = true;
+			};
+			handle.close = async () => {
+				await close();
+				assert.ok(synced, "the destination was synced before close");
+				throw failure;
+			};
+		}
+		return handle;
+	});
+	observe(t, () => {
+		links.mock.restore();
+		opens.mock.restore();
+	});
+	const result = await adoptNote(binding, {
+		path: source.path,
+		source,
+		lineage: source,
+		anchors: [],
+	});
+	assert.equal(result.kind, "unverified");
+	assert.equal(result.error, failure);
+	assert.equal(readFileSync(target, "utf8"), "inherited");
+});
+
 await test("a keyed append with a directory I/O error retries the durability barrier before committing", async (t) => {
 	const { cwd, root } = workspace(t);
 	const { notes } = await noteRunner(cwd);
