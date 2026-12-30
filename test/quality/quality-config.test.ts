@@ -970,6 +970,12 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 				[
 					QUALIFICATION,
 					["jobs", "quality", "steps", 2, "run"],
+					`${LOCKFILE_JQ_RUN}# || true`,
+					/lockfile jq registry and sha512 integrity check step/u,
+				],
+				[
+					QUALIFICATION,
+					["jobs", "quality", "steps", 2, "run"],
 					LOCKFILE_JQ_RUN.replace(
 						"))' package-lock.json",
 						") or true)' package-lock.json",
@@ -980,6 +986,12 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 					RELEASE,
 					["jobs", "qualification", "steps", 3, "run"],
 					`${OBSERVATION_JQ_RUN} || true`,
+					/jq exact-tarball observation check step/u,
+				],
+				[
+					RELEASE,
+					["jobs", "qualification", "steps", 3, "run"],
+					`${OBSERVATION_JQ_RUN}# || true`,
 					/jq exact-tarball observation check step/u,
 				],
 				[

@@ -269,6 +269,19 @@ class BuildSignalError extends Error {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {value is PromiseLike<unknown>}
+ */
+function isPromiseLike(value) {
+	return (
+		(typeof value === "object" || typeof value === "function") &&
+		value !== null &&
+		"then" in value &&
+		typeof value.then === "function"
+	);
+}
+
+/**
  * @param {string} staging
  * @param {string} outdir
  * @param {string} root
@@ -279,32 +292,6 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 	const backup = existsSync(outdir)
 		? join(root, `.dist-previous-${process.pid}-${Date.now()}`)
 		: undefined;
-	if (renameDir === renameSync) {
-		// Synchronous renames cannot yield to the event loop or JS signal handlers mid-swap.
-		if (backup !== undefined) {
-			renameSync(outdir, backup);
-		}
-		try {
-			renameSync(staging, outdir);
-		} catch (error) {
-			if (backup !== undefined) {
-				await recoverAfterSwapFailure(
-					backup,
-					outdir,
-					(oldPath, newPath) => {
-						renameSync(oldPath, newPath);
-						return Promise.resolve();
-					},
-					error,
-				);
-			}
-			throw error;
-		}
-		if (backup !== undefined) {
-			await rm(backup, RM_OPTIONS);
-		}
-		return;
-	}
 	let swapped = false;
 	/** @type {NodeJS.Signals | undefined} */
 	let interruptedSignal;
@@ -335,7 +322,10 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 	process.once("SIGTERM", onSignal);
 	try {
 		if (backup !== undefined) {
-			await Promise.resolve(renameDir(outdir, backup));
+			const backupResult = renameDir(outdir, backup);
+			if (isPromiseLike(backupResult)) {
+				await backupResult;
+			}
 			if (interruptedSignal !== undefined) {
 				if (!existsSync(outdir) && existsSync(backup)) {
 					renameSync(backup, outdir);
@@ -344,11 +334,14 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 			}
 		}
 		try {
-			const swapRename = Promise.resolve(renameDir(staging, outdir));
-			swapRename.catch(() => {
-				// Ignored if interrupted by signal; handled by Promise.race below.
-			});
-			await Promise.race([swapRename, signalPromise]);
+			const swapResult = renameDir(staging, outdir);
+			if (isPromiseLike(swapResult)) {
+				const swapPromise = Promise.resolve(swapResult);
+				swapPromise.catch(() => {
+					// Ignored if interrupted by signal; handled by Promise.race below.
+				});
+				await Promise.race([swapPromise, signalPromise]);
+			}
 			swapped = true;
 		} catch (error) {
 			if (backup !== undefined) {
@@ -365,6 +358,9 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 		}
 		if (backup !== undefined) {
 			await rm(backup, RM_OPTIONS);
+		}
+		if (interruptedSignal !== undefined) {
+			throw new BuildSignalError(interruptedSignal);
 		}
 	} finally {
 		process.off("SIGINT", onSignal);

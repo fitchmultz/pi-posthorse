@@ -699,6 +699,61 @@ try {
 			);
 		},
 	);
+
+	await t.test(
+		"SIGTERM right after synchronous outdir->backup rename is caught without default termination or missing dist",
+		{ skip: process.platform === "win32" },
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-build-sync-sigterm-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(root, "index.ts"), "export const nextBuild = 42;\n");
+			mkdirSync(join(root, "dist"), { recursive: true });
+			writeFileSync(join(root, "dist/index.js"), "export const previous = true;\n");
+
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`import { renameSync } from "node:fs";
+import * as esbuild from "esbuild";
+import { build } from ${JSON.stringify(pathToFileURL(join(repository, "scripts/build.mjs")).href)};
+let step = 0;
+try {
+	await build(esbuild, ${JSON.stringify(root)}, (oldPath, newPath) => {
+		renameSync(oldPath, newPath);
+		step++;
+		if (step === 1) {
+			process.kill(process.pid, "SIGTERM");
+		}
+	});
+} catch (error) {
+	if (error && typeof error === "object" && "signal" in error && error.signal === "SIGTERM") {
+		process.exitCode = 143;
+	} else {
+		throw error;
+	}
+} finally {
+	await esbuild.stop();
+}`,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.signal, null, result.stderr);
+			assert.equal(result.status, 143, result.stderr);
+			assert.match(readFileSync(join(root, "dist/index.js"), "utf8"), /nextBuild\s*=\s*42/u);
+			assert.deepEqual(
+				readdirSync(root).filter((n) => n.startsWith(".dist-")),
+				[],
+			);
+		},
+	);
 });
 
 await test("prepare isolates npm_config_* env, validates npm_execpath and esbuild version, falls back on broken local compiler, and cleans up on SIGTERM", async (t) => {

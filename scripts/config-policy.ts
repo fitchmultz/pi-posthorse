@@ -95,13 +95,33 @@ function workflowContinueOnErrorProblems(config: Configuration, file: string): s
 	}
 	return problems;
 }
+function stripShellComment(line: string): string {
+	let quote: "'" | '"' | undefined;
+	for (let index = 0; index < line.length; index++) {
+		const ch = line[index];
+		if (quote === undefined) {
+			if (ch === "'" || ch === '"') {
+				quote = ch;
+			} else if (
+				ch === "#" &&
+				(index === 0 || line[index - 1] === " " || line[index - 1] === "\t")
+			) {
+				return line.slice(0, index);
+			}
+		} else if (ch === quote && (quote === "'" || line[index - 1] !== "\\")) {
+			quote = undefined;
+		}
+	}
+	return line;
+}
+
 function normalizedActiveRun(run: unknown): string {
 	if (typeof run !== "string") {
 		return "";
 	}
 	return run
 		.split(/\r?\n/u)
-		.map((line) => line.replace(/#.*$/u, "").trim())
+		.map((line) => stripShellComment(line).trim())
 		.filter((line) => line.length > 0)
 		.join(" ")
 		.replace(/\\\s+/gu, " ")
