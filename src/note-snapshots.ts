@@ -23,7 +23,7 @@ import { pipeline } from "node:stream/promises";
 import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { BoundedCache, matchesStat, type StatCache } from "./bounded-cache.ts";
+import { matchesStat, type StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
 import {
 	APPEND_METADATA_PREFIX,
@@ -463,14 +463,14 @@ async function tryClaim(claim: string, attempt: ClaimAttempt): Promise<string | 
 	return installClaim(claim, attempt.start);
 }
 
-const abandonedOwnerTokens = new BoundedCache<string, true>({ maxEntries: 1024 });
+const abandonedOwnerTokens = new Set<string>();
 
 async function canTakeOverMutationClaim(
 	claim: string,
 	marker: string,
 	attempt: ClaimAttempt,
 ): Promise<boolean> {
-	return abandonedOwnerTokens.get(marker) ?? (await deadPublisher(claim, marker, attempt));
+	return abandonedOwnerTokens.has(marker) || (await deadPublisher(claim, marker, attempt));
 }
 
 async function tryMutationClaim(claim: string, attempt: ClaimAttempt): Promise<string | undefined> {
@@ -636,7 +636,7 @@ async function releaseMutationClaim(claim: string, marker: string): Promise<void
 				// Leave the marker on disk for other processes. This process can
 				// take over this exact token now that its publisher has finished.
 				if (code !== "ENOENT" && code !== "ENOTDIR") {
-					abandonedOwnerTokens.set(basename(marker), true);
+					abandonedOwnerTokens.add(basename(marker));
 				}
 				return;
 			}
