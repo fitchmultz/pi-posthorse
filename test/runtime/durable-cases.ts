@@ -6709,7 +6709,7 @@ await test("IMP-123: non-positive peer contextWindow is rejected and measuredUsa
 					calculateReplayContextTokens(messages) {
 						let total = 0;
 						for (const message of messages) {
-							total += estimateMessageTokens(message);
+							total += 10;
 							if (message.role === "assistant") {
 								for (const block of message.content) {
 									if (
