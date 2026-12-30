@@ -683,7 +683,7 @@ await test(
 );
 
 await test(
-	"no-link adoption publishes a complete owner-writable private copy through rename",
+	"no-link adoption uses exclusive creation and syncs the complete owner-writable copy",
 	{ skip: process.platform === "win32" },
 	async (t) => {
 		const { cwd, root } = workspace(t);
@@ -697,24 +697,29 @@ await test(
 		const links = t.mock.method(fsPromises, "link", () => {
 			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 		});
-		const { rename } = fsPromises;
+		const { open } = fsPromises;
 		let adoption = false;
-		const renames = t.mock.method(
+		const opens = t.mock.method(
 			fsPromises,
-			"rename",
-			async (...args: Parameters<typeof rename>) => {
-				if (args[1] === target && !adoption) {
-					assert.equal(existsSync(target), false);
-					assert.equal(readFileSync(args[0], "utf8"), "parent");
-					assert.notEqual(statSync(args[0]).mode & 0o200, 0);
-					adoption = true;
+			"open",
+			async (...args: Parameters<typeof open>) => {
+				const handle = await open(...args);
+				if (args[0] === target && !adoption) {
+					assert.equal(args[1], "wx");
+					const sync = handle.sync.bind(handle);
+					handle.sync = async () => {
+						assert.equal(readFileSync(target, "utf8"), "parent");
+						assert.notEqual(statSync(target).mode & 0o200, 0);
+						await sync();
+						adoption = true;
+					};
 				}
-				await rename(...args);
+				return handle;
 			},
 		);
 		observe(t, () => {
 			links.mock.restore();
-			renames.mock.restore();
+			opens.mock.restore();
 		});
 		const { notes } = await noteRunner(cwd, manager);
 		await notes(appendRequest());
@@ -747,6 +752,93 @@ await test("preparing a missing edit leaves no fork manifest, and invalid paths 
 		await result({ ...event, isError: false, details: {} }, ctx);
 	}
 	assert.equal(existsSync(dirname(join(root, binding.scope))), false);
+});
+
+await test("fallback adoption never overwrites a concurrent writer and cleans up its own failed copy", async (t) => {
+	const { cwd, root } = workspace(t);
+	const binding = forkBinding(SessionManager.inMemory(cwd), root);
+	const source = { root, scope: "", path: "task.md" };
+	const target = join(root, binding.scope, source.path);
+	writeFileSync(join(root, source.path), "inherited");
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+	});
+	let competing = true;
+	const { open, rename } = fsPromises;
+	const createWinner = () => writeFileSync(target, "concurrent edit", { flag: "wx" });
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === target && competing) {
+			createWinner();
+		}
+		const handle = await open(...args);
+		if (args[0] === target) {
+			handle.sync = () =>
+				Promise.reject(Object.assign(new Error("copy I/O failure"), { code: "EIO" }));
+		}
+		return handle;
+	});
+	const renames = t.mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			if (args[1] === target && competing) {
+				createWinner();
+			}
+			await rename(...args);
+		},
+	);
+	observe(t, () => {
+		links.mock.restore();
+		opens.mock.restore();
+		renames.mock.restore();
+	});
+	const note = { path: source.path, source, lineage: source, anchors: [] };
+	const lostRace = await adoptNote(binding, note);
+	assert.equal(lostRace.kind, "failed");
+	assert.match(lostRace.error.message, /EEXIST/u);
+	assert.equal(readFileSync(target, "utf8"), "concurrent edit");
+	unlinkSync(target);
+	competing = false;
+	const failed = await adoptNote(binding, note);
+	assert.equal(failed.kind, "failed");
+	assert.match(failed.error.message, /copy I\/O failure/u);
+	assert.equal(existsSync(target), false);
+});
+
+await test("a keyed append with a directory I/O error retries the durability barrier before committing", async (t) => {
+	const { cwd, root } = workspace(t);
+	const { notes } = await noteRunner(cwd);
+	const directory = join(root, "nested");
+	mkdirSync(directory);
+	const target = join(directory, "task.md");
+	writeFileSync(target, "original");
+	const { open } = fsPromises;
+	let syncs = 0;
+	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (args[0] === directory) {
+			const sync = handle.sync.bind(handle);
+			handle.sync = async () => {
+				if (++syncs <= 2) {
+					throw Object.assign(new Error("directory I/O failure"), { code: "EIO" });
+				}
+				await sync();
+			};
+		}
+		return handle;
+	});
+	observe(t, () => opens.mock.restore());
+	const request = appendRequest("nested/task.md");
+	for (let i = 0; i < 2; i++) {
+		await assert.rejects(notes(request), { code: "EIO" });
+		assert.equal(readFileSync(target, "utf8"), "original\nadded\n");
+		assert.ok(readdirSync(root).some((name) => name.startsWith(".posthorse-append-intent-")));
+		assert.equal(existsSync(join(root, receiptName("retry"))), false);
+	}
+	await notes(request);
+	assert.equal(syncs, 3);
+	assert.equal(readFileSync(target, "utf8"), "original\nadded\n");
+	assert.equal(existsSync(join(root, receiptName("retry"))), true);
 });
 
 await test("snapshot copies, first manifests, and adoption updates sync their staged data", async (t) => {

@@ -1,5 +1,5 @@
 import { createHash, hash } from "node:crypto";
-import { constants, lstatSync, statSync } from "node:fs";
+import { constants, lstatSync, readlinkSync, statSync } from "node:fs";
 import { access as fileAccess, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative as pathRelative, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -426,12 +426,14 @@ async function recoverMutation(request: ResolvedMutation, path: string) {
 		throw new Error("Mismatched Posthorse mutation intent at " + path);
 	}
 	if (await readReceipt(files.receipt, identity)) {
+		await syncDirectory(request.directory);
 		await unlink(path).catch(ignoreMissingPath);
 		return;
 	}
 	const current = await readMutationBytes(request.canonicalTarget, request.access.signal);
 	const outcome = intentDigestOutcome(current?.digest.digest("hex") ?? null, intent);
 	if (outcome === "committed") {
+		await syncDirectory(dirname(request.canonicalTarget));
 		await commitMutation({ files, identity, idempotencyKey });
 		return;
 	}
@@ -567,6 +569,10 @@ async function keyedReplay(
 	if (receipt === undefined) {
 		return;
 	}
+	if (lstatSync(keyed.files.intent, { throwIfNoEntry: false }) !== undefined) {
+		// A receipt rename may be visible even if its directory barrier failed.
+		await syncDirectory(dirname(keyed.files.receipt));
+	}
 	if (receipt.status === "conflict") {
 		throw new Error(receipt.message);
 	}
@@ -608,6 +614,7 @@ async function publishMutation(request: ResolvedMutation): Promise<MutationOutco
 	if (!targetUnchanged(request)) {
 		return;
 	}
+	checkMutationSpelling(request.path);
 	if (keyed !== undefined) {
 		if (!(await publishKeyedMutation(request, keyed))) {
 			return;
@@ -717,7 +724,30 @@ function describeNoteMutationError(
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }
+/** Check the unnormalized link payload; macOS realpath can accept traversal that lstat rejects. */
+function checkMutationSpelling(path: string): void {
+	const seen = new Set<string>();
+	let raw = path;
+	while (lstatSync(raw, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+		const link = readlinkSync(raw);
+		raw = isAbsolute(link) ? link : `${dirname(raw)}${sep}${link}`;
+		if (raw.endsWith(sep) || raw.endsWith("/")) {
+			throw Object.assign(new Error(`A note link cannot require a directory: ${path}`), {
+				code: "EISDIR",
+			});
+		}
+		const parts = process.platform === "win32" ? link.split(/[/\\]/u) : link.split("/");
+		if (parts.includes("..")) {
+			statSync(dirname(raw));
+		}
+		if (seen.has(raw)) {
+			throw Object.assign(new Error(`Symlink cycle: ${path}`), { code: "ELOOP" });
+		}
+		seen.add(raw);
+	}
+}
 function validateMutationTarget({ canonicalTarget, relative, op, path }: ResolvedMutation) {
+	checkMutationSpelling(path);
 	const existing = lstatSync(canonicalTarget, { throwIfNoEntry: false });
 	if (existing !== undefined && !existing.isFile()) {
 		throw Object.assign(

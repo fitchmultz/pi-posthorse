@@ -21,6 +21,7 @@ import {
 	rename,
 	rm,
 	stat,
+	unlink,
 	writeFile,
 	type FileHandle,
 } from "node:fs/promises";
@@ -97,16 +98,33 @@ async function openRegularNote(path: string, noFollow = false) {
 		throw error;
 	}
 }
+const unsupportedDirectorySync = new Set([
+	"EINVAL",
+	"EBADF",
+	"EROFS",
+	"EPERM",
+	"EACCES",
+	"ENOSYS",
+	"ENOTSUP",
+	"EOPNOTSUPP",
+	"EISDIR",
+]);
 export async function syncDirectory(directory: string): Promise<void> {
 	try {
 		const handle = await open(directory, "r");
 		try {
 			await handle.sync();
-		} finally {
-			await handle.close();
+		} catch (error) {
+			await handle.close().catch(ignoreCleanupFailure);
+			throw error;
 		}
-	} catch {
-		// Directory fsync is not supported on every filesystem or on Windows.
+		await handle.close();
+	} catch (error) {
+		const code = errorCode(error);
+		// The platform may not support directory fsync. Storage failures aren't success.
+		if (code === undefined || !unsupportedDirectorySync.has(code)) {
+			throw error;
+		}
 	}
 }
 export async function ensureNoteDirectory(directory: string): Promise<void> {
@@ -328,6 +346,33 @@ type CopyResult =
 	| { readonly kind: "verified"; readonly seed: NoteSeed }
 	| { readonly kind: "failed"; readonly error: Error }
 	| { readonly kind: "unverified"; readonly error: Error };
+async function removeOwnedCopy(output: FileHandle, destination: string): Promise<void> {
+	const owned = await output.stat({ bigint: true });
+	const current = await lstat(destination, { bigint: true }).catch(ignoreMissingPath);
+	if (current?.dev === owned.dev && current.ino === owned.ino) {
+		await unlink(destination);
+	}
+}
+async function writeNewNote(temporary: string, destination: string): Promise<void> {
+	const { handle, info } = await openRegularNote(temporary, true);
+	try {
+		// Only the exclusive open can arbitrate with writers outside our claim protocol.
+		const output = await open(destination, "wx", 0o600);
+		try {
+			await output.writeFile(handle.createReadStream({ autoClose: false }));
+			await output.chmod(info.mode & 0o777);
+			await output.utimes(info.atimeMs / 1000, info.mtimeMs / 1000);
+			await output.sync();
+		} catch (error) {
+			await removeOwnedCopy(output, destination).catch(ignoreCleanupFailure);
+			await output.close().catch(ignoreCleanupFailure);
+			throw error;
+		}
+		await output.close();
+	} finally {
+		await handle.close().catch(ignoreCleanupFailure);
+	}
+}
 async function publishNewNote(temporary: string, destination: string): Promise<void> {
 	try {
 		await link(temporary, destination);
@@ -335,18 +380,8 @@ async function publishNewNote(temporary: string, destination: string): Promise<v
 		if (!unsupportedNoteLink(error)) {
 			throw error;
 		}
-		const directory = dirname(destination);
-		const key = noteOwnershipKey(basename(destination), isCaseInsensitiveNotesRoot(directory));
-		const claim = join(directory, APPEND_METADATA_PREFIX + "copy-" + hash("sha256", key));
-		if (
-			!(await withPublicationClaim(claim, () => rename(temporary, destination), destination))
-		) {
-			throw Object.assign(new Error(`Private note already exists: ${destination}`), {
-				code: "EEXIST",
-			});
-		}
+		await writeNewNote(temporary, destination);
 	}
-	await syncDirectory(dirname(destination));
 }
 async function stageCopy(
 	source: string,
@@ -393,6 +428,7 @@ async function copyNote(
 			(before.mode & 0o777) | (writable ? 0o200 : 0),
 		);
 		published = true;
+		await syncDirectory(dirname(destination));
 		const after = await stat(source);
 		if (!matchesStat(before, after)) {
 			throw new Error(
