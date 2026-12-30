@@ -3,12 +3,13 @@ import {
 	AUTO_HANDOFF_PREFIX,
 	isRecord,
 	optionalString,
+	presentText,
 	stripDurableSummaryEnvelope,
 	unknownArray,
 } from "./core-contracts.ts";
 import { hasStoredProviderSummary } from "./durable/host.ts";
 
-export type UniversalBoundaryKind = BoundaryKind | "reset";
+type UniversalBoundaryKind = BoundaryKind | "reset";
 export type UniversalBoundaryRecord = {
 	readonly source: "coding-agent" | "durable";
 	readonly kind: UniversalBoundaryKind;
@@ -30,10 +31,12 @@ function userText(model: unknown): string {
 	return (
 		optionalString(content) ??
 		unknownArray(content)
-			?.map((part) =>
-				isRecord(part) && part.type === "text" ? optionalString(part.text) : undefined,
-			)
-			.join("") ??
+			?.flatMap((part) => {
+				const text =
+					isRecord(part) && part.type === "text" ? optionalString(part.text) : undefined;
+				return text === undefined ? [] : [text];
+			})
+			.join("\n") ??
 		""
 	);
 }
@@ -55,7 +58,7 @@ function codingAgentBoundary(
 		...boundary,
 		source: "coding-agent",
 		reason: isRecord(entry.details) ? optionalString(entry.details.reason) : undefined,
-		firstKeptId: optionalString(entry.firstKeptEntryId) ?? null,
+		firstKeptId: presentText(entry.firstKeptEntryId) ?? null,
 		providerSummaryBlocked: !boundary.freshGuidance,
 		summaryText,
 	};
@@ -96,7 +99,7 @@ export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryReco
 		return;
 	}
 	const { body } = stripDurableSummaryEnvelope(text);
-	const handoff = body.startsWith(AUTO_HANDOFF_PREFIX);
+	const handoff = body.trim().startsWith(AUTO_HANDOFF_PREFIX);
 	const kind = reason === "manual" ? "rollover" : "automatic";
 	return {
 		...base,

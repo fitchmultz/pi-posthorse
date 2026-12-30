@@ -15,6 +15,7 @@ import {
 import { SUPPRESSED_REMINDER_TYPE } from "../../src/reminders.ts";
 import {
 	deepFreeze,
+	executeFixtureTool,
 	fixturePolicy,
 	loadFixture,
 	nextToolCallId,
@@ -25,6 +26,7 @@ import {
 import { buildGuidance } from "../../src/budget.ts";
 import { wrapGuidanceSection } from "../../src/guidance-placement.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
+import { stripRetainedThinkingSignatures } from "../../src/rollover.ts";
 import {
 	type TestContext,
 	emptyProjection,
@@ -1532,4 +1534,408 @@ await test("suppressed reminder persistence failures do not block stale reminder
 		"the failed write is reported without aborting the context hook",
 	);
 	assert.equal(manager.getEntry(reminderId)?.type, "custom_message");
+
+	// Retry once persistence succeeds: suppression is persisted and survives a later assistant reply.
+	let failSuppressed = false;
+	runtime.appendEntry = (type, data) => {
+		if (failSuppressed && type === SUPPRESSED_REMINDER_TYPE) {
+			throw new Error("journal unavailable");
+		}
+		manager.appendCustomEntry(type, data);
+	};
+	failSuppressed = false;
+	const retried = await requireValue(handlers[1])({ messages }, context);
+	const retriedFiltered = record(retried).messages;
+	assert.ok(Array.isArray(retriedFiltered));
+	assert.equal(
+		retriedFiltered.some(
+			(message) => isRecord(message) && message.customType === REMINDER_TYPE,
+		),
+		false,
+	);
+	assert.equal(
+		manager
+			.getBranch()
+			.some(
+				(entry) => entry.type === "custom" && entry.customType === SUPPRESSED_REMINDER_TYPE,
+			),
+		true,
+		"retrying once persistence recovers records the suppression marker",
+	);
+	manager.appendMessage(fauxAssistantMessage("reply 2"));
+	manager.appendMessage({ role: "user", content: "after reply", timestamp: 4 });
+	const laterMessages = deepFreeze([
+		{ role: "system", content: "policy", timestamp: 0 },
+		...manager.buildSessionProjection().messages,
+	]);
+	const afterReply = await requireValue(handlers[1])({ messages: laterMessages }, context);
+	const afterFiltered = record(afterReply).messages;
+	assert.ok(Array.isArray(afterFiltered));
+	assert.equal(
+		afterFiltered.some((message) => isRecord(message) && message.customType === REMINDER_TYPE),
+		false,
+		"persisted suppression keeps the reminder filtered after a later assistant reply",
+	);
+});
+
+await test("tail-less compaction boundaries stop reminder ancestry scans without walking to root", async () => {
+	const { handlers, context: base } = await setup();
+	const archived = 43_000;
+
+	const explicitManager = SessionManager.inMemory();
+	for (let i = 0; i < archived; i++) {
+		explicitManager.appendCustomEntry("old", {});
+	}
+	explicitManager.appendCompaction("clean reset", null, 100, {
+		posthorse: 1,
+		reason: "explicit",
+	});
+	let explicitReads = 0;
+	const explicitCtx = {
+		...usageContext(base, 100_000, 76_000),
+		sessionManager: {
+			getHeader: () => explicitManager.getHeader(),
+			getEntries: () => explicitManager.getEntries(),
+			getSessionId: () => explicitManager.getSessionId(),
+			getLeafId: () => explicitManager.getLeafId(),
+			getEntry: (id: string) => {
+				explicitReads++;
+				return explicitManager.getEntry(id);
+			},
+			getBranch: () => {
+				throw new Error("Reminder checks must not copy full history");
+			},
+			getSessionDir: () => explicitManager.getSessionDir(),
+			getSessionFile: (): string | undefined => undefined,
+			buildSessionProjection: emptyProjection,
+		},
+	};
+	turnEnd(handlers, explicitCtx);
+	assert.equal(explicitReads, 1, "Posthorse firstKeptEntryId: null stops on the boundary entry");
+
+	const nativeManager = SessionManager.inMemory();
+	for (let i = 0; i < archived; i++) {
+		nativeManager.appendCustomEntry("old", {});
+	}
+	nativeManager.appendCompaction("posthorse window", null, 100, {
+		posthorse: 1,
+		reason: "explicit",
+	});
+	nativeManager.appendMessage({ role: "user", content: "one", timestamp: 1 });
+	nativeManager.appendMessage({ role: "user", content: "two", timestamp: 2 });
+	nativeManager.appendCompaction("native null-kept", null, 100);
+	let nativeReads = 0;
+	const nativeCtx = {
+		...usageContext(base, 100_000, 76_000),
+		sessionManager: {
+			...explicitCtx.sessionManager,
+			getHeader: () => nativeManager.getHeader(),
+			getEntries: () => nativeManager.getEntries(),
+			getSessionId: () => nativeManager.getSessionId(),
+			getLeafId: () => nativeManager.getLeafId(),
+			getEntry: (id: string) => {
+				nativeReads++;
+				return nativeManager.getEntry(id);
+			},
+		},
+	};
+	turnEnd(handlers, nativeCtx);
+	assert.equal(
+		nativeReads,
+		4,
+		"native null-kept compaction 3 entries after Posthorse boundary stops at the Posthorse boundary",
+	);
+});
+
+await test("thresholdFallback preserves fileLists, catches automaticRecovery errors, and reportAutomaticFailure notifies UI", async () => {
+	const { extension, runtime } = await loadFixture(createPosthorse(fixturePolicy));
+	const manager = SessionManager.inMemory();
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-fallback-"));
+	try {
+		const readCall = {
+			type: "toolCall" as const,
+			id: "call-read",
+			name: "read",
+			arguments: { path: "src/app.ts" },
+		};
+		const editCall = {
+			type: "toolCall" as const,
+			id: "call-edit",
+			name: "edit",
+			arguments: { path: "src/fix.ts" },
+		};
+		manager.appendCompaction("earlier", null, 100, { posthorse: 1, reason: "threshold" });
+		manager.appendMessage(
+			fauxAssistantMessage([readCall, editCall], { stopReason: "toolUse" }),
+		);
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: readCall.id,
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 2,
+		});
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: editCall.id,
+			toolName: "edit",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 3,
+		});
+		runtime.getActiveTools = () => [];
+		runtime.getAllTools = () => [];
+		runtime.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+		const notices: { readonly message: string; readonly level: string | undefined }[] = [];
+		const baseCtx = {
+			hasUI: true,
+			cwd: dir,
+			sessionManager: manager,
+			model: { id: "faux-1", provider: "faux", api: "faux", contextWindow: 100_000 },
+			getSystemPrompt: () => "System prompt",
+			getContextUsage: () => ({ tokens: 85_000, contextWindow: 100_000, percent: 85 }),
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+			hasPendingMessages: () => false,
+			ui: { notify: (message: string, level?: string) => notices.push({ message, level }) },
+		};
+
+		const turnEndHandler = requireValue(extension.handlers.get("turn_end")?.[0]);
+		const projected = manager.buildSessionProjection().entries;
+		const draft = record(
+			await turnEndHandler(
+				{
+					outcome: "completed",
+					message: fauxAssistantMessage("working"),
+					toolResults: [],
+					entries: [],
+					continue: true,
+					context: { contextEntries: projected, pendingMessages: [] },
+				},
+				baseCtx,
+			),
+		);
+		assert.ok(Array.isArray(draft.entries));
+		const compaction = record(draft.entries.at(-1));
+		const details = record(compaction.details);
+		assert.equal(details.reason, "threshold");
+		assert.deepEqual(details.readFiles, [join(dir, "src/app.ts")]);
+		assert.deepEqual(details.modifiedFiles, [join(dir, "src/fix.ts")]);
+
+		// Oversized pending toolResult media triggers a throw inside automaticRecovery; thresholdFallback catches and notifies UI.
+		const mediaManager = SessionManager.inMemory();
+		const mediaCall = {
+			type: "toolCall" as const,
+			id: "call-media",
+			name: "read",
+			arguments: { path: "img.png" },
+		};
+		mediaManager.appendCompaction("earlier", null, 100, { posthorse: 1, reason: "threshold" });
+		mediaManager.appendMessage(fauxAssistantMessage([mediaCall], { stopReason: "toolUse" }));
+		mediaManager.appendMessage({
+			role: "toolResult",
+			toolCallId: mediaCall.id,
+			toolName: "read",
+			content: Array.from({ length: 30 }, () => ({
+				type: "image" as const,
+				data: "YQ==",
+				mimeType: "image/png",
+			})),
+			isError: false,
+			timestamp: 2,
+		});
+		const tightCtx = {
+			...baseCtx,
+			sessionManager: mediaManager,
+			model: { id: "faux-1", provider: "faux", api: "faux", contextWindow: 27_384 },
+			getContextUsage: () => ({ tokens: 12_000, contextWindow: 27_384, percent: 44 }),
+		};
+		const caught = await turnEndHandler(
+			{
+				outcome: "completed",
+				message: fauxAssistantMessage("working"),
+				toolResults: [],
+				entries: [],
+				continue: true,
+				context: {
+					contextEntries: mediaManager.buildSessionProjection().entries,
+					pendingMessages: [],
+				},
+			},
+			tightCtx,
+		);
+		assert.equal(caught, undefined);
+		assert.ok(
+			notices.some(
+				(n) =>
+					n.level === "error" &&
+					/Pending media cannot fit in a fresh context/.test(n.message),
+			),
+			"UI receives error notification when thresholdFallback catches an automaticRecovery error",
+		);
+
+		// session_before_compact also reports automatic failures via ui.notify(..., "error") when hasUI is true.
+		notices.length = 0;
+		const compactHandler = requireValue(extension.handlers.get("session_before_compact")?.[0]);
+		const compactResult = await compactHandler(
+			{
+				reason: "threshold",
+				branchEntries: manager.getBranch(),
+				signal: new AbortController().signal,
+				preparation: {
+					settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 },
+					tokensBefore: 12_000,
+				},
+			},
+			{
+				...tightCtx,
+				getSystemPrompt: () => "s".repeat(60_000),
+			},
+		);
+		assert.deepEqual(compactResult, { cancel: true });
+		assert.ok(
+			notices.some(
+				(n) => n.level === "error" && /automatic rollover cancelled/.test(n.message),
+			),
+			"UI receives error notification when session_before_compact fails",
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await test("get_context_remaining reports unknown usage for invalid budgets and omits rolloverAt unless enabled", async () => {
+	const { tools, context: base } = await setup();
+	for (const invalid of [
+		{
+			getContextUsage: () => ({ tokens: 1_000, contextWindow: 0, percent: 0 }),
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+		},
+		{
+			getContextUsage: () => ({ tokens: 1_000, contextWindow: NaN, percent: 0 }),
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+		},
+		{
+			getContextUsage: () => ({ tokens: 1_000, contextWindow: 100_000, percent: 1 }),
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: NaN }),
+		},
+	]) {
+		const result = await run(tools, "get_context_remaining", {}, { ...base, ...invalid });
+		assert.equal(toolText(result), "Context usage is not known until the next model response.");
+		assert.deepEqual(result.details, { kind: "context" });
+	}
+
+	const disabled = await run(
+		tools,
+		"get_context_remaining",
+		{},
+		usageContext(base, 100_000, 10_000, 16_384, false),
+	);
+	assert.equal(disabled.details?.kind, "context");
+	assert.equal(disabled.details.rollover, "disabled");
+	assert.equal("rolloverAt" in disabled.details, false);
+
+	const unsupported = await run(
+		tools,
+		"get_context_remaining",
+		{},
+		usageContext(base, 8_192, 1_000, 16_384, true),
+	);
+	assert.equal(unsupported.details?.kind, "context");
+	assert.equal(unsupported.details.rollover, "unsupported");
+	assert.equal("rolloverAt" in unsupported.details, false);
+
+	const enabled = await run(
+		tools,
+		"get_context_remaining",
+		{},
+		usageContext(base, 100_000, 10_000, 16_384, true),
+	);
+	assert.equal(enabled.details?.kind, "context");
+	assert.equal(enabled.details.rollover, "enabled");
+	assert.equal(enabled.details.rolloverAt, 83_617);
+});
+
+await test("activeToolTokens deduplicates colliding tool names preferring unnamespaced tools, and stripRetainedThinkingSignatures avoids copying unchanged tails", async () => {
+	for (const order of ["unnamespaced-first", "namespaced-first"] as const) {
+		const { extension, runtime } = await loadFixture(createPosthorse(fixturePolicy));
+		const unnamespaced = {
+			name: "read",
+			description: "short",
+			parameters: { type: "object" },
+			exposure: "direct" as const,
+			sourceInfo: extension.sourceInfo,
+		};
+		const namespaced = {
+			name: "read",
+			namespace: { name: "mcp" },
+			description: "x".repeat(60_000),
+			parameters: { type: "object" },
+			exposure: "direct" as const,
+			sourceInfo: extension.sourceInfo,
+		};
+		runtime.getActiveTools = () => ["read", "new_context"];
+		runtime.getAllTools = () =>
+			order === "unnamespaced-first"
+				? [unnamespaced, namespaced]
+				: [namespaced, unnamespaced];
+		const context = {
+			cwd: process.cwd(),
+			model: { contextWindow: 32_768 },
+			sessionManager: {
+				...indexedBranch([]),
+				getSessionFile: (): string | undefined => undefined,
+				buildSessionProjection: emptyProjection,
+				getSessionDir: () => tmpdir(),
+			},
+			getContextUsage: () => ({ tokens: 1_000, contextWindow: 32_768, percent: 3 }),
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+			getSystemPrompt: () => "Short prompt.",
+			hasPendingMessages: () => false,
+		};
+		// If the 60k-char namespaced duplicate were counted or won over unnamespaced "read", freshPayloadChars would be 0.
+		const result = await executeFixtureTool(
+			extension,
+			"new_context",
+			{ handoff: "fits cleanly" },
+			context,
+		);
+		const text = result.content
+			.map((part) => (part.type === "text" ? part.text : ""))
+			.join("\n");
+		assert.match(text, /Requested a fresh Pi context/);
+	}
+
+	const anthropic = {
+		...fauxAssistantMessage([
+			{ type: "thinking", thinking: "plan", thinkingSignature: "sig_a" },
+		]),
+		api: "anthropic-messages",
+	};
+	const plainOpenAi = {
+		...fauxAssistantMessage([{ type: "thinking", thinking: "plan" }]),
+		api: "openai-responses",
+	};
+	const unchanged = [anthropic, plainOpenAi];
+	assert.equal(
+		stripRetainedThinkingSignatures(unchanged),
+		unchanged,
+		"tails without OpenAI Responses thinkingSignature return the original array reference",
+	);
+
+	const signedOpenAi = {
+		...fauxAssistantMessage([
+			{ type: "thinking", thinking: "", thinkingSignature: "rs_empty" },
+			{ type: "thinking", thinking: "keep text", thinkingSignature: "rs_keep" },
+			{ type: "text", text: "answer" },
+		]),
+		api: "openai-responses",
+	};
+	const stripped = stripRetainedThinkingSignatures([anthropic, signedOpenAi]);
+	assert.notEqual(stripped, unchanged);
+	assert.equal(stripped[0], anthropic);
+	assert.deepEqual(record(stripped[1]).content, [
+		{ type: "thinking", thinking: "keep text" },
+		{ type: "text", text: "answer" },
+	]);
 });

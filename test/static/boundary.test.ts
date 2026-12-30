@@ -6,6 +6,8 @@ import {
 	chainsAncestry,
 	classifyBoundary,
 	contextStart,
+	contextStartBefore,
+	hasProviderSummaryBlock,
 	isWindow,
 	rapidAutomaticRollover,
 	startsFreshGuidanceEpoch,
@@ -120,15 +122,37 @@ await test("the applied boundary is the compaction with a visible tail", () => {
 await test("the active window starts after its boundary or at its retained tail", () => {
 	const entries = [
 		{ type: "message", id: "m1" },
-		{ type: "compaction", id: "c1", firstKeptEntryId: "m3" },
 		{ type: "message", id: "m2" },
+		{ type: "compaction", id: "c1", firstKeptEntryId: "m2" },
 		{ type: "message", id: "m3" },
 	];
-	assert.deepEqual(contextStart(entries), { start: 3, boundary: entries[1] });
+	assert.deepEqual(contextStart(entries), { start: 1, boundary: entries[2] });
 	assert.equal(contextStart([{ type: "message", id: "m1" }]).start, 0);
 	const reset = [
 		{ type: "message", id: "m1" },
 		{ type: "compaction", id: "c2", firstKeptEntryId: null },
 	];
 	assert.deepEqual(contextStart(reset), { start: 2, boundary: reset[1] });
+});
+
+await test("malformed firstKeptEntryId pointing at itself or later entries cannot skip post-boundary entries", () => {
+	for (const firstKeptEntryId of ["c1", "m3"]) {
+		const entries = [
+			{ type: "message", id: "m1" },
+			{ type: "compaction", id: "c1", firstKeptEntryId },
+			{ type: "message", id: "m2" },
+			{ type: "message", id: "m3" },
+		];
+		const indexById = new Map(entries.map((entry, index) => [entry.id, index]));
+		assert.deepEqual(contextStart(entries), { start: 2, boundary: entries[1] });
+		assert.deepEqual(contextStartBefore(entries, entries.length, indexById), {
+			start: 2,
+			boundaryIndex: 1,
+			boundary: entries[1],
+		});
+	}
+	assert.equal(hasProviderSummaryBlock({ block: { text: "ok" } }), true);
+	for (const invalid of [undefined, null, {}, { block: null }, { block: "text" }]) {
+		assert.equal(hasProviderSummaryBlock(invalid), false);
+	}
 });

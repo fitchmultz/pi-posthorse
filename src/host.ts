@@ -258,7 +258,7 @@ export type EventHost = {
 	readonly emit: (event: string, data: unknown) => void;
 };
 export const RECOVERY_EVIDENCE_EVENT = "pi-posthorse:recovery-evidence";
-export type RecoveryEvidenceRequest = Readonly<{
+type RecoveryEvidenceRequest = Readonly<{
 	version: 1;
 	sessionId: string;
 	branchLeafId: string | null;
