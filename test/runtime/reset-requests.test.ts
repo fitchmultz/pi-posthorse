@@ -208,3 +208,19 @@ await test("a request after a nested sibling failed reports that the reset was c
 	await h.end({ toolCallId: "root", isError: false, result: {} });
 	assert.equal(h.requests.settle([h.result("root")], { aborted: false }).reset.kind, "no-reset");
 });
+
+await test("a request after an independent foreground call failed reports that the reset was cancelled", async () => {
+	const h = await createHarness();
+	await h.start({ toolCallId: "root-a" });
+	await h.start({ toolCallId: "root-b" });
+	await h.end({ toolCallId: "root-a", isError: true, result: {} });
+	assert.throws(
+		() => h.requests.request("root-b", "do not claim success"),
+		/cancelled the new_context request/u,
+	);
+	await h.end({ toolCallId: "root-b", isError: false, result: {} });
+	assert.deepEqual(
+		h.requests.settle([h.result("root-a", true), h.result("root-b")], { aborted: false }).reset,
+		{ kind: "no-reset", reason: "failed" },
+	);
+});

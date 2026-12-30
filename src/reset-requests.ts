@@ -87,7 +87,7 @@ export class ResetRequests {
 		if (root === undefined || this.#active.get(root.id) !== root) {
 			throw new Error("Request new_context from the current foreground tool batch.");
 		}
-		if (root.state.kind === "failed") {
+		if (this.#roots.values().some((call) => call.state.kind === "failed")) {
 			throw new Error(
 				"A tool failure or duplicate call in the current foreground batch cancelled the new_context request. Try again in the next turn.",
 			);
