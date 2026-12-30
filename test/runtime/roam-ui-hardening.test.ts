@@ -1,322 +1,353 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { defineFacet } from "@earendil-works/chord";
-import { HostProvider } from "@earendil-works/chord/react";
-import * as api from "@earendil-works/pi-roam/v1";
-import { BROWSER_SKIP, Browser, ids } from "@earendil-works/pi-roam/v1/testing";
+import type { Principal, SessionId } from "@earendil-works/pi-roam/v1";
+import type { Browser } from "@earendil-works/pi-roam/v1/testing";
 import type { NestedCall, ToolCall } from "@earendil-works/pi-roam/v1/web/transcript";
-import { build, transformSync } from "esbuild";
-import { createElement, type ReactNode } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { messages } from "../../roam/messages.ts";
+import type { ReactNode } from "react";
+import { peerSkipReason, versionAtLeast } from "../pi-loader.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const ROAM = join(ROOT, "roam");
-const roamUrl = pathToFileURL(`${ROAM}/`).href;
-const jsx = registerHooks({
-	load(url, context, next) {
-		if (url.startsWith(roamUrl) && url.endsWith(".tsx")) {
-			const sourcefile = fileURLToPath(url);
-			return {
-				format: "module",
-				shortCircuit: true,
-				source: transformSync(readFileSync(sourcefile, "utf8"), {
-					loader: "tsx",
-					jsx: "automatic",
-					sourcefile,
-				}).code,
-			};
-		}
-		if (url.startsWith(roamUrl) && url.endsWith(".module.css")) {
-			return {
-				format: "module",
-				shortCircuit: true,
-				source: "export default new Proxy({}, {get: (_, name) => name});",
-			};
-		}
-		return next(url, context);
-	},
-});
-const { notesRoute } = await import("../../roam/notes-pane.tsx");
-const { budgetCard, historyCard, notesCard } = await import("../../roam/tool-cards.tsx");
-const { CheckpointReminder } = await import("../../roam/web.tsx");
-jsx.deregister();
 
-const session = ids.session("12345678-1234-4234-8234-123456789012");
-const ctx = api.BACKGROUND_CONTEXT;
-const principal: api.Principal = { kind: "worker", session };
-const host = api.createHost({
-	address: api.Session({ session }),
-	principal,
-	onError: (error) => assert.fail(JSON.stringify(error)),
-});
-const wording = (translations: typeof messages.translations) =>
-	defineFacet((_registry, self) => self.contribute(api.Translations, translations));
-const loaded = await host.load(
-	[
-		{ name: "translations", facet: api.translationsFacet() },
-		{ name: "pi.things", facet: wording(api.thingsMessages.translations) },
-		{ name: "posthorse", facet: wording(messages.translations) },
-	],
-	ctx,
-);
-assert.deepEqual(loaded.failed, []);
-const translations = (await host.registry(api.Translations, ctx)).value;
-const language = api.createLanguage("en", translations, (error) =>
-	assert.fail(JSON.stringify(error)),
-);
-api.hostLanguage(host).set(language);
-
-function render(node: ReactNode): string {
-	return renderToStaticMarkup(createElement(HostProvider, { host, children: node }));
-}
-
-function call(name: string, output: string, args: Record<string, string | number> = {}): ToolCall {
-	return {
-		session,
-		name,
-		args: { kind: "object", value: args },
-		status: "done",
-		toolCall: "call",
-		output,
-		images: [],
-		diagnostics: [],
-	};
-}
-
-const cases: Promise<void>[] = [];
-function check(name: string, run: (context: TestContext) => void | Promise<void>): void {
-	cases.push(test(name, run));
-}
-
-const noteDetail = notesCard.detail;
-const budgetDetail = budgetCard.detail;
-const historyCallDetail = historyCard.callDetail;
-assert.ok(noteDetail && budgetDetail && historyCallDetail);
-
-check("R2-179: malformed route segments cannot masquerade as a known notes route", () => {
-	for (const segments of [
-		[".posthorse-notes-invalid", "task.md"],
-		[".posthorse-notes-"],
-		[".posthorse-notes-2", "../bad.md"],
-		["folder", "", "task.md"],
-		["folder/task.md"],
-		[".forks", "task.md"],
-		["a\\b"],
-		["\uD800"],
-	]) {
-		assert.equal(notesRoute.parse(segments), undefined, JSON.stringify(segments));
-	}
-	assert.deepEqual(notesRoute.parse([]), { value: undefined, inner: [] });
-	assert.deepEqual(notesRoute.parse([".posthorse-notes-2"]), {
-		value: { conversation: "2" },
-		inner: [],
+async function loadViews() {
+	const { registerHooks } = await import("node:module");
+	const { transformSync } = await import("esbuild");
+	const roamUrl = pathToFileURL(`${ROAM}/`).href;
+	const jsx = registerHooks({
+		load(url, context, next) {
+			if (url.startsWith(roamUrl) && url.endsWith(".tsx")) {
+				const sourcefile = fileURLToPath(url);
+				return {
+					format: "module",
+					shortCircuit: true,
+					source: transformSync(readFileSync(sourcefile, "utf8"), {
+						loader: "tsx",
+						jsx: "automatic",
+						sourcefile,
+					}).code,
+				};
+			}
+			if (url.startsWith(roamUrl) && url.endsWith(".module.css")) {
+				return {
+					format: "module",
+					shortCircuit: true,
+					source: "export default new Proxy({}, {get: (_, name) => name});",
+				};
+			}
+			return next(url, context);
+		},
 	});
-	const valid = [".posthorse-notes-2", "folder", "task.md"];
-	assert.deepEqual(notesRoute.format(notesRoute.parse(valid)?.value), valid);
-});
+	try {
+		const { notesRoute } = await import("../../roam/notes-pane.tsx");
+		const { budgetCard, historyCard, notesCard } = await import("../../roam/tool-cards.tsx");
+		const { CheckpointReminder } = await import("../../roam/web.tsx");
+		return { notesRoute, budgetCard, historyCard, notesCard, CheckpointReminder };
+	} finally {
+		jsx.deregister();
+	}
+}
 
-check("R2-184 and R2-185: a named note reminder omits invalid usage", () => {
-	const reminder = (tokens: number, contextWindow: number) =>
-		createElement(CheckpointReminder, {
-			key: tokens,
-			entry: {
-				data: { text: "[posthorse] Keep task notes current", tokens, contextWindow },
-			},
-		});
-	for (const [used, window] of [
-		[NaN, 10],
-		[Infinity, 10],
-		[-1, 10],
-		[1, 0],
-		[1, Infinity],
-		[1e308, 1],
-	]) {
-		assert.doesNotMatch(render(reminder(used ?? NaN, window ?? NaN)), /context window used/u);
-	}
-	const html = render([reminder(7200, 10_000), reminder(0, 10_000)]);
-	const labels = [...html.matchAll(/role="note" aria-labelledby="([^"]+)"/gu)].map(
-		(match) => match[1],
+async function checkCards(t: TestContext, session: SessionId): Promise<void> {
+	const api = await import("@earendil-works/pi-roam/v1");
+	const { defineFacet } = await import("@earendil-works/chord");
+	const { HostProvider } = await import("@earendil-works/chord/react");
+	const { createElement } = await import("react");
+	const { renderToStaticMarkup } = await import("react-dom/server");
+	const { messages } = await import("../../roam/messages.ts");
+	const { notesRoute, budgetCard, historyCard, notesCard, CheckpointReminder } =
+		await loadViews();
+	const ctx = api.BACKGROUND_CONTEXT;
+	const principal: Principal = { kind: "worker", session };
+	const host = api.createHost({
+		address: api.Session({ session }),
+		principal,
+		onError: (error) => assert.fail(JSON.stringify(error)),
+	});
+	const wording = (translations: typeof messages.translations) =>
+		defineFacet((_registry, self) => self.contribute(api.Translations, translations));
+	const loaded = await host.load(
+		[
+			{ name: "translations", facet: api.translationsFacet() },
+			{ name: "pi.things", facet: wording(api.thingsMessages.translations) },
+			{ name: "posthorse", facet: wording(messages.translations) },
+		],
+		ctx,
 	);
-	assert.equal(new Set(labels).size, 2);
-	for (const label of labels) {
-		assert.ok(html.includes(`<strong id="${label ?? ""}">Task-note reminder</strong>`));
-	}
-	assert.match(
-		html,
-		/72% of context window used.*Keep task notes current.*0% of context window used/su,
-	);
-});
-
-check("R2-186: invalid counts, versions, and partial note offsets remain unformatted", () => {
-	for (const raw of [",", "9".repeat(310), "9007199254740992"]) {
-		const html = render(
-			createElement(noteDetail, {
-				call: call("notes", `- task.md (v1, ${raw} bytes)`, { op: "list" }),
-			}),
-		);
-		assert.ok(html.includes(`(v1, ${raw} bytes)`));
-		const budgetHtml = render(
-			createElement(budgetDetail, {
-				call: call("get_context_remaining", `Active context usage: ${raw}`),
-			}),
-		);
-		assert.match(budgetHtml, /Active context usage:/u);
-	}
-	assert.match(
-		render(
-			createElement(noteDetail, {
-				call: call("notes", "- task.md (v9007199254740992, 10 bytes)", { op: "list" }),
-			}),
-		),
-		/\(v9007199254740992, 10 bytes\)/u,
-	);
-	const read = (offset: number) =>
-		render(
-			createElement(noteDetail, {
-				call: call("notes", "File: task.txt (v1, 4 bytes)\nread", {
-					op: "read",
-					path: "task.txt",
-					offset,
-				}),
-			}),
-		);
-	for (const offset of [0, 1.5, Infinity, Number.MAX_SAFE_INTEGER, 1e20]) {
-		assert.doesNotMatch(read(offset), /Partial read/u);
-	}
-	assert.match(read(42), /Partial read: characters 43–46/u);
-});
-
-check("R2-187: notes list preserves legacy rows and unrecognized output", () => {
-	const detail = (op: string, output: string) =>
-		render(createElement(noteDetail, { call: call("notes", output, { op }) }));
-	assert.match(
-		detail("list", "- task.md (v3, 13 bytes)\n- legacy row"),
-		/<li[^>]*>legacy row<\/li>/u,
-	);
-	for (const op of ["list", "search"]) {
-		assert.match(detail(op, "Unexpected response"), /Unexpected response/u);
-		assert.doesNotMatch(detail(op, "Unexpected response"), /No task notes|No matching notes/u);
-	}
-});
-
-check("R2-187: canonical empty notes receipts are localized in German", () => {
-	const activeLanguage = api.hostLanguage(host);
-	const german = api.createLanguage("de", translations, (error) =>
+	assert.deepEqual(loaded.failed, []);
+	const translations = (await host.registry(api.Translations, ctx)).value;
+	const language = api.createLanguage("en", translations, (error) =>
 		assert.fail(JSON.stringify(error)),
 	);
-	const detail = (op: "list" | "search", output: string) =>
-		render(createElement(noteDetail, { call: call("notes", output, { op }) }));
-	activeLanguage.set(german);
-	try {
-		assert.match(detail("list", "No notes."), /Noch keine Aufgabennotizen/u);
-		assert.match(detail("search", 'No notes match "foo".'), /Keine passenden Notizen/u);
-		assert.match(detail("search", 'No notes match "foo\n- bar".'), /Keine passenden Notizen/u);
-		assert.match(detail("list", "No notes under project."), /No notes under project\./u);
-		assert.match(
-			detail("search", "No matches at offset 15 (3 total)."),
-			/No matches at offset 15 \(3 total\)\./u,
-		);
-	} finally {
-		activeLanguage.set(language);
+	api.hostLanguage(host).set(language);
+
+	function render(node: ReactNode): string {
+		return renderToStaticMarkup(createElement(HostProvider, { host, children: node }));
 	}
-});
 
-check("R2-188: script history inputs and otherwise empty failures are visible", () => {
-	for (const args of [
-		{ op: "search", query: "deploy" },
-		{ op: "read", id: "#42" },
-	]) {
-		const nested: NestedCall = { ...call("history", "", args), depth: 1 };
-		assert.match(
-			render(createElement(historyCallDetail, { call: nested })),
-			/(?:Searched history for deploy|Read history entry #42).*Result isn’t kept for script calls/su,
-		);
+	function call(
+		name: string,
+		output: string,
+		args: Record<string, string | number> = {},
+	): ToolCall {
+		return {
+			session,
+			name,
+			args: { kind: "object", value: args },
+			status: "done",
+			toolCall: "call",
+			output,
+			images: [],
+			diagnostics: [],
+		};
 	}
-	const failed = (diagnostics: ToolCall["diagnostics"]) =>
-		render(
-			createElement(noteDetail, {
-				call: { ...call("notes", ""), status: "interrupted", diagnostics },
-			}),
+
+	const cases: Promise<void>[] = [];
+	function check(name: string, run: (context: TestContext) => void | Promise<void>): void {
+		cases.push(t.test(name, run));
+	}
+
+	const noteDetail = notesCard.detail;
+	const budgetDetail = budgetCard.detail;
+	const historyCallDetail = historyCard.callDetail;
+	assert.ok(noteDetail && budgetDetail && historyCallDetail);
+
+	check("R2-179: malformed route segments cannot masquerade as a known notes route", () => {
+		for (const segments of [
+			[".posthorse-notes-invalid", "task.md"],
+			[".posthorse-notes-"],
+			[".posthorse-notes-2", "../bad.md"],
+			["folder", "", "task.md"],
+			["folder/task.md"],
+			[".forks", "task.md"],
+			["a\\b"],
+			["\uD800"],
+		]) {
+			assert.equal(notesRoute.parse(segments), undefined, JSON.stringify(segments));
+		}
+		assert.deepEqual(notesRoute.parse([]), { value: undefined, inner: [] });
+		assert.deepEqual(notesRoute.parse([".posthorse-notes-2"]), {
+			value: { conversation: "2" },
+			inner: [],
+		});
+		const valid = [".posthorse-notes-2", "folder", "task.md"];
+		assert.deepEqual(notesRoute.format(notesRoute.parse(valid)?.value), valid);
+	});
+
+	check("R2-184 and R2-185: a named note reminder omits invalid usage", () => {
+		const reminder = (tokens: number, contextWindow: number) =>
+			createElement(CheckpointReminder, {
+				key: tokens,
+				entry: {
+					data: { text: "[posthorse] Keep task notes current", tokens, contextWindow },
+				},
+			});
+		for (const [used, window] of [
+			[NaN, 10],
+			[Infinity, 10],
+			[-1, 10],
+			[1, 0],
+			[1, Infinity],
+			[1e308, 1],
+		]) {
+			assert.doesNotMatch(
+				render(reminder(used ?? NaN, window ?? NaN)),
+				/context window used/u,
+			);
+		}
+		const html = render([reminder(7200, 10_000), reminder(0, 10_000)]);
+		const labels = [...html.matchAll(/role="note" aria-labelledby="([^"]+)"/gu)].map(
+			(match) => match[1],
 		);
-	assert.match(
-		failed([
-			{ severity: "warn", message: "Partial failure" },
-			{ severity: "info", message: "Try again" },
-		]),
-		/role="alert">Partial failure\nTry again/u,
-	);
-	assert.match(
-		failed([{ severity: "warn", message: " " }]),
-		/role="alert">Something went wrong\./u,
-	);
-});
-
-check("R2-188: a settled history call keeps its subject when arguments are cut", () => {
-	const nested: NestedCall = {
-		...call("history", ""),
-		depth: 1,
-		args: { kind: "cut", text: '{"op":"search","query":' },
-		subject: { op: "search", query: "deploy logs" },
-	};
-	const html = render(createElement(historyCallDetail, { call: nested }));
-	assert.match(html, /Searched history for deploy logs/u);
-	assert.match(html, /role="status">Arguments were truncated\./u);
-	assert.match(html, /role="status">Result isn’t kept for script calls/u);
-});
-
-check("R2-189: meters expose their denominator, including an exhausted zero budget", () => {
-	const detail = (output: string) =>
-		render(createElement(budgetDetail, { call: call("get_context_remaining", output) }));
-	assert.match(detail("Remaining tokens: 6,000"), /Remaining tokens: 6,000/u);
-	assert.match(detail("Context capacity: 1,000 tokens"), /Context capacity: 1,000 tokens/u);
-	const base = "Context capacity: 1,000 tokens\nActive context usage: 290 tokens";
-	assert.match(detail(base), /aria-valuetext="29%"[^>]*aria-label="29% of context window used"/u);
-	assert.match(
-		detail(`${base}\nRollover line: 1 tokens`),
-		/aria-valuetext="100%"[^>]*aria-label="100% of usable budget used"/u,
-	);
-	assert.match(
-		detail("Active context usage: 0 tokens\nRollover line: 1 tokens"),
-		/aria-label="0% of usable budget used"/u,
-	);
-});
-
-check("R2-189: a known rollover line stays structured with unknown usage", () => {
-	const detail = (output: string) =>
-		render(createElement(budgetDetail, { call: call("get_context_remaining", output) }));
-	const html = detail(
-		"Context capacity: 200,000 tokens\nActive context usage: unknown\nRollover line: 183,617 tokens",
-	);
-	assert.match(html, /<dt[^>]*>Used<\/dt><dd>Unknown<\/dd>/u);
-	assert.match(html, /<dt[^>]*>Usable budget<\/dt><dd>183,616 tokens<\/dd>/u);
-	assert.match(html, /<dt[^>]*>Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
-	const partial = detail("Remaining tokens: 6,000");
-	assert.match(partial, />Remaining tokens: 6,000</u);
-	assert.doesNotMatch(partial, /<dl\b/u);
-});
-
-check(
-	"R2-195: Roam documentation names the conditional card rows and live configuration",
-	async () => {
-		const readme = await readFile(join(ROAM, "README.md"), "utf8");
-		assert.match(readme, /both the token limit and the budget share/u);
-		assert.match(readme, /JSONC.*admin layer/u);
-		assert.match(readme, /\(`history`\).*\(`new_context`\)/u);
-		assert.match(readme, /\*\*Escape\*\*/u);
+		assert.equal(new Set(labels).size, 2);
+		for (const label of labels) {
+			assert.ok(html.includes(`<strong id="${label ?? ""}">Task-note reminder</strong>`));
+		}
 		assert.match(
-			readme,
-			/rows appear when automatic rollover is enabled and the budget is known/u,
+			html,
+			/72% of context window used.*Keep task notes current.*0% of context window used/su,
 		);
-		assert.match(readme, /Turning on `proactiveNewContext`.*`new_context`/u);
-	},
-);
+	});
+
+	check("R2-186: invalid counts, versions, and partial note offsets remain unformatted", () => {
+		for (const raw of [",", "9".repeat(310), "9007199254740992"]) {
+			const html = render(
+				createElement(noteDetail, {
+					call: call("notes", `- task.md (v1, ${raw} bytes)`, { op: "list" }),
+				}),
+			);
+			assert.ok(html.includes(`(v1, ${raw} bytes)`));
+			const budgetHtml = render(
+				createElement(budgetDetail, {
+					call: call("get_context_remaining", `Active context usage: ${raw}`),
+				}),
+			);
+			assert.match(budgetHtml, /Active context usage:/u);
+		}
+		assert.match(
+			render(
+				createElement(noteDetail, {
+					call: call("notes", "- task.md (v9007199254740992, 10 bytes)", { op: "list" }),
+				}),
+			),
+			/\(v9007199254740992, 10 bytes\)/u,
+		);
+		const read = (offset: number) =>
+			render(
+				createElement(noteDetail, {
+					call: call("notes", "File: task.txt (v1, 4 bytes)\nread", {
+						op: "read",
+						path: "task.txt",
+						offset,
+					}),
+				}),
+			);
+		for (const offset of [0, 1.5, Infinity, Number.MAX_SAFE_INTEGER, 1e20]) {
+			assert.doesNotMatch(read(offset), /Partial read/u);
+		}
+		assert.match(read(42), /Partial read: characters 43–46/u);
+	});
+
+	check("R2-187: notes list preserves legacy rows and unrecognized output", () => {
+		const detail = (op: string, output: string) =>
+			render(createElement(noteDetail, { call: call("notes", output, { op }) }));
+		assert.match(
+			detail("list", "- task.md (v3, 13 bytes)\n- legacy row"),
+			/<li[^>]*>legacy row<\/li>/u,
+		);
+		for (const op of ["list", "search"]) {
+			assert.match(detail(op, "Unexpected response"), /Unexpected response/u);
+			assert.doesNotMatch(
+				detail(op, "Unexpected response"),
+				/No task notes|No matching notes/u,
+			);
+		}
+	});
+
+	check("R2-187: canonical empty notes receipts are localized in German", () => {
+		const activeLanguage = api.hostLanguage(host);
+		const german = api.createLanguage("de", translations, (error) =>
+			assert.fail(JSON.stringify(error)),
+		);
+		const detail = (op: "list" | "search", output: string) =>
+			render(createElement(noteDetail, { call: call("notes", output, { op }) }));
+		activeLanguage.set(german);
+		try {
+			assert.match(detail("list", "No notes."), /Noch keine Aufgabennotizen/u);
+			assert.match(detail("search", 'No notes match "foo".'), /Keine passenden Notizen/u);
+			assert.match(
+				detail("search", 'No notes match "foo\n- bar".'),
+				/Keine passenden Notizen/u,
+			);
+			assert.match(detail("list", "No notes under project."), /No notes under project\./u);
+			assert.match(
+				detail("search", "No matches at offset 15 (3 total)."),
+				/No matches at offset 15 \(3 total\)\./u,
+			);
+		} finally {
+			activeLanguage.set(language);
+		}
+	});
+
+	check("R2-188: script history inputs and otherwise empty failures are visible", () => {
+		for (const args of [
+			{ op: "search", query: "deploy" },
+			{ op: "read", id: "#42" },
+		]) {
+			const nested: NestedCall = { ...call("history", "", args), depth: 1 };
+			assert.match(
+				render(createElement(historyCallDetail, { call: nested })),
+				/(?:Searched history for deploy|Read history entry #42).*Result isn’t kept for script calls/su,
+			);
+		}
+		const failed = (diagnostics: ToolCall["diagnostics"]) =>
+			render(
+				createElement(noteDetail, {
+					call: { ...call("notes", ""), status: "interrupted", diagnostics },
+				}),
+			);
+		assert.match(
+			failed([
+				{ severity: "warn", message: "Partial failure" },
+				{ severity: "info", message: "Try again" },
+			]),
+			/role="alert">Partial failure\nTry again/u,
+		);
+		assert.match(
+			failed([{ severity: "warn", message: " " }]),
+			/role="alert">Something went wrong\./u,
+		);
+	});
+
+	check("R2-188: a settled history call keeps its subject when arguments are cut", () => {
+		const nested: NestedCall = {
+			...call("history", ""),
+			depth: 1,
+			args: { kind: "cut", text: '{"op":"search","query":' },
+			subject: { op: "search", query: "deploy logs" },
+		};
+		const html = render(createElement(historyCallDetail, { call: nested }));
+		assert.match(html, /Searched history for deploy logs/u);
+		assert.match(html, /role="status">Arguments were truncated\./u);
+		assert.match(html, /role="status">Result isn’t kept for script calls/u);
+	});
+
+	check("R2-189: meters expose their denominator, including an exhausted zero budget", () => {
+		const detail = (output: string) =>
+			render(createElement(budgetDetail, { call: call("get_context_remaining", output) }));
+		assert.match(detail("Remaining tokens: 6,000"), /Remaining tokens: 6,000/u);
+		assert.match(detail("Context capacity: 1,000 tokens"), /Context capacity: 1,000 tokens/u);
+		const base = "Context capacity: 1,000 tokens\nActive context usage: 290 tokens";
+		assert.match(
+			detail(base),
+			/aria-valuetext="29%"[^>]*aria-label="29% of context window used"/u,
+		);
+		assert.match(
+			detail(`${base}\nRollover line: 1 tokens`),
+			/aria-valuetext="100%"[^>]*aria-label="100% of usable budget used"/u,
+		);
+		assert.match(
+			detail("Active context usage: 0 tokens\nRollover line: 1 tokens"),
+			/aria-label="0% of usable budget used"/u,
+		);
+	});
+
+	check("R2-189: a known rollover line stays structured with unknown usage", () => {
+		const detail = (output: string) =>
+			render(createElement(budgetDetail, { call: call("get_context_remaining", output) }));
+		const html = detail(
+			"Context capacity: 200,000 tokens\nActive context usage: unknown\nRollover line: 183,617 tokens",
+		);
+		assert.match(html, /<dt[^>]*>Used<\/dt><dd>Unknown<\/dd>/u);
+		assert.match(html, /<dt[^>]*>Usable budget<\/dt><dd>183,616 tokens<\/dd>/u);
+		assert.match(html, /<dt[^>]*>Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
+		const partial = detail("Remaining tokens: 6,000");
+		assert.match(partial, />Remaining tokens: 6,000</u);
+		assert.doesNotMatch(partial, /<dl\b/u);
+	});
+
+	check(
+		"R2-195: Roam documentation names the conditional card rows and live configuration",
+		async () => {
+			const readme = await readFile(join(ROAM, "README.md"), "utf8");
+			assert.match(readme, /both the token limit and the budget share/u);
+			assert.match(readme, /JSONC.*admin layer/u);
+			assert.match(readme, /\(`history`\).*\(`new_context`\)/u);
+			assert.match(readme, /\*\*Escape\*\*/u);
+			assert.match(
+				readme,
+				/rows appear when automatic rollover is enabled and the budget is known/u,
+			);
+			assert.match(readme, /Turning on `proactiveNewContext`.*`new_context`/u);
+		},
+	);
+
+	await Promise.allSettled(cases);
+}
 
 // Replace only the owning host's data and row/command adapters. Render the actual
 // Posthorse components, Roam actions and translations, and Elanor controls in Chromium.
@@ -477,6 +508,7 @@ void start();
 `;
 
 async function openBrowserFixture(browser: Browser, dir: string): Promise<void> {
+	const { build } = await import("esbuild");
 	await build({
 		stdin: { contents: BROWSER_ENTRY, resolveDir: ROOT, sourcefile: "fixture.js" },
 		bundle: true,
@@ -822,43 +854,57 @@ async function layouts(browser: Browser): Promise<void> {
 	}
 }
 
-cases.push(
-	test("Roam UI interactions in Chromium", { skip: BROWSER_SKIP, timeout: 45_000 }, async (t) => {
-		const dir = await mkdtemp(join(tmpdir(), "posthorse-ui-hardening-"));
-		try {
-			const browser = await Browser.start();
+await test("Roam UI hardening", async (suite) => {
+	if (!versionAtLeast(process.versions.node, 26, 15, 1)) {
+		suite.skip(`pi-roam requires Node >= 26.15.1 (running ${process.versions.node}).`);
+		return;
+	}
+	if (peerSkipReason !== undefined) {
+		suite.skip(peerSkipReason);
+		return;
+	}
+	const { BROWSER_SKIP, Browser, ids } = await import("@earendil-works/pi-roam/v1/testing");
+	await checkCards(suite, ids.session("12345678-1234-4234-8234-123456789012"));
+	await suite.test(
+		"Roam UI interactions in Chromium",
+		{ skip: BROWSER_SKIP, timeout: 45_000 },
+		async (t) => {
+			const dir = await mkdtemp(join(tmpdir(), "posthorse-ui-hardening-"));
 			try {
-				await openBrowserFixture(browser, dir);
-				await t.test("R2-181: focus and Escape survive resizing in either direction", () =>
-					notesResize(browser),
-				);
-				await t.test(
-					"R2-178 and R2-180: notes rekey, recover focus, and return to a surviving neighbor",
-					() => notesLive(browser),
-				);
-				await t.test(
-					"R2-182 and R2-183: open context choices update permissions, locale, target, and pending state",
-					() => contextChoices(browser),
-				);
-				await t.test(
-					"R2-190 and R2-191: saves and resets preserve focus and scope busy and error states",
-					() => saveSettings(browser),
-				);
-				await t.test(
-					"R2-192: Make previews valid drafts, avoids duplicate errors, and reloads overrides",
-					() => makeSettings(browser),
-				);
-				await t.test(
-					"R2-193 and R2-194: settings and notes scroll and reflow in the available space",
-					() => layouts(browser),
-				);
-				assert.deepEqual(browser.errors, []);
+				const browser = await Browser.start();
+				try {
+					await openBrowserFixture(browser, dir);
+					await t.test(
+						"R2-181: focus and Escape survive resizing in either direction",
+						() => notesResize(browser),
+					);
+					await t.test(
+						"R2-178 and R2-180: notes rekey, recover focus, and return to a surviving neighbor",
+						() => notesLive(browser),
+					);
+					await t.test(
+						"R2-182 and R2-183: open context choices update permissions, locale, target, and pending state",
+						() => contextChoices(browser),
+					);
+					await t.test(
+						"R2-190 and R2-191: saves and resets preserve focus and scope busy and error states",
+						() => saveSettings(browser),
+					);
+					await t.test(
+						"R2-192: Make previews valid drafts, avoids duplicate errors, and reloads overrides",
+						() => makeSettings(browser),
+					);
+					await t.test(
+						"R2-193 and R2-194: settings and notes scroll and reflow in the available space",
+						() => layouts(browser),
+					);
+					assert.deepEqual(browser.errors, []);
+				} finally {
+					await browser.close();
+				}
 			} finally {
-				await browser.close();
+				await rm(dir, { recursive: true, force: true });
 			}
-		} finally {
-			await rm(dir, { recursive: true, force: true });
-		}
-	}),
-);
-await Promise.allSettled(cases);
+		},
+	);
+});
