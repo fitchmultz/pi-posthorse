@@ -72,7 +72,6 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 			timestamp: optionalString(value.timestamp),
 			message: messageFrom(value.message),
 			summary: optionalString(value.summary),
-			providerSummary: value.providerSummary,
 			customType: optionalString(value.customType),
 			content: value.content,
 			details: value.details,

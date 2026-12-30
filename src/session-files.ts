@@ -62,8 +62,6 @@ const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string
 	["owner answer", [NESTED_QUESTION_TYPE]],
 	["context only", [NESTED_QUESTION_TYPE]],
 	["excluded from model context by pi", ['"excludeFromContext"']],
-	["provider summary: prefix", ['"providerSummary"']],
-	["provider summary: window (encrypted content)", ['"providerSummary"']],
 	...MEDIA_TYPES.map(([label, needle]) => [label, [needle]] as const),
 	["unknown type", MEDIA_NEEDLES],
 	["unknown", ['"custom_message"']],

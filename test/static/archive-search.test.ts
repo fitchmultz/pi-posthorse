@@ -25,7 +25,6 @@ import { shortKey } from "../../src/message-text.ts";
 import { PageReservations } from "../../src/paging.ts";
 import { ripgrepArgumentBudget } from "../../src/paths.ts";
 import { needleLines, prefilterNeedles, sessionWindowEntries } from "../../src/session-files.ts";
-import { parseSessionLine } from "../../src/session-lines.ts";
 import { branchContext, run, setup, toolText } from "../posthorse-helpers.ts";
 
 const hasRipgrep = spawnSync("rg", ["--version"], { timeout: 5_000 }).status === 0;
@@ -871,31 +870,6 @@ await test("ripgrep measures POSIX arguments in bytes and never launches when fl
 		assert.deepEqual([...selected], [[file, undefined]]);
 	}
 	assert.equal(spawns, 0);
-});
-
-await test("archived compaction and branch summaries preserve provider summary metadata", () => {
-	const prefix = { block: { type: "compaction", content: "A short summary." } };
-	const window = { block: { type: "compaction", encrypted_content: "opaque" } };
-	assert.deepEqual(
-		parseSessionLine(JSON.stringify({ type: "compaction", providerSummary: prefix }))
-			?.providerSummary,
-		prefix,
-	);
-	assert.deepEqual(
-		parseSessionLine(JSON.stringify({ type: "branch_summary", providerSummary: window }))
-			?.providerSummary,
-		window,
-	);
-});
-
-await test("generated provider summary labels prefilter on the archived metadata field", () => {
-	for (const query of [
-		"provider summary",
-		"provider summary: prefix",
-		"provider summary: window (encrypted content)",
-	]) {
-		assert.equal(prefilterNeedles(query)?.includes('"providerSummary"'), true, query);
-	}
 });
 
 await test("archive prefilters preserve escaped text and whitespace-formatted label matches", async (t) => {
