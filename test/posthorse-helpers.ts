@@ -434,9 +434,7 @@ export function automaticResult(
 				getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
 				// Notes scan journal metadata independently of Pi's compaction branch.
 				getEntries: () => branchEntries,
-				getBranch: () => {
-					throw new Error("Use compaction event history");
-				},
+				getBranch: () => branchEntries,
 				buildSessionProjection: () => ({ entries }),
 			},
 		},
