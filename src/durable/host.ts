@@ -1,7 +1,8 @@
 import type { Api, Message, Model, Models, SystemMessage } from "@earendil-works/pi-ai";
 import type {
 	Agent,
-	CompactionSettings,
+	ContextEdit,
+	EntryId,
 	EntryRecord,
 	JsonObject,
 	ToolRegistration,
@@ -17,7 +18,108 @@ import type {
 	NegotiatedPosthorseComposition,
 	PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
-import type { DeferredPayload, DurableMessage, PosthorseDurablePrimitives } from "./types.ts";
+import type {
+	CompactionFallback,
+	CompactionProviderSummary,
+	DeferredPayload,
+	DurableMessage,
+	PosthorseDurableOptions,
+	PosthorseDurablePrimitives,
+} from "./types.ts";
+
+const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
+
+export function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): void {
+	for (const edit of entry.edits?.toReversed() ?? []) {
+		if (!edits.has(edit.target)) {
+			edits.set(edit.target, edit);
+		}
+	}
+}
+
+export function applyEntryContribution(
+	entry: EntryRecord,
+	edit: ContextEdit | undefined,
+): readonly DurableMessage[] {
+	if (edit?.action === "omit") {
+		return [];
+	}
+	const raw = edit?.action === "replace" ? edit.messages : (entry.model ?? []);
+	return raw.filter(
+		(message) => message.role !== "assistant" || !EXCLUDED_STOP_REASONS.has(message.stopReason),
+	);
+}
+
+function earliestToolResults(
+	messages: readonly DurableMessage[],
+	from: number,
+): ReadonlyMap<string, Extract<DurableMessage, { role: "toolResult" }>> {
+	const results = new Map<string, Extract<DurableMessage, { role: "toolResult" }>>();
+	for (let next = from; next < messages.length; next++) {
+		const candidate = messages[next];
+		if (candidate?.role === "assistant") {
+			break;
+		}
+		if (candidate?.role === "toolResult" && !results.has(candidate.toolCallId)) {
+			results.set(candidate.toolCallId, candidate);
+		}
+	}
+	return results;
+}
+
+/** Project Durable's tool exchanges; compacted recovery records omit synthetic missing results. */
+export function pairToolResults(
+	messages: readonly DurableMessage[],
+	includeMissing: boolean,
+	omittedCalls?: ReadonlySet<string>,
+): DurableMessage[] {
+	const paired: DurableMessage[] = [];
+	let activeCalls = new Set<string>();
+	for (const [index, message] of messages.entries()) {
+		if (message.role === "toolResult") {
+			if (
+				omittedCalls !== undefined &&
+				!activeCalls.has(message.toolCallId) &&
+				!omittedCalls.has(message.toolCallId)
+			) {
+				paired.push(message);
+			}
+			continue;
+		}
+		paired.push(message);
+		if (message.role !== "assistant") {
+			continue;
+		}
+		const calls = message.content.filter((block) => block.type === "toolCall");
+		activeCalls = new Set(calls.map((call) => call.id));
+		if (calls.length === 0) {
+			continue;
+		}
+		const results = earliestToolResults(messages, index + 1);
+		for (const call of calls) {
+			const result = results.get(call.id);
+			if (result !== undefined) {
+				paired.push(result);
+			} else if (includeMissing) {
+				paired.push({
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [
+						{
+							type: "text",
+							text: "Tool result unavailable: history ends before this call completed.",
+						},
+					],
+					isError: true,
+					details: { reason: "missing_result" },
+					timestamp: message.timestamp,
+				});
+			}
+		}
+	}
+	return paired;
+}
 
 function isStoredMedia(part: unknown): part is DeferredPayload {
 	return (
@@ -45,7 +147,7 @@ export function forEstimate(message: DurableMessage): Message {
 type ResolvedPolicy = {
 	readonly enabled: boolean;
 	readonly reserveTokens: number;
-	readonly providerSummary: "off" | "auto" | "prefix" | "window";
+	readonly providerSummary: CompactionProviderSummary;
 	readonly softReminder?: unknown;
 };
 
@@ -55,6 +157,7 @@ function isPolicy(value: unknown): value is ResolvedPolicy {
 		typeof value.enabled === "boolean" &&
 		typeof value.reserveTokens === "number" &&
 		Number.isFinite(value.reserveTokens) &&
+		value.reserveTokens >= 0 &&
 		(value.providerSummary === "off" ||
 			value.providerSummary === "auto" ||
 			value.providerSummary === "prefix" ||
@@ -73,7 +176,11 @@ export function hostCompactionPolicy(
 	if (!isRecord(holder)) {
 		return undefined;
 	}
-	const policy: unknown = Reflect.get(holder, "policy");
+	const raw: unknown = Reflect.get(holder, "policy");
+	const policy =
+		isRecord(raw) && raw.providerSummary === undefined
+			? { ...raw, providerSummary: "off" }
+			: raw;
 	if (!isPolicy(policy)) {
 		return;
 	}
@@ -81,8 +188,6 @@ export function hostCompactionPolicy(
 		? { ...policy, providerSummary: "off" }
 		: policy;
 }
-
-type CompactionSettingsOption = CompactionSettings | (() => CompactionSettings | undefined);
 
 function firstDefined<T>(values: readonly (T | undefined)[]): T | undefined {
 	for (const value of values) {
@@ -93,13 +198,13 @@ function firstDefined<T>(values: readonly (T | undefined)[]): T | undefined {
 	return undefined;
 }
 
-function modelOverrideFor(settings: CompactionSettings | undefined, modelKey: string | undefined) {
+function modelOverrideFor(settings: CompactionFallback | undefined, modelKey: string | undefined) {
 	return modelKey === undefined ? undefined : settings?.modelOverrides?.[modelKey];
 }
 
 function resolveCompactionEnabled(
-	conversation: CompactionSettings | undefined,
-	harness: CompactionSettings | undefined,
+	conversation: CompactionFallback | undefined,
+	harness: CompactionFallback | undefined,
 	modelKey: string | undefined,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
@@ -123,23 +228,6 @@ function resolveCompactionEnabled(
 			peer.contextBudget?.enabled,
 		]) ?? true
 	);
-}
-
-function resolveCompactionReserve(
-	conversation: CompactionSettings | undefined,
-	harness: CompactionSettings | undefined,
-	modelKey: string | undefined,
-	peer: PosthorsePeerCapabilitiesV1,
-): number | undefined {
-	const conversationModel = modelOverrideFor(conversation, modelKey);
-	const harnessModel = modelOverrideFor(harness, modelKey);
-	return firstDefined([
-		conversationModel?.reserveTokens,
-		harnessModel?.reserveTokens,
-		conversation?.reserveTokens,
-		harness?.reserveTokens,
-		peer.contextBudget?.reserveTokens,
-	]);
 }
 
 export type DurableCompactionResolution = {
@@ -179,7 +267,7 @@ export function resolveAgentCompaction(
 	agent: Agent<ToolRegistration>,
 	peer: PosthorsePeerCapabilitiesV1,
 	negotiated: NegotiatedPosthorseComposition,
-	configured: CompactionSettingsOption | undefined,
+	configured: PosthorseDurableOptions["compaction"],
 	supportsAuto: boolean | undefined,
 ): DurableCompactionResolution {
 	// A run-pinned policy already includes conversation and model overrides.
@@ -199,9 +287,27 @@ export function resolveAgentCompaction(
 	const harness = typeof configured === "function" ? configured() : configured;
 	const modelKey =
 		agent.model === undefined ? undefined : `${agent.model.provider}/${agent.model.modelId}`;
+	const conversation = agent.compaction;
+	const layers: readonly (CompactionFallback | undefined)[] = [
+		modelOverrideFor(conversation, modelKey),
+		modelOverrideFor(harness, modelKey),
+		conversation,
+		harness,
+	];
+	const enabled = resolveCompactionEnabled(conversation, harness, modelKey, peer, negotiated);
+	const providerSummary = firstDefined(layers.map((layer) => layer?.providerSummary));
 	return {
-		enabled: resolveCompactionEnabled(agent.compaction, harness, modelKey, peer, negotiated),
-		reserveTokens: resolveCompactionReserve(agent.compaction, harness, modelKey, peer),
+		enabled,
+		reserveTokens:
+			firstDefined(layers.map((layer) => layer?.reserveTokens)) ??
+			peer.contextBudget?.reserveTokens,
+		softReminder: firstDefined(layers.map((layer) => layer?.softReminder)),
+		...(enabled &&
+		(providerSummary === "prefix" ||
+			providerSummary === "window" ||
+			(providerSummary === "auto" && supportsAuto === true))
+			? { providerSummary }
+			: {}),
 	};
 }
 
@@ -246,7 +352,7 @@ export function resolveContextWindow(
 	peer: PosthorsePeerCapabilitiesV1,
 	model: Pick<Model<Api>, "contextWindow"> | undefined,
 ): number | undefined {
-	return peer.contextBudget?.contextWindow ?? validContextWindow(model?.contextWindow);
+	return validContextWindow(model?.contextWindow) ?? peer.contextBudget?.contextWindow;
 }
 
 function validReserveTokens(value: number | undefined): number | undefined {
@@ -269,9 +375,9 @@ export function durableBudget(
 			rolloverLine: undefined,
 		};
 	}
-	if (window === undefined) {
+	if (window === undefined || (compaction.reserveTokens !== undefined && reserve === undefined)) {
 		return {
-			contextWindow: undefined,
+			contextWindow: window,
 			reserveTokens: reserve,
 			state: "unknown",
 			usable: undefined,
