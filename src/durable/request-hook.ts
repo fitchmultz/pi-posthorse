@@ -26,13 +26,16 @@ import {
 	type DurableBeforeCompactOptions,
 	type RecoveryComposition,
 } from "./recovery.ts";
+import { attachSoftReminder, reminderStateWeight, type ConsumedReminderState } from "./reminder.ts";
 import {
-	POSTHORSE_REMINDER_ENTRY_KIND,
-	attachSoftReminder,
-	reminderStateWeight,
-	type ConsumedReminderState,
-} from "./reminder.ts";
-import { messageText } from "./tool-support.ts";
+	checkpointsEqual,
+	entryCheckpoint,
+	messageText,
+	requestHeadTag,
+	scanEntriesDeltaSince,
+	type DeltaScanResult,
+	type EntryCheckpoint,
+} from "./tool-support.ts";
 import type {
 	DurableMessage,
 	PosthorseContext,
@@ -42,7 +45,6 @@ import type {
 } from "./types.ts";
 
 const SCAN_PAGE_SIZE = 128;
-const DELTA_PAGE_SIZE = 16;
 const MAX_CACHED_RECOVERIES = 64;
 const MAX_CACHED_RECOVERY_CHARS = 512 * 1024;
 const MAX_CACHED_REMINDER_CHARS = 32 * 1024;
@@ -54,13 +56,6 @@ const STAND_IN_UNAVAILABLE =
 type CachedProviderRecovery = {
 	readonly summary: string;
 	readonly retainedNonSystemCount: number;
-	readonly timestamp: number;
-};
-
-type EntryCheckpoint = {
-	readonly id: EntryId;
-	readonly kind: string;
-	readonly head: EntryId | undefined;
 	readonly timestamp: number;
 };
 
@@ -82,65 +77,6 @@ type ConversationRecoveryState =
 			readonly requestHeadTag: string;
 			readonly lastScanned: EntryCheckpoint;
 	  };
-
-function entryCheckpoint(entry: EntryRecord): EntryCheckpoint {
-	return {
-		id: entry.id,
-		kind: entry.kind,
-		head: entry.head,
-		timestamp: entry.model?.[0]?.timestamp ?? 0,
-	};
-}
-
-function matchesCheckpoint(entry: EntryRecord, checkpoint: EntryCheckpoint): boolean {
-	return (
-		entry.id === checkpoint.id &&
-		entry.kind === checkpoint.kind &&
-		entry.head === checkpoint.head &&
-		(entry.model?.[0]?.timestamp ?? 0) === checkpoint.timestamp
-	);
-}
-
-function checkpointsEqual(left: EntryCheckpoint, right: EntryCheckpoint): boolean {
-	return (
-		left.id === right.id &&
-		left.kind === right.kind &&
-		left.head === right.head &&
-		left.timestamp === right.timestamp
-	);
-}
-
-function compactHash(text: string): string {
-	let h1 = 0x811c9dc5;
-	let h2 = 0x01000193;
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		h1 = Math.imul(h1 ^ code, 0x01000193);
-		h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
-	}
-	return `${text.length.toString(36)}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
-}
-
-function requestHeadTag(messages: readonly Message[]): string {
-	const first = messages[0];
-	if (first?.role === "system") {
-		const ps: unknown = Reflect.get(first, "providerSummary");
-		if (isRecord(ps)) {
-			const block = isRecord(ps.block) ? ps.block : undefined;
-			const body =
-				optionalString(block?.content) ?? optionalString(block?.encrypted_content) ?? "";
-			const ts = typeof ps.timestamp === "number" ? ps.timestamp : 0;
-			return `ps:${optionalString(ps.scope) ?? ""}:${optionalString(ps.cacheIdentity) ?? ""}:${String(ts)}:${compactHash(body)}`;
-		}
-	}
-	for (const message of messages) {
-		if (message.role === "system") {
-			continue;
-		}
-		return `m:${message.role}:${String(message.timestamp)}:${compactHash(messageText(message.content))}`;
-	}
-	return "empty";
-}
 
 function recoveryStateWeight(state: ConversationRecoveryState): number {
 	const base =
@@ -231,10 +167,6 @@ async function findLatestHeadMarker(
 	}
 }
 
-type DeltaScanResult =
-	| { readonly kind: "unchanged"; readonly tip: EntryCheckpoint }
-	| { readonly kind: "rescan" };
-
 function hasHeadAffectingEdit(entry: EntryRecord, headId: EntryId): boolean {
 	return entry.edits?.some((edit) => edit.target <= headId) === true;
 }
@@ -256,46 +188,6 @@ function latestEditForTarget(
 		}
 	}
 	return found;
-}
-
-async function scanEntriesDeltaSince(
-	api: HookApi,
-	checkpoint: EntryCheckpoint,
-	invalidates: (entry: EntryRecord) => boolean,
-	context: PosthorseContext,
-): Promise<DeltaScanResult> {
-	let tipEntry: EntryRecord | undefined;
-	let cursor: Cursor | undefined;
-	for (;;) {
-		const page = await api.entries({ order: "descending" }, DELTA_PAGE_SIZE, cursor, context);
-		if (page.items.length === 0) {
-			return { kind: "rescan" };
-		}
-		for (const entry of page.items) {
-			if (tipEntry === undefined) {
-				tipEntry = entry;
-				if (tipEntry.id < checkpoint.id) {
-					return { kind: "rescan" };
-				}
-			}
-			if (entry.id === checkpoint.id) {
-				if (!matchesCheckpoint(entry, checkpoint)) {
-					return { kind: "rescan" };
-				}
-				return {
-					kind: "unchanged",
-					tip: entry === tipEntry ? checkpoint : entryCheckpoint(tipEntry),
-				};
-			}
-			if (entry.id < checkpoint.id || invalidates(entry)) {
-				return { kind: "rescan" };
-			}
-		}
-		if (page.next === undefined) {
-			return { kind: "rescan" };
-		}
-		cursor = page.next;
-	}
 }
 
 function scanDeltaSince(
@@ -648,19 +540,6 @@ async function buildCachedProviderRecovery(
 	};
 }
 
-function scanReminderDeltaSince(
-	api: HookApi,
-	checkpoint: EntryCheckpoint,
-	context: PosthorseContext,
-): Promise<DeltaScanResult> {
-	return scanEntriesDeltaSince(
-		api,
-		checkpoint,
-		(entry) => entry.kind === POSTHORSE_REMINDER_ENTRY_KIND || entry.head !== undefined,
-		context,
-	);
-}
-
 type ProviderIdentityState = { readonly sessionId?: string };
 
 function createProviderIdentityDoc(primitives: PosthorseDurablePrimitives) {
@@ -994,12 +873,7 @@ export function createBeforeRequestHook(
 					primitives,
 					api,
 					recoveryEnv.consumedReminders,
-					{
-						...loaders,
-						requestHeadTag,
-						entryCheckpoint,
-						scanReminderDelta: scanReminderDeltaSince,
-					},
+					loaders,
 					context,
 				);
 			} catch (error) {

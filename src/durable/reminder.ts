@@ -2,13 +2,18 @@ import type { Message } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
 	Cursor,
-	EntryId,
 	EntryRecord,
 	HookApi,
 	TaskId,
 } from "@earendil-works/pi-durable";
 import type { BoundedCache } from "../bounded-cache.ts";
 import { isRecord, optionalString, POSTHORSE_SOFT_REMINDER_TEXT } from "../core-contracts.ts";
+import {
+	entryCheckpoint,
+	requestHeadTag,
+	scanEntriesDeltaSince,
+	type EntryCheckpoint,
+} from "./tool-support.ts";
 import type { PosthorseContext, PosthorseDurablePrimitives } from "./types.ts";
 
 export const POSTHORSE_REMINDER_ENTRY_KIND = "posthorse.reminder";
@@ -163,17 +168,10 @@ export async function pendingSoftReminderText(
 	}
 }
 
-export type ReminderCheckpoint = {
-	readonly id: EntryId;
-	readonly kind: string;
-	readonly head: EntryId | undefined;
-	readonly timestamp: number;
-};
-
 export type ConsumedReminderState = {
 	readonly key: string;
 	readonly requestHeadTag: string;
-	readonly lastScanned: ReminderCheckpoint;
+	readonly lastScanned: EntryCheckpoint;
 };
 
 export function reminderStateWeight(state: ConsumedReminderState): number {
@@ -201,19 +199,9 @@ export async function attachSoftReminder(
 	primitives: PosthorseDurablePrimitives,
 	api: HookApi,
 	consumedReminders: BoundedCache<string, ConsumedReminderState>,
-	helpers: {
+	loaders: {
 		readonly loadConvKey: () => Promise<string | undefined>;
 		readonly loadComposition: () => Promise<ReminderComposition | undefined>;
-		readonly requestHeadTag: (messages: readonly Message[]) => string;
-		readonly entryCheckpoint: (entry: EntryRecord) => ReminderCheckpoint;
-		readonly scanReminderDelta: (
-			api: HookApi,
-			checkpoint: ReminderCheckpoint,
-			context: PosthorseContext,
-		) => Promise<
-			| { readonly kind: "unchanged"; readonly tip: ReminderCheckpoint }
-			| { readonly kind: "rescan" }
-		>;
 	},
 	context: PosthorseContext,
 ): Promise<readonly Message[]> {
@@ -222,8 +210,8 @@ export async function attachSoftReminder(
 	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
 		return messages;
 	}
-	const convKey = await helpers.loadConvKey();
-	const reqHeadTag = helpers.requestHeadTag(messages);
+	const convKey = await loaders.loadConvKey();
+	const reqHeadTag = requestHeadTag(messages);
 	const consumed = convKey === undefined ? undefined : consumedReminders.get(convKey);
 	if (
 		convKey !== undefined &&
@@ -231,7 +219,12 @@ export async function attachSoftReminder(
 		consumed.key === key &&
 		consumed.requestHeadTag === reqHeadTag
 	) {
-		const delta = await helpers.scanReminderDelta(api, consumed.lastScanned, context);
+		const delta = await scanEntriesDeltaSince(
+			api,
+			consumed.lastScanned,
+			(entry) => entry.kind === POSTHORSE_REMINDER_ENTRY_KIND || entry.head !== undefined,
+			context,
+		);
 		if (delta.kind === "unchanged") {
 			consumedReminders.set(convKey, {
 				key,
@@ -241,7 +234,7 @@ export async function attachSoftReminder(
 			return messages;
 		}
 	}
-	if (!isSoftReminderDeliverable(await helpers.loadComposition())) {
+	if (!isSoftReminderDeliverable(await loaders.loadComposition())) {
 		return messages;
 	}
 	const scan = await pendingSoftReminderText(api, context);
@@ -250,7 +243,7 @@ export async function attachSoftReminder(
 			consumedReminders.set(convKey, {
 				key,
 				requestHeadTag: reqHeadTag,
-				lastScanned: helpers.entryCheckpoint(scan.tipEntry),
+				lastScanned: entryCheckpoint(scan.tipEntry),
 			});
 		}
 		return messages;
