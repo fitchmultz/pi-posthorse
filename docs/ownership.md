@@ -163,9 +163,9 @@ reserves filenames `.posthorse-<lowercase UUID v4>.tmp`, and keyed note mutation
 
 - `.posthorse-append-claim-<targetHash>` is the per-note mutation claim directory and
   `.posthorse-append-key-<sha256>` is the per-key claim directory. Each holds one owner marker
-  (`<pid>-<uuid>` with process start metadata), is acquired from a staged
-  `.posthorse-<uuid>.tmp` directory, and is released by renaming to `.posthorse-<uuid>.tmp`
-  and removing it.
+  (`<pid>-<uuid>` with process start metadata). Acquisition stages a `.staging-<pid>-<uuid>`
+  marker file, creates the claim directory, and renames the marker into it. Release renames
+  the claim directory to `.posthorse-<uuid>.tmp` and removes it.
 - `.posthorse-append-intent-<targetHash>-<sha256>.json` records a keyed mutation's identity,
   canonical target, idempotency key, and pre/post digests before applying it.
 - `.posthorse-append-receipt-<sha256>.json` records the settled `committed` (`appliedAt`) or
@@ -212,8 +212,8 @@ positioned reads, so advancing the iterator does not invalidate it; exhausting o
 the iterator closes the handle. Consume callbacks while that iterator remains open. File handles
 and streams close when their owning operation exits. Archive search subprocesses receive the tool's abort
 signal; cancellation and completion remain owned by the native process API. Archive prefilter
-groups launch concurrently, with a 64 MiB output bound per subprocess rather than a global
-process or memory cap. If filtering fails without cancellation, the full candidate set remains
+groups run up to four subprocesses at a time per search, with a 64 MiB output bound per
+subprocess. If filtering fails without cancellation, the full candidate set remains
 eligible for the regular history reader.
 
 ## Borrowed tool contracts

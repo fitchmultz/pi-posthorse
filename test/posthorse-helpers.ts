@@ -369,8 +369,8 @@ export function turnEnd(
 	handlers: { readonly get: (name: string) => Handler | undefined },
 	context: ContextInput,
 	toolResults: readonly Readonly<Record<string, unknown>>[] = [],
-): void {
-	requireValue(handlers.get("turn_end"))(
+): ReturnType<Handler> {
+	return requireValue(handlers.get("turn_end"))(
 		{
 			message: {
 				role: "assistant",

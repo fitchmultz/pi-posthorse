@@ -8,6 +8,7 @@ import fs, {
 	utimesSync,
 	unlinkSync,
 	mkdirSync,
+	mkdtempDisposableSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
@@ -73,6 +74,7 @@ import {
 	forkFixture,
 	hostFixture,
 	isolateAgentDir,
+	isolateNativeEnvironment,
 	lastToolResult,
 	messageEntry,
 	posthorseBoundaries,
@@ -97,6 +99,10 @@ import { bindingsOf, scopeDirectory, touchRecords } from "../../src/note-scopes.
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { retainSession, runFixtureGit } from "../fixture-files.ts";
+
+const environment = isolateNativeEnvironment();
+// Serial top-level tests can outlive a root test hook. Unwind before the base fixture environment.
+process.prependOnceListener("exit", () => environment.dispose());
 
 const fixture = hostFixture;
 const nextCursor = (text: string) =>
@@ -1411,28 +1417,26 @@ for (const earlyRequest of [true, false]) {
 
 async function loadedHistory(t: TestContext) {
 	t.diagnostic(`native history SDK: ${sdkEntry}`);
-	const cwd = mkdtempSync(join(tmpdir(), "posthorse-history-"));
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
+	const { path: cwd } = cleanup.use(mkdtempDisposableSync(join(tmpdir(), "posthorse-history-")));
 	const evidence = process.env.PI_COMPAT_EVIDENCE_DIR;
 	const managers =
 		evidence !== undefined && evidence !== ""
 			? new Map<string | SessionManager, SessionManager>()
 			: undefined;
+	cleanup.defer(() => {
+		Array.from(managers?.values() ?? []).forEach((manager, index) => {
+			retainSession(cwd, manager, `history-${index}`);
+		});
+	});
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
 		modelsPath: null,
 	});
+	cleanup.defer(() => disposeModelRuntime(modelRuntime));
 	const models = new ModelRegistry(modelRuntime);
 	const model = fauxProvider({ models: [{ id: "offline", contextWindow: 400_000 }] }).getModel();
-	t.after(async () => {
-		try {
-			await disposeModelRuntime(modelRuntime);
-		} finally {
-			Array.from(managers?.values() ?? []).forEach((manager, index) => {
-				retainSession(cwd, manager, `history-${index}`);
-			});
-			rmSync(cwd, { recursive: true, force: true });
-		}
-	});
 	const { extensions, errors, runtime } = await discoverAndLoadExtensions(
 		[fileURLToPath(new URL("../../index.ts", import.meta.url))],
 		cwd,
