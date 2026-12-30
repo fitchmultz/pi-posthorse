@@ -13,6 +13,7 @@ const MAX_RESULT_HEADER_ID_CHARS = 120;
 const MAX_CALL_ARGUMENTS_CHARS = 240;
 const MAX_EXECUTION_ARGUMENTS_CHARS = 160;
 const MAX_ARGUMENTS_ERROR_CHARS = 120;
+const MIN_OUTPUT_EXCERPT_CHARS = 32;
 const MIN_OUTPUT_PRIORITY_CHARS = 300;
 const MIN_ARGS_DISPLAY_CHARS = 48;
 
@@ -159,20 +160,24 @@ export function formatRecoveryBlock(block: RecoveryBlock, limit: number): string
 	if (block.text.length <= limit) {
 		return block.text;
 	}
-	const base = `${block.output}${block.identity}`;
-	if (block.argumentsText === "") {
-		return excerpt(base, limit);
-	}
 	const remaining = limit - block.identity.length;
-	const slack = Math.max(remaining - block.output.length, remaining - MIN_OUTPUT_PRIORITY_CHARS);
-	const argsRoom = Math.min(block.argumentsText.length, slack);
-	let args = "";
-	if (argsRoom >= block.argumentsText.length) {
-		args = block.argumentsText;
-	} else if (argsRoom >= MIN_ARGS_DISPLAY_CHARS) {
-		args = excerpt(block.argumentsText, argsRoom);
+	if (remaining < MIN_OUTPUT_EXCERPT_CHARS) {
+		return excerpt(`${block.output}${block.identity}`, limit);
 	}
-	return `${excerpt(base, limit - args.length)}${args}`;
+	let args = "";
+	if (block.argumentsText !== "") {
+		const slack = Math.max(
+			remaining - block.output.length,
+			remaining - MIN_OUTPUT_PRIORITY_CHARS,
+		);
+		const argsRoom = Math.min(block.argumentsText.length, slack);
+		if (argsRoom >= block.argumentsText.length) {
+			args = block.argumentsText;
+		} else if (argsRoom >= MIN_ARGS_DISPLAY_CHARS) {
+			args = excerpt(block.argumentsText, argsRoom);
+		}
+	}
+	return `${excerpt(block.output, remaining - args.length)}${block.identity}${args}`;
 }
 /** Async receipts may arrive after a response; completion does not establish receipt delivery. */
 export function recoverableToolResults(

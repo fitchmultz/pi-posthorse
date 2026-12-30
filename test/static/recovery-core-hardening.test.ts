@@ -1101,6 +1101,69 @@ await test("R2-247..R2-250 (L3-HE-16..18, L3-DS-02, L3-DS-09, L3-DS-10): tool re
 		);
 	}
 
+	// 3 orphaned bash failures (33-char call IDs, 700-char outputs ending FATAL_0/1/2) at maxChars=1400.
+	const threeCallIds = [0, 1, 2].map((i) => `call_${String(i).padStart(28, "0")}`);
+	const threeOrphanHandoff = recover(
+		[
+			owner("u-3o", "Check errors."),
+			...threeCallIds.map((callId, i): EntryLike => ({
+				type: "message",
+				id: `o${i}`,
+				message: {
+					role: "toolResult",
+					toolCallId: callId,
+					toolName: "bash",
+					isError: true,
+					content: `${"Z".repeat(692)} FATAL_${i}`,
+				},
+			})),
+		],
+		{ maxChars: 1_400, registered: false },
+	).handoff;
+	for (const [i, callId] of threeCallIds.entries()) {
+		assert.ok(threeOrphanHandoff.includes(`FATAL_${i}`), threeOrphanHandoff);
+		assert.ok(threeOrphanHandoff.includes(`Call ID: ${callId}`), threeOrphanHandoff);
+	}
+	assert.equal(threeOrphanHandoff.split("Tool: bash").length - 1, 3, threeOrphanHandoff);
+
+	// 3 linked calls with 20k arguments + 700-char outputs ending FATAL_0/1/2 at maxChars=1400.
+	const threeLinkedHandoff = recover(
+		[
+			owner("u-3l", "Check writes."),
+			{
+				type: "message",
+				id: "a-3l",
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					content: threeCallIds.map((callId, i) => ({
+						type: "toolCall",
+						id: callId,
+						name: "write",
+						arguments: { path: `f${i}.ts`, content: "W".repeat(20_000) },
+					})),
+				},
+			},
+			...threeCallIds.map((callId, i): EntryLike => ({
+				type: "message",
+				id: `l${i}`,
+				message: {
+					role: "toolResult",
+					toolCallId: callId,
+					toolName: "write",
+					isError: true,
+					content: `${"Q".repeat(692)} FATAL_${i}`,
+				},
+			})),
+		],
+		{ maxChars: 1_400, registered: false },
+	).handoff;
+	for (const [i, callId] of threeCallIds.entries()) {
+		assert.ok(threeLinkedHandoff.includes(`FATAL_${i}`), threeLinkedHandoff);
+		assert.ok(threeLinkedHandoff.includes(`Call ID: ${callId}`), threeLinkedHandoff);
+	}
+	assert.equal(threeLinkedHandoff.split("Tool: write").length - 1, 3, threeLinkedHandoff);
+
 	// L3-HE-18 & L3-DS-02: orphan trailing toolResult after incomplete assistant does not hide earlier result.
 	for (const stopReason of ["length", "error", "aborted"] as const) {
 		const orphanHandoff = recover(
