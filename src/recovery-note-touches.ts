@@ -5,12 +5,11 @@ import {
 	isRecord,
 	optionalString,
 	presentText,
-	unknownArray,
 	type EntryLike,
 	type MessageLike,
 	type ToolCallLike,
 } from "./contracts.ts";
-import { backgroundCodemodeCalls, nestedToolCalls, textOf, toolCalls } from "./message-text.ts";
+import { backgroundCodemodeCalls, nestedResultCalls, textOf, toolCalls } from "./message-text.ts";
 import { isCoreFileTool, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
@@ -65,6 +64,7 @@ export type NoteTouch = NoteTarget & {
 	);
 type ToolResultInfo = {
 	readonly sourceId: string;
+	readonly namespace: MessageLike["namespace"];
 	readonly isError: boolean;
 	readonly notesTool: boolean;
 	readonly text: string;
@@ -83,14 +83,9 @@ function normalizeRelPath(raw: string): string {
 		.replaceAll("\\", "/")
 		.replace(/^(?:\.\/)+/u, "")
 		.replace(/^\/+/u, "");
-	const invalid =
-		cleaned === "" ||
-		cleaned === "." ||
-		cleaned === ".." ||
-		cleaned.startsWith("../") ||
-		cleaned.includes("/../") ||
-		cleaned.endsWith("/");
-	return invalid ? "" : cleaned;
+	const invalid = cleaned === "" || cleaned.split("/").includes("..") || cleaned.endsWith("/");
+	const normalized = invalid ? "" : posix.normalize(cleaned);
+	return normalized === "." ? "" : normalized;
 }
 
 const CONFIG_DIR_PATTERN = RegExp.escape(CONFIG_DIR_NAME);
@@ -257,6 +252,7 @@ function collectResultMap(
 			let text: string | undefined;
 			results.set(callId, {
 				sourceId: item.entry.id ?? item.entryId,
+				namespace: msg.namespace,
 				isError: msg.isError === true,
 				notesTool: actualNotesTool(msg.toolName, msg.namespace),
 				get text() {
@@ -432,15 +428,6 @@ function notesToolTouches(
 		: [{ ...merged, kind, entryId: context.entryId, inRetained: context.inRetained }];
 }
 
-function extractNestedCalls(message: MessageLike): readonly unknown[] | undefined {
-	const details = isRecord(message.details) ? message.details : undefined;
-	return (
-		nestedToolCalls(message.nestedCalls) ??
-		unknownArray(details?.calls) ??
-		nestedToolCalls(details?.nestedCalls)
-	);
-}
-
 function nestedArgs(raw: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
 	if (isRecord(raw.arguments)) {
 		return raw.arguments;
@@ -458,9 +445,9 @@ function touchesFromNested(
 	return (calls ?? []).flatMap((raw) => {
 		if (
 			!isRecord(raw) ||
+			raw.namespace !== undefined ||
 			raw.isError === true ||
-			raw.status === "error" ||
-			raw.status === "unfinished" ||
+			(raw.status !== undefined && raw.status !== "ok") ||
 			(typeof raw.error === "string" && raw.error !== "")
 		) {
 			return [];
@@ -503,17 +490,18 @@ function touchesFromAssistantCall(
 	const callId = optionalString(call.id);
 	const res = callId === undefined ? undefined : results.get(callId);
 	const consumedCallId = callId !== undefined && res !== undefined ? callId : undefined;
-	if (res === undefined || (res.isError && bareToolName(call.name) === "notes")) {
+	if (res === undefined || call.namespace !== undefined || res.namespace !== undefined) {
 		return { consumedCallId, touches: [] };
 	}
 	const tool = bareToolName(call.name);
 	const input = call.executionArguments ?? call.arguments;
 	const args = isRecord(input) ? input : {};
 	let touches: NoteTouch[];
-	if (actualNotesTool(call.name, call.namespace)) {
-		touches = notesToolTouches(args, res.text, res.details, context);
-	} else if (tool === "notes") {
-		touches = [];
+	if (tool === "notes") {
+		touches =
+			res.notesTool && !res.isError
+				? notesToolTouches(args, res.text, res.details, context)
+				: [];
 	} else {
 		touches = fileToolTouches(
 			tool,
@@ -532,20 +520,24 @@ function touchesFromAssistantCall(
 
 function touchesFromToolResult(
 	msg: MessageLike,
-	handledResultIds: ReadonlySet<string>,
+	handledCalls: ReadonlyMap<string, ToolCallLike>,
 	context: TouchContext,
 ): NoteTouch[] {
-	if (msg.role !== "toolResult" || msg.isError === true) {
+	if (msg.role !== "toolResult" || msg.isError === true || msg.namespace !== undefined) {
 		return [];
 	}
 	const callId = optionalString(msg.toolCallId) ?? "";
+	const call = handledCalls.get(callId);
+	if (call?.namespace !== undefined) {
+		return [];
+	}
 	const direct =
-		!handledResultIds.has(callId) && actualNotesTool(msg.toolName, msg.namespace)
+		call === undefined && actualNotesTool(msg.toolName, msg.namespace)
 			? notesToolTouches({}, textOf(msg), msg.details, context)
 			: [];
 	return [
 		...direct.map((touch) => Object.assign({}, touch, { toolCallId: callId })),
-		...touchesFromNested(extractNestedCalls(msg), context),
+		...touchesFromNested(nestedResultCalls(msg), context),
 	];
 }
 
@@ -580,7 +572,7 @@ export function collectTouches(
 } {
 	const results = collectResultMap(entries);
 	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(entries, results));
-	const handledResultIds = new Set<string>();
+	const handledCalls = new Map<string, ToolCallLike>();
 	const touches: NoteTouch[] = [];
 	for (const item of entries) {
 		const msg = item.entry.message;
@@ -594,12 +586,12 @@ export function collectTouches(
 		for (const call of assistantCallsOf(item.entry)) {
 			const out = touchesFromAssistantCall(call, results, context);
 			if (out.consumedCallId !== undefined) {
-				handledResultIds.add(out.consumedCallId);
+				handledCalls.set(out.consumedCallId, call);
 			}
 			touches.push(...out.touches);
 		}
 		if (item.entry.type === "message" && msg !== undefined) {
-			touches.push(...touchesFromToolResult(msg, handledResultIds, context));
+			touches.push(...touchesFromToolResult(msg, handledCalls, context));
 		} else if (item.entry.type === "custom_message") {
 			touches.push(...touchesFromNested(backgroundCodemodeCalls(item.entry), context));
 		}

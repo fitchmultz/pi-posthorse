@@ -148,6 +148,108 @@ function customEntry(
 	};
 }
 
+await test("hidden coordination notices cannot supersede visible failures", () => {
+	const failed = bgCompleteEntry("failed", [{ id: "job", status: "failed" }]);
+	const hidden = {
+		...bgCompleteEntry("hidden", [{ id: "job", status: "succeeded" }]),
+		display: false,
+	};
+	const escalated = customEntry("escalated", "agent-escalation", "Failed run.", { id: "run" });
+	const hiddenCompletion = {
+		...customEntry("finished", "agent-completion", "Finished.", { id: "run" }),
+		display: false,
+	};
+	const entries = [failed, hidden, escalated, hiddenCompletion];
+	assert.equal(
+		supersededCoordinationMap(entries, projectEntries(entries), {
+			retained: new Set(),
+		}).size,
+		0,
+	);
+});
+
+await test("coordination matching uses the admitted arguments of the tool result", () => {
+	const failed = bgCompleteEntry("failed", [{ id: "job", status: "failed" }]);
+	const entries = [
+		failed,
+		{
+			type: "message",
+			id: "call",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "check",
+						name: "background_command",
+						arguments: { action: "status" },
+						executionArguments: { action: "status", id: "job" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "result",
+			message: {
+				role: "toolResult",
+				toolCallId: "check",
+				toolName: "background_command",
+				details: { status: "succeeded", id: "job" },
+			},
+		},
+	];
+	assert.deepEqual(
+		supersededCoordinationMap(entries, projectEntries(entries), {
+			retained: new Set(),
+		}).get("failed"),
+		{ byEntryId: "result", inRetainedTail: false },
+	);
+});
+
+await test("an assistant context edit disqualifies removed calls but keeps surviving calls", () => {
+	const removed = {
+		type: "toolCall",
+		id: "a",
+		name: "background_command",
+		arguments: { action: "status", id: "a" },
+	};
+	const surviving = { ...removed, id: "b", arguments: { action: "status", id: "b" } };
+	const entries = [
+		bgCompleteEntry("failed-a", [{ id: "a", status: "failed" }]),
+		bgCompleteEntry("failed-b", [{ id: "b", status: "failed" }]),
+		{
+			type: "message",
+			id: "call",
+			message: { role: "assistant", content: [removed, surviving] },
+		},
+		...["a", "b"].map((id) => ({
+			type: "message",
+			id: `result-${id}`,
+			message: {
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "background_command",
+				details: { action: "status", id, status: "succeeded" },
+			},
+		})),
+		{
+			type: "context_edit",
+			id: "edit",
+			targetId: "call",
+			replacement: { content: [surviving] },
+		},
+	];
+	assert.deepEqual(
+		[
+			...supersededCoordinationMap(entries, projectEntries(entries), {
+				retained: new Set(),
+			}),
+		],
+		[["failed-b", { byEntryId: "result-b", inRetainedTail: false }]],
+	);
+});
+
 await test("background-command-complete is superseded by later notice or targeted single-job status/cancel for the same structured job ID", () => {
 	const entries: EntryLike[] = [
 		ownerEntry("u1", "Track background jobs."),
@@ -960,6 +1062,10 @@ await test("background codemode coordination calls supersede earlier notices whe
 	assert.equal(result.has("failed-agent"), false);
 	const omitted = projectEntries(entries, new Set(["script"]));
 	assert.equal(supersededCoordinationMap(entries, omitted, { retained }).size, 0);
+	const script = entries.at(-1);
+	assert.equal(script?.id, "script");
+	const hidden = [...entries.slice(0, -1), { ...script, display: false }];
+	assert.equal(supersededCoordinationMap(hidden, projectEntries(hidden), { retained }).size, 0);
 });
 
 await test("codemode nestedCalls supersede handled agent_runs and targeted background_command events while rejecting errored, unfinished, list, and earlier calls", () => {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	findRetainedTailEnd,
 	journalRetainedIds,
@@ -7,6 +9,67 @@ import {
 	sameRetainedMessage,
 	retainedTailEnd,
 } from "../../src/retained-tail.ts";
+import { automaticRecovery } from "../../src/retention.ts";
+
+await test("retention preserves exactly the first safe suffix with balanced tool calls", () => {
+	for (const [sequence, start] of [
+		["AAa", 0], // Repeated calls before a result share one pending ID.
+		["AaAa", 0], // The same ID can be used again after its first result.
+		["ABba", 0], // Results need not follow call order.
+		["AaABab", 0], // Interleaved reused IDs.
+		["Aaa", 4], // A duplicate result invalidates every prefix that includes it.
+		["aAa", 2], // A result before its call cannot be paired by that call.
+		["BAa", 2], // Drop a dangling call while preserving the next pair.
+		["AaB", 4], // A dangling call after a completed pair is still invalid.
+	] as const) {
+		const manager = SessionManager.inMemory();
+		const ids = [
+			manager.appendMessage({ role: "user", content: "Review the files.", timestamp: 1 }),
+		];
+		for (const event of sequence) {
+			const id = event.toLowerCase();
+			ids.push(
+				manager.appendMessage(
+					event === id
+						? {
+								role: "toolResult",
+								toolCallId: id,
+								toolName: "read",
+								isError: false,
+								content: [{ type: "text", text: "File content" }],
+								timestamp: 2,
+							}
+						: fauxAssistantMessage([{ ...fauxToolCall("read", { path: id }), id }], {
+								stopReason: "toolUse",
+							}),
+				),
+			);
+		}
+		ids.push(
+			manager.appendMessage({ role: "user", content: "Show the results.", timestamp: 3 }),
+		);
+		const entries = manager.getBranch();
+		const recovery = automaticRecovery(
+			entries,
+			buildSessionProjection(entries).entries,
+			{
+				host: {
+					getCompactionSettings: () => ({
+						enabled: true,
+						reserveTokens: 10_000,
+						keepRecentTokens: 20_000,
+					}),
+					getSystemPrompt: () => "",
+					getContextUsage: () => ({ contextWindow: 100_000, tokens: 1_000, percent: 1 }),
+				},
+				firstKeptEntryId: ids[0],
+				toolTokens: 0,
+			},
+			false,
+		);
+		assert.equal(recovery?.firstKeptEntryId, ids[start], sequence);
+	}
+});
 
 await test("the journal tail is the entries between the kept id and the latest compaction", () => {
 	const branch = [

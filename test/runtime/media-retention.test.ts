@@ -205,6 +205,114 @@ await test("leading session settings do not hide the first prompt's media usage"
 	assert.equal(requireValue(recover(rows)).firstKeptEntryId, "reply");
 });
 
+await test("fallback costs charge retained video after a compaction and a retained assistant turn", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const video = message("video", { role: "user", timestamp: 1, content: clips.slice(0, 1) });
+	const mid = message("mid", reply(1_000, 0, 0));
+	const checkpoint = {
+		type: "compaction",
+		id: "checkpoint",
+		firstKeptEntryId: video.id,
+		summary: "Earlier discussion.",
+		tokensBefore: 400_000,
+	};
+	const measured = reply(300_500, 0, 0);
+	const post = message("post", {
+		...measured,
+		usage: { ...measured.usage, inputTokensByModality: { video: 300_000 } },
+	});
+	const rows = [video, mid, checkpoint, post];
+	const { entries } = buildSessionProjection(readBranch(rows));
+	assert.deepEqual(
+		entries.map(({ sourceEntry }) => sourceEntry.id),
+		["checkpoint", "video", "mid", "post"],
+	);
+	const costs = retentionCosts(entries, undefined);
+	assert.equal(costs.find(({ media }) => media)?.content, 300_000);
+	assert.equal(requireValue(recover(rows, 20_000, "video")).firstKeptEntryId, "mid");
+});
+
+await test("fallback costs add only new video tokens when a checkpoint replays priced media", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const video = (index: number) =>
+		message(`v${index + 1}`, {
+			role: "user",
+			timestamp: index,
+			content: clips.slice(index, index + 1),
+		});
+	const measuredReply = (id: string, videoTokens: number) => {
+		const measured = reply(videoTokens + 500, 0, 0);
+		return message(id, {
+			...measured,
+			usage: { ...measured.usage, inputTokensByModality: { video: videoTokens } },
+		});
+	};
+	const checkpoint = {
+		type: "compaction",
+		id: "checkpoint",
+		firstKeptEntryId: "v1",
+		summary: "Earlier discussion.",
+		tokensBefore: 500_500,
+	};
+	const prefix = [
+		video(0),
+		measuredReply("mid1", 200_000),
+		video(1),
+		measuredReply("mid2", 500_000),
+		checkpoint,
+	];
+	for (const [postVideoTokens, latestVideoCost] of [
+		[500_000, 300_000],
+		[550_000, 350_000],
+	] as const) {
+		const { entries } = buildSessionProjection(
+			readBranch([...prefix, measuredReply("post", postVideoTokens)]),
+		);
+		const costs = retentionCosts(entries, undefined);
+		assert.equal(
+			costs.find(({ entry }) => entry.sourceEntry.id === "v2")?.content,
+			latestVideoCost,
+		);
+	}
+});
+
+await test("fallback pending detection keeps a projected call and its video result together", (t) => {
+	t.mock.property(tokenEstimates, "findPendingTurnStart", undefined);
+	const entries = readBranch(batch.slice(0, 3));
+	const { entries: projected } = buildSessionProjection(entries);
+	const [ask, call, result] = projected;
+	assert.ok(ask !== undefined && call !== undefined && result !== undefined);
+	const [assistant] = call.messages;
+	assert.ok(assistant?.role === "assistant");
+	const recovery = automaticRecovery(
+		entries,
+		[
+			ask,
+			{
+				...call,
+				messages: [
+					{ ...assistant, content: assistant.content.slice(0, 1) },
+					...result.messages,
+				],
+			},
+		],
+		{
+			host: {
+				getCompactionSettings: () => ({
+					enabled: true,
+					reserveTokens: 64_000,
+					keepRecentTokens: 0,
+				}),
+				getContextUsage: () => ({ contextWindow: 464_000, tokens: 413_044, percent: 89 }),
+				getSystemPrompt: () => "Review media.",
+			},
+			toolTokens: 1_000,
+		},
+		false,
+	);
+	assert.equal(requireValue(recovery).firstKeptEntryId, "calls");
+});
+
 await test("an unseen turn in the reserve still leaves room for a multi-turn recovery record", () => {
 	const earlier = (id: string) =>
 		message(id, { role: "user", content: `${id} ${"t".repeat(4_000)}`, timestamp: 1 });

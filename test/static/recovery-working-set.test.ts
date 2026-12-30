@@ -10,6 +10,7 @@ import {
 } from "../../src/contracts.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { FILE_TARGET } from "../../src/core-tool-paths.ts";
+import { sessionHasChangeDir } from "../../src/recovery-working-set.ts";
 
 const cwd = process.cwd();
 
@@ -33,11 +34,11 @@ function operation(
 	];
 }
 
-function handoff(
+function recover(
 	entries: readonly EntryLike[],
 	retainedEntryIds = new Set<string>(),
 	limit = MAX_HANDOFF_CHARS,
-): string {
+) {
 	const projected = entries.map((sourceEntry) => ({
 		sourceEntry,
 		messages: sourceEntry.message === undefined ? [] : [sourceEntry.message],
@@ -46,7 +47,15 @@ function handoff(
 		ownerQuestionRegistered: false,
 		retainedEntryIds,
 		cwd,
-	}).handoff;
+	});
+}
+
+function handoff(
+	entries: readonly EntryLike[],
+	retainedEntryIds = new Set<string>(),
+	limit = MAX_HANDOFF_CHARS,
+): string {
+	return recover(entries, retainedEntryIds, limit).handoff;
 }
 
 function indexLines(record: string): readonly string[] {
@@ -106,6 +115,29 @@ await test("the working set counts file text, not attachment captions or image o
 		`${join(cwd, "help.txt")} (read L1-2)`,
 		`${join(cwd, "broken image.bmp")} (read)`,
 		`${join(cwd, "old.bmp")} (read)`,
+	]);
+});
+
+await test("only JSON selection suppresses the original file's line ranges", () => {
+	const plain = operation(
+		"plain",
+		"read",
+		{ path: "plain.json", json: false, offset: 2 },
+		{
+			content: "a\nb",
+		},
+	);
+	const selected = operation(
+		"select",
+		"read",
+		{ path: "select.json", json: { path: "/rows" } },
+		{
+			content: "[\n  4\n]",
+		},
+	);
+	assert.deepEqual(indexLines(handoff([...plain, ...selected, reply("answered")])), [
+		`${join(cwd, "select.json")} (read)`,
+		`${join(cwd, "plain.json")} (read L2-3)`,
 	]);
 });
 
@@ -435,6 +467,174 @@ await test("nested file tools resolve against the directory at each call, not th
 		`${join(destination, "README.md")} (read; edited)`,
 		`${join(cwd, "README.md")} (read)`,
 	]);
+});
+
+await test("namespaced nested and outer tools cannot claim local paths or directory changes", () => {
+	const change = {
+		name: "change_dir",
+		status: "ok",
+		arguments: { path: join(cwd, "foreign") },
+	};
+	const nestedCalls = {
+		calls: [
+			{ ...change, namespace: "server" },
+			{ name: "write", namespace: "server", status: "ok", arguments: { path: "remote.ts" } },
+			{ name: "write", status: "ok", arguments: { path: "local.ts" } },
+		],
+	};
+	const spoofed = {
+		calls: [change, { name: "write", status: "ok", arguments: { path: "spoofed.ts" } }],
+	};
+	const entries: EntryLike[] = [
+		...operation("local", "codemode", {}, { nestedCalls }),
+		reply("foreign-outer", [
+			{ type: "toolCall", id: "foreign", name: "codemode", namespace: "server" },
+		]),
+		{
+			type: "message",
+			id: "foreign-result",
+			message: {
+				role: "toolResult",
+				toolCallId: "foreign",
+				toolName: "codemode",
+				nestedCalls: spoofed,
+			},
+		},
+		{
+			type: "message",
+			id: "namespaced-result",
+			message: {
+				role: "toolResult",
+				toolCallId: "unlinked",
+				toolName: "codemode",
+				namespace: "server",
+				nestedCalls: spoofed,
+			},
+		},
+		reply("answered"),
+	];
+	const result = recover(entries);
+	assert.deepEqual(indexLines(result.handoff), [`${join(cwd, "local.ts")} (edited)`]);
+	assert.equal(sessionHasChangeDir(entries), false);
+	assert.deepEqual(result.fileLists.modifiedFiles, [join(cwd, "local.ts")]);
+});
+
+await test("a namespaced background launch cannot claim local paths or directory changes", () => {
+	const completion = {
+		type: "custom_message",
+		id: "background",
+		customType: "codemode-background",
+		display: true,
+		content: "Script completed.",
+		details: {
+			runId: "script",
+			nestedCalls: {
+				calls: [
+					{ name: "change_dir", status: "ok", arguments: { path: "sub" } },
+					{ name: "edit", status: "ok", arguments: { path: "file.ts" } },
+				],
+			},
+		},
+	};
+	for (const namespace of ["mcp", undefined]) {
+		const launch = reply("launch", [
+			{ type: "toolCall", id: "script", name: "codemode", namespace },
+		]);
+		const entries = [launch, completion];
+		const projected = [
+			{ sourceEntry: launch, messages: launch.message === undefined ? [] : [launch.message] },
+			{
+				sourceEntry: completion,
+				messages: [{ role: "custom", content: completion.content }],
+			},
+		];
+		const result = buildAutoRecovery(entries, projected, MAX_HANDOFF_CHARS, {
+			cwd,
+			ownerQuestionRegistered: false,
+		});
+		assert.equal(sessionHasChangeDir(entries), namespace === undefined);
+		const expected = join(cwd, "sub", "file.ts");
+		assert.deepEqual(
+			indexLines(result.handoff),
+			namespace === undefined ? [`${expected} (edited)`] : [],
+		);
+		assert.deepEqual(result.fileLists.modifiedFiles, namespace === undefined ? [expected] : []);
+	}
+});
+
+await test("an orphaned failed nested directory change leaves the receipt cwd intact", () => {
+	const completion = {
+		type: "custom_message",
+		id: "receipt",
+		customType: "codemode-background",
+		display: true,
+		content: "Completed with a failed directory change.",
+		details: {
+			runId: "absent",
+			nestedCalls: {
+				calls: [
+					{ name: "change_dir", status: "error", arguments: { path: "missing" } },
+					{ name: "edit", status: "ok", arguments: { path: "local.ts" } },
+				],
+			},
+		},
+	};
+	const result = buildAutoRecovery(
+		[completion],
+		[
+			{
+				sourceEntry: completion,
+				messages: [{ role: "custom", content: completion.content }],
+			},
+		],
+		MAX_HANDOFF_CHARS,
+		{ cwd, ownerQuestionRegistered: false },
+	);
+	assert.deepEqual(indexLines(result.handoff), [`${join(cwd, "local.ts")} (edited)`]);
+	assert.deepEqual(result.fileLists.modifiedFiles, [join(cwd, "local.ts")]);
+});
+
+await test("nested receipts honor previews and partial edits in each journal representation", () => {
+	const calls = [
+		{ name: "change_dir", status: "ok", arguments: { path: "sub" } },
+		{
+			name: "apply_patch",
+			status: "ok",
+			arguments: { input: "*** Begin Patch\n*** Add File: preview.ts\n+x\n*** End Patch" },
+			details: { preview: true },
+		},
+		{
+			name: "replace_text",
+			status: "ok",
+			arguments: { files: [{ path: "failed.ts" }, { path: "modified.ts" }] },
+			details: { error: "One edit failed", modifiedFiles: ["modified.ts"] },
+		},
+		{
+			name: "write_files",
+			status: "ok",
+			arguments: { files: [{ path: "skipped.ts" }, { path: "written.ts" }] },
+			result: { error: "One write failed", modifiedFiles: ["written.ts"] },
+		},
+	];
+	for (const receipt of [
+		{ nestedCalls: { calls } },
+		{ details: { calls } },
+		{
+			details: { nestedCalls: { calls } },
+		},
+	]) {
+		const entries = [...operation("batch", "codemode", {}, receipt), reply("answered")];
+		const result = recover(entries);
+		assert.deepEqual(indexLines(result.handoff), [
+			`${join(cwd, "sub", "written.ts")} (edited)`,
+			`${join(cwd, "sub", "modified.ts")} (edited)`,
+		]);
+		assert.deepEqual(result.fileLists.modifiedFiles, [
+			join(cwd, "sub", "modified.ts"),
+			join(cwd, "sub", "written.ts"),
+		]);
+		assert.equal(sessionHasChangeDir(entries), true);
+	}
 });
 
 await test("wrapped core file reads prefer receipt workingTarget over lexical symlink spelling", () => {

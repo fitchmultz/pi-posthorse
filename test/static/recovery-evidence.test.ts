@@ -1,8 +1,11 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { buildAutoRecovery } from "../../src/recovery.ts";
-import type { EntryLike } from "../../src/contracts.ts";
+import { noteReadHeader, type EntryLike } from "../../src/contracts.ts";
+import { NOTES_TOUCH } from "../../src/note-scopes.ts";
 import { noteOperations } from "../../src/note-tool-effects.ts";
+import { collectTouches } from "../../src/recovery-note-touches.ts";
+import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { setup, automaticHandoff, automaticResult } from "../posthorse-helpers.ts";
 import { record } from "../harness.ts";
 
@@ -14,6 +17,278 @@ function discardedHandoff(entries: readonly EntryLike[]): string {
 	return buildAutoRecovery(entries, projected, 20_000, { ownerQuestionRegistered: false })
 		.handoff;
 }
+
+function touchesOf(entries: readonly (EntryLike & { readonly id: string })[]) {
+	return collectTouches(
+		entries.map((entry) => ({
+			entry,
+			entryId: entry.id,
+			inRetained: false,
+		})),
+		new Set(),
+		new Map(),
+	);
+}
+
+await test("nested note touches require a local call without a failure status", () => {
+	const { touches } = touchesOf([
+		{
+			type: "message",
+			id: "batch",
+			message: {
+				role: "toolResult",
+				toolName: "codemode",
+				details: {
+					calls: [
+						...["cancelled", "failed", "timed_out", "skipped", "ok", undefined].map(
+							(status) => ({
+								name: "notes",
+								status,
+								arguments: { op: "write", path: `${status ?? "legacy"}.md` },
+							}),
+						),
+						{
+							name: "write",
+							namespace: "remote",
+							status: "ok",
+							arguments: { path: "/workspace/.pi/notes/remote.md" },
+						},
+					],
+				},
+			},
+		},
+	]);
+	assert.deepEqual(
+		touches.map(({ notePath }) => notePath),
+		["ok.md", "legacy.md"],
+	);
+});
+
+await test("a direct local notes call requires a matching local notes result", () => {
+	const call = {
+		type: "message",
+		id: "call",
+		message: {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					name: "notes",
+					id: "write",
+					arguments: { op: "write", path: "task.md", content: "state" },
+				},
+			],
+		},
+	};
+	for (const attribution of [{ toolName: "notes", namespace: "remote" }, { toolName: "other" }]) {
+		const { touches } = touchesOf([
+			call,
+			{
+				type: "message",
+				id: "result",
+				message: { role: "toolResult", toolCallId: "write", ...attribution },
+			},
+		]);
+		assert.deepEqual(touches, []);
+	}
+});
+
+await test("foreign calls and receipts cannot claim local note writes or nested note actions", () => {
+	for (const [tool, callNamespace, resultNamespace] of [
+		["write", "mcp", undefined],
+		["write", undefined, "mcp"],
+		["codemode", "mcp", undefined],
+		["codemode", undefined, "mcp"],
+		["write", undefined, undefined],
+		["codemode", undefined, undefined],
+	] as const) {
+		const { touches } = touchesOf([
+			{
+				type: "message",
+				id: "call",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							name: tool,
+							id: "invoke",
+							namespace: callNamespace,
+							arguments: { path: "/workspace/.pi/notes/direct.md", content: "state" },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "result",
+				message: {
+					role: "toolResult",
+					toolName: tool,
+					toolCallId: "invoke",
+					namespace: resultNamespace,
+					nestedCalls: {
+						calls:
+							tool === "codemode"
+								? [
+										{
+											name: "notes",
+											status: "ok",
+											arguments: { op: "write", path: "nested.md" },
+										},
+									]
+								: [],
+					},
+				},
+			},
+		]);
+		assert.deepEqual(
+			touches.map(({ notePath }) => notePath),
+			callNamespace === undefined && resultNamespace === undefined
+				? [tool === "write" ? "direct.md" : "nested.md"]
+				: [],
+			`${tool}: caller ${callNamespace ?? "local"}, receipt ${resultNamespace ?? "local"}`,
+		);
+	}
+});
+
+await test("note evidence rejects parent segments and infers directories from normalized relative paths", () => {
+	const root = "/workspace/project-notes";
+	for (const path of ["sub/./task.md", "sub//task.md", "sub/.."]) {
+		const valid = path !== "sub/..";
+		const { touches, defaultDir } = touchesOf([
+			{
+				type: "message",
+				id: "call",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							name: "notes",
+							id: "write",
+							arguments: { op: "write", path },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "result",
+				message: {
+					role: "toolResult",
+					toolName: "notes",
+					toolCallId: "write",
+					content: valid ? `Wrote ${root}/sub/task.md` : "Done.",
+				},
+			},
+		]);
+		assert.equal(defaultDir, valid ? root : undefined);
+		assert.deepEqual(
+			touches.map(({ notePath }) => notePath),
+			valid ? ["sub/task.md"] : [],
+		);
+	}
+});
+
+await test("a retained note read is recognized by admitted arguments and its original caller", () => {
+	const root = "/workspace/.pi/notes";
+	const path = "task.md";
+	const body = "Current status.";
+	const header = noteReadHeader(`${root}/${path}`);
+	const write: EntryLike = {
+		type: "message",
+		id: "write-result",
+		message: {
+			role: "toolResult",
+			toolName: "codemode",
+			nestedCalls: {
+				calls: [
+					{
+						name: "notes",
+						status: "ok",
+						arguments: { op: "write", path, content: body },
+						result: `Wrote ${root}/${path}`,
+					},
+				],
+			},
+		},
+	};
+	const effect: EntryLike = {
+		type: "custom",
+		id: "read-effect",
+		customType: NOTES_TOUCH,
+		data: {
+			version: 1,
+			owner: { id: "session", timestamp: "2026-12-29T00:00:00Z" },
+			scope: { root, scope: "" },
+			rootToolCallId: "read",
+			toolCallId: "read",
+			files: [{ root, scope: "", path, kind: "read" }],
+		},
+	};
+	const result: EntryLike = {
+		type: "message",
+		id: "read-result",
+		message: {
+			role: "toolResult",
+			toolName: "notes",
+			toolCallId: "read",
+			isError: false,
+			content: header + body,
+			details: {
+				kind: "note-read",
+				offset: 0,
+				end: body.length,
+				total: body.length,
+				headerLength: header.length,
+			},
+		},
+	};
+	for (const edited of [false, true]) {
+		const read = {
+			type: "toolCall",
+			id: "read",
+			name: "notes",
+			arguments: { op: edited ? "read" : "list", path },
+			executionArguments: { op: "read", path },
+		};
+		const replacement = [{ type: "text", text: "Read the current state." }, read];
+		const call: EntryLike = {
+			type: "message",
+			id: "read-call",
+			message: { role: "assistant", content: [read] },
+		};
+		const edit: EntryLike = {
+			type: "context_edit",
+			id: "edit",
+			targetId: "read-call",
+			replacement: { content: replacement },
+		};
+		const entries = [write, call, effect, result, ...(edited ? [edit] : [])];
+		const projected = entries.flatMap((sourceEntry) =>
+			sourceEntry.message === undefined
+				? []
+				: [
+						{
+							sourceEntry,
+							messages: [
+								sourceEntry === call && edited
+									? { ...sourceEntry.message, content: replacement }
+									: sourceEntry.message,
+							],
+						},
+					],
+		);
+		const section =
+			sessionNotesEvidence(entries, entries, projected, {
+				retained: new Set(["read-call", "read-result"]),
+				span: { firstId: "read-call", lastId: "read-result" },
+			}).section(10_000) ?? "";
+		assert.match(section, /full note.*entry read-result/u);
+		assert.doesNotMatch(section, /read full note now/u);
+	}
+});
 
 await test("automatic handoff carries trailing synchronous results, with entry ids and no base64", async () => {
 	const { handlers, context } = await setup();
