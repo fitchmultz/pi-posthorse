@@ -1,12 +1,21 @@
-import { safeJsonStringify, type EntryLike, type ToolCallLike } from "./contracts.ts";
+import { presentText, safeJsonStringify, type EntryLike, type ToolCallLike } from "./contracts.ts";
 import {
-	executionArgumentsText,
+	excerpt,
 	journalMedia,
 	mediaRecoveryLine,
 	textOf,
 	toolCalls,
 	toolIdentity,
 } from "./message-text.ts";
+import { sanitizeFullId, sanitizeHeaderField } from "./recovery-records.ts";
+
+const MAX_RESULT_HEADER_ID_CHARS = 120;
+const MAX_CALL_ARGUMENTS_CHARS = 240;
+const MAX_EXECUTION_ARGUMENTS_CHARS = 160;
+const MAX_ARGUMENTS_ERROR_CHARS = 120;
+const MIN_OUTPUT_EXCERPT_CHARS = 32;
+const MIN_OUTPUT_PRIORITY_CHARS = 300;
+const MIN_ARGS_DISPLAY_CHARS = 48;
 
 export type RecoveryEntry = EntryLike & {
 	readonly retained: boolean;
@@ -23,6 +32,9 @@ export type RecoveryBlock = {
 	readonly result: RecoveryEntry;
 	readonly header: string;
 	readonly text: string;
+	readonly output: string;
+	readonly identity: string;
+	readonly argumentsText: string;
 };
 export type RecoveryBatch = {
 	readonly callId?: string | undefined;
@@ -30,27 +42,44 @@ export type RecoveryBatch = {
 };
 export function callsById(entries: readonly RecoveryEntry[]): Map<string, LinkedCall> {
 	const calls = new Map<string, LinkedCall>();
+	const duplicates = new Set<string>();
 	for (const entry of entries) {
 		if (entry.message?.role !== "assistant") {
 			continue;
 		}
 		for (const block of toolCalls(entry.message.content)) {
-			if (block.id !== undefined) {
-				calls.set(block.id, { entry, block });
+			const id = presentText(block.id);
+			if (id === undefined || duplicates.has(id)) {
+				continue;
+			}
+			if (calls.has(id)) {
+				calls.delete(id);
+				duplicates.add(id);
+			} else {
+				calls.set(id, { entry, block });
 			}
 		}
 	}
 	return calls;
 }
+function assistantMatchesTrailing(content: unknown, trailingCallIds: ReadonlySet<string>): boolean {
+	return toolCalls(content).some((call) => {
+		const id = presentText(call.id);
+		return id !== undefined && trailingCallIds.has(id);
+	});
+}
 function trailingStart(entries: readonly EntryLike[]): number {
-	let hasTrailingResult = false;
+	const trailingCallIds = new Set<string>();
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const message = entries[i]?.message;
 		if (message?.role === "toolResult") {
-			hasTrailingResult = true;
+			const callId = presentText(message.toolCallId);
+			if (callId !== undefined) {
+				trailingCallIds.add(callId);
+			}
 		} else if (message?.role === "assistant") {
 			const invalid = INCOMPLETE_STOPS.has(message.stopReason ?? "");
-			if (!invalid || hasTrailingResult) {
+			if (!invalid || assistantMatchesTrailing(message.content, trailingCallIds)) {
 				return i;
 			}
 		}
@@ -59,7 +88,7 @@ function trailingStart(entries: readonly EntryLike[]): number {
 }
 function resultOutput(result: EntryLike): string {
 	const message = result.message ?? {};
-	const resultId = (result.id ?? "unknown").slice(0, 120);
+	const resultId = sanitizeFullId(result.id);
 	const output = [
 		textOf(message).trim(),
 		mediaRecoveryLine(journalMedia(message.content), resultId),
@@ -68,31 +97,87 @@ function resultOutput(result: EntryLike): string {
 		.join("\n");
 	return output === "" ? "(empty result)" : output;
 }
-function callDetails(matching: LinkedCall | undefined, allLinked: boolean): string {
+function boundedExecutionText(call: ToolCallLike): string {
+	const execution =
+		call.executionArguments === undefined
+			? ""
+			: `\nExecution arguments: ${excerpt(safeJsonStringify(call.executionArguments), MAX_EXECUTION_ARGUMENTS_CHARS)}`;
+	const error = presentText(call.argumentsError);
+	const errorLine =
+		error === undefined
+			? ""
+			: `\nArguments error: ${excerpt(error.toWellFormed(), MAX_ARGUMENTS_ERROR_CHARS)}`;
+	return `${execution}${errorLine}`;
+}
+function callProvenance(
+	matching: LinkedCall | undefined,
+	allLinked: boolean,
+): { readonly entryLine: string; readonly argumentsText: string } {
 	if (matching === undefined) {
-		return "\nNo matching projected call";
+		return { entryLine: "\nNo matching projected call", argumentsText: "" };
 	}
-	const entry = allLinked
+	const entryLine = allLinked
 		? ""
-		: `\nCall entry: ${(matching.entry.id ?? "unknown").slice(0, 120)}`;
-	return `${entry}\nCall arguments: ${safeJsonStringify(matching.block.arguments ?? {})}${executionArgumentsText(matching.block)}`;
+		: `\nCall entry: ${sanitizeHeaderField(matching.entry.id, "unknown", MAX_RESULT_HEADER_ID_CHARS)}`;
+	const args = excerpt(
+		safeJsonStringify(matching.block.arguments ?? {}),
+		MAX_CALL_ARGUMENTS_CHARS,
+	);
+	return {
+		entryLine,
+		argumentsText: `\nCall arguments: ${args}${boundedExecutionText(matching.block)}`,
+	};
 }
 function resultBlock(
 	result: RecoveryEntry,
+	toolCallId: string,
 	matching: LinkedCall | undefined,
 	allLinked: boolean,
 ): RecoveryBlock {
 	const message = result.message ?? {};
 	const name = toolIdentity(
-		message.toolName ?? matching?.block.name,
-		message.namespace ?? matching?.block.namespace,
-	);
-	const resultId = (result.id ?? "unknown").slice(0, 120);
+		presentText(message.toolName) ?? presentText(matching?.block.name),
+		presentText(message.namespace) ?? presentText(matching?.block.namespace),
+	).toWellFormed();
+	const resultId = sanitizeHeaderField(result.id, "unknown", MAX_RESULT_HEADER_ID_CHARS);
+	const output = resultOutput(result);
+	const { entryLine, argumentsText } = callProvenance(matching, allLinked);
+	const identity = `\n\nTool: ${name}\nCall ID: ${sanitizeFullId(toolCallId)}${entryLine}`;
 	return {
 		result,
 		header: `[${message.isError === true ? "error" : "result"} entry ${resultId}]`,
-		text: `${resultOutput(result)}\n\nTool: ${name}\nCall ID: ${message.toolCallId ?? "unknown"}${callDetails(matching, allLinked)}`,
+		text: `${output}${identity}${argumentsText}`,
+		output,
+		identity,
+		argumentsText,
 	};
+}
+/** Preserve result output tail and tool/call identity ahead of bulky call arguments under tight caps. */
+export function formatRecoveryBlock(block: RecoveryBlock, limit: number): string {
+	if (limit <= 0) {
+		return "";
+	}
+	if (block.text.length <= limit) {
+		return block.text;
+	}
+	const remaining = limit - block.identity.length;
+	if (remaining < MIN_OUTPUT_EXCERPT_CHARS) {
+		return excerpt(`${block.output}${block.identity}`, limit);
+	}
+	let args = "";
+	if (block.argumentsText !== "") {
+		const slack = Math.max(
+			remaining - block.output.length,
+			remaining - MIN_OUTPUT_PRIORITY_CHARS,
+		);
+		const argsRoom = Math.min(block.argumentsText.length, slack);
+		if (argsRoom >= block.argumentsText.length) {
+			args = block.argumentsText;
+		} else if (argsRoom >= MIN_ARGS_DISPLAY_CHARS) {
+			args = excerpt(block.argumentsText, argsRoom);
+		}
+	}
+	return `${excerpt(block.output, remaining - args.length)}${block.identity}${args}`;
 }
 /** Async receipts may arrive after a response; completion does not establish receipt delivery. */
 export function recoverableToolResults(
@@ -100,27 +185,32 @@ export function recoverableToolResults(
 	calls: ReadonlyMap<string, LinkedCall> = callsById(entries),
 ): RecoveryBatch | undefined {
 	const start = trailingStart(entries);
-	const results = entries.filter((entry, index) => {
+	const results: { readonly entry: RecoveryEntry; readonly toolCallId: string }[] = [];
+	for (const [index, entry] of entries.entries()) {
 		const message = entry.message;
-		if (message?.role !== "toolResult" || message.toolCallId === undefined || entry.retained) {
-			return false;
+		const toolCallId =
+			message?.role === "toolResult" ? presentText(message.toolCallId) : undefined;
+		if (toolCallId === undefined || entry.retained) {
+			continue;
 		}
-		const call = calls.get(message.toolCallId);
+		const call = calls.get(toolCallId);
 		// Only projected provenance is eligible. Orphans never resurrect a raw call.
-		return index > start || call === undefined || call.block.async === true;
-	});
+		if (index > start || call === undefined || call.block.async === true) {
+			results.push({ entry, toolCallId });
+		}
+	}
 	const first = results.at(0);
 	if (first === undefined) {
 		return undefined;
 	}
-	const call = calls.get(first.message?.toolCallId ?? "")?.entry;
+	const call = calls.get(first.toolCallId)?.entry;
 	const allLinked =
 		call !== undefined &&
-		results.every((result) => calls.get(result.message?.toolCallId ?? "")?.entry === call);
+		results.every(({ toolCallId }) => calls.get(toolCallId)?.entry === call);
 	return {
-		callId: allLinked ? (call.id ?? "unknown").slice(0, 120) : undefined,
-		blocks: results.map((result) =>
-			resultBlock(result, calls.get(result.message?.toolCallId ?? ""), allLinked),
+		callId: allLinked ? sanitizeFullId(call.id) : undefined,
+		blocks: results.map(({ entry, toolCallId }) =>
+			resultBlock(entry, toolCallId, calls.get(toolCallId), allLinked),
 		),
 	};
 }

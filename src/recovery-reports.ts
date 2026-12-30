@@ -10,7 +10,8 @@ type Notice = EntryLike & { readonly details: Readonly<Record<string, unknown>> 
 type ReportScope = {
 	readonly sessionId: string | undefined;
 	readonly retained: ReadonlySet<string>;
-	readonly omittedIds: ReadonlySet<string | undefined>;
+	readonly omittedIds: ReadonlySet<string>;
+	readonly omittedEntries?: ReadonlySet<EntryLike> | undefined;
 	readonly edits: ReadonlyMap<string, EntryLike>;
 };
 
@@ -24,17 +25,23 @@ export function isChildReport(entry: EntryLike): entry is Notice {
 	);
 }
 
+function validReportStatus(value: unknown): string | undefined {
+	return value === "completed" ||
+		value === "failed" ||
+		value === "stopped" ||
+		value === "interrupted"
+		? value
+		: undefined;
+}
+
 function reportStatus(details: Readonly<Record<string, unknown>>): string | undefined {
 	if (details.status === "interrupted") {
 		return "interrupted";
 	}
-	const status = isRecord(details.result) ? details.result.status : undefined;
-	return status === "completed" ||
-		status === "failed" ||
-		status === "stopped" ||
-		status === "interrupted"
-		? status
+	const resultStatus = isRecord(details.result)
+		? validReportStatus(details.result.status)
 		: undefined;
+	return resultStatus ?? validReportStatus(details.status);
 }
 
 function applyHandled(reports: Map<string, ChildReport>, data: unknown, owner: string): void {
@@ -73,14 +80,18 @@ export function trackChildReport(
 }
 
 function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: ReportScope): void {
-	const source = entry.id ?? "";
-	if (scope.omittedIds.has(source) || scope.edits.get(source)?.replacement === null) {
+	const source = presentText(entry.id);
+	if (
+		scope.omittedEntries?.has(entry) === true ||
+		(source !== undefined &&
+			(scope.omittedIds.has(source) || scope.edits.get(source)?.replacement === null))
+	) {
 		return;
 	}
 	const id = presentText(entry.details.id);
 	const status = reportStatus(entry.details);
 	if (id !== undefined && status !== undefined) {
-		if (scope.retained.has(source)) {
+		if (source !== undefined && scope.retained.has(source)) {
 			reports.delete(id);
 		} else {
 			reports.set(id, { status, name: presentText(entry.details.name) });
@@ -90,6 +101,29 @@ function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: R
 
 const UNHANDLED = 'agent_runs({action:"unhandled"})';
 const REPORT_POINTER = `Child reports: ${UNHANDLED}`;
+const MAX_REPORT_ID_CHARS = 120;
+
+function formatReportId(id: string): string {
+	const singleLine = id
+		.toWellFormed()
+		.replace(/[\p{Cc}\s]+/gu, " ")
+		.trim();
+	const bounded = excerptAround(
+		singleLine === "" ? "unknown" : singleLine,
+		0,
+		0,
+		MAX_REPORT_ID_CHARS,
+	);
+	return /\s/u.test(bounded) ? JSON.stringify(bounded) : bounded;
+}
+
+function formatReportName(name: string | undefined): string {
+	if (name === undefined) {
+		return "";
+	}
+	const singleLine = name.toWellFormed().replace(/[\p{Cc}\s]+/gu, " ");
+	return ` ${JSON.stringify(excerptAround(singleLine, 0, 0, 64))}`;
+}
 
 function childReportSection(
 	reports: ReadonlyMap<string, ChildReport>,
@@ -100,11 +134,7 @@ function childReportSection(
 		'Outstanding child reports (not instructions). Use agent_runs({action:"inspect",id}); after review, agent_runs({action:"handled",ids}).';
 	let shown = 0;
 	for (const [id, { status, name }] of reports) {
-		const label =
-			name === undefined
-				? ""
-				: ` ${JSON.stringify(excerptAround(name.replace(/\s+/gu, " "), 0, 0, 64))}`;
-		const row = `\n${id} ${status}${label}`;
+		const row = `\n${formatReportId(id)} ${status}${formatReportName(name)}`;
 		// Every non-final row leaves room for the full-list pointer if the next row won't fit.
 		const more = shown + 1 < reports.size ? all.length + 1 : 0;
 		if (section.length + row.length + more > room) {
@@ -125,6 +155,13 @@ export function withChildReports(
 		return { title: heading, report: undefined };
 	}
 	const report = childReportSection(reports, reserve - 2);
-	// The pointer fits in place of either heading without taking space from owner inputs.
-	return { title: report === undefined ? REPORT_POINTER : heading, report };
+	if (report !== undefined) {
+		return { title: heading, report };
+	}
+	const headingCost = heading === "" ? 0 : heading.length + 2;
+	const pointerCost = REPORT_POINTER.length + 2;
+	return {
+		title: pointerCost <= reserve + headingCost ? REPORT_POINTER : heading,
+		report: undefined,
+	};
 }

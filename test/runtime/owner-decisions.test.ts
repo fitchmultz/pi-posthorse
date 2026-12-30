@@ -228,6 +228,40 @@ await test("an explicit reset separates an old pending request from later reply 
 	assert.doesNotMatch(recover(manager), /owner answer via|Blue/);
 });
 
+await test("explicit dismissals close pending direct and nested owner questions", () => {
+	const { manager, receipt } = ask();
+	manager.appendCustomEntry("fitch-kit-question-dismissal", answer.id);
+	reply(manager, answer);
+	assert.doesNotMatch(recover(manager), /owner answer via|Blue/u);
+
+	manager.branch(receipt);
+	const dismiss = fauxToolCall("ask_question", { dismissId: answer.id });
+	manager.appendMessage(fauxAssistantMessage([dismiss], { stopReason: "toolUse" }));
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: dismiss.id,
+		toolName: dismiss.name,
+		isError: false,
+		timestamp: 3,
+		content: [{ type: "text", text: "Dismissed." }],
+		details: { id: answer.id, dismissed: true },
+	});
+	reply(manager, answer);
+	assert.doesNotMatch(recover(manager), /owner answer via|Blue/u);
+
+	const nestedManager = SessionManager.inMemory();
+	const call = fauxToolCall("codemode", {});
+	nestedManager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	nestedManager.appendCustomEntry("fitch-kit-nested-question", {
+		parentToolCallId: call.id,
+		toolCallId: `${call.id}/1`,
+		details: { ...answer, answers: [], pending: true },
+	});
+	nestedManager.appendCustomEntry("fitch-kit-question-dismissal", answer.id);
+	reply(nestedManager, answer);
+	assert.doesNotMatch(recover(nestedManager), /owner answer via|Blue/u);
+});
+
 await test("nested question receipts survive a missing parent result and a retained tail, but not a branch change", () => {
 	const manager = SessionManager.inMemory();
 	const call = fauxToolCall("codemode", { code: "await tools.ask_question({})" });
