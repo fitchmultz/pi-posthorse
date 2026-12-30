@@ -1,4 +1,5 @@
 import { isRecord, optionalString, unknownArray } from "./core-contracts.ts";
+import { pathComparisonKey } from "./paths.ts";
 
 type NoteAction =
 	| "read"
@@ -138,7 +139,10 @@ function committedAction(
 	path: string,
 ): NoteAction {
 	// modifiedFiles is path-qualified; a partly committed move can still have status "failed".
-	if (file.operation === "delete" || (file.operation === "move" && file.path === path)) {
+	if (file.operation === "move") {
+		return matchesPath(file.path, path) ? "delete" : "create";
+	}
+	if (file.operation === "delete") {
 		return "delete";
 	}
 	if (file.bytesAfter === 0) {
@@ -150,12 +154,15 @@ function committedAction(
 		case "replace":
 		case "rewrite":
 			// A BOM-preserving empty replacement leaves bytesAfter === 3; preserve an explicit clear.
-			return fallback === "clear" ? "clear" : "write";
+			return fallback === "clear" && file.bytesAfter === 3 ? "clear" : "write";
 		case "patch":
 			return "edit";
 		default:
-			return fallback;
+			return fallback === "clear" && file.bytesAfter !== 3 ? "write" : fallback;
 	}
+}
+function matchesPath(candidate: unknown, key: string): boolean {
+	return typeof candidate === "string" && pathComparisonKey(candidate) === key;
 }
 function committedOperations(
 	tool: string,
@@ -166,24 +173,38 @@ function committedOperations(
 	if (modified === undefined) {
 		return;
 	}
-	const files = (unknownArray(details.files) ?? []).filter(isRecord);
+	const files = unknownArray(details.files) ?? [];
 	return modified.flatMap((path) => {
 		if (typeof path !== "string") {
 			return [];
 		}
-		const sourceIndex = files.findIndex((value) => value.path === path);
-		const fileIndex =
-			sourceIndex === -1 ? files.findIndex((value) => value.moveTo === path) : sourceIndex;
+		const key = pathComparisonKey(path);
+		const fileIndex = files.findLastIndex(
+			(file) =>
+				isRecord(file) &&
+				(matchesPath(file.path, key) ||
+					(file.operation === "move" && matchesPath(file.moveTo, key))),
+		);
 		const file = files[fileIndex];
 		// Only write_files has a 1:1 receipt-index correspondence with parsed input operations
 		// (apply_patch expands a single move receipt into delete + create operations).
 		const matched =
-			operations.find((operation) => operation.path === path) ??
-			(tool === "write_files" ? operations[fileIndex] : undefined);
+			operations.findLast((operation) => matchesPath(operation.path, key)) ??
+			(tool === "write_files" && files.length === operations.length
+				? operations[fileIndex]
+				: undefined);
 		const fallback = matched?.action ?? "edit";
-		const action = file === undefined ? fallback : committedAction(file, fallback, path);
+		const action = isRecord(file)
+			? committedAction(file, fallback, key)
+			: unverifiedClear(fallback);
 		return [{ path, action }];
 	});
+}
+function unverifiedClear(action: NoteAction): NoteAction {
+	if (action === "clear") {
+		return "write";
+	}
+	return action === "create-empty" ? "create" : action;
 }
 /** pi-apply-edits reports committed paths even when a later publication failed. */
 export function verifiedNoteOperations(
