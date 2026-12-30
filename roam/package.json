@@ -1,6 +1,6 @@
 {
 	"name": "pi-posthorse-roam-plugin",
-	"version": "0.10.114",
+	"version": "0.10.115",
 	"private": true,
 	"description": "Keep task notes, check context usage, and pick up where you left off after rollover.",
 	"keywords": [
