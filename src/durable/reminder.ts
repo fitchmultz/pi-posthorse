@@ -1,49 +1,46 @@
 import type { Message } from "@earendil-works/pi-ai";
 import type {
-	ConversationId,
+	ContextEdit,
 	Cursor,
+	EntryId,
 	EntryRecord,
 	HookApi,
-	TaskId,
 } from "@earendil-works/pi-durable";
 import type { BoundedCache } from "../bounded-cache.ts";
 import { isRecord, optionalString, POSTHORSE_SOFT_REMINDER_TEXT } from "../core-contracts.ts";
+import { applyEntryContribution, rememberEdits, type DurableBudget } from "./host.ts";
 import {
 	entryCheckpoint,
+	messageText,
 	requestHeadTag,
 	scanEntriesDeltaSince,
 	type EntryCheckpoint,
 } from "./tool-support.ts";
-import type { PosthorseContext, PosthorseDurablePrimitives } from "./types.ts";
+import type {
+	PosthorseContext,
+	PosthorseDurablePrimitives,
+	ReminderBand,
+	ReminderInput,
+} from "./types.ts";
 
 export const POSTHORSE_REMINDER_ENTRY_KIND = "posthorse.reminder";
 export const POSTHORSE_SOFT_REMINDER_KEY_PREFIX = "posthorse-reminder:";
 export const DEFAULT_SOFT_REMINDER_THRESHOLD = 0.9;
 
-type ReminderBand = { readonly maxTokens: number; readonly fraction: number };
-
-type ReminderInput = {
-	readonly conversationId: ConversationId;
-	readonly taskId: TaskId;
-	readonly tokens: number;
-	readonly threshold: number;
-	readonly contextWindow: number;
-};
-
 function validThreshold(threshold: unknown): boolean {
 	return typeof threshold === "number" && threshold > 0 && threshold < 1;
 }
 
-function validBand(band: unknown): boolean {
-	return (
-		isRecord(band) &&
+function parseBand(band: unknown): ReminderBand | undefined {
+	return isRecord(band) &&
 		typeof band.maxTokens === "number" &&
 		Number.isSafeInteger(band.maxTokens) &&
 		band.maxTokens > 0 &&
 		typeof band.fraction === "number" &&
 		band.fraction > 0 &&
 		band.fraction <= 1
-	);
+		? { maxTokens: band.maxTokens, fraction: band.fraction }
+		: undefined;
 }
 
 function checkpoint({ tokens, threshold, contextWindow }: ReminderInput) {
@@ -73,7 +70,7 @@ export function createPosthorseSoftReminder({
 	if (!validThreshold(threshold)) {
 		throw new RangeError("Soft reminder threshold must be greater than 0 and less than 1.");
 	}
-	if (band !== undefined && !validBand(band)) {
+	if (band !== undefined && parseBand(band) === undefined) {
 		throw new RangeError(
 			"Reminder band needs a positive integer maxTokens and a fraction in (0, 1].",
 		);
@@ -85,7 +82,9 @@ export function hostSoftReminderConfigured(policy: { readonly softReminder?: unk
 	const reminder = policy.softReminder;
 	return (
 		isRecord(reminder) &&
-		(validBand(reminder.band) || validThreshold(reminder.threshold)) &&
+		(reminder.band !== undefined || reminder.threshold !== undefined) &&
+		(reminder.band === undefined || parseBand(reminder.band) !== undefined) &&
+		(reminder.threshold === undefined || validThreshold(reminder.threshold)) &&
 		typeof reminder.hook === "function"
 	);
 }
@@ -96,36 +95,24 @@ export function hostSoftReminderKey(state: unknown): string | undefined {
 }
 
 const REMINDER_SCAN_PAGE_SIZE = 128;
-const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
 
-function hasCompletedAssistant(entry: EntryRecord): boolean {
-	return (
-		entry.model?.some(
-			(message) =>
-				message.role === "assistant" && !EXCLUDED_STOP_REASONS.has(message.stopReason),
-		) === true
-	);
-}
-
-function hasTerminalAssistant(entry: EntryRecord): boolean {
-	return (
-		entry.model?.some(
-			(message) =>
-				message.role === "assistant" &&
-				!EXCLUDED_STOP_REASONS.has(message.stopReason) &&
-				message.stopReason !== "toolUse",
-		) === true
-	);
-}
-
-function reminderEntryText(entry: EntryRecord): string {
+function reminderEntryText(entry: EntryRecord, edit: ContextEdit | undefined): string | undefined {
+	if (edit?.action === "omit") {
+		return undefined;
+	}
+	if (edit?.action === "replace") {
+		const user = edit.messages.find((message) => message.role === "user");
+		const text = user === undefined ? "" : messageText(user.content);
+		return text.trim() === "" ? undefined : text;
+	}
 	const text = isRecord(entry.data) ? optionalString(entry.data.text) : undefined;
 	return text !== undefined && text.trim() !== "" ? text : POSTHORSE_SOFT_REMINDER_TEXT;
 }
 
-export type PendingReminderScan =
-	| { readonly pending: true; readonly text: string }
-	| { readonly pending: false; readonly tipEntry: EntryRecord | undefined };
+export type PendingReminderScan = { readonly tipEntry: EntryRecord | undefined } & (
+	| { readonly pending: true; readonly source: "entry" | "key"; readonly text: string }
+	| { readonly pending: false }
+);
 
 export async function pendingSoftReminderText(
 	api: HookApi,
@@ -133,6 +120,8 @@ export async function pendingSoftReminderText(
 ): Promise<PendingReminderScan> {
 	let sawCompletedAssistant = false;
 	let sawTerminalAssistant = false;
+	let sawEditedReminder = false;
+	const edits = new Map<EntryId, ContextEdit>();
 	let tipEntry: EntryRecord | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
@@ -144,53 +133,215 @@ export async function pendingSoftReminderText(
 		);
 		for (const entry of page.items) {
 			tipEntry ??= entry;
-			if (entry.kind === POSTHORSE_REMINDER_ENTRY_KIND) {
-				return sawCompletedAssistant
-					? { pending: false, tipEntry }
-					: { pending: true, text: reminderEntryText(entry) };
-			}
 			if (entry.head !== undefined) {
 				return { pending: false, tipEntry };
 			}
-			if (hasCompletedAssistant(entry)) {
-				sawCompletedAssistant = true;
+			rememberEdits(entry, edits);
+			const edit = edits.get(entry.id);
+			edits.delete(entry.id);
+			const messages = applyEntryContribution(entry, edit);
+			if (entry.kind === POSTHORSE_REMINDER_ENTRY_KIND) {
+				const text = reminderEntryText(entry, edit);
+				if (text !== undefined) {
+					return sawCompletedAssistant
+						? { pending: false, tipEntry }
+						: { pending: true, source: "entry", text, tipEntry };
+				}
+				sawEditedReminder = true;
 			}
-			if (hasTerminalAssistant(entry)) {
-				sawTerminalAssistant = true;
-			}
+			sawCompletedAssistant ||= messages.some((message) => message.role === "assistant");
+			sawTerminalAssistant ||= messages.some(
+				(message) => message.role === "assistant" && message.stopReason !== "toolUse",
+			);
 		}
 		if (page.next === undefined) {
-			return sawTerminalAssistant
+			return sawTerminalAssistant || sawEditedReminder
 				? { pending: false, tipEntry }
-				: { pending: true, text: POSTHORSE_SOFT_REMINDER_TEXT };
+				: {
+						pending: true,
+						source: "key",
+						text: POSTHORSE_SOFT_REMINDER_TEXT,
+						tipEntry,
+					};
 		}
 		cursor = page.next;
 	}
 }
 
-export type ConsumedReminderState = {
-	readonly key: string;
+type ConsumedReminderScan = {
 	readonly requestHeadTag: string;
 	readonly lastScanned: EntryCheckpoint;
 };
 
+export type ConsumedReminderState = {
+	readonly key: string;
+	readonly fallbackDelivered: boolean;
+	readonly consumed: ConsumedReminderScan | undefined;
+};
+
 export function reminderStateWeight(state: ConsumedReminderState): number {
-	return state.key.length + state.requestHeadTag.length + state.lastScanned.kind.length + 32;
+	return (
+		state.key.length +
+		(state.consumed?.requestHeadTag.length ?? 0) +
+		(state.consumed?.lastScanned.kind.length ?? 0) +
+		32
+	);
 }
 
 type ReminderComposition = {
 	readonly notesAvailable: boolean;
 	readonly compaction: { readonly enabled: boolean; readonly softReminder?: unknown };
-	readonly budget: { readonly state: string };
+	readonly budget: DurableBudget;
 };
 
-function isSoftReminderDeliverable(composition: ReminderComposition | undefined): boolean {
+function parseBudgetKey(key: string) {
+	const [thresholdText, windowText, extra] = key
+		.slice(POSTHORSE_SOFT_REMINDER_KEY_PREFIX.length)
+		.split(":");
+	const threshold = Number(thresholdText);
+	const window = Number(windowText);
+	if (
+		extra !== undefined ||
+		thresholdText !== String(threshold) ||
+		windowText !== String(window) ||
+		!Number.isFinite(threshold) ||
+		threshold <= 0
+	) {
+		return;
+	}
+	return { threshold, window };
+}
+
+function matchesReminderBudget(key: string, composition: ReminderComposition): boolean {
+	const parsed = parseBudgetKey(key);
+	const { usable, contextWindow, rolloverLine } = composition.budget;
+	const reminder = composition.compaction.softReminder;
+	if (
+		parsed === undefined ||
+		parsed.window !== contextWindow ||
+		parsed.threshold >= (rolloverLine ?? parsed.window + 1) ||
+		!isRecord(reminder)
+	) {
+		return false;
+	}
+	const { threshold } = parsed;
+	const band = parseBand(reminder.band);
+	if (band !== undefined) {
+		return usable === undefined
+			? Number.isSafeInteger(threshold)
+			: threshold ===
+					usable + 1 - Math.min(band.maxTokens, Math.floor(usable * band.fraction));
+	}
+	const fraction = reminder.threshold;
+	return (
+		typeof fraction === "number" &&
+		// Earlier checkpoints could carry the configured fraction rather than its resolved token line.
+		(threshold === fraction ||
+			(Number.isSafeInteger(threshold) &&
+				(usable === undefined || threshold === Math.floor(usable * fraction))))
+	);
+}
+
+function isSoftReminderDeliverable(
+	key: string,
+	composition: ReminderComposition | undefined,
+): boolean {
 	return (
 		composition !== undefined &&
 		composition.notesAvailable &&
 		composition.compaction.enabled &&
 		composition.budget.state === "enabled" &&
-		hostSoftReminderConfigured(composition.compaction)
+		hostSoftReminderConfigured(composition.compaction) &&
+		matchesReminderBudget(key, composition)
+	);
+}
+
+async function consumedReminderTip(
+	api: HookApi,
+	consumed: ConsumedReminderScan | undefined,
+	reqHeadTag: string,
+	context: PosthorseContext,
+): Promise<EntryCheckpoint | undefined> {
+	if (consumed === undefined || consumed.requestHeadTag !== reqHeadTag) {
+		return undefined;
+	}
+	const delta = await scanEntriesDeltaSince(
+		api,
+		consumed.lastScanned,
+		(entry) =>
+			entry.kind === POSTHORSE_REMINDER_ENTRY_KIND ||
+			entry.head !== undefined ||
+			entry.edits !== undefined,
+		context,
+	);
+	return delta.kind === "unchanged" ? delta.tip : undefined;
+}
+
+type ReminderLookup = {
+	readonly convKey: string | undefined;
+	readonly key: string;
+	readonly reqHeadTag: string;
+};
+
+function scannedReminderText(
+	scan: PendingReminderScan,
+	alreadyDelivered: boolean,
+	consumedReminders: BoundedCache<string, ConsumedReminderState>,
+	{ convKey, key, reqHeadTag }: ReminderLookup,
+): string | undefined {
+	const fallback = scan.pending && scan.source === "key";
+	if (convKey !== undefined) {
+		// Edits can change the scan result, but they cannot undo a delivered key-only cue.
+		const tip = !scan.pending || fallback ? scan.tipEntry : undefined;
+		const fallbackDelivered = alreadyDelivered || fallback;
+		if (tip === undefined && !fallbackDelivered) {
+			consumedReminders.delete(convKey);
+		} else {
+			consumedReminders.set(convKey, {
+				key,
+				fallbackDelivered,
+				consumed:
+					tip === undefined
+						? undefined
+						: {
+								requestHeadTag: reqHeadTag,
+								lastScanned: entryCheckpoint(tip),
+							},
+			});
+		}
+	}
+	return scan.pending && !(fallback && alreadyDelivered) ? scan.text : undefined;
+}
+
+async function loadReminderText(
+	api: HookApi,
+	consumedReminders: BoundedCache<string, ConsumedReminderState>,
+	lookup: ReminderLookup,
+	loadComposition: () => Promise<ReminderComposition | undefined>,
+	context: PosthorseContext,
+): Promise<string | undefined> {
+	const { convKey, key, reqHeadTag } = lookup;
+	const cached = convKey === undefined ? undefined : consumedReminders.get(convKey);
+	const previous = cached?.key === key ? cached : undefined;
+	if (convKey !== undefined && previous !== undefined) {
+		const tip = await consumedReminderTip(api, previous.consumed, reqHeadTag, context);
+		if (tip !== undefined) {
+			consumedReminders.set(convKey, {
+				...previous,
+				consumed: { requestHeadTag: reqHeadTag, lastScanned: tip },
+			});
+			return undefined;
+		}
+	}
+	if (!isSoftReminderDeliverable(key, await loadComposition())) {
+		return undefined;
+	}
+	const scan = await pendingSoftReminderText(api, context);
+	return scannedReminderText(
+		scan,
+		previous?.fallbackDelivered === true,
+		consumedReminders,
+		lookup,
 	);
 }
 
@@ -205,57 +356,30 @@ export async function attachSoftReminder(
 	},
 	context: PosthorseContext,
 ): Promise<readonly Message[]> {
+	const last = messages.findLast((message) => message.role !== "system");
+	if (last?.role !== "user" && last?.role !== "toolResult") {
+		return messages;
+	}
 	const state = await api.snapshot(primitives.AgentDoc, api.conversationId, context);
 	const key = hostSoftReminderKey(state);
 	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
 		return messages;
 	}
-	const convKey = await loaders.loadConvKey();
-	const reqHeadTag = requestHeadTag(messages);
-	const consumed = convKey === undefined ? undefined : consumedReminders.get(convKey);
-	if (
-		convKey !== undefined &&
-		consumed !== undefined &&
-		consumed.key === key &&
-		consumed.requestHeadTag === reqHeadTag
-	) {
-		const delta = await scanEntriesDeltaSince(
-			api,
-			consumed.lastScanned,
-			(entry) => entry.kind === POSTHORSE_REMINDER_ENTRY_KIND || entry.head !== undefined,
-			context,
-		);
-		if (delta.kind === "unchanged") {
-			consumedReminders.set(convKey, {
-				key,
-				requestHeadTag: reqHeadTag,
-				lastScanned: delta.tip,
-			});
-			return messages;
-		}
-	}
-	if (!isSoftReminderDeliverable(await loaders.loadComposition())) {
+	const text = await loadReminderText(
+		api,
+		consumedReminders,
+		{ convKey: await loaders.loadConvKey(), key, reqHeadTag: requestHeadTag(messages) },
+		loaders.loadComposition,
+		context,
+	);
+	if (text === undefined) {
 		return messages;
-	}
-	const scan = await pendingSoftReminderText(api, context);
-	if (!scan.pending) {
-		if (convKey !== undefined && scan.tipEntry !== undefined) {
-			consumedReminders.set(convKey, {
-				key,
-				requestHeadTag: reqHeadTag,
-				lastScanned: entryCheckpoint(scan.tipEntry),
-			});
-		}
-		return messages;
-	}
-	if (convKey !== undefined) {
-		consumedReminders.delete(convKey);
 	}
 	return [
 		...messages,
 		{
 			role: "user",
-			content: [{ type: "text", text: scan.text }],
+			content: [{ type: "text", text }],
 			timestamp: api.now(),
 		},
 	];

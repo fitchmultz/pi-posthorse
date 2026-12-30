@@ -1,8 +1,16 @@
 import { execFile } from "node:child_process";
-import { createHash, hash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createHash, hash, randomUUID, type Hash } from "node:crypto";
 import {
-	copyFile,
+	appendFileSync,
+	closeSync,
+	constants,
+	createReadStream,
+	fstatSync,
+	openSync,
+	readSync,
+	type Stats,
+} from "node:fs";
+import {
 	link,
 	lstat,
 	mkdir,
@@ -12,11 +20,10 @@ import {
 	readFile,
 	rename,
 	rm,
-	rmdir,
 	stat,
 	unlink,
-	utimes,
 	writeFile,
+	type FileHandle,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -24,12 +31,11 @@ import { setTimeout } from "node:timers/promises";
 import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { matchesStat, type StatCache } from "./bounded-cache.ts";
-import { errorCode } from "./contracts.ts";
+import { errorCode, isRecord } from "./contracts.ts";
 import {
 	APPEND_METADATA_PREFIX,
 	ignoreMissingPath,
 	publicationTemporaryPath,
-	publishFile,
 	unsupportedNoteLink,
 } from "./files.ts";
 import { samePath } from "./paths.ts";
@@ -65,8 +71,205 @@ export async function fileDigest(path: string, signal?: AbortSignal): Promise<st
 	await pipeline(createReadStream(path, { signal }), hasher);
 	return hasher.digest("hex");
 }
+function ignoreCleanupFailure(): void {
+	// A failed cleanup cannot replace the primary operation's result.
+}
+function requireRegularNote(info: Stats, path: string): void {
+	if (!info.isFile()) {
+		throw Object.assign(new Error(`Not a regular file: ${path}`), {
+			code: info.isDirectory() ? "EISDIR" : "EINVAL",
+		});
+	}
+}
+/** Prevent a swapped-in FIFO from blocking open and verify the actual descriptor. */
+async function openRegularNote(path: string, noFollow = false) {
+	const flags =
+		constants.O_RDONLY |
+		(process.platform === "win32"
+			? 0
+			: constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0));
+	const handle = await open(path, flags);
+	try {
+		const info = await handle.stat();
+		requireRegularNote(info, path);
+		return { handle, info };
+	} catch (error) {
+		await handle.close().catch(ignoreCleanupFailure);
+		throw error;
+	}
+}
+const unsupportedDirectorySync = new Set([
+	"EINVAL",
+	"EBADF",
+	"EROFS",
+	"EPERM",
+	"EACCES",
+	"ENOSYS",
+	"ENOTSUP",
+	"EOPNOTSUPP",
+	"EISDIR",
+]);
+export async function syncDirectory(directory: string): Promise<void> {
+	try {
+		const handle = await open(directory, "r");
+		try {
+			await handle.sync();
+		} catch (error) {
+			await handle.close().catch(ignoreCleanupFailure);
+			throw error;
+		}
+		await handle.close();
+	} catch (error) {
+		const code = errorCode(error);
+		// The platform may not support directory fsync. Storage failures aren't success.
+		if (code === undefined || !unsupportedDirectorySync.has(code)) {
+			throw error;
+		}
+	}
+}
+export async function ensureNoteDirectory(directory: string): Promise<void> {
+	const created = await mkdir(directory, { recursive: true });
+	if (created !== undefined) {
+		const parent = dirname(created);
+		for (let current = dirname(directory); ; current = dirname(current)) {
+			await syncDirectory(current);
+			if (current === parent || dirname(current) === current) {
+				break;
+			}
+		}
+	}
+}
+/** Hold an exclusive sibling until its fully synced contents can be published. */
+export async function withSyncedTemporary<Staged, Result>(
+	path: string,
+	mode: number,
+	stage: (file: FileHandle) => Promise<Staged>,
+	publish: (temporary: string, staged: Staged) => Promise<Result>,
+): Promise<Result> {
+	const temporary = publicationTemporaryPath(path);
+	const file = await open(temporary, "wx", mode);
+	try {
+		const staged = await stage(file);
+		await file.sync();
+		await file.close();
+		return await publish(temporary, staged);
+	} finally {
+		await file.close().catch(ignoreCleanupFailure);
+		await rm(temporary, { force: true }).catch(ignoreCleanupFailure);
+	}
+}
+async function appendMetadataInfo(path: string) {
+	const info = await lstat(path).catch(ignoreMissingPath);
+	if (info !== undefined && !info.isFile()) {
+		const kind = info.isSymbolicLink() ? "a symbolic link" : "a non-regular file";
+		throw new Error(`Cannot use ${kind} for Posthorse append metadata: ${path}`);
+	}
+	return info;
+}
+export async function readAppendMetadata(
+	path: string,
+): Promise<Readonly<Record<string, unknown>> | undefined> {
+	if ((await appendMetadataInfo(path)) === undefined) {
+		return;
+	}
+	const opened = await openRegularNote(path, true).catch(ignoreMissingPath);
+	if (opened === undefined) {
+		return;
+	}
+	const { handle } = opened;
+	try {
+		const text = await handle.readFile("utf8");
+		const value: unknown = JSON.parse(text);
+		if (isRecord(value)) {
+			return value;
+		}
+	} catch (error) {
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
+	} finally {
+		await handle.close();
+	}
+	throw new Error(
+		`Invalid Posthorse append metadata at ${path}. Restore the metadata before retrying.`,
+	);
+}
+export async function publishAppendMetadata(path: string, content: string): Promise<void> {
+	await appendMetadataInfo(path);
+	await withSyncedTemporary(
+		path,
+		0o666,
+		(file) => file.writeFile(content),
+		async (temporary) => {
+			await appendMetadataInfo(path);
+			await rename(temporary, path);
+		},
+	);
+	await syncDirectory(dirname(path));
+}
+export async function readMutationBytes(
+	path: string,
+	signal?: AbortSignal,
+	output?: FileHandle,
+): Promise<
+	| { readonly digest: Hash; readonly info: Stats; readonly lastByte: number | undefined }
+	| undefined
+> {
+	signal?.throwIfAborted();
+	const opened = await openRegularNote(path, true).catch(ignoreMissingPath);
+	if (opened === undefined) {
+		return;
+	}
+	const { handle, info } = opened;
+	const digest = createHash("sha256");
+	let lastByte: number | undefined;
+	try {
+		for await (const chunk of handle.createReadStream({ signal, autoClose: false })) {
+			if (!Buffer.isBuffer(chunk)) {
+				throw new Error(`Expected a byte stream from ${path}.`);
+			}
+			digest.update(chunk);
+			lastByte = chunk.at(-1);
+			await output?.writeFile(chunk, { signal });
+		}
+	} finally {
+		await handle.close();
+	}
+	return { digest, info, lastByte };
+}
+export function needsNewlineSeparator(size: number, lastByte: number | undefined): boolean {
+	return size > 0 && lastByte !== 10;
+}
+export function appendNote(path: string, content: string): void {
+	const flags =
+		constants.O_RDWR |
+		constants.O_CREAT |
+		constants.O_APPEND |
+		(process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	const fd = openSync(path, flags);
+	try {
+		const info = fstatSync(fd);
+		requireRegularNote(info, path);
+		const last = Buffer.alloc(1);
+		const separator =
+			info.size > 0 &&
+			readSync(fd, last, 0, 1, info.size - 1) === 1 &&
+			needsNewlineSeparator(info.size, last[0])
+				? "\n"
+				: "";
+		appendFileSync(fd, separator + content, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
 async function parseManifest(directory: string, path: string): Promise<ForkBinding | undefined> {
-	const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+	const { handle } = await openRegularNote(path);
+	let raw: unknown;
+	try {
+		raw = JSON.parse(await handle.readFile("utf8"));
+	} finally {
+		await handle.close();
+	}
 	const binding = parseBinding(raw);
 	if (binding?.kind !== "fork") {
 		return undefined;
@@ -83,17 +286,18 @@ export async function readManifest(
 ): Promise<ForkBinding | undefined> {
 	const path = join(dirname(directory), "manifest.json");
 	try {
-		if (cache === undefined) {
-			return await parseManifest(directory, path);
-		}
 		const info = await stat(path);
-		const cached = cache.get(directory, info);
+		if (!info.isFile()) {
+			cache?.delete(directory);
+			return;
+		}
+		const cached = cache?.get(directory, info);
 		if (cached !== undefined) {
 			return cached.value;
 		}
 		const binding = await parseManifest(directory, path);
 		if (binding !== undefined) {
-			cache.set(directory, info, binding);
+			cache?.set(directory, info, binding);
 		}
 		return binding;
 	} catch (error) {
@@ -140,62 +344,110 @@ export async function mapBatch<Input, Output>(
 }
 type CopyResult =
 	| { readonly kind: "verified"; readonly seed: NoteSeed }
+	| { readonly kind: "failed"; readonly error: Error }
 	| { readonly kind: "unverified"; readonly error: Error };
-async function writeNewNote(source: string, destination: string, mode: number): Promise<void> {
-	const output = await open(destination, "wx", mode);
-	try {
-		await output.writeFile(createReadStream(source));
-		await output.chmod(mode);
-	} catch (error) {
-		try {
-			const owned = await output.stat({ bigint: true });
-			const current = await lstat(destination, { bigint: true }).catch(ignoreMissingPath);
-			if (current?.dev === owned.dev && current.ino === owned.ino) {
-				await unlink(destination);
-			}
-		} catch {
-			/* Preserve the copy error if cleanup also fails. */
-		}
-		throw error;
-	} finally {
-		await output.close();
+async function removeOwnedCopy(output: FileHandle, destination: string): Promise<void> {
+	const owned = await output.stat({ bigint: true });
+	const current = await lstat(destination, { bigint: true }).catch(ignoreMissingPath);
+	if (current?.dev === owned.dev && current.ino === owned.ino) {
+		await unlink(destination);
 	}
 }
-async function copyNewNote(source: string, destination: string, mode: number): Promise<void> {
-	const temporary = publicationTemporaryPath(destination);
-	const staging = await open(temporary, "wx");
+async function writeNewNote(
+	temporary: string,
+	destination: string,
+	onPublished: () => void,
+): Promise<void> {
+	const { handle, info } = await openRegularNote(temporary, true);
 	try {
-		await staging.close();
-		await copyFile(source, temporary);
+		// Only the exclusive open can arbitrate with writers outside our claim protocol.
+		const output = await open(destination, "wx", 0o600);
 		try {
-			await link(temporary, destination);
+			await output.writeFile(handle.createReadStream({ autoClose: false }));
+			await output.chmod(info.mode & 0o777);
+			await output.utimes(info.atimeMs / 1000, info.mtimeMs / 1000);
+			await output.sync();
 		} catch (error) {
-			if (!unsupportedNoteLink(error)) {
-				throw error;
-			}
-			await writeNewNote(temporary, destination, mode);
+			await removeOwnedCopy(output, destination).catch(ignoreCleanupFailure);
+			await output.close().catch(ignoreCleanupFailure);
+			throw error;
 		}
+		onPublished();
+		await output.close();
 	} finally {
-		await rm(temporary, { force: true }).catch(() => {
-			/* A staging cleanup failure must not replace the copy outcome. */
-		});
+		await handle.close().catch(ignoreCleanupFailure);
 	}
 }
-async function copyNote(note: SnapshotNote, destination: string): Promise<CopyResult> {
-	const source = notePath(note.source, note.source.path);
-	const [before] = await Promise.all([
-		stat(source),
-		mkdir(dirname(destination), { recursive: true }),
-	]);
-	await copyNewNote(source, destination, before.mode & 0o777);
+async function publishNewNote(
+	temporary: string,
+	destination: string,
+	onPublished: () => void,
+): Promise<void> {
 	try {
+		await link(temporary, destination);
+	} catch (error) {
+		if (!unsupportedNoteLink(error)) {
+			throw error;
+		}
+		return writeNewNote(temporary, destination, onPublished);
+	}
+	onPublished();
+}
+async function stageCopy(
+	source: string,
+	before: Stats,
+	destination: string,
+	mode: number,
+	onPublished: () => void,
+): Promise<void> {
+	const { handle, info } = await openRegularNote(source);
+	try {
+		if (!matchesStat(before, info)) {
+			throw new Error(
+				`Source note changed before snapshot: ${source}. Retry initialization.`,
+			);
+		}
+		await withSyncedTemporary(
+			destination,
+			0o600,
+			async (file) => {
+				await file.writeFile(handle.createReadStream({ autoClose: false }));
+				await file.chmod(mode);
+				await file.utimes(before.atimeMs / 1000, before.mtimeMs / 1000);
+			},
+			(temporary) => publishNewNote(temporary, destination, onPublished),
+		);
+	} finally {
+		await handle.close().catch(ignoreCleanupFailure);
+	}
+}
+async function copyNote(
+	note: SnapshotNote,
+	destination: string,
+	writable = false,
+): Promise<CopyResult> {
+	const publication = { published: false };
+	try {
+		const source = notePath(note.source, note.source.path);
+		const before = await stat(source);
+		requireRegularNote(before, source);
+		await ensureNoteDirectory(dirname(destination));
+		await stageCopy(
+			source,
+			before,
+			destination,
+			(before.mode & 0o777) | (writable ? 0o200 : 0),
+			() => {
+				publication.published = true;
+			},
+		);
+		await syncDirectory(dirname(destination));
 		const after = await stat(source);
 		if (!matchesStat(before, after)) {
 			throw new Error(
 				`Source note changed during snapshot: ${source}. Retry initialization.`,
 			);
 		}
-		await utimes(destination, before.atimeMs / 1000, before.mtimeMs / 1000);
 		const [digest, destInfo] = await Promise.all([fileDigest(destination), stat(destination)]);
 		return {
 			kind: "verified",
@@ -210,7 +462,7 @@ async function copyNote(note: SnapshotNote, destination: string): Promise<CopyRe
 		};
 	} catch (error) {
 		return {
-			kind: "unverified",
+			kind: publication.published ? "unverified" : "failed",
 			error: error instanceof Error ? error : new Error(String(error)),
 		};
 	}
@@ -246,7 +498,7 @@ async function prepareSnapshot(
 	if (notes.length === 0) {
 		return { kind: "empty" };
 	}
-	await mkdir(dirname(container), { recursive: true });
+	await ensureNoteDirectory(dirname(container));
 	const stage = await mkdtemp(join(dirname(container), ".staging-"));
 	return { kind: "staging", stage, container };
 }
@@ -267,15 +519,20 @@ export async function snapshot(
 				note,
 				notePath({ root: stage, scope: "notes" }, note.path),
 			);
-			if (result.kind === "unverified") {
+			if (result.kind !== "verified") {
 				throw result.error;
 			}
 			return result.seed;
 		});
 		const complete: ForkBinding = { ...binding, seeds };
-		await writeFile(join(stage, "manifest.json"), JSON.stringify(complete), { flag: "wx" });
+		await writeFile(join(stage, "manifest.json"), JSON.stringify(complete), {
+			flag: "wx",
+			flush: true,
+		});
+		await syncDirectory(stage);
 		try {
 			await rename(stage, container);
+			await syncDirectory(dirname(container));
 		} catch (error) {
 			const code = errorCode(error);
 			if (
@@ -298,12 +555,12 @@ export async function snapshot(
 			{ cause: error },
 		);
 	} finally {
-		await rm(stage, { recursive: true, force: true });
+		await rm(stage, { recursive: true, force: true }).catch(ignoreCleanupFailure);
 	}
 }
 /** Called inside the destination's native mutation queue, never queues that path recursively. */
 export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promise<CopyResult> {
-	return copyNote(note, notePath(binding, note.path));
+	return copyNote(note, notePath(binding, note.path), true);
 }
 
 function remainingMs(deadline: number): number {
@@ -406,224 +663,150 @@ async function deadPublisher(
 	}
 	// A takeover renames the previous marker, so its new owner's start is in the name.
 	const takeover = match[2];
-	const recorded = takeover ?? (await readFile(join(claim, marker), "utf8"));
+	const recorded = takeover ?? (await readClaimIdentity(join(claim, marker)));
 	if (recorded === "" || takeover === "unknown") {
 		return false;
 	}
 	const live = pid === process.pid ? attempt.start : await processStart(pid, attempt.deadline);
 	return live !== "" && recorded !== (takeover === undefined ? live : hash("sha256", live));
 }
+async function readClaimIdentity(path: string): Promise<string> {
+	if (!(await lstat(path)).isFile()) {
+		return "";
+	}
+	const { handle } = await openRegularNote(path, true);
+	try {
+		return await handle.readFile("utf8");
+	} finally {
+		await handle.close();
+	}
+}
+function windowsClaimContention(error: unknown): boolean {
+	const code = errorCode(error);
+	return (
+		process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")
+	);
+}
 async function isUnmarkedClaim(claim: string): Promise<boolean> {
-	const info = await lstat(claim).catch(ignoreMissingPath);
-	if (info === undefined || !info.isDirectory()) {
+	try {
+		return (await lstat(claim)).isDirectory() && (await readdir(claim)).length === 0;
+	} catch (error) {
+		if (!windowsClaimContention(error)) {
+			ignoreMissingPath(error);
+		}
 		return false;
 	}
-	try {
-		return (await readdir(claim)).length === 0;
-	} catch (error) {
-		ignoreMissingPath(error);
-		return false;
-	}
-}
-async function recoverClaim(claim: string, attempt: ClaimAttempt): Promise<void> {
-	const info = await lstat(claim).catch(ignoreMissingPath);
-	if (!info) {
-		return;
-	}
-	if (info.isDirectory()) {
-		const markers = await readdir(claim);
-		const [marker] = markers;
-		if (
-			markers.length === 1 &&
-			marker !== undefined &&
-			(await deadPublisher(claim, marker, attempt))
-		) {
-			// A competing reaper cannot unlink a successor's unique marker.
-			await unlink(join(claim, marker));
-		} else {
-			// An unmarked legacy claim cannot be distinguished from a paused older publisher.
-			throw Object.assign(new Error(`Publication already claimed: ${claim}`), {
-				code: "EEXIST",
-			});
-		}
-		await rmdir(claim);
-	}
-}
-async function tryClaim(claim: string, attempt: ClaimAttempt): Promise<string | undefined> {
-	try {
-		await recoverClaim(claim, attempt);
-	} catch (error) {
-		const code = errorCode(error);
-		// Another publisher removed the old marker or installed a successor.
-		if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") {
-			return undefined;
-		}
-		throw error;
-	}
-	return installClaim(claim, attempt.start);
 }
 
 const abandonedOwnerTokens = new Set<string>();
 
-async function canTakeOverMutationClaim(
+async function recoverClaim(
 	claim: string,
-	marker: string,
+	owner: string,
 	attempt: ClaimAttempt,
-): Promise<boolean> {
-	return abandonedOwnerTokens.has(marker) || (await deadPublisher(claim, marker, attempt));
+): Promise<string | undefined> {
+	const [marker, ...other] = await readdir(claim);
+	if (
+		marker === undefined ||
+		other.length !== 0 ||
+		(!abandonedOwnerTokens.has(marker) && !(await deadPublisher(claim, marker, attempt)))
+	) {
+		return;
+	}
+	// A stale marker is exchanged in place. Losing contenders cannot remove a successor,
+	// and an interruption cannot leave an unmarked directory between owners.
+	const start = attempt.start === "" ? "unknown" : hash("sha256", attempt.start);
+	const successor = join(claim, `${owner}-${start}`);
+	await rename(join(claim, marker), successor);
+	abandonedOwnerTokens.delete(marker);
+	return successor;
 }
 
-async function tryMutationClaim(claim: string, attempt: ClaimAttempt): Promise<string | undefined> {
-	const owner = `${process.pid}-${randomUUID()}`;
-	const info = await lstat(claim).catch(ignoreMissingPath);
-	if (info !== undefined) {
-		// POSIX rename can replace an empty directory. Preserve legacy unmarked claims.
-		if (!info.isDirectory()) {
-			return undefined;
-		}
-		try {
-			const markers = await readdir(claim);
-			const [marker] = markers;
-			if (
-				markers.length !== 1 ||
-				marker === undefined ||
-				!(await canTakeOverMutationClaim(claim, marker, attempt))
-			) {
-				return undefined;
-			}
-			// Only one contender can rename this exact previous owner's marker. Renaming the
-			// directory itself here could instead steal a live successor's claim.
-			const start = attempt.start === "" ? "unknown" : hash("sha256", attempt.start);
-			const successor = join(claim, `${owner}-${start}`);
-			await rename(join(claim, marker), successor);
-			abandonedOwnerTokens.delete(marker);
-			return successor;
-		} catch (error) {
-			ignoreMissingPath(error);
-			return undefined;
-		}
-	}
-	const staged = publicationTemporaryPath(claim);
-	await mkdir(staged);
-	let marked = false;
+async function installClaim(
+	claim: string,
+	owner: string,
+	start: string,
+): Promise<string | undefined> {
+	const staged = await mkdtemp(join(dirname(claim), APPEND_METADATA_PREFIX + "stage-"));
 	try {
-		await writeFile(join(staged, owner), attempt.start, { flag: "wx" });
-		marked = true;
-		await rename(staged, claim);
-		return join(claim, owner);
-	} catch (error) {
-		await rm(staged, { recursive: true, force: true });
-		const code = errorCode(error);
-		if (
-			marked &&
-			(code === "ENOTEMPTY" ||
-				code === "EEXIST" ||
-				(process.platform === "win32" && (code === "EPERM" || code === "EACCES")))
-		) {
+		await writeFile(join(staged, owner), start, { flag: "wx" });
+		try {
+			await rename(staged, claim);
+			return join(claim, owner);
+		} catch (error) {
+			const code = errorCode(error);
+			if (
+				code !== "ENOTEMPTY" &&
+				code !== "EEXIST" &&
+				code !== "ENOTDIR" &&
+				!windowsClaimContention(error)
+			) {
+				throw error;
+			}
 			return undefined;
 		}
-		throw error;
+	} finally {
+		await rm(staged, { recursive: true, force: true }).catch(ignoreCleanupFailure);
+	}
+}
+
+async function tryClaim(claim: string, deadline: number): Promise<string | undefined> {
+	const owner = `${process.pid}-${randomUUID()}`;
+	const info = await lstat(claim).catch((error: unknown): null | undefined => {
+		if (!windowsClaimContention(error)) {
+			ignoreMissingPath(error);
+			return;
+		}
+		return null;
+	});
+	if (info === null) {
+		return;
+	}
+	if (info !== undefined && !info.isDirectory()) {
+		throw Object.assign(
+			new Error(`Cannot acquire publication claim ${claim}: not a directory.`),
+			{ code: "EBUSY" },
+		);
+	}
+	const start = await publisherStart(deadline);
+	try {
+		return info === undefined
+			? await installClaim(claim, owner, start)
+			: await recoverClaim(claim, owner, { start, deadline });
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT" && !windowsClaimContention(error)) {
+			throw error;
+		}
+		return undefined;
 	}
 }
 
 // A suspended owner keeps its claim, but cannot hold our local mutation queue forever.
 const CLAIM_WAIT_MS = 1_000;
-async function claimPublication(
+async function waitForClaim<T>(
 	claim: string,
-	path?: string,
+	attempt: (deadline: number) => Promise<T | undefined>,
 	target?: string,
-): Promise<string | undefined> {
+): Promise<T> {
 	const deadline = performance.now() + CLAIM_WAIT_MS;
 	let delay = 10;
 	for (;;) {
-		if (path !== undefined && (await lstat(path).catch(ignoreMissingPath))) {
-			return undefined;
-		}
-		const start = await publisherStart(deadline);
-		// A slow identity lookup can exhaust the wait budget without any contention.
-		const marker =
-			path === undefined
-				? await tryMutationClaim(claim, { start, deadline })
-				: await tryClaim(claim, { start, deadline });
-		if (marker !== undefined) {
-			return marker;
+		const acquired = await attempt(deadline);
+		if (acquired !== undefined) {
+			return acquired;
 		}
 		if (performance.now() >= deadline) {
-			if (path !== undefined && (await lstat(path).catch(ignoreMissingPath))) {
-				return undefined;
-			}
-			if (await isUnmarkedClaim(claim)) {
-				throw Object.assign(
-					new Error(
-						target === undefined
-							? `Publication claim ${claim} has no owner metadata and cannot be verified stale. Confirm no other Pi process is using it, then remove that directory and retry.`
-							: `Cannot continue updating note ${target}: publication claim ${claim} has no owner metadata and cannot be verified stale. Wait for any other Pi process updating this note to finish and retry; if none is running, remove that directory and retry.`,
-					),
-					{ code: "EBUSY" },
-				);
-			}
-			throw Object.assign(
-				new Error(
-					target === undefined
-						? `Timed out waiting for publication at ${path ?? claim}.`
-						: `Timed out waiting for another Pi process updating note ${target}. Wait for it to finish and retry (publication claim ${claim}).`,
-				),
-				{
-					code: "EBUSY",
-				},
-			);
+			const where = target === undefined ? "" : ` for ${target}`;
+			const message = (await isUnmarkedClaim(claim))
+				? `Publication claim ${claim}${where} has no owner metadata and cannot be verified stale. Confirm no other Pi process is using it, then remove that directory and retry.`
+				: `Timed out waiting for publication claim ${claim}${where}. Wait for the other Pi process to finish and retry.`;
+			throw Object.assign(new Error(message), { code: "EBUSY" });
 		}
 		await setTimeout(Math.min(delay, remainingMs(deadline)));
 		delay *= 2;
 	}
 }
-async function installClaim(claim: string, start: string): Promise<string | undefined> {
-	// Stage the complete owner marker in one sibling file, then reserve the claim with an
-	// atomic mkdir so no existing claim, including an unmarked legacy one, can be replaced.
-	const marker = `${process.pid}-${randomUUID()}`;
-	const staged = join(dirname(claim), `.staging-${marker}`);
-	const discardStaged = () =>
-		unlink(staged).catch(() => {
-			/* Cleanup must not replace claim contention or failure. */
-		});
-	// Exclusive open establishes ownership before writing: a collision never unlinks another
-	// publisher's marker, while a write or close failure still discards our own file.
-	const handle = await open(staged, "wx");
-	let closed = false;
-	try {
-		await handle.writeFile(start, "utf8");
-		await handle.close();
-		closed = true;
-		try {
-			await mkdir(claim);
-		} catch (error) {
-			const code = errorCode(error);
-			if (
-				code === "EEXIST" ||
-				(process.platform === "win32" && (code === "EPERM" || code === "EACCES"))
-			) {
-				await discardStaged();
-				return undefined;
-			}
-			throw error;
-		}
-		try {
-			await rename(staged, join(claim, marker));
-		} catch (error) {
-			await rmdir(claim).catch(ignoreMissingPath);
-			throw error;
-		}
-		return join(claim, marker);
-	} catch (error) {
-		if (!closed) {
-			await handle.close().catch(() => {
-				/* Preserve the staging failure if closing also fails. */
-			});
-		}
-		await discardStaged();
-		throw error;
-	}
-}
+
 async function releaseMutationClaim(claim: string, marker: string): Promise<void> {
 	const released = publicationTemporaryPath(claim);
 	for (let attempt = 0; ; attempt++) {
@@ -648,57 +831,66 @@ async function releaseMutationClaim(claim: string, marker: string): Promise<void
 	});
 }
 
-/** An optional create-only target lets waiting manifest publishers accept an earlier winner. */
+export async function withMutationClaim<T>(
+	claim: string,
+	publish: () => Promise<T>,
+	target?: string,
+): Promise<T> {
+	const marker = await waitForClaim(claim, (deadline) => tryClaim(claim, deadline), target);
+	try {
+		return await publish();
+	} finally {
+		await releaseMutationClaim(claim, marker);
+	}
+}
+
+/** An optional create-only target lets waiting publishers accept an earlier winner. */
 export async function withPublicationClaim(
 	claim: string,
 	publish: () => Promise<void>,
 	createOnly?: string,
-	target?: string,
 ): Promise<boolean> {
-	const marker = await claimPublication(claim, createOnly, target);
-	if (marker === undefined) {
+	if (createOnly === undefined) {
+		await withMutationClaim(claim, publish);
+		return true;
+	}
+	const exists = () => lstat(createOnly).catch(ignoreMissingPath);
+	const marker = await waitForClaim(
+		claim,
+		async (deadline) => {
+			if (await exists()) {
+				return false;
+			}
+			const acquired = await tryClaim(claim, deadline);
+			return acquired ?? ((await exists()) ? false : undefined);
+		},
+		createOnly,
+	);
+	if (marker === false) {
 		return false;
 	}
-	if (createOnly === undefined) {
-		try {
-			await publish();
-			return true;
-		} finally {
-			await releaseMutationClaim(claim, marker);
-		}
-	}
 	try {
-		// A competing publisher may have finished just before we acquired the claim.
-		if (await lstat(createOnly).catch(ignoreMissingPath)) {
+		if (await exists()) {
 			return false;
 		}
 		await publish();
 		return true;
 	} finally {
-		await unlink(marker).catch(ignoreMissingPath);
-		await rmdir(claim).catch((error: unknown) => {
-			// Another publisher may already own the nonempty successor.
-			const code = errorCode(error);
-			if (code !== "ENOTEMPTY" && code !== "EEXIST") {
-				ignoreMissingPath(error);
-			}
-		});
+		await releaseMutationClaim(claim, marker);
 	}
 }
 
-export async function withNoteMutationClaim(
+export async function withNoteMutationClaim<T>(
 	scope: NoteScope,
 	targetHash: string,
 	target: string,
-	publish: () => Promise<void>,
-): Promise<void> {
-	const directory = scopeDirectory(scope);
-	await mkdir(directory, { recursive: true });
+	publish: () => Promise<T>,
+): Promise<T> {
+	// A retargeted scope must not redirect cleanup to a successor's claim.
+	const directory = canonicalPath(scopeDirectory(scope));
+	await ensureNoteDirectory(directory);
 	const claim = join(directory, APPEND_METADATA_PREFIX + "claim-" + targetHash);
-	const acquired = await withPublicationClaim(claim, publish, undefined, target);
-	if (!acquired) {
-		throw new Error(`Could not acquire note mutation claim for note ${target} (${claim}).`);
-	}
+	return withMutationClaim(claim, publish, target);
 }
 
 /** A link publishes complete bytes without replacing a competing writer's manifest. */
@@ -730,25 +922,24 @@ export async function ensureManifest(
 	}
 	const directory = scopeDirectory(binding);
 	const path = join(dirname(directory), "manifest.json");
-	if (cache !== undefined) {
-		const existing = await readManifest(directory, cache);
-		if (existing !== undefined && sameOwner(existing.owner, binding.owner)) {
-			return;
-		}
+	const current = await readManifest(directory, cache);
+	if (current !== undefined && sameOwner(current.owner, binding.owner)) {
+		return;
 	}
-	await mkdir(dirname(path), { recursive: true });
-	const temporary = publicationTemporaryPath(path);
-	try {
-		await writeFile(temporary, JSON.stringify(binding), { flag: "wx" });
-		if (await publishManifest(temporary, path)) {
-			return;
-		}
-		const existing = await readManifest(directory, cache);
-		if (existing === undefined || !sameOwner(existing.owner, binding.owner)) {
-			throw new Error(`Preserving unexpected notes manifest at ${path}.`);
-		}
-	} finally {
-		await rm(temporary, { force: true });
+	await ensureNoteDirectory(dirname(path));
+	const published = await withSyncedTemporary(
+		path,
+		0o666,
+		(file) => file.writeFile(JSON.stringify(binding)),
+		(temporary) => publishManifest(temporary, path),
+	);
+	if (published) {
+		await syncDirectory(dirname(path));
+		return;
+	}
+	const existing = await readManifest(directory, cache);
+	if (existing === undefined || !sameOwner(existing.owner, binding.owner)) {
+		throw new Error(`Preserving unexpected notes manifest at ${path}.`);
 	}
 }
 
@@ -762,14 +953,21 @@ export async function saveAdoption(binding: NoteBinding, seed: NoteSeed): Promis
 	const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
 	const keyOf = (item: NoteSeed) => noteOwnershipKey(item.path, caseInsensitive);
 	await withFileMutationQueue(path, () =>
-		withPublicationClaim(`${path}.update-claim`, async () => {
+		withMutationClaim(`${path}.update-claim`, async () => {
 			const previous = await readManifest(directory);
 			if (previous === undefined || !sameOwner(previous.owner, binding.owner)) {
 				throw new Error(`Preserving unexpected notes manifest at ${path}.`);
 			}
 			const seeds = new Map(previous.seeds.map((item) => [keyOf(item), item]));
 			seeds.set(keyOf(seed), seed);
-			await publishFile(path, JSON.stringify({ ...previous, seeds: [...seeds.values()] }));
+			await withSyncedTemporary(
+				path,
+				0o666,
+				(file) =>
+					file.writeFile(JSON.stringify({ ...previous, seeds: [...seeds.values()] })),
+				(temporary) => rename(temporary, path),
+			);
+			await syncDirectory(dirname(path));
 		}),
 	);
 }

@@ -13,8 +13,29 @@ type ProviderSummarySupportOptions = {
 	readonly hostSupportsProviderSummary?: boolean;
 	readonly isUsingOAuth?: boolean | undefined;
 	readonly lastAssistantApi?: string | undefined;
+	readonly host?: unknown;
 };
-const OPENAI_PUBLIC_BASE_URL = "https://api.openai.com/v1";
+function isPublicOpenAiBaseUrl(raw: unknown): boolean {
+	const text = optionalString(raw)?.trim();
+	if (text === undefined || text === "") {
+		return true;
+	}
+	try {
+		const url = new URL(text);
+		return (
+			url.protocol === "https:" &&
+			url.hostname === "api.openai.com" &&
+			url.port === "" &&
+			url.username === "" &&
+			url.password === "" &&
+			url.pathname.replace(/\/+$/u, "") === "/v1" &&
+			url.search === "" &&
+			url.hash === ""
+		);
+	} catch {
+		return false;
+	}
+}
 /**
  * Sign in with ChatGPT (personal OAuth on OpenAI Responses) unconditionally rejects OpenAI
  * `compaction_trigger`. Work Codex (`openai-codex-responses`) and API-key OpenAI still support it.
@@ -28,7 +49,6 @@ export function isPersonalSignInWithChatGPT(
 	}
 	const provider = optionalString(model.provider);
 	const api = optionalString(model.api);
-	const baseUrl = optionalString(model.baseUrl)?.replace(/\/+$/u, "");
 	// ChatGPT rotation accounts can report personal sign-in through the last assistant API even
 	// when the model registry does not mark the routed model as OAuth.
 	if (provider === "chatgpt-rotate" && options?.lastAssistantApi === "openai-responses") {
@@ -38,22 +58,42 @@ export function isPersonalSignInWithChatGPT(
 		return false;
 	}
 	if (provider === "openai" && api === "openai-responses") {
-		return baseUrl === undefined || baseUrl === OPENAI_PUBLIC_BASE_URL;
+		return isPublicOpenAiBaseUrl(model.baseUrl);
+	}
+	if (
+		provider === "chatgpt-rotate" &&
+		api === "openai-responses" &&
+		options.lastAssistantApi === undefined
+	) {
+		return true;
 	}
 	return provider === "chatgpt-secondary" && api === "openai-responses";
 }
 /** Exported by a host that can make the block; it knows which models return one. */
 const hostSupport: unknown = Reflect.get(host, "supportsProviderSummary");
 const hostScope: unknown = Reflect.get(host, "getProviderSummaryScope");
+function hostSupportProbe(customHost: unknown): unknown {
+	if (customHost === undefined) {
+		return hostSupport;
+	}
+	return isRecord(customHost) ? Reflect.get(customHost, "supportsProviderSummary") : undefined;
+}
+function hostScopeProbe(customHost: unknown): unknown {
+	if (customHost === undefined) {
+		return hostScope;
+	}
+	return isRecord(customHost) ? Reflect.get(customHost, "getProviderSummaryScope") : undefined;
+}
 export function hostMakesProviderSummary(
 	model: unknown,
 	options?: ProviderSummarySupportOptions,
 ): boolean {
+	const support = hostSupportProbe(options?.host);
 	return (
 		options?.hostSupportsProviderSummary !== false &&
-		isProbe(hostSupport) &&
+		isProbe(support) &&
 		model !== undefined &&
-		hostSupport(model) === true &&
+		support(model) === true &&
 		!isPersonalSignInWithChatGPT(model, options)
 	);
 }
@@ -65,7 +105,12 @@ export function hostProviderSummaryScope(
 	if (!hostMakesProviderSummary(model, options)) {
 		return undefined;
 	}
-	return isProbe(hostScope) && hostScope(model) === "window" ? "window" : "prefix";
+	const scopeProbe = hostScopeProbe(options?.host);
+	if (!isProbe(scopeProbe)) {
+		return "prefix";
+	}
+	const scope = scopeProbe(model);
+	return scope === "window" || scope === "prefix" ? scope : undefined;
 }
 /** Budget allowance based on measured one-line blocks of 59 to 77 tokens. */
 export const PROVIDER_SUMMARY_TOKENS = 100;

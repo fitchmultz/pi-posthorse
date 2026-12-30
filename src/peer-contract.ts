@@ -59,11 +59,16 @@ export type NegotiatedPosthorseComposition = {
 	readonly directTools: boolean;
 };
 
-function nonEmptyString(value: unknown): boolean {
-	return typeof value === "string" && value.trim().length > 0;
+function nonEmptyString(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.trim() === value &&
+		!/\p{Cc}/u.test(value)
+	);
 }
 
-function validHistory(history: unknown): boolean {
+function validHistory(history: unknown): history is PosthorsePeerHistoryCapability | undefined {
 	if (history === undefined) {
 		return true;
 	}
@@ -75,7 +80,7 @@ function validHistory(history: unknown): boolean {
 		return false;
 	}
 	const toolNames = unknownArray(history.toolNames);
-	if (toolNames === undefined) {
+	if (toolNames === undefined || toolNames.length === 0) {
 		return false;
 	}
 	for (let index = 0; index < toolNames.length; index++) {
@@ -86,7 +91,7 @@ function validHistory(history: unknown): boolean {
 	return true;
 }
 
-function validNotes(notes: unknown): boolean {
+function validNotes(notes: unknown): notes is PosthorsePeerNotesCapability | undefined {
 	return (
 		notes === undefined ||
 		(isRecord(notes) &&
@@ -95,7 +100,7 @@ function validNotes(notes: unknown): boolean {
 	);
 }
 
-function validHandoff(handoff: unknown): boolean {
+function validHandoff(handoff: unknown): handoff is PosthorsePeerHandoffCapability | undefined {
 	return (
 		handoff === undefined ||
 		(isRecord(handoff) &&
@@ -142,7 +147,7 @@ function validBudget(value: unknown): boolean {
 	);
 }
 
-function validHostKind(value: unknown): boolean {
+function validHostKind(value: unknown): value is PosthorseHostKind {
 	return (
 		value === "coding-agent" ||
 		value === "coding-agent-tool-host" ||
@@ -150,6 +155,26 @@ function validHostKind(value: unknown): boolean {
 		value === "roam"
 	);
 }
+
+function hasActiveToolNameCollision(
+	toolHost: boolean,
+	notes: PosthorsePeerNotesCapability | undefined,
+	history: PosthorsePeerHistoryCapability | undefined,
+	handoff: PosthorsePeerHandoffCapability | undefined,
+): boolean {
+	const names: string[] = [notes?.toolName ?? "notes"];
+	if (history === undefined) {
+		names.push("history");
+	} else {
+		names.push(...history.toolNames);
+	}
+	if (!toolHost) {
+		names.push(handoff === undefined ? "new_context" : handoff.toolName);
+		names.push("get_context_remaining");
+	}
+	return new Set(names).size !== names.length;
+}
+
 export function assertSupportedPeerProtocol(
 	peer: unknown,
 ): asserts peer is PosthorsePeerCapabilitiesV1 {
@@ -171,6 +196,10 @@ export function assertSupportedPeerProtocol(
 		(toolHostOnly !== undefined && typeof toolHostOnly !== "boolean") ||
 		(sectionKey !== undefined && !nonEmptyString(sectionKey))
 	) {
+		throw new Error("Invalid Posthorse peer capabilities.");
+	}
+	const toolHost = toolHostOnly === true || hostKind === "coding-agent-tool-host";
+	if (hasActiveToolNameCollision(toolHost, peer.notes, peer.history, peer.handoff)) {
 		throw new Error("Invalid Posthorse peer capabilities.");
 	}
 }
@@ -204,6 +233,16 @@ export function createDefaultPeerCapabilities(
 	};
 }
 
+function supportsProviderSummary(peer: PosthorsePeerCapabilitiesV1, toolHost: boolean): boolean {
+	const compaction = peer.compaction ?? {};
+	return (
+		!toolHost &&
+		peer.hostKind === "coding-agent" &&
+		compaction.mode !== "off" &&
+		compaction.providerSummary !== "unsupported"
+	);
+}
+
 export function negotiatePosthorseComposition(
 	peer: PosthorsePeerCapabilitiesV1,
 ): NegotiatedPosthorseComposition;
@@ -213,11 +252,7 @@ export function negotiatePosthorseComposition(peer: unknown): NegotiatedPosthors
 	const { history, notes, compaction = {}, handoff } = peer;
 	return {
 		hostKind: peer.hostKind,
-		providerSummaryEnabled:
-			!toolHost &&
-			peer.hostKind === "coding-agent" &&
-			compaction.mode !== "off" &&
-			compaction.providerSummary !== "unsupported",
+		providerSummaryEnabled: supportsProviderSummary(peer, toolHost),
 		compactionMode: toolHost ? "off" : (compaction.mode ?? "automatic"),
 		registerNotesTool: notes?.owner !== "host",
 		notesToolName: notes?.toolName ?? "notes",
@@ -226,7 +261,7 @@ export function negotiatePosthorseComposition(peer: unknown): NegotiatedPosthors
 		historyDelegateTools: history === undefined ? [] : [...history.toolNames],
 		registerResetTool: !toolHost && handoff === undefined,
 		resetToolName: "new_context",
-		resetDelegateTool: handoff?.toolName,
+		resetDelegateTool: toolHost ? undefined : handoff?.toolName,
 		registerContextRemainingTool: !toolHost,
 		sectionKey: peer.sectionKey ?? "posthorse",
 		directTools: peer.hostKind === "roam",

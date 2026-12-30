@@ -2,6 +2,7 @@ import {
 	calculateContextTokens,
 	estimateMessageTokens,
 } from "@earendil-works/pi-ai/utils/estimate";
+import * as modelOperations from "@earendil-works/pi-ai/utils/model-operations";
 import * as piDurable from "@earendil-works/pi-durable";
 import {
 	AgentDoc,
@@ -20,16 +21,20 @@ import {
 } from "@earendil-works/pi-durable";
 import { createPosthorseDurableExtensionWithPrimitives } from "./core.ts";
 import { hostContextPrimitives } from "./host.ts";
-import { hostProviderSummaryScope } from "../provider-summary.ts";
 import type {
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
 	PosthorseExtension,
 } from "./types.ts";
 
+const contextPrimitives = hostContextPrimitives(piDurable, estimateMessageTokens);
+const modelPrimitives = hostContextPrimitives(modelOperations, estimateMessageTokens);
+const providerSummaryScope =
+	contextPrimitives.providerSummaryScope ?? modelPrimitives.providerSummaryScope;
+
 const DURABLE_PRIMITIVES: PosthorseDurablePrimitives = {
 	calculateContextTokens,
-	...hostContextPrimitives(piDurable, estimateMessageTokens),
+	...contextPrimitives,
 	defineExtension,
 	defineTool,
 	section,
@@ -40,8 +45,9 @@ const DURABLE_PRIMITIVES: PosthorseDurablePrimitives = {
 	defineDoc,
 	defineDocFamily,
 	AgentDoc,
+	ProviderDoc: piDurable.ProviderDoc,
 	UsageDoc,
-	providerSummaryScope: (model) => hostProviderSummaryScope(model),
+	...(providerSummaryScope === undefined ? {} : { providerSummaryScope }),
 	ResetEntry,
 	CompactionEntry,
 };
@@ -81,6 +87,7 @@ export {
 } from "../peer-contract.ts";
 export type {
 	DurableMessage,
+	ManualRolloverClaim,
 	NoteBodyState,
 	NoteIndexEntry,
 	NoteReceiptState,

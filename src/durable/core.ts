@@ -28,6 +28,7 @@ import {
 } from "../peer-contract.ts";
 import { createDurableHistoryTool } from "./history.ts";
 import {
+	applyEntryContribution,
 	configuredDurableModels,
 	durableBudget,
 	durableToolStatus,
@@ -35,6 +36,8 @@ import {
 	effectiveProviderSummary,
 	forEstimate,
 	formatDurableToolReference,
+	pairToolResults,
+	rememberEdits,
 	resolveAgentCompaction,
 	resolveAgentModel,
 	resolveContextWindow,
@@ -46,10 +49,11 @@ import {
 	type DurableToolStatus,
 } from "./host.ts";
 import { createDurableNoteDocs, createDurableNotesTool } from "./notes.ts";
-import { createBeforeCompactHook } from "./recovery.ts";
+import { createBeforeCompactHook, isAbortError } from "./recovery.ts";
 import { hostSoftReminderConfigured, hostSoftReminderKey } from "./reminder.ts";
 import { createBeforeRequestHook } from "./request-hook.ts";
 import type {
+	DurableMessage,
 	PosthorseContext,
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
@@ -208,14 +212,6 @@ function matchesModel(
 	);
 }
 
-function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): void {
-	for (const edit of entry.edits?.toReversed() ?? []) {
-		if (!edits.has(edit.target)) {
-			edits.set(edit.target, edit);
-		}
-	}
-}
-
 type AssistantBlock = Extract<Message, { role: "assistant" }>["content"][number];
 
 function stripAssistantReplaySignature(block: AssistantBlock): AssistantBlock {
@@ -232,6 +228,8 @@ function stripAssistantReplaySignature(block: AssistantBlock): AssistantBlock {
 				arguments: block.arguments,
 				...(block.namespace === undefined ? {} : { namespace: block.namespace }),
 			};
+		default:
+			return block;
 	}
 }
 
@@ -241,82 +239,88 @@ function contentOnlyMessage(message: Message): Message {
 		: message;
 }
 
-function usageEstimate(primitives: TokenEstimates, model?: Model<Api>) {
+// Null means the host could not resolve its active model. Omission lets callers
+// that supply their own estimators use them without specifying a model.
+function usageEstimate(primitives: TokenEstimates, activeModel: Model<Api> | null | undefined) {
+	const model = activeModel ?? undefined;
 	const replay = primitives.calculateReplayContextTokens;
 	const options = model === undefined ? undefined : { model };
-	const tail: Message[] = [];
-	let head: readonly Message[] = [];
-	let summary: ReturnType<typeof storedProviderSummary>;
-	let estimated = 0;
-
-	function include(messages: readonly Message[], canMeasure: boolean): number | undefined {
-		for (const message of messages.toReversed()) {
-			if (message.role === "assistant") {
-				if (["aborted", "error", "deferred"].includes(message.stopReason)) {
-					continue;
-				}
-				if (
-					canMeasure &&
-					(replay === undefined || model === undefined || matchesModel(message, model))
-				) {
-					const measured = primitives.calculateContextTokens(message.usage);
-					if (measured > 0) {
-						return measuredUsage(measured, message);
-					}
-				}
-			}
-			if (replay === undefined) {
-				estimated += primitives.estimateMessageTokens(message, model);
-			} else {
-				tail.push(message);
-			}
-		}
-		return undefined;
-	}
-
-	function measuredUsage(measured: number, message: Message): number {
-		if (replay === undefined) {
-			return measured + estimated;
-		}
-		// Provider usage includes visible output but not its replay signatures.
-		const content =
-			primitives.estimateContentTokens?.(message, model) ??
-			replay([contentOnlyMessage(message)], options);
-		return measured + replay([...tail, message].toReversed(), options) - content;
-	}
+	const contentOnly = activeModel === null && replay !== undefined;
+	const contentEstimate = primitives.estimateContentTokens ?? primitives.estimateMessageTokens;
+	const omittedCalls = new Set<string>();
 
 	return {
-		add(entry: EntryRecord, edit: ContextEdit | undefined, canMeasure: boolean) {
-			const messages =
-				(edit === undefined ? entry.model : edit.messages)?.map(forEstimate) ?? [];
-			if (entry.head !== undefined) {
-				summary = storedProviderSummary(entry);
-				if (replay !== undefined) {
-					head = summary?.messages ?? messages;
-					return;
-				}
-				if (summary !== undefined) {
-					for (const message of summary.messages) {
-						estimated += primitives.estimateMessageTokens(message, model);
-					}
-					return;
+		recordEditedCalls(entry: EntryRecord, messages: readonly DurableMessage[]) {
+			const retained = new Set(assistantToolIds(messages));
+			for (const id of assistantToolIds(entry.model ?? [])) {
+				if (!retained.has(id)) {
+					omittedCalls.add(id);
 				}
 			}
-			if (summary !== undefined && entry.id === summary.boundaryEntry) {
-				if (replay === undefined) {
-					estimated += primitives.estimateMessageTokens(summary.boundary, model);
-				} else {
-					tail.push(summary.boundary);
-				}
-			}
-			return include(messages, canMeasure);
 		},
-		total() {
-			return replay !== undefined && head.length + tail.length > 0
-				? replay([...head, ...tail.toReversed()], options)
-				: estimated;
+		measure(this: void, message: DurableMessage): number {
+			return message.role === "assistant" &&
+				!contentOnly &&
+				(model === undefined || replay === undefined || matchesModel(message, model))
+				? primitives.calculateContextTokens(message.usage)
+				: 0;
+		},
+		total(projected: readonly DurableMessage[], measured = 0): number {
+			// A measured assistant may be the tool round that is asking for this
+			// estimate. Do not charge synthetic results for its still-running tools.
+			const messages = pairToolResults(projected, measured === 0, omittedCalls).map(
+				forEstimate,
+			);
+			if (contentOnly) {
+				return messages.reduce(
+					(total, message) => total + contentEstimate(contentOnlyMessage(message)),
+					0,
+				);
+			}
+			if (replay === undefined) {
+				return messages
+					.slice(measured > 0 ? 1 : 0)
+					.reduce(
+						(total, message) =>
+							total + primitives.estimateMessageTokens(message, model),
+						measured,
+					);
+			}
+			if (messages.length === 0) {
+				return measured;
+			}
+			const anchor = measured > 0 ? messages[0] : undefined;
+			// Provider usage includes the anchor's visible output but not its replay signatures.
+			const content =
+				anchor === undefined
+					? 0
+					: (primitives.estimateContentTokens?.(anchor, model) ??
+						replay([contentOnlyMessage(anchor)], options));
+			return measured + replay(messages, options) - content;
 		},
 	};
+}
+
+function assistantToolIds(messages: readonly DurableMessage[]): readonly string[] {
+	return messages.flatMap((message) =>
+		message.role === "assistant"
+			? message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []))
+			: [],
+	);
+}
+
+function measuredAnchor(
+	messages: readonly DurableMessage[],
+	measure: (message: DurableMessage) => number,
+) {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		const measured = message === undefined ? 0 : measure(message);
+		if (measured > 0) {
+			return { index, measured };
+		}
+	}
+	return;
 }
 
 /** Match Durable's compaction estimate: only usage measured after the latest head
@@ -325,35 +329,66 @@ export async function activeContextUsage(
 	tx: Tx,
 	conversationId: ConversationId,
 	primitives: TokenEstimates,
-	model?: Model<Api>,
-): Promise<number | undefined> {
+	model?: Model<Api> | null,
+): Promise<number> {
 	const edits = new Map<EntryId, ContextEdit>();
 	const usage = usageEstimate(primitives, model);
-	let firstKept: EntryId | undefined;
+	const tail: { readonly id: EntryId; readonly messages: readonly DurableMessage[] }[] = [];
+	let head: EntryRecord | undefined;
+	let lead: readonly DurableMessage[] = [];
+	let summary: ReturnType<typeof storedProviderSummary>;
+	function total(): number {
+		const boundaryEntry = summary?.boundaryEntry;
+		const projected = [...lead];
+		if (summary !== undefined && boundaryEntry === head?.id) {
+			projected.push(summary.boundary);
+		}
+		for (const { id, messages } of tail.toReversed()) {
+			projected.push(...messages);
+			if (summary !== undefined && id === boundaryEntry) {
+				projected.push(summary.boundary);
+			}
+		}
+		return usage.total(projected);
+	}
 	let cursor: Cursor | undefined;
 	do {
 		const page = await tx.scanEntries({ conversationId, order: "descending" }, 256, cursor);
 		for (const entry of page.items) {
-			if (firstKept !== undefined && entry.id < firstKept) {
-				return usage.total();
+			if (head?.head !== undefined && entry.id < head.head) {
+				return total();
 			}
+			rememberEdits(entry, edits);
 			const edit = edits.get(entry.id);
 			edits.delete(entry.id);
-			rememberEdits(entry, edits);
 			if (entry.head !== undefined) {
-				if (firstKept !== undefined) {
+				if (head !== undefined) {
 					continue;
 				}
-				firstKept = entry.head;
+				head = entry;
+				summary = storedProviderSummary(entry);
+				lead = summary?.messages ?? applyEntryContribution(entry, edit);
+				continue;
 			}
-			const measured = usage.add(entry, edit, firstKept === undefined);
-			if (measured !== undefined) {
-				return measured;
+			const messages = applyEntryContribution(entry, edit);
+			if (edit !== undefined) {
+				usage.recordEditedCalls(entry, messages);
 			}
+			const anchor = head === undefined ? measuredAnchor(messages, usage.measure) : undefined;
+			if (anchor !== undefined) {
+				return usage.total(
+					[
+						...messages.slice(anchor.index),
+						...tail.toReversed().flatMap((item) => item.messages),
+					],
+					anchor.measured,
+				);
+			}
+			tail.push({ id: entry.id, messages });
 		}
 		cursor = page.next;
 	} while (cursor !== undefined);
-	return usage.total();
+	return total();
 }
 
 function capacityModeLines(budget: DurableBudget, used: number | undefined): readonly string[] {
@@ -377,7 +412,11 @@ function capacityModeLines(budget: DurableBudget, used: number | undefined): rea
 		];
 	}
 	if (budget.state === "unknown") {
-		return ["Automatic rollover: unknown until the active model context window is known"];
+		return [
+			budget.contextWindow === undefined
+				? "Automatic rollover: unknown until the active model context window is known"
+				: "Automatic rollover: unknown without a valid compaction reserve",
+		];
 	}
 	if (
 		budget.rolloverLine !== undefined &&
@@ -478,13 +517,10 @@ async function buildContextRemainingLines(
 	const budget = durableBudget(compaction, window);
 	const lines: string[] = [];
 	const { UsageDoc: usageDoc } = primitives;
-	const used =
-		window === undefined
-			? undefined
-			: await api.commit(
-					(tx) => activeContextUsage(tx, api.conversationId, primitives, model),
-					context,
-				);
+	const used = await api.commit(
+		(tx) => activeContextUsage(tx, api.conversationId, primitives, model ?? null),
+		context,
+	);
 	appendCapacityLines(lines, budget, used);
 	if (budget.state === "enabled") {
 		const providerSummary = effectiveProviderSummary(
@@ -557,6 +593,9 @@ function formatHistoryLine(
 		}
 		return `Earlier entries remain retrievable through ${available.join(" and ")}.`;
 	}
+	if (!negotiated.registerHistoryTool) {
+		return undefined;
+	}
 	const status = durableToolStatus(agent, negotiated.historyToolName);
 	if (status === "unavailable") {
 		return undefined;
@@ -570,12 +609,12 @@ function formatResetLine(
 ): string | undefined {
 	if (negotiated.resetDelegateTool !== undefined) {
 		const status = durableToolStatus(agent, negotiated.resetDelegateTool);
-		return status === "direct" || status === "callable"
-			? `${negotiated.resetDelegateTool} is only when the person asks for a fresh context; never trigger it proactively.`
-			: undefined;
+		return status === "unavailable"
+			? undefined
+			: `${formatDurableToolReference(negotiated.resetDelegateTool, status)} is only when the person asks for a fresh context; never trigger it proactively.`;
 	}
 	const status = durableToolStatus(agent, negotiated.resetToolName);
-	if (status === "direct" || status === "deferred") {
+	if (status !== "unavailable") {
 		return `${formatDurableToolReference(negotiated.resetToolName, status)} is an optional clean reset when a fresh context helps.`;
 	}
 	return undefined;
@@ -623,9 +662,16 @@ async function softReminderSentence(
 	) {
 		return undefined;
 	}
-	const state = await input.read.snapshot(primitives.AgentDoc, input.conversationId, context);
-	if (hostSoftReminderKey(state) === "") {
-		// The host marked this budget's reminder suppressed; emit no reminder sentence.
+	try {
+		const state = await input.read.snapshot(primitives.AgentDoc, input.conversationId, context);
+		if (hostSoftReminderKey(state) === "") {
+			// The host marked this budget's reminder suppressed; emit no reminder sentence.
+			return undefined;
+		}
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
 		return undefined;
 	}
 	return "One routine task-note update reminder may arrive near the rollover line.";
@@ -688,28 +734,28 @@ async function renderGuidanceSection(
 	context: PosthorseContext,
 ): Promise<string | undefined> {
 	const agent = input.agent;
-	const compaction = resolveCompaction(
-		primitives,
-		input,
-		agent,
-		peer,
-		negotiated,
-		options.compaction,
-	);
-	const model = promptModel(input, options.models);
-	const contextWindow = resolveContextWindow(peer, model);
-	const budget = durableBudget(compaction, contextWindow);
-	const providerSummary =
-		budget.state === "enabled"
-			? effectiveProviderSummary(
-					compaction.providerSummary,
-					model,
-					primitives.providerSummaryScope,
-				)
-			: undefined;
 	const lines: string[] = [];
 	const notesStatus = durableToolStatus(agent, negotiated.notesToolName);
+	let budget: DurableBudget | undefined;
 	if (negotiated.compactionMode !== "off") {
+		const compaction = resolveCompaction(
+			primitives,
+			input,
+			agent,
+			peer,
+			negotiated,
+			options.compaction,
+		);
+		const model = promptModel(input, options.models);
+		budget = durableBudget(compaction, resolveContextWindow(peer, model));
+		const providerSummary =
+			budget.state === "enabled"
+				? effectiveProviderSummary(
+						compaction.providerSummary,
+						model,
+						primitives.providerSummaryScope,
+					)
+				: undefined;
 		lines.push(rolloverGuidance(budget, providerSummary));
 		appendBudgetGuidance(lines, budget);
 		const reminder = await softReminderSentence(
@@ -742,7 +788,7 @@ async function renderGuidanceSection(
 	if (remainingLine !== undefined) {
 		lines.push(remainingLine, "No routine budget checks are needed.");
 	}
-	if (negotiated.compactionMode !== "off") {
+	if (budget !== undefined) {
 		appendRolloverTailGuidance(lines, budget, notesStatus);
 	}
 	return lines.length > 0 ? lines.join("\n") : undefined;

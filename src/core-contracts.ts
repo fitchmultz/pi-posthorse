@@ -2,6 +2,9 @@ export function isRecord(value: unknown): value is Readonly<Record<string, unkno
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+type ImmutableMembers<T> = { readonly [Key in keyof T]: Immutable<T[Key]> };
+
+/** Plain arrays short-circuit to `readonly Immutable<Item>[]` to avoid TS5114 on recursive message arrays. */
 export type Immutable<T> = T extends
 	| string
 	| number
@@ -13,9 +16,13 @@ export type Immutable<T> = T extends
 	| ((...args: never[]) => unknown)
 	? T
 	: T extends readonly (infer Item)[]
-		? readonly Immutable<Item>[]
+		? "0" extends keyof T
+			? ImmutableMembers<T>
+			: Item[] extends T
+				? readonly Immutable<Item>[]
+				: ImmutableMembers<T>
 		: T extends object
-			? { readonly [Key in keyof T]: Immutable<T[Key]> }
+			? ImmutableMembers<T>
 			: T;
 
 export type CompactionPolicy = {
@@ -309,7 +316,9 @@ export function validateRelativeNotePath(
 	if (
 		!rawPath.isWellFormed() ||
 		rawPath.trim() === "" ||
-		/\p{Cc}|\\|^\/|^[A-Za-z]:/u.test(rawPath)
+		/[\p{Cc}\p{Bidi_Control}\u200b\u2028\u2029\ufeff\ufff9-\ufffb]|\\|^\/|^[A-Za-z]:/u.test(
+			rawPath,
+		)
 	) {
 		return { ok: false, error: "Use a non-empty relative note path with forward slashes." };
 	}

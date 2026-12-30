@@ -180,3 +180,51 @@ await test("BoundedCache purges expired entries before evicting live ones and re
 	assert.equal(unweightedCap.size, 1);
 	assert.equal(unweightedCap.get("ok"), 0);
 });
+
+await test("BoundedCache preserves existing entries on rejected replacements and enforces zero/TTL/finite bounds", () => {
+	const preserve = new BoundedCache<string, number>({
+		maxEntries: 2,
+		maxWeight: 5,
+		weight: (value) => value,
+	});
+	preserve.set("a", 2);
+	preserve.set("b", 3);
+	preserve.set("a", Number.NaN);
+	preserve.set("a", Number.POSITIVE_INFINITY);
+	preserve.set("a", 6);
+	assert.equal(preserve.size, 2);
+	assert.equal(preserve.get("a"), 2);
+	assert.equal(preserve.get("b"), 3);
+
+	const zeroCap = new BoundedCache<string, number>({ maxEntries: 0 });
+	zeroCap.set("a", 1);
+	zeroCap.set("b", 2);
+	assert.equal(zeroCap.size, 0);
+	assert.equal(zeroCap.get("a"), undefined);
+	assert.equal(zeroCap.get("b"), undefined);
+
+	for (const ttlMs of [0, -10]) {
+		const immediateExpiry = new BoundedCache<string, number>({
+			maxEntries: 2,
+			ttlMs,
+			now: () => 100,
+		});
+		immediateExpiry.set("a", 1);
+		assert.equal(immediateExpiry.size, 0);
+		assert.equal(immediateExpiry.get("a"), undefined);
+	}
+
+	for (const invalid of [
+		{ maxEntries: Number.NaN },
+		{ maxEntries: Number.POSITIVE_INFINITY },
+		{ maxEntries: -1 },
+		{ maxEntries: 2, maxWeight: Number.NaN },
+		{ maxEntries: 2, maxWeight: Number.POSITIVE_INFINITY },
+		{ maxEntries: 2, maxWeight: -1 },
+		{ maxEntries: 2, ttlMs: Number.NaN },
+		{ maxEntries: 2, ttlMs: Number.POSITIVE_INFINITY },
+		{ maxEntries: 2, ttlMs: Number.NEGATIVE_INFINITY },
+	]) {
+		assert.throws(() => new BoundedCache<string, number>(invalid), RangeError);
+	}
+});

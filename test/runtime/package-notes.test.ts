@@ -4,6 +4,7 @@ import fs, {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempDisposableSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -16,9 +17,10 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { isPublicationTemporaryName, notesDir } from "../../src/files.ts";
-import { runFixtureGit } from "../fixture-files.ts";
+import { gitFixtureEnv, runFixtureGit } from "../fixture-files.ts";
 import { isolateAgentDir, requireForkCapability } from "../host-helpers.ts";
 
 function projectStore(project: string, identity = "github.com/acme/tool"): string {
@@ -52,8 +54,7 @@ function writeCheckoutNote(checkout: string, content: string): string {
 	return local;
 }
 function updateCheckout(checkout: string): void {
-	// Official Pi 1.3.0 ensureGitRef/cleanAndInstallGitDependencies use these operations
-	// when the selected commit changes (the same cleanup can retry after interruption).
+	// Model the changed-commit cleanup contract of official Pi 1.9.0 and later.
 	git(checkout, "reset", "--hard", "HEAD");
 	git(checkout, "clean", "-fdx");
 }
@@ -129,23 +130,69 @@ for (const scope of ["global", "project"]) {
 	});
 }
 
-await test("project package notes migrate outside the checkout and survive Pi's update cleanup", () => {
-	const project = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-project-package-")));
-	try {
-		const checkout = packageCheckout(project);
-		const local = writeCheckoutNote(checkout, "before migration");
-		const moved = projectStore(project);
-		assert.equal(notesDir(join(checkout, "src")), moved);
-		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "before migration");
-		assert.equal(existsSync(local), false);
-		updateCheckout(checkout);
+await test("project package notes survive official Pi's clean, unchanged, and interrupted updates", async (t) => {
+	if (typeof Reflect.get(sdk, "resolveGitPackagePath") === "function") {
+		t.skip("Fitch Pi uses Git generations, covered by the generation survival tests");
+		return;
+	}
+	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-project-package-"));
+	const project = realpathSync(root.path);
+	const previousEnv = process.env;
+	process.env = { ...gitFixtureEnv(), GIT_ALLOW_PROTOCOL: "file", PI_OFFLINE: "0" };
+	t.after(() => {
+		process.env = previousEnv;
+	});
+	const checkout = packageCheckout(project);
+	const upstream = join(project, "upstream");
+	git(project, "clone", checkout, upstream);
+	git(upstream, "checkout", "-b", "fixture-update");
+	git(checkout, "remote", "add", "origin", pathToFileURL(upstream).href);
+	const source = "git:https://github.com/acme/tool@fixture-update";
+	const agentDir = join(project, "agent");
+	const packages = new sdk.DefaultPackageManager({
+		cwd: project,
+		agentDir,
+		settingsManager: sdk.SettingsManager.inMemory(),
+		commandOutput: "capture",
+	});
+	assert.equal(packages.addSourceToSettings(source, { local: true }), true);
+	assert.equal(packages.getInstalledPath(source, "project"), checkout);
+
+	const local = writeCheckoutNote(checkout, "before migration");
+	const moved = projectStore(project);
+	assert.equal(notesDir(join(checkout, "src")), moved);
+	assert.equal(existsSync(local), false);
+	const tracked = join(checkout, "tracked.txt");
+	const untracked = join(checkout, "leftover.txt");
+	const marker = join(dirname(checkout), `.${basename(checkout)}.pi-update-incomplete`);
+	const assertNotesSurvived = (): void => {
 		assert.equal(existsSync(local), false);
 		assert.equal(notesDir(checkout), moved);
 		assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "before migration");
-		assert.equal(readFileSync(join(checkout, "tracked.txt"), "utf8"), "package source");
-	} finally {
-		rmSync(project, { recursive: true, force: true });
-	}
+	};
+
+	writeFileSync(tracked, "local edit");
+	writeFileSync(untracked, "untracked");
+	await packages.update(source);
+	assert.equal(readFileSync(tracked, "utf8"), "local edit");
+	assert.equal(readFileSync(untracked, "utf8"), "untracked");
+	assertNotesSurvived();
+
+	writeFileSync(join(upstream, "tracked.txt"), "updated package source");
+	git(upstream, "commit", "-qam", "update");
+	await packages.update(source);
+	assert.equal(readFileSync(tracked, "utf8"), "updated package source");
+	assert.equal(existsSync(untracked), false);
+	assert.equal(existsSync(marker), false);
+	assertNotesSurvived();
+
+	// The reset already reached the new commit, but the interrupted clean left the marker.
+	writeFileSync(marker, "");
+	writeFileSync(untracked, "left over from interrupted cleanup");
+	await packages.update(source);
+	assert.equal(existsSync(untracked), false);
+	assert.equal(existsSync(marker), false);
+	assertNotesSurvived();
 });
 
 await test("fresh project package notes are isolated by project, including symlinked project paths", () => {

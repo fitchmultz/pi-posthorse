@@ -156,3 +156,55 @@ await test("malformed firstKeptEntryId pointing at itself or later entries canno
 		assert.equal(hasProviderSummaryBlock(invalid), false);
 	}
 });
+
+await test("rapidAutomaticRollover counts only completed visible assistant turns", () => {
+	const automatic = {
+		type: "compaction",
+		id: "c1",
+		summary: automaticSummary,
+		details: { posthorse: 1, reason: "threshold" },
+	};
+	const failedTurns = (stopReason: "error" | "aborted") =>
+		Array.from({ length: 20 }, (_, index) => ({
+			type: "message",
+			id: `${stopReason}-${index}`,
+			message: { role: "assistant", stopReason },
+		}));
+	assert.equal(rapidAutomaticRollover([automatic, ...failedTurns("error")]), true);
+	assert.equal(rapidAutomaticRollover([automatic, ...failedTurns("aborted")]), true);
+
+	const excludedTurns = Array.from({ length: 20 }, (_, index) => ({
+		type: "message",
+		id: `excluded-${index}`,
+		message: { role: "assistant", stopReason: "stop", excludeFromContext: true },
+	}));
+	assert.equal(rapidAutomaticRollover([automatic, ...excludedTurns]), true);
+
+	const completedTurns = Array.from({ length: 20 }, (_, index) => ({
+		type: "message",
+		id: `a-${index}`,
+		message: { role: "assistant", stopReason: "stop" },
+	}));
+	assert.equal(rapidAutomaticRollover([automatic, ...completedTurns]), false);
+
+	// Omitting one or more assistant entries via context_edit drops the visible count below 20.
+	const omissions = completedTurns.map((entry, index) => ({
+		type: "context_edit",
+		id: `omit-${index}`,
+		targetId: entry.id,
+		replacement: null,
+	}));
+	assert.equal(rapidAutomaticRollover([automatic, ...completedTurns, ...omissions]), true);
+
+	// A later context_edit replacement supersedes an earlier omission for the same target.
+	const restorations = completedTurns.map((entry, index) => ({
+		type: "context_edit",
+		id: `restore-${index}`,
+		targetId: entry.id,
+		replacement: { content: "restored" },
+	}));
+	assert.equal(
+		rapidAutomaticRollover([automatic, ...completedTurns, ...omissions, ...restorations]),
+		false,
+	);
+});

@@ -2,10 +2,17 @@ import { open, type FileHandle } from "node:fs/promises";
 import { MAX_INDEX_ROWS, type ArchiveOffsets } from "./archive-filter.ts";
 import { matchesStat, StatCache } from "./bounded-cache.ts";
 import type { EntryLike, WindowedEntry } from "./contracts.ts";
-import { ignoreMissingPath } from "./files.ts";
 import { toWindowedEntry, windowProjection, type HistoryState } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
-import { entryHead, parseSessionLine, rangeText } from "./session-lines.ts";
+import { pathComparisonKey } from "./paths.ts";
+import {
+	entryHead,
+	parseSessionLine,
+	rangeText,
+	SessionFileChanged,
+	withoutJournalBom,
+} from "./session-lines.ts";
+import { isIgnorableDiscoveryError } from "./session-project-scope.ts";
 
 const BLOCK = 1024 * 1024;
 const HEAD = 512;
@@ -98,8 +105,8 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 			const entry =
 				bytes === undefined
 					? await splitEntry(handle, range, signal)
-					: (entryHead(bytes.toString("utf8", 0, HEAD)) ??
-						parseSessionLine(bytes.toString("utf8")));
+					: (entryHead(withoutJournalBom(bytes.toString("utf8", 0, HEAD), start)) ??
+						parseSessionLine(withoutJournalBom(bytes.toString("utf8"), start)));
 			if (entry !== undefined && !add(entry, range, bytes)) {
 				return false;
 			}
@@ -117,7 +124,7 @@ async function buildIndex(
 	handle: FileHandle,
 	size: number,
 	signal?: AbortSignal,
-): Promise<Index | undefined> {
+): Promise<Index | "too-large" | "changed"> {
 	const buffer = Buffer.alloc(Math.min(size, BLOCK));
 	const { append, finish } = indexBuilder(handle, signal);
 	for (let position = 0; position < size;) {
@@ -128,11 +135,13 @@ async function buildIndex(
 			Math.min(BLOCK, size - position),
 			position,
 		);
+		if (bytesRead === 0) {
+			return "changed";
+		}
 		if (
-			bytesRead === 0 ||
 			!(await append(buffer.subarray(0, bytesRead), position, position + bytesRead === size))
 		) {
-			return undefined;
+			return "too-large";
 		}
 		position += bytesRead;
 	}
@@ -157,7 +166,10 @@ function rowReader(handle: FileHandle, size: number, signal?: AbortSignal) {
 				return rangeText(handle, row, signal);
 			}
 		}
-		return buffer.toString("utf8", row.start - from, row.end - from);
+		return withoutJournalBom(
+			buffer.toString("utf8", row.start - from, row.end - from),
+			row.start,
+		);
 	};
 }
 
@@ -209,28 +221,51 @@ export async function searchIndexed(
 	signal: AbortSignal | undefined,
 	visit: Visit,
 ): Promise<boolean> {
-	const handle = await open(file, "r").catch(ignoreMissingPath);
-	if (handle === undefined) {
-		return true;
-	}
+	const key = pathComparisonKey(file);
+	let handle: FileHandle | undefined;
+	let emitted = false;
 	try {
+		signal?.throwIfAborted();
+		handle = await open(file, "r");
 		const { info, starts } = candidates;
 		if (!matchesStat(await handle.stat(), info)) {
-			indexes.delete(file);
+			indexes.delete(key);
 			return false;
 		}
-		const cached = indexes.get(file, info);
-		const index =
+		const cached = indexes.get(key, info);
+		const result =
 			cached === undefined ? await buildIndex(handle, info.size, signal) : cached.value;
+		if (result === "changed") {
+			return false;
+		}
+		const index = result === "too-large" ? undefined : result;
 		if (cached === undefined) {
-			indexes.set(file, info, index);
+			indexes.set(key, info, index);
 		}
 		if (index === undefined) {
 			return false;
 		}
-		await newestMatches(index, starts, rowReader(handle, info.size, signal), visit);
+		await newestMatches(index, starts, rowReader(handle, info.size, signal), {
+			needed: visit.needed,
+			match: (item) => {
+				visit.match(item);
+				emitted = true;
+			},
+		});
 		return true;
+	} catch (error) {
+		signal?.throwIfAborted();
+		if (error instanceof SessionFileChanged) {
+			indexes.delete(key);
+			// Once the visitor has consumed matches, a streaming replay would count them twice.
+			return emitted;
+		}
+		if (isIgnorableDiscoveryError(error)) {
+			indexes.delete(key);
+			return true;
+		}
+		throw error;
 	} finally {
-		await handle.close();
+		await handle?.close();
 	}
 }

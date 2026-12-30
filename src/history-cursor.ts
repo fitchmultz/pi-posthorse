@@ -1,10 +1,17 @@
 import { presentText, unknownArray } from "./contracts.ts";
+import { shortKey } from "./message-text.ts";
+import { pathComparisonKey } from "./paths.ts";
 
 /** Where a search page stopped: the anchor entry, its rank, its offset, and the search it belongs to. */
 export type HistoryCursor = readonly [id: string, priority: 0 | 1, offset: number, key: string];
 /** Upper bound shared by emitted cursors, decodeCursor, and the history tool schema. */
 export const MAX_HISTORY_CURSOR_LENGTH = 2_048;
 const BASE64URL = /^[A-Za-z0-9_-]+$/u;
+
+export function historySearchKey(query: string, projectDir: string | undefined): string {
+	const scope = projectDir === undefined ? [false] : [true, pathComparisonKey(projectDir)];
+	return shortKey(JSON.stringify([query, ...scope]));
+}
 
 function encodeCursor(cursor: HistoryCursor): string {
 	return Buffer.from(JSON.stringify(cursor)).toString("base64url");

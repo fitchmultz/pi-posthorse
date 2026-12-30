@@ -1,16 +1,7 @@
-import { hash } from "node:crypto";
-import {
-	appendFileSync,
-	closeSync,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	openSync,
-	readSync,
-	statSync,
-} from "node:fs";
-import { readFile, readdir, unlink } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { createHash, hash } from "node:crypto";
+import { constants, lstatSync, readlinkSync, statSync } from "node:fs";
+import { access as fileAccess, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative as pathRelative, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
 	formatSize,
@@ -23,8 +14,9 @@ import { toolCards } from "./ui/cards.ts";
 import {
 	DEFAULT_SEARCH_LIMIT,
 	MAX_PAGE_CHARS,
+	MAX_SEARCH_LIMIT,
+	NOTE_LIST_DEFAULT_LIMIT,
 	errorCode,
-	isRecord,
 	noteAppendReceipt,
 	noteReadHeader,
 	noteWriteReceipt,
@@ -49,7 +41,19 @@ import {
 	noteRelative,
 	scopeDirectory,
 } from "./note-scopes.ts";
-import { withNoteMutationClaim, withPublicationClaim } from "./note-snapshots.ts";
+import {
+	appendNote,
+	ensureNoteDirectory,
+	needsNewlineSeparator,
+	publishAppendMetadata,
+	readAppendMetadata,
+	readMutationBytes,
+	syncDirectory,
+	withMutationClaim,
+	withNoteMutationClaim,
+	withSyncedTemporary,
+} from "./note-snapshots.ts";
+import { matchesStat } from "./bounded-cache.ts";
 import { samePath } from "./paths.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import {
@@ -163,7 +167,10 @@ async function listNotes(
 	const { files, directory } = inventory;
 	const listing = { files, session, labeled: inventory.labeled };
 	const ends = await rowEnds(listing, signal);
-	const page = { offset: params.offset ?? 0, maxRows: params.limit ?? 100 };
+	const page = {
+		offset: params.offset ?? 0,
+		maxRows: Math.min(params.limit ?? NOTE_LIST_DEFAULT_LIMIT, NOTE_LIST_DEFAULT_LIMIT),
+	};
 	return pages.notes(host(), {
 		...page,
 		window: (chars) => listingWindow(listing, ends, page, chars),
@@ -173,8 +180,14 @@ async function listNotes(
 		header: notesDirectoryHeader(directory),
 	});
 }
-function checkUserNote(path: string, canonicalTarget = canonicalPath(path)): void {
-	if (isAppendMetadataName(basename(path)) || isAppendMetadataName(basename(canonicalTarget))) {
+function checkUserNote(
+	directory: string,
+	path: string,
+	canonicalTarget = canonicalPath(path),
+): void {
+	const logical = pathRelative(directory, path);
+	const resolved = pathRelative(canonicalPath(directory), canonicalTarget);
+	if ([logical, resolved].some((name) => name.split(sep).some(isAppendMetadataName))) {
 		throw new Error(
 			"This path is reserved for Posthorse append metadata. Use a different note path.",
 		);
@@ -194,7 +207,7 @@ async function readNote(
 	});
 	const relative = target.address.path;
 	const path = target.path;
-	checkUserNote(path);
+	checkUserNote(scopeDirectory(target.address), path);
 	const info = statSync(path, { throwIfNoEntry: false });
 	if (info === undefined) {
 		throw new Error(`No note at ${relative}. Use op "list" to see available notes.`);
@@ -247,31 +260,6 @@ async function readNote(
 		});
 	});
 }
-function needsNewlineSeparator(size: number, lastByte: number | undefined): boolean {
-	return size > 0 && lastByte !== 10;
-}
-function appendSeparator(path: string): string {
-	let fd: number;
-	try {
-		fd = openSync(path, "r");
-	} catch (error) {
-		if (errorCode(error) === "ENOENT") {
-			return "";
-		}
-		throw error;
-	}
-	try {
-		const { size } = fstatSync(fd);
-		const last = Buffer.alloc(1);
-		return size > 0 &&
-			readSync(fd, last, 0, 1, size - 1) === 1 &&
-			needsNewlineSeparator(size, last[0])
-			? "\n"
-			: "";
-	} finally {
-		closeSync(fd);
-	}
-}
 type MutationIdentity = {
 	readonly op: "write" | "append";
 	readonly relativePath: string;
@@ -286,13 +274,15 @@ type NoteMutation = {
 	readonly session: SessionNotes;
 	readonly access: NotesAccess;
 	readonly relative: string;
-	readonly path: string;
-	readonly canonicalTarget: string;
-	readonly targetHash: string;
 	readonly op: "write" | "append";
 	readonly content: string;
-	readonly keyed: KeyedMutation | undefined;
+	readonly idempotencyKey: string | undefined;
 };
+type ResolvedMutation = NoteMutation &
+	ReturnType<typeof noteMutationTarget> & {
+		readonly directory: string;
+		readonly keyed: KeyedMutation | undefined;
+	};
 
 function intentPrefix(targetHash: string): string {
 	return APPEND_METADATA_PREFIX + "intent-" + targetHash + "-";
@@ -305,22 +295,6 @@ function mutationFiles(directory: string, targetHash: string, idempotencyKey: st
 		receipt: join(directory, APPEND_METADATA_PREFIX + "receipt-" + key + ".json"),
 		suffix: key + ".json",
 	};
-}
-async function readAppendMetadata(
-	path: string,
-): Promise<Readonly<Record<string, unknown>> | undefined> {
-	if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
-		throw new Error("Cannot use a symbolic link for Posthorse append metadata: " + path);
-	}
-	const text = await readFile(path, "utf8").catch(ignoreMissingPath);
-	if (text === undefined) {
-		return;
-	}
-	const value: unknown = JSON.parse(text);
-	if (!isRecord(value)) {
-		throw new Error("Invalid Posthorse append metadata at " + path);
-	}
-	return value;
 }
 class IdempotencyConflict extends Error {
 	constructor() {
@@ -385,7 +359,7 @@ async function readReceipt(
 }
 async function settleMutation(files: ReturnType<typeof mutationFiles>, receipt: MutationReceipt) {
 	// Finish the receipt even when cancellation arrives after the mutation.
-	await publishFile(files.receipt, JSON.stringify(receipt));
+	await publishAppendMetadata(files.receipt, JSON.stringify(receipt));
 	await unlink(files.intent).catch(ignoreMissingPath);
 }
 function commitMutation({ files, identity }: KeyedMutation) {
@@ -411,12 +385,8 @@ function sameMutationTarget(recorded: string, current: string): boolean {
 	);
 }
 
-function intentTarget(intent: Readonly<Record<string, unknown>> | undefined, path: string) {
-	if (
-		intent === undefined ||
-		typeof intent.idempotencyKey !== "string" ||
-		typeof intent.canonicalTarget !== "string"
-	) {
+function intentTarget(intent: Readonly<Record<string, unknown>>, path: string) {
+	if (typeof intent.idempotencyKey !== "string" || typeof intent.canonicalTarget !== "string") {
 		throw new Error("Invalid Posthorse mutation intent at " + path);
 	}
 	return {
@@ -435,8 +405,11 @@ function intentDigestOutcome(
 	return digest === intent.preDigest ? "pending" : "conflict";
 }
 /** Settle an interrupted mutation before another one can make its bytes ambiguous. */
-async function recoverMutation(request: NoteMutation, path: string) {
+async function recoverMutation(request: ResolvedMutation, path: string) {
 	const rawIntent = await readAppendMetadata(path);
+	if (rawIntent === undefined) {
+		return;
+	}
 	const { intent, idempotencyKey, canonicalTarget } = intentTarget(rawIntent, path);
 	// Case-folded claim names can also collide on a case-sensitive macOS volume.
 	if (!sameMutationTarget(canonicalTarget, request.canonicalTarget)) {
@@ -448,19 +421,19 @@ async function recoverMutation(request: NoteMutation, path: string) {
 	const identity = readIdentity(intent);
 	const relative = identity.relativePath;
 	// The original spelling may be a removed or retargeted alias. Inspect the locked target.
-	const files = mutationFiles(request.session.directory, request.targetHash, idempotencyKey);
+	const files = mutationFiles(request.directory, request.targetHash, idempotencyKey);
 	if (files.intent !== path) {
 		throw new Error("Mismatched Posthorse mutation intent at " + path);
 	}
 	if (await readReceipt(files.receipt, identity)) {
-		await unlink(path);
+		await syncDirectory(request.directory);
+		await unlink(path).catch(ignoreMissingPath);
 		return;
 	}
-	const bytes = await readFile(request.canonicalTarget, {
-		signal: request.access.signal,
-	}).catch(ignoreMissingPath);
-	const outcome = intentDigestOutcome(bytes === undefined ? null : hash("sha256", bytes), intent);
+	const current = await readMutationBytes(request.canonicalTarget, request.access.signal);
+	const outcome = intentDigestOutcome(current?.digest.digest("hex") ?? null, intent);
 	if (outcome === "committed") {
+		await syncDirectory(dirname(request.canonicalTarget));
 		await commitMutation({ files, identity, idempotencyKey });
 		return;
 	}
@@ -468,7 +441,7 @@ async function recoverMutation(request: NoteMutation, path: string) {
 		if (request.keyed?.files.intent === path) {
 			checkIdentity(identity, request.keyed.identity);
 		}
-		await unlink(path);
+		await unlink(path).catch(ignoreMissingPath);
 		return;
 	}
 	await settleMutation(files, {
@@ -477,12 +450,12 @@ async function recoverMutation(request: NoteMutation, path: string) {
 		message: `Mutation conflict: ${relative} changed during an interrupted ${identity.op}. Read the note and use a new key only if the change is missing.`,
 	});
 }
-async function recoverMutations(request: NoteMutation) {
-	const { session, targetHash, keyed } = request;
+async function recoverMutations(request: ResolvedMutation) {
+	const { directory, targetHash, keyed } = request;
 	const prefix = intentPrefix(targetHash);
-	for (const name of await readdir(session.directory)) {
+	for (const name of await readdir(directory)) {
 		if (name.startsWith(prefix) && name.endsWith(".json")) {
-			await recoverMutation(request, join(session.directory, name));
+			await recoverMutation(request, join(directory, name));
 		} else if (
 			keyed !== undefined &&
 			name.startsWith(APPEND_METADATA_PREFIX + "intent-") &&
@@ -492,31 +465,98 @@ async function recoverMutations(request: NoteMutation) {
 		}
 	}
 }
-async function stageMutation(
-	request: NoteMutation,
-	{ files, identity, idempotencyKey }: KeyedMutation,
-) {
-	const { path, access, op, content } = request;
-	const current = await readFile(path, { signal: access.signal }).catch(ignoreMissingPath);
-	const needsSeparator =
+async function stageMutation(request: ResolvedMutation, file: FileHandle) {
+	const {
+		canonicalTarget,
+		access: { signal },
+		op,
+		content,
+	} = request;
+	const current = await readMutationBytes(
+		canonicalTarget,
+		signal,
+		op === "append" ? file : undefined,
+	);
+	const separator =
 		op === "append" &&
 		current !== undefined &&
-		needsNewlineSeparator(current.length, current.at(-1));
-	const chunk = needsSeparator ? "\n" + content : content;
-	const bytes = Buffer.from(chunk, "utf8");
-	const pending = {
-		...identity,
-		idempotencyKey,
-		canonicalTarget: request.canonicalTarget,
-		preDigest: current === undefined ? null : hash("sha256", current),
-		postDigest: hash(
-			"sha256",
-			op === "append" && current !== undefined ? Buffer.concat([current, bytes]) : bytes,
-		),
+		needsNewlineSeparator(current.info.size, current.lastByte)
+			? "\n"
+			: "";
+	const chunk = separator + content;
+	const post =
+		op === "append" && current !== undefined ? current.digest.copy() : createHash("sha256");
+	await file.writeFile(chunk, { signal });
+	if (current !== undefined) {
+		const { info } = current;
+		const staged = await file.stat();
+		if (staged.uid !== info.uid || staged.gid !== info.gid) {
+			await file.chown(info.uid, info.gid);
+		}
+		await file.chmod(info.mode & 0o777);
+	}
+	return {
+		preDigest: current?.digest.digest("hex") ?? null,
+		postDigest: post.update(chunk).digest("hex"),
+		before: current?.info,
 	};
-	await publishFile(files.intent, JSON.stringify(pending), access.signal);
-	access.signal?.throwIfAborted();
-	return chunk;
+}
+async function publishKeyedMutation(
+	request: ResolvedMutation,
+	keyed: KeyedMutation,
+): Promise<boolean> {
+	const { canonicalTarget, access } = request;
+	if (validateMutationTarget(request) !== undefined) {
+		await fileAccess(canonicalTarget, constants.W_OK);
+	}
+	const applied = await withSyncedTemporary(
+		canonicalTarget,
+		lstatSync(canonicalTarget, { throwIfNoEntry: false }) === undefined ? 0o666 : 0o600,
+		(file) => stageMutation(request, file),
+		async (temporary, { before, preDigest, postDigest }) => {
+			access.signal?.throwIfAborted();
+			const { files, identity, idempotencyKey } = keyed;
+			await publishAppendMetadata(
+				files.intent,
+				JSON.stringify({
+					...identity,
+					idempotencyKey,
+					canonicalTarget,
+					preDigest,
+					postDigest,
+				}),
+			);
+			try {
+				access.signal?.throwIfAborted();
+				if (!targetUnchanged(request)) {
+					await unlink(files.intent).catch(ignoreMissingPath);
+					return false;
+				}
+				const current = validateMutationTarget(request);
+				if (
+					before === undefined
+						? current !== undefined
+						: current === undefined || !matchesStat(before, current)
+				) {
+					throw new Error(
+						`Note ${request.relative} changed during staging. Retry the note mutation.`,
+					);
+				}
+				await rename(temporary, canonicalTarget);
+				return true;
+			} catch (error) {
+				// The only note write is atomic rename. Nothing before a successful rename
+				// mutates the note, and a failed rename leaves the original target intact.
+				await unlink(files.intent).catch(ignoreMissingPath);
+				throw error;
+			}
+		},
+	);
+	if (applied) {
+		await syncDirectory(dirname(canonicalTarget));
+		await commitMutation(keyed);
+	}
+	return applied;
 }
 type MutationOutcome = "applied" | "replay" | "noop";
 async function keyedReplay(
@@ -528,6 +568,10 @@ async function keyedReplay(
 	const receipt = await readReceipt(keyed.files.receipt, keyed.identity);
 	if (receipt === undefined) {
 		return;
+	}
+	if (lstatSync(keyed.files.intent, { throwIfNoEntry: false }) !== undefined) {
+		// A receipt rename may be visible even if its directory barrier failed.
+		await syncDirectory(dirname(keyed.files.receipt));
 	}
 	if (receipt.status === "conflict") {
 		throw new Error(receipt.message);
@@ -548,8 +592,11 @@ async function settleNoOpClear(keyed: KeyedMutation | undefined): Promise<"noop"
 	}
 	return "noop";
 }
-async function publishMutation(request: NoteMutation): Promise<MutationOutcome> {
-	const { session, path, relative, access, keyed, op, content } = request;
+async function publishMutation(request: ResolvedMutation): Promise<MutationOutcome | undefined> {
+	const { session, canonicalTarget, relative, access, keyed, op, content } = request;
+	if (!targetUnchanged(request)) {
+		return;
+	}
 	await recoverMutations(request);
 	access.signal?.throwIfAborted();
 	const replay = await keyedReplay(keyed);
@@ -560,73 +607,92 @@ async function publishMutation(request: NoteMutation): Promise<MutationOutcome> 
 		return settleNoOpClear(keyed);
 	}
 	if (op === "append") {
-		await session.adopt(relative, access.call);
+		await session.adopt(relative, access.call, access.signal);
 		access.signal?.throwIfAborted();
 	}
-	mkdirSync(dirname(request.canonicalTarget), { recursive: true });
-	let chunk = content;
+	await ensureNoteDirectory(dirname(canonicalTarget));
+	if (!targetUnchanged(request)) {
+		return;
+	}
+	checkMutationSpelling(request.path);
 	if (keyed !== undefined) {
-		chunk = await stageMutation(request, keyed);
+		if (!(await publishKeyedMutation(request, keyed))) {
+			return;
+		}
 	} else if (op === "append") {
 		// A racing unterminated external write can introduce an extra blank separator.
-		chunk = appendSeparator(path) + chunk;
-	}
-	if (op === "write") {
-		await publishFile(path, chunk, access.signal);
+		appendNote(canonicalTarget, content);
 	} else {
-		appendFileSync(path, chunk, "utf8");
-	}
-	if (keyed !== undefined) {
-		await commitMutation(keyed);
+		await publishFile(canonicalTarget, content, access.signal);
 	}
 	const { root, scope } = session.binding;
 	session.record(
 		[{ root, scope, path: relative, kind: content === "" ? "clear" : "write" }],
 		access.call,
+		new Map([[request.path, canonicalTarget]]),
 	);
 	return "applied";
 }
-async function withMutationClaim(claim: string, publish: () => Promise<void>, target: string) {
-	const acquired = await withPublicationClaim(claim, publish, undefined, target);
-	if (!acquired) {
-		throw new Error(`Could not acquire note mutation claim for note ${target} (${claim}).`);
+function targetUnchanged(request: ResolvedMutation): boolean {
+	const current = noteMutationTarget(request.session.binding, request.relative);
+	return (
+		samePath(canonicalPath(request.session.directory), request.directory) &&
+		samePath(current.canonicalTarget, request.canonicalTarget) &&
+		current.targetHash === request.targetHash
+	);
+}
+async function mutateLocked(request: ResolvedMutation): Promise<MutationOutcome | undefined> {
+	const { session, path, targetHash, access, keyed, op, content } = request;
+	access.signal?.throwIfAborted();
+	if (!targetUnchanged(request)) {
+		return;
 	}
+	checkUserNote(session.directory, path, request.canonicalTarget);
+	const replay = await keyedReplay(keyed);
+	if (replay !== undefined) {
+		return replay;
+	}
+	const existing = validateMutationTarget(request);
+	if (existing === undefined && keyed === undefined && isProjectClear(session, op, content)) {
+		return "noop";
+	}
+	// Publish the fork manifest before creating directories or claims.
+	await session.prepareWrite();
+	access.signal?.throwIfAborted();
+	// Always acquire the path first, then the key. Recovery never takes a second path.
+	return withNoteMutationClaim(session.binding, targetHash, path, () =>
+		keyed === undefined
+			? publishMutation(request)
+			: withMutationClaim(keyed.files.claim, () => publishMutation(request), path),
+	);
 }
 async function mutateNote(request: NoteMutation): Promise<MutationOutcome> {
-	const { session, path, targetHash, access, keyed, op, content } = request;
-	return withFileMutationQueue(path, async () => {
+	const { session, relative, op, content, idempotencyKey, access } = request;
+	for (;;) {
 		access.signal?.throwIfAborted();
-		const replay = await keyedReplay(keyed);
-		if (replay !== undefined) {
-			return replay;
+		const directory = canonicalPath(session.directory);
+		const target = noteMutationTarget(session.binding, relative);
+		const keyed = keyedMutationFor(
+			directory,
+			relative,
+			target.targetHash,
+			op,
+			content,
+			idempotencyKey,
+		);
+		const outcome = await withFileMutationQueue(target.canonicalTarget, () =>
+			mutateLocked({
+				...request,
+				...target,
+				directory,
+				content: op === "append" ? content.replace(/\n?$/, "\n") : content,
+				keyed,
+			}),
+		);
+		if (outcome !== undefined) {
+			return outcome;
 		}
-		const existing = validateMutationTarget(request);
-		if (existing === undefined && keyed === undefined && isProjectClear(session, op, content)) {
-			return "noop";
-		}
-		checkUserNote(path, request.canonicalTarget);
-		// Publish the fork manifest before creating directories or claims, so an
-		// interrupted first mutation never leaves an unmanifested notes directory.
-		await session.prepareWrite();
-		access.signal?.throwIfAborted();
-		// Always acquire the path first, then the key. Recovery never takes a second path.
-		let outcome: MutationOutcome = "applied";
-		await withNoteMutationClaim(session.binding, targetHash, path, async () => {
-			if (keyed === undefined) {
-				outcome = await publishMutation(request);
-				return;
-			}
-			// The same key can race on different paths, each with its own path claim.
-			await withMutationClaim(
-				keyed.files.claim,
-				async () => {
-					outcome = await publishMutation(request);
-				},
-				path,
-			);
-		});
-		return outcome;
-	});
+	}
 }
 function describeNoteMutationError(
 	error: unknown,
@@ -658,7 +724,30 @@ function describeNoteMutationError(
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }
-function validateMutationTarget({ canonicalTarget, relative, op, path }: NoteMutation) {
+/** Check the unnormalized link payload; macOS realpath can accept traversal that lstat rejects. */
+function checkMutationSpelling(path: string): void {
+	const seen = new Set<string>();
+	let raw = path;
+	while (lstatSync(raw, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+		const link = readlinkSync(raw);
+		raw = isAbsolute(link) ? link : `${dirname(raw)}${sep}${link}`;
+		if (raw.endsWith(sep) || raw.endsWith("/")) {
+			throw Object.assign(new Error(`A note link cannot require a directory: ${path}`), {
+				code: "EISDIR",
+			});
+		}
+		const parts = process.platform === "win32" ? link.split(/[/\\]/u) : link.split("/");
+		if (parts.includes("..")) {
+			statSync(dirname(raw));
+		}
+		if (seen.has(raw)) {
+			throw Object.assign(new Error(`Symlink cycle: ${path}`), { code: "ELOOP" });
+		}
+		seen.add(raw);
+	}
+}
+function validateMutationTarget({ canonicalTarget, relative, op, path }: ResolvedMutation) {
+	checkMutationSpelling(path);
 	const existing = lstatSync(canonicalTarget, { throwIfNoEntry: false });
 	if (existing !== undefined && !existing.isFile()) {
 		throw Object.assign(
@@ -671,7 +760,7 @@ function validateMutationTarget({ canonicalTarget, relative, op, path }: NoteMut
 	return existing;
 }
 function keyedMutationFor(
-	session: SessionNotes,
+	directory: string,
 	relative: string,
 	targetHash: string,
 	op: "write" | "append",
@@ -683,7 +772,7 @@ function keyedMutationFor(
 	}
 	return {
 		idempotencyKey,
-		files: mutationFiles(session.directory, targetHash, idempotencyKey),
+		files: mutationFiles(directory, targetHash, idempotencyKey),
 		identity: {
 			op,
 			relativePath: relative,
@@ -696,37 +785,23 @@ async function changeNote(
 	params: NotesParams,
 	access: NotesAccess,
 	op: "append" | "write",
+	content: string,
+	rawPath: string,
 ): Promise<TextResult & { isError?: boolean }> {
 	const relative = noteRelative(
-		requireNotePath(params),
+		rawPath,
 		process.platform,
 		isCaseInsensitiveNotesRoot(session.binding.root),
 	);
-	const content = op === "append" ? requireValue(params.content, "content", op) : params.content;
-	if (content === undefined) {
-		throw new Error('"content" is required for op "write" (use "" to clear a note).');
-	}
-	const { idempotencyKey } = params;
-	let path = join(session.directory, relative);
+	const path = join(session.directory, relative);
 	try {
-		const target = noteMutationTarget(session.binding, relative);
-		path = target.path;
-		const keyed = keyedMutationFor(
-			session,
-			relative,
-			target.targetHash,
-			op,
-			content,
-			idempotencyKey,
-		);
 		const outcome = await mutateNote({
 			session,
 			access,
 			relative,
-			...target,
 			op,
-			content: op === "append" ? content.replace(/\n?$/, "\n") : content,
-			keyed,
+			content,
+			idempotencyKey: params.idempotencyKey,
 		});
 		if (outcome === "noop") {
 			return textResult(`No note at ${relative}; nothing to clear.`);
@@ -756,7 +831,7 @@ async function searchNotes(
 			`Notes search pages end before offset ${SEARCH_OFFSET_LIMIT}; search for something more specific.`,
 		);
 	}
-	const maxRows = params.limit ?? DEFAULT_SEARCH_LIMIT;
+	const maxRows = Math.min(params.limit ?? DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT);
 	const inventory = await discovery.list(session, { scope: params.scope, signal });
 	const hits = await searchNoteInventory(session, inventory, query, { offset, maxRows }, signal);
 	return pages.notes(host(), {
@@ -780,6 +855,26 @@ function requireNotePath({ path, op }: NotesParams): string {
 function withoutEmptyScope(params: NotesParams): NotesParams {
 	const { scope, ...unscoped } = params;
 	return presentText(scope) === undefined ? unscoped : params;
+}
+function mutationInput(params: NotesParams, op: "append" | "write") {
+	if (params.scope !== undefined) {
+		throw new Error(
+			"scope is only valid for read/list/search; writes use this session’s notes scope.",
+		);
+	}
+	const path = requireNotePath(params);
+	if (isAbsolute(path)) {
+		throw new Error(
+			`notes ${op} cannot use absolute path ${JSON.stringify(path)}; use a relative path such as "task.md" (only read accepts absolute note paths).`,
+		);
+	}
+	const content = op === "append" ? requireValue(params.content, "content", op) : params.content;
+	if (content === undefined) {
+		throw new Error('"content" is required for op "write" (use "" to clear a note).');
+	}
+	// These path errors do not depend on an initialized notes scope.
+	noteRelative(path);
+	return { path, content };
 }
 const notesParameters = Type.Object(
 	{
@@ -813,7 +908,7 @@ const notesParameters = Type.Object(
 		limit: Type.Optional(
 			Type.Integer({
 				description:
-					"Maximum rows for list (default 100) or search (default 20), or body characters for read. Context budget may return fewer.",
+					"Maximum rows for list (default 100) or search (default 20), both capped at 100, or body characters for read. Context budget may return fewer.",
 				minimum: 1,
 			}),
 		),
@@ -844,21 +939,6 @@ export function registerNotes(
 		parameters: notesParameters,
 		async execute(...[id, received, signal, , ctx]) {
 			const params = withoutEmptyScope(received);
-			if (
-				(params.op === "write" || params.op === "append") &&
-				params.path !== undefined &&
-				isAbsolute(params.path)
-			) {
-				throw new Error(
-					`notes ${params.op} cannot use absolute path ${JSON.stringify(params.path)}; use a relative path such as "task.md" (only read accepts absolute note paths).`,
-				);
-			}
-			const session = await store.get(ctx);
-			if (params.scope !== undefined && (params.op === "write" || params.op === "append")) {
-				throw new Error(
-					"scope is only valid for read/list/search; writes use this session’s notes scope.",
-				);
-			}
 			const access: NotesAccess = {
 				host: () => policy(ctx),
 				pages,
@@ -868,16 +948,27 @@ export function registerNotes(
 			};
 			switch (params.op) {
 				case "list":
-					return listNotes(session, params, access);
+					return listNotes(await store.get(ctx), params, access);
 				case "read":
+					requireNotePath(params);
 					return params.path === "."
-						? listNotes(session, params, access)
-						: readNote(session, params, access);
+						? listNotes(await store.get(ctx), params, access)
+						: readNote(await store.get(ctx), params, access);
 				case "write":
-				case "append":
-					return changeNote(session, params, access, params.op);
+				case "append": {
+					const { content, path } = mutationInput(params, params.op);
+					return changeNote(
+						await store.get(ctx),
+						params,
+						access,
+						params.op,
+						content,
+						path,
+					);
+				}
 				case "search":
-					return searchNotes(session, params, access);
+					requireValue(params.query, "query", params.op);
+					return searchNotes(await store.get(ctx), params, access);
 			}
 		},
 	});

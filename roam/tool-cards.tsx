@@ -1,8 +1,10 @@
 import { FileCard, Meter } from "@earendil-works/elanor-react";
-import { HistoryIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
+import { thingsMessages } from "@earendil-works/pi-roam/v1";
+import { HistoryIcon, useMessages, useMessageText } from "@earendil-works/pi-roam/v1/web";
 import type {
 	CardCall,
 	Label,
+	NestedCall,
 	ToolCall,
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
@@ -61,26 +63,32 @@ function noteLabel(call: CardCall, running: boolean): Label {
 }
 
 function PlainOutput({ call }: { call: ToolCall }) {
+	const { t } = useMessages(thingsMessages);
+	const failed = call.status === "error" || call.status === "interrupted";
 	const output =
-		call.output === ""
+		call.output.trim() === ""
 			? call.diagnostics
-					.filter((each) => each.severity === "error")
+					.filter(
+						(each) =>
+							(failed || each.severity === "error") && each.message.trim() !== "",
+					)
 					.map((each) => each.message)
 					.join("\n")
 			: call.output;
-	if (output === "") {
+	if (output === "" && !failed) {
 		return null;
 	}
-	const failed = call.status === "error" || call.status === "interrupted";
 	return (
 		<div className={styles.plain} data-selectable="" role={failed ? "alert" : undefined}>
-			{output}
+			{output === "" ? t("unknownError") : output}
 		</div>
 	);
 }
 
-function count(value: string): number {
-	return Number(value.replaceAll(",", ""));
+function count(value: string): number | undefined {
+	const digits = value.replaceAll(",", "");
+	const number = Number(digits);
+	return digits !== "" && Number.isSafeInteger(number) ? number : undefined;
 }
 
 function rolloverStatus(
@@ -104,19 +112,32 @@ function providerSummaryMode(output: string): "auto" | "prefix" | "window" | und
 /** The Durable tool returns a versioned receipt or file header and the same suffix on list rows. */
 function revision(line: string) {
 	const [, path, version, bytes] = /^(.*) \(v(\d+), ([\d,]+) bytes?\)$/u.exec(line) ?? [];
-	return path === undefined || version === undefined || bytes === undefined
+	const parsedVersion = version === undefined ? undefined : count(version);
+	const parsedBytes = bytes === undefined ? undefined : count(bytes);
+	return path === undefined || parsedVersion === undefined || parsedBytes === undefined
 		? undefined
-		: { path, version: Number(version), bytes: count(bytes) };
+		: { path, version: parsedVersion, bytes: parsedBytes };
 }
 
 function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	const { t } = useMessages(messages);
+	const emptyReceipt = search
+		? /^No notes match "[\s\S]*"\.$/u.test(call.output)
+		: call.output === "No notes.";
+	if (emptyReceipt || call.output.trim() === "") {
+		return <span className={styles.meta}>{t(search ? "noMatches" : "noNotes")}</span>;
+	}
 	const conversation = noteConversation(call);
 	const lines = call.output.split("\n");
 	const rows = lines.map((line, index) => {
 		if (!line.startsWith("- ")) {
 			return null;
 		}
+		const plain = (
+			<li key={index} className={styles.plain}>
+				{line.slice(2)}
+			</li>
+		);
 		if (search) {
 			const [, path, excerpt] = /^- (.+) \(v\d+\): (.*)$/u.exec(line) ?? [];
 			// The plain-text receipt does not distinguish another separator in the path
@@ -126,11 +147,7 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 				!validateRelativeNotePath(path).ok ||
 				/ \(v\d+\): /u.test(path)
 			) {
-				return (
-					<li key={index} className={styles.plain}>
-						{line.slice(2)}
-					</li>
-				);
+				return plain;
 			}
 			return (
 				<li key={index}>
@@ -140,11 +157,11 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 			);
 		}
 		const row = revision(line.slice(2));
-		if (!row) {
-			return null;
+		if (!row || !validateRelativeNotePath(row.path).ok) {
+			return plain;
 		}
 		return (
-			<li key={row.path}>
+			<li key={index}>
 				<NotePath
 					path={row.path}
 					conversation={conversation}
@@ -154,10 +171,7 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 		);
 	});
 	if (!rows.some(Boolean)) {
-		if (/^No (?:notes under |(?:notes|matches) at offset )/u.test(call.output)) {
-			return <PlainOutput call={call} />;
-		}
-		return <span className={styles.meta}>{t(search ? "noMatches" : "noNotes")}</span>;
+		return <PlainOutput call={call} />;
 	}
 	return (
 		<div data-selectable="">
@@ -204,7 +218,7 @@ function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 		const offset = call.args.kind === "object" ? call.args.value.offset : undefined;
 		const legacyContinuation =
 			/(?:^|\n)\[Showing chars [\d,]+-[\d,]+ of [\d,]+\. Pass offset=\d+ to continue\.\]$/u;
-		if (typeof offset === "number" && offset > 0 && !legacyContinuation.test(body)) {
+		if (isTailOffset(offset, text.length) && !legacyContinuation.test(body)) {
 			caption = t("tail", offset + 1, offset + text.length);
 		}
 	}
@@ -213,6 +227,15 @@ function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 			<NoteText text={text} path={path} />
 			{caption !== undefined && <footer className={styles.meta}>{caption}</footer>}
 		</>
+	);
+}
+
+function isTailOffset(offset: unknown, length: number): offset is number {
+	return (
+		typeof offset === "number" &&
+		Number.isSafeInteger(offset) &&
+		offset > 0 &&
+		Number.isSafeInteger(offset + length)
 	);
 }
 
@@ -432,7 +455,8 @@ function historySearchPage(output: string) {
 	}
 	const total = /^No matches at offset [\d,]+ \(([\d,]+) total\)\.$/u.exec(output)?.[1];
 	if (total !== undefined) {
-		return { hits: [], total: count(total) };
+		const parsed = count(total);
+		return parsed === undefined ? undefined : { hits: [], total: parsed };
 	}
 	const lines = output.split("\n");
 	const nextOffset = /^\[More matches available\. Pass offset=(\d+) to continue\.\]$/u.exec(
@@ -483,7 +507,6 @@ function HistorySearchDetail({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
 	const page = historySearchPage(call.output);
 	if (page === undefined) {
-		// Roam explains missing output for nested calls.
 		return <PlainOutput call={call} />;
 	}
 	return (
@@ -550,6 +573,37 @@ function HistoryDetail({ call }: { call: ToolCall }) {
 	return <PlainOutput call={call} />;
 }
 
+function HistoryCallDetail({ call }: { call: NestedCall }) {
+	const { t } = useMessages(messages);
+	const text = useMessageText();
+	const output = call.error ?? call.output ?? "";
+	const cut = call.args.kind === "cut";
+	const resultNotKept = call.status === "done" && output === "";
+	const detail = <HistoryDetail call={{ ...call, output, images: [], diagnostics: [] }} />;
+	if (!cut && !resultNotKept) {
+		return detail;
+	}
+	return (
+		<div className={styles.detail} data-selectable="">
+			<p className={styles.meta}>
+				{text(historyLabel(call, call.status === "running").verb)}
+			</p>
+			{cut && (
+				<p className={styles.meta} role="status">
+					{t("cutArguments")}
+				</p>
+			)}
+			{resultNotKept ? (
+				<p className={styles.meta} role="status">
+					{t("resultNotKept")}
+				</p>
+			) : (
+				detail
+			)}
+		</div>
+	);
+}
+
 export const historyCard: ToolCard = {
 	describe: (call) => historyLabel(call, false),
 	running: (call) => historyLabel(call, true),
@@ -572,14 +626,16 @@ export const historyCard: ToolCard = {
 	},
 	input: () => null,
 	detail: HistoryDetail,
+	callDetail: HistoryCallDetail,
 };
 
 function budget(output: string) {
 	const values = new Map<string, number>();
 	for (const line of output.split("\n")) {
 		const [, label, value] = /^([^:]+): ([\d,]+)(?: tokens)?$/u.exec(line) ?? [];
-		if (label !== undefined && value !== undefined) {
-			values.set(label, count(value));
+		const parsed = value === undefined ? undefined : count(value);
+		if (label !== undefined && parsed !== undefined) {
+			values.set(label, parsed);
 		}
 	}
 	const used = values.get("Active context usage");
@@ -591,7 +647,10 @@ function budget(output: string) {
 	const remainingCapacity = values.get("Remaining tokens");
 	const usableBudget = line === undefined ? undefined : Math.max(0, line - 1);
 	const share = shareOf(used, capacity);
-	const usableShare = automatic === "enabled" ? shareOf(used, usableBudget) : undefined;
+	let usableShare: number | undefined;
+	if (automatic === "enabled" && used !== undefined) {
+		usableShare = usableBudget === 0 ? Number(used > 0) : shareOf(used, usableBudget);
+	}
 	const remainingBudget =
 		automatic === "enabled" && used !== undefined && usableBudget !== undefined
 			? Math.max(0, usableBudget - used)
@@ -606,9 +665,7 @@ function budget(output: string) {
 		remainingCapacity,
 		automatic,
 		providerSummary,
-		recognized: [used, capacity, remainingCapacity, status, providerSummary].some(
-			(value) => value !== undefined,
-		),
+		recognized: [used, status, providerSummary].some((value) => value !== undefined),
 	} as const;
 }
 
@@ -650,7 +707,9 @@ function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 	}
 	return (
 		<Meter.Root
-			aria-label={t("used")}
+			aria-label={
+				parsed.usableShare === undefined ? t("usage", progress) : t("usableUsage", progress)
+			}
 			value={progress * 100}
 			semantic={meterTone(progress)}
 			render={(props) => (

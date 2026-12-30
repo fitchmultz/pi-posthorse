@@ -1,9 +1,11 @@
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { withFileMutationQueue, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BoundedCache } from "./bounded-cache.ts";
 import { queryExecutionCwd } from "./host.ts";
 import { isRecord } from "./contracts.ts";
+import { ignoreMissingPath } from "./files.ts";
 import {
 	FILE_TARGET,
 	type CorePathMode,
@@ -21,6 +23,7 @@ import {
 	isFullyQualifiedWindowsPath,
 	pathComparisonKey,
 	platformPath,
+	samePath,
 	samePlatformText,
 } from "./paths.ts";
 import {
@@ -35,7 +38,12 @@ import {
 } from "./note-scopes.ts";
 import { mapBatch, withNoteMutationClaim } from "./note-snapshots.ts";
 import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
-import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
+import {
+	isUnusableNotePath,
+	type NoteCall,
+	type NotesStore,
+	type SessionNotes,
+} from "./note-store.ts";
 
 function normalizeGuardedToolPath(
 	tool: string,
@@ -136,7 +144,15 @@ async function noteAddress(
 	session: SessionNotes,
 	paths?: Map<string, string>,
 ): Promise<NoteAddress | undefined> {
-	const canonicalTarget = canonicalPath(path, paths);
+	let canonicalTarget: string;
+	try {
+		canonicalTarget = canonicalPath(path, paths);
+	} catch (error) {
+		if (isUnusableNotePath(error)) {
+			return;
+		}
+		throw error;
+	}
 	const known = addressOfResolved(path, session.resolvedScopes, canonicalTarget);
 	if (known !== undefined) {
 		return known;
@@ -186,25 +202,47 @@ async function prepareOperation(
 	captured: CapturedCall,
 ): Promise<boolean> {
 	const { session, call, tool } = captured;
-	const address = await noteAddress(path, session);
-	if (address === undefined || !sameScope(address, session.binding)) {
-		return false;
-	}
-	if (existingEdit(tool, operation)) {
-		const access = await session.access(address.path, { includeDirectories: false });
-		if (access.kind === "inherited") {
+	for (;;) {
+		const address = await noteAddress(path, session);
+		if (address === undefined || !sameScope(address, session.binding)) {
+			return false;
+		}
+		if (!existingEdit(tool, operation)) {
 			await session.prepareWrite();
-			const { targetHash } = noteMutationTarget(session.binding, address.path);
-			await withFileMutationQueue(path, () =>
-				withNoteMutationClaim(session.binding, targetHash, path, async () => {
-					await session.adopt(address.path, call);
-				}),
+			return false;
+		}
+		const access = await session.access(address.path, { includeDirectories: false });
+		if (access.kind === "own") {
+			if (await stat(access.path).catch(ignoreMissingPath)) {
+				await session.prepareWrite();
+			}
+			return false;
+		}
+		const target = noteMutationTarget(session.binding, address.path);
+		const unchanged = () => {
+			const current = noteMutationTarget(session.binding, address.path);
+			return (
+				samePath(current.canonicalTarget, target.canonicalTarget) &&
+				current.targetHash === target.targetHash
 			);
+		};
+		const adopted = await withFileMutationQueue(target.canonicalTarget, async () => {
+			if (!unchanged()) {
+				return false;
+			}
+			await session.prepareWrite();
+			return withNoteMutationClaim(session.binding, target.targetHash, path, async () => {
+				if (!unchanged()) {
+					return false;
+				}
+				await session.adopt(address.path, call);
+				return true;
+			});
+		});
+		if (adopted) {
 			return true;
 		}
 	}
-	await session.prepareWrite();
-	return false;
 }
 async function prepareTarget(
 	operation: NoteOperation,
@@ -290,8 +328,14 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		});
 		return pathMode;
 	};
-	const calls = new BoundedCache<string, CapturedCall>({ maxEntries: MAX_TRACKED_CALLS });
-	const originalPaths = new BoundedCache<string, string>({ maxEntries: MAX_TRACKED_CALLS });
+	const calls = new BoundedCache<string, CapturedCall>({
+		maxEntries: MAX_TRACKED_CALLS,
+		touchOnGet: true,
+	});
+	const originalPaths = new BoundedCache<string, string>({
+		maxEntries: MAX_TRACKED_CALLS,
+		touchOnGet: true,
+	});
 	pi.on("tool_execution_start", (event) => {
 		const args: unknown = event.args;
 		if (isCoreFileTool(event.toolName) && isRecord(args) && typeof args.path === "string") {

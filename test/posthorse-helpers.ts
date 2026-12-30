@@ -369,8 +369,8 @@ export function turnEnd(
 	handlers: { readonly get: (name: string) => Handler | undefined },
 	context: ContextInput,
 	toolResults: readonly Readonly<Record<string, unknown>>[] = [],
-): void {
-	requireValue(handlers.get("turn_end"))(
+): ReturnType<Handler> {
+	return requireValue(handlers.get("turn_end"))(
 		{
 			message: {
 				role: "assistant",
@@ -434,9 +434,7 @@ export function automaticResult(
 				getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
 				// Notes scan journal metadata independently of Pi's compaction branch.
 				getEntries: () => branchEntries,
-				getBranch: () => {
-					throw new Error("Use compaction event history");
-				},
+				getBranch: () => branchEntries,
 				buildSessionProjection: () => ({ entries }),
 			},
 		},

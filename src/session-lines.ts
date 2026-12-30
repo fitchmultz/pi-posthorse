@@ -3,6 +3,16 @@ import { StringDecoder } from "node:string_decoder";
 import { isRecord, optionalString, type EntryLike, type MessageLike } from "./contracts.ts";
 import { lfChunks } from "./files.ts";
 
+export function withoutJournalBom(line: string, start: number): string {
+	return start === 0 && line.startsWith("\uFEFF") ? line.slice(1) : line;
+}
+
+export class SessionFileChanged extends Error {
+	constructor() {
+		super("Session file changed while reading a history entry.");
+	}
+}
+
 /** Pi writes these keys first on ordinary messages. Unusual field orders need JSON.parse. */
 const ENTRY_HEAD =
 	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(?:null|"([^"\\]*)")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)"|,"targetId":"([^"\\]*)")?[,}]/u;
@@ -55,8 +65,9 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		const replacement = isRecord(value.replacement)
 			? { content: value.replacement.content }
 			: undefined;
+		const type = optionalString(value.type);
 		return {
-			type: optionalString(value.type),
+			type,
 			id: optionalString(value.id),
 			parentId: value.parentId === null ? null : optionalString(value.parentId),
 			timestamp: optionalString(value.timestamp),
@@ -70,6 +81,10 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 			parentSession: optionalString(value.parentSession),
 			display: value.display === true,
 			firstKeptEntryId: optionalString(value.firstKeptEntryId),
+			providerSummary:
+				type === "compaction" || type === "branch_summary"
+					? value.providerSummary
+					: undefined,
 			targetId: optionalString(value.targetId),
 			replacement: value.replacement === null ? null : replacement,
 		};
@@ -127,7 +142,7 @@ async function* lineRanges(
 			yield {
 				start,
 				end: position,
-				head: head.toString("utf8"),
+				head: withoutJournalBom(head.toString("utf8"), start),
 				matches,
 				bytes: position - start === bytes.length ? bytes : undefined,
 			};
@@ -147,7 +162,7 @@ export async function rangeText(
 ): Promise<string> {
 	signal?.throwIfAborted();
 	if (line.bytes !== undefined) {
-		return line.bytes.toString("utf8");
+		return withoutJournalBom(line.bytes.toString("utf8"), line.start);
 	}
 	const buffer = Buffer.alloc(line.end - line.start);
 	let offset = 0;
@@ -161,11 +176,11 @@ export async function rangeText(
 			line.start + offset,
 		);
 		if (bytesRead === 0) {
-			throw new Error("Session file changed while reading a history entry.");
+			throw new SessionFileChanged();
 		}
 		offset += bytesRead;
 	}
-	return buffer.toString("utf8");
+	return withoutJournalBom(buffer.toString("utf8"), line.start);
 }
 /** Irrelevant lines retain only their prefix, byte range and needle overlap, not their payload. */
 export async function* sessionLines(

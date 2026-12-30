@@ -6,36 +6,42 @@ import { resolveAgentDir } from "./host.ts";
 import { StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { isRecord } from "./contracts.ts";
 import { mapBatch } from "./note-snapshots.ts";
-import { ripgrepArgumentBudget, ripgrepBinaryName } from "./paths.ts";
+import { pathComparisonKey, ripgrepArgumentBudget, ripgrepBinaryName } from "./paths.ts";
 import type { SessionFile } from "./session-project-scope.ts";
 
-/** File-list characters per ripgrep run, within Windows' 32,767 and POSIX ARG_MAX limits. */
-const ARGUMENT_CHARS = ripgrepArgumentBudget();
+const ARGUMENT_BUDGET = ripgrepArgumentBudget();
+// Linux MAX_ARG_STRLEN is 32 pages (128 KiB on 4 KiB-page hosts), including the NUL.
+const LINUX_ARGUMENT_LIMIT = 128 * 1024;
 /** Per-argument quoting (`"..."`) plus separator headroom in CreateProcess/execve. */
 const ARGUMENT_OVERHEAD = 3;
 const RIPGREP_CONCURRENCY = 4;
 const execFileAsync = promisify(execFile);
+function argumentCost(value: string): number {
+	return (
+		(process.platform === "win32" ? value.length : Buffer.byteLength(value)) + ARGUMENT_OVERHEAD
+	);
+}
 /** File lists that each fit one ripgrep command line. */
-export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHARS): string[][] {
+export function commandGroups(paths: readonly string[], budget = ARGUMENT_BUDGET): string[][] {
 	const groups: string[][] = [];
 	let group: string[] = [];
-	let chars = 0;
+	let used = 0;
 	for (const path of paths) {
-		const cost = path.length + ARGUMENT_OVERHEAD;
-		if (group.length > 0 && chars + cost > maxChars) {
+		const cost = argumentCost(path);
+		if (group.length > 0 && used + cost > budget) {
 			groups.push(group);
 			group = [];
-			chars = 0;
+			used = 0;
 		}
 		group.push(path);
-		chars += cost;
+		used += cost;
 	}
 	return group.length > 0 ? [...groups, group] : groups;
 }
 
 /** The extra result from --max-count distinguishes a complete list from overflow. */
 export const MAX_INDEX_ROWS = 65_536;
-const misses = new StatCache<boolean>(4096);
+const misses = new StatCache<"empty" | "overflow">(4096);
 const matches = new StatCache<readonly number[]>({
 	maxEntries: 128,
 	maxWeight: 32 * MAX_INDEX_ROWS,
@@ -101,6 +107,8 @@ function ripgrepFlags(needles: readonly string[]): readonly string[] {
 	];
 }
 
+const SPLIT_BATCH = Symbol("split ripgrep batch");
+
 function offsetReader(
 	dir: string,
 	flags: readonly string[],
@@ -109,7 +117,9 @@ function offsetReader(
 ) {
 	const rg = ripgrepBinaryName();
 	let binaries = [join(agentDir, "bin", rg), rg];
-	return async (paths: readonly string[]) => {
+	return async (
+		paths: readonly string[],
+	): Promise<ReturnType<typeof lineOffsets> | typeof SPLIT_BATCH> => {
 		for (const binary of binaries) {
 			try {
 				const { stdout } = await execFileAsync(binary, [...flags, ...paths], {
@@ -123,6 +133,9 @@ function offsetReader(
 				const code = isRecord(error) ? error.code : undefined;
 				if (code === 1) {
 					return lineOffsets("", paths);
+				}
+				if (code === 2 || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+					return SPLIT_BATCH;
 				}
 				if (code !== "ENOENT") {
 					return;
@@ -143,49 +156,74 @@ export function ripgrepFilter(
 ) {
 	const flags = ripgrepFlags(needles);
 	const reserved =
-		join(agentDir, "bin", ripgrepBinaryName()).length +
-		ARGUMENT_OVERHEAD +
-		flags.reduce((sum, flag) => sum + flag.length + ARGUMENT_OVERHEAD, 0);
-	const maxChars = ripgrepArgumentBudget(process.platform, reserved);
+		argumentCost(join(agentDir, "bin", ripgrepBinaryName())) +
+		flags.reduce((sum, flag) => sum + argumentCost(flag), 0);
+	const budget = ARGUMENT_BUDGET - reserved;
+	const oversizedFlag =
+		(process.platform === "linux" || process.platform === "android") &&
+		flags.some((flag) => Buffer.byteLength(flag) >= LINUX_ARGUMENT_LIMIT);
+	if (budget <= 0 || oversizedFlag) {
+		return async (files: readonly SessionFile[]): Promise<Candidates> => {
+			signal?.throwIfAborted();
+			return new Map(files.map(({ file }) => [file, undefined]));
+		};
+	}
 	const read = offsetReader(dir, flags, agentDir, signal);
 	const key = hash("sha256", JSON.stringify(needles));
+	const cacheKeyFor = (file: string) => `${pathComparisonKey(file)}\0${key}`;
 	return async (files: readonly SessionFile[]): Promise<Candidates> => {
 		const found: Candidates = new Map();
 		const pending = new Map<string, SessionFile>();
 		for (const item of files) {
 			const { file, info } = item;
-			const cacheKey = file + "\0" + key;
+			const cacheKey = cacheKeyFor(file);
 			const starts = matches.get(cacheKey, info)?.value;
 			if (starts !== undefined) {
 				found.set(file, { starts, info });
-			} else if (misses.get(cacheKey, info) === undefined) {
-				pending.set(relative(dir, file), item);
+				continue;
+			}
+			const miss = misses.get(cacheKey, info)?.value;
+			if (miss === "empty") {
+				continue;
+			}
+			const path = relative(dir, file);
+			if (miss === "overflow" || argumentCost(path) > budget) {
+				found.set(file, undefined);
+			} else {
+				pending.set(path, item);
 			}
 		}
-		const groups = commandGroups([...pending.keys()], maxChars);
-		await mapBatch(
-			groups,
-			async (paths) => {
-				const offsets = await read(paths);
-				for (const path of paths) {
-					const item = pending.get(path);
-					if (item === undefined) {
-						continue;
-					}
-					const { file, info } = item;
-					const starts = offsets?.get(path);
-					if (starts === undefined || starts.length > MAX_INDEX_ROWS) {
-						found.set(file, undefined);
-					} else if (starts.length === 0) {
-						misses.set(file + "\0" + key, info, true);
-					} else {
-						matches.set(file + "\0" + key, info, starts);
-						found.set(file, { starts, info });
-					}
+		const select = async (paths: readonly string[]): Promise<void> => {
+			const offsets = await read(paths);
+			if (offsets === SPLIT_BATCH && paths.length > 1) {
+				const middle = Math.floor(paths.length / 2);
+				// Retry sequentially inside a worker to retain the process and stdout bounds.
+				await select(paths.slice(0, middle));
+				await select(paths.slice(middle));
+				return;
+			}
+			for (const path of paths) {
+				const item = pending.get(path);
+				if (item === undefined) {
+					continue;
 				}
-			},
-			RIPGREP_CONCURRENCY,
-		);
+				const { file, info } = item;
+				const cacheKey = cacheKeyFor(file);
+				const starts = offsets === SPLIT_BATCH ? undefined : offsets?.get(path);
+				if (starts === undefined) {
+					found.set(file, undefined);
+				} else if (starts.length > MAX_INDEX_ROWS) {
+					misses.set(cacheKey, info, "overflow");
+					found.set(file, undefined);
+				} else if (starts.length === 0) {
+					misses.set(cacheKey, info, "empty");
+				} else {
+					matches.set(cacheKey, info, starts);
+					found.set(file, { starts, info });
+				}
+			}
+		};
+		await mapBatch(commandGroups([...pending.keys()], budget), select, RIPGREP_CONCURRENCY);
 		return found;
 	};
 }

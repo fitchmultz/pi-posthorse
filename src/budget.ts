@@ -25,7 +25,7 @@ export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
 export type { BudgetState } from "./contracts.ts";
 
 const TOP_LEVEL_SECTION_OPEN = /^<([a-z][a-z0-9_-]*)>$/u;
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/u;
+const FENCE_OPEN = /^ {0,3}(`{3,})(?=[^`]*$)|^ {0,3}(~{3,})/u;
 const GUIDANCE_HEADING = "## Automatic context management (Posthorse)";
 export const ALL_GUIDANCE_TOOLS: GuidanceTools = {
 	newContext: true,
@@ -74,7 +74,9 @@ export function policySnapshot(
 			if (!usageRead) {
 				const raw = ctx.getContextUsage();
 				usage =
-					raw !== undefined && raw.tokens !== null && !Number.isFinite(raw.tokens)
+					raw !== undefined &&
+					raw.tokens !== null &&
+					(!Number.isFinite(raw.tokens) || raw.tokens < 0)
 						? { ...raw, tokens: null, percent: null }
 						: raw;
 				usageRead = true;
@@ -96,11 +98,15 @@ export function policySnapshot(
 	};
 	return host;
 }
+function knownContextWindow(value: number | undefined): value is number {
+	return value !== undefined && Number.isFinite(value) && value > 0;
+}
+
 export function budgetFor(
 	ctx: PolicyContext,
 	contextWindow = ctx.getContextUsage()?.contextWindow,
 ): Budget | undefined {
-	if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+	if (!knownContextWindow(contextWindow)) {
 		return undefined;
 	}
 	const { enabled, reserveTokens } = ctx.getCompactionSettings();
@@ -117,9 +123,11 @@ export function budgetFor(
 	};
 }
 export function budgetGuidanceKey(ctx: PolicyContext): string {
-	const budget = budgetFor(ctx);
+	const window = ctx.getContextUsage()?.contextWindow;
+	const budget = budgetFor(ctx, window);
 	if (budget === undefined) {
-		return ctx.getCompactionSettings().enabled ? "1:unknown" : "0:unknown";
+		const enabled = ctx.getCompactionSettings().enabled ? 1 : 0;
+		return knownContextWindow(window) ? `${enabled}:invalid:${window}` : `${enabled}:unknown`;
 	}
 	return budget.state === "disabled"
 		? `0:${budget.contextWindow}`
@@ -147,8 +155,12 @@ export function unsupportedMessage(
 			: `Lower compaction.reserveTokens in Pi settings or use a larger-context model.`;
 	return `Posthorse: unsupported configuration. The model's context window (${formatCount(budget.contextWindow)} tokens) minus Pi's compaction.reserveTokens (${formatCount(budget.reserveTokens)}) leaves ${formatCount(usable)} usable tokens; Posthorse needs at least ${formatCount(MIN_USABLE_TOKENS)}. Automatic Posthorse rollover and checkpoint reminders are off for this model, so Pi's own compaction applies. ${remedy}${reset}`;
 }
-type GuidanceMode = "disabled" | "unsupported" | "unknown" | "enabled";
-function guidanceMode(ctx: PolicyContext, budget: Budget | undefined): GuidanceMode {
+type GuidanceMode = "disabled" | "unsupported" | "unknown" | "invalid" | "enabled";
+function guidanceMode(
+	ctx: PolicyContext,
+	budget: Budget | undefined,
+	window: number | undefined,
+): GuidanceMode {
 	if (budget?.state === "disabled") {
 		return "disabled";
 	}
@@ -158,7 +170,27 @@ function guidanceMode(ctx: PolicyContext, budget: Budget | undefined): GuidanceM
 	if (!ctx.getCompactionSettings().enabled) {
 		return "disabled";
 	}
-	return budget === undefined ? "unknown" : "enabled";
+	if (budget !== undefined) {
+		return "enabled";
+	}
+	return knownContextWindow(window) ? "invalid" : "unknown";
+}
+export const INVALID_RESERVE =
+	"Pi's compaction.reserveTokens must be a finite, non-negative number.";
+
+export function freshCapacityRemedy(ctx: PolicyContext): string {
+	const budget = budgetFor(ctx);
+	if (budget === undefined && knownContextWindow(ctx.getContextUsage()?.contextWindow)) {
+		if (ctx.getCompactionSettings().enabled) {
+			return `${INVALID_RESERVE} Correct it in Pi settings, or reduce active tools or shorten the system prompt.`;
+		}
+	}
+	return budget !== undefined &&
+		budget.state !== "disabled" &&
+		budget.contextWindow >= MIN_USABLE_TOKENS &&
+		budget.reserveTokens > 0
+		? "Lower compaction.reserveTokens, reduce active tool declarations, shorten the system prompt, or select a larger-context model."
+		: "Reduce active tool declarations, shorten the system prompt, or select a larger-context model.";
 }
 function automaticGuidance(
 	budget: Budget | undefined,
@@ -178,6 +210,9 @@ function automaticGuidance(
 	if (mode === "unknown") {
 		return `Automatic rollover and checkpoint reminders are unavailable until the active model's context capacity is known.${reset}`;
 	}
+	if (mode === "invalid") {
+		return `Automatic rollover and checkpoint reminders are off because Pi's compaction settings are invalid. ${INVALID_RESERVE}${reset}`;
+	}
 	const line =
 		budget === undefined
 			? ""
@@ -195,6 +230,7 @@ function guidanceTail(mode: GuidanceMode): string {
 			after = "After a manual reset or compaction, ";
 			break;
 		case "unsupported":
+		case "invalid":
 			after = "After Pi's own compaction or a manual reset, ";
 			break;
 		case "unknown":
@@ -208,12 +244,12 @@ export function buildGuidance(
 	ctx: PolicyContext,
 	tools: GuidanceTools = ALL_GUIDANCE_TOOLS,
 ): string {
-	const budget = budgetFor(ctx);
-	const mode = guidanceMode(ctx, budget);
-	const capacity =
-		budget === undefined
-			? "Configured context capacity is unknown."
-			: `Configured context capacity: ${formatCount(budget.contextWindow)} tokens (not remaining space).`;
+	const window = ctx.getContextUsage()?.contextWindow;
+	const budget = budgetFor(ctx, window);
+	const mode = guidanceMode(ctx, budget, window);
+	const capacity = knownContextWindow(window)
+		? `Configured context capacity: ${formatCount(window)} tokens (not remaining space).`
+		: "Configured context capacity is unknown.";
 	const remainingRef = guidanceToolRef("get_context_remaining", tools.getContextRemaining);
 	const checkRemaining =
 		remainingRef === undefined
@@ -242,19 +278,11 @@ type EmbeddedGuidanceMatch = {
 	readonly section: string;
 };
 function isTopLevelEnd(text: string, index: number): boolean {
-	return index === text.length || text.startsWith("\n\n", index);
-}
-function findSectionClose(text: string, tag: string, from: number, last: boolean): number {
-	const needle = `\n</${tag}>`;
-	let pos = last ? text.lastIndexOf(needle) : text.indexOf(needle, from);
-	while (pos >= from) {
-		const end = pos + needle.length;
-		if (isTopLevelEnd(text, end)) {
-			return end;
-		}
-		pos = last ? text.lastIndexOf(needle, pos - 1) : text.indexOf(needle, pos + 1);
-	}
-	return -1;
+	return (
+		index === text.length ||
+		(index === text.length - 1 && text[index] === "\n") ||
+		text.startsWith("\n\n", index)
+	);
 }
 function isClosingFence(line: string, ch: string, minLen: number): boolean {
 	let start = 0;
@@ -288,15 +316,51 @@ function findFenceClose(text: string, marker: string, from: number): number {
 	}
 	return -1;
 }
+function fenceMarker(line: string): string | undefined {
+	const match = FENCE_OPEN.exec(line);
+	return match?.[1] ?? match?.[2];
+}
+function findSectionClose(text: string, tag: string, from: number): number {
+	const opening = `<${tag}>`;
+	const closing = `</${tag}>`;
+	let depth = 1;
+	let cursor = from;
+	while (cursor < text.length) {
+		const nl = text.indexOf("\n", cursor);
+		const end = nl === -1 ? text.length : nl;
+		const line = text.slice(cursor, end);
+		const fence = fenceMarker(line);
+		if (fence !== undefined) {
+			cursor = findFenceClose(text, fence, end + 1);
+			if (cursor === -1) {
+				return -1;
+			}
+			continue;
+		}
+		if (line === opening) {
+			depth++;
+		} else if (line === closing && (depth > 1 || isTopLevelEnd(text, end))) {
+			depth--;
+			if (depth === 0) {
+				return end;
+			}
+		}
+		cursor = end + 1;
+	}
+	return -1;
+}
 function nextBlockAfter(text: string, closeEnd: number): number {
-	return text.startsWith("\n\n", closeEnd) ? closeEnd + 2 : closeEnd;
+	if (text.startsWith("\n\n", closeEnd)) {
+		return closeEnd + 2;
+	}
+	return closeEnd === text.length - 1 && text[closeEnd] === "\n" ? text.length : closeEnd;
 }
 function matchPosthorseSection(
 	text: string,
 	cursor: number,
 	bodyStart: number,
 ): EmbeddedGuidanceMatch | number {
-	const closeEnd = findSectionClose(text, "posthorse", bodyStart, false);
+	const closeEnd = findSectionClose(text, "posthorse", bodyStart);
 	if (closeEnd === -1) {
 		return -1;
 	}
@@ -307,7 +371,9 @@ function matchPosthorseSection(
 	}
 	const removeStart = cursor >= 2 ? cursor - 2 : 0;
 	const removeEnd =
-		removeStart === 0 && text.startsWith("\n\n", closeEnd) ? closeEnd + 2 : closeEnd;
+		closeEnd === text.length - 1 || removeStart === 0
+			? nextBlockAfter(text, closeEnd)
+			: closeEnd;
 	return { removeStart, removeEnd, section: text.slice(cursor, closeEnd) };
 }
 function stepTopLevelSection(
@@ -323,7 +389,7 @@ function stepTopLevelSection(
 	if (tag === "posthorse") {
 		return matchPosthorseSection(text, cursor, bodyStart);
 	}
-	const closeEnd = findSectionClose(text, tag, bodyStart, true);
+	const closeEnd = findSectionClose(text, tag, bodyStart);
 	return closeEnd === -1 ? -1 : nextBlockAfter(text, closeEnd);
 }
 /**
@@ -338,10 +404,12 @@ function findEmbeddedGuidanceSection(systemPrompt: string): EmbeddedGuidanceMatc
 		if (nl === -1) {
 			break;
 		}
-		const fence = FENCE_OPEN.exec(line)?.[1];
-		const fenceClose = fence === undefined ? -1 : findFenceClose(systemPrompt, fence, nl + 1);
-		if (fenceClose !== -1) {
-			cursor = fenceClose;
+		const fence = fenceMarker(line);
+		if (fence !== undefined) {
+			cursor = findFenceClose(systemPrompt, fence, nl + 1);
+			if (cursor === -1) {
+				return undefined;
+			}
 			continue;
 		}
 		const atBlockStart = cursor === 0 || systemPrompt.slice(cursor - 2, cursor) === "\n\n";
@@ -359,21 +427,21 @@ function findEmbeddedGuidanceSection(systemPrompt: string): EmbeddedGuidanceMatc
 	}
 	return undefined;
 }
-function promptWithoutGuidanceSection(systemPrompt: string): string {
-	const match = findEmbeddedGuidanceSection(systemPrompt);
-	return match === undefined
-		? systemPrompt
-		: systemPrompt.slice(0, match.removeStart) + systemPrompt.slice(match.removeEnd);
-}
-function systemTokens(ctx: PolicyContext): number {
+function systemTokens(prompt: string, match = findEmbeddedGuidanceSection(prompt) ?? null): number {
 	return estimateTokens({
 		role: "system",
-		content: promptWithoutGuidanceSection(ctx.getSystemPrompt()),
+		content:
+			match === null
+				? prompt
+				: prompt.slice(0, match.removeStart) + prompt.slice(match.removeEnd),
 		timestamp: 0,
 	});
 }
 /** Pi's latest successful response includes the leading prompt and all earlier anchored updates. */
-function activeGuidanceTokens(ctx: PolicyContext): { total: number; pending: number } {
+function activeGuidanceTokens(
+	ctx: PolicyContext,
+	embedded?: EmbeddedGuidanceMatch | null,
+): { total: number; pending: number } {
 	const locked = ctx.getGuidanceUpdates?.();
 	if (locked !== undefined) {
 		let total = guidanceTokenCount(locked.leading);
@@ -388,8 +456,9 @@ function activeGuidanceTokens(ctx: PolicyContext): { total: number; pending: num
 		return { total, pending };
 	}
 	const total = guidanceTokens(ctx);
-	const match = findEmbeddedGuidanceSection(ctx.getSystemPrompt());
-	if (match === undefined) {
+	const match =
+		embedded === undefined ? findEmbeddedGuidanceSection(ctx.getSystemPrompt()) : embedded;
+	if (!match) {
 		return { total, pending: total };
 	}
 	const persisted = estimateTokens({ role: "system", content: match.section, timestamp: 0 });
@@ -410,13 +479,16 @@ export function fitsActiveWindow(
 		budget.contextWindow,
 		budget.state === "enabled" ? budget.rolloverAt : undefined,
 	);
-	const guidance = activeGuidanceTokens(ctx);
+	const prompt = ctx.getSystemPrompt();
+	const embedded = findEmbeddedGuidanceSection(prompt) ?? null;
+	const guidance = activeGuidanceTokens(ctx, embedded);
 	const reportedTokens = ctx.getContextUsage()?.tokens;
 	const reportedActive =
 		(reportedTokens !== undefined && reportedTokens !== null && Number.isFinite(reportedTokens)
 			? reportedTokens
 			: 0) + guidance.pending;
-	const staticActive = systemTokens(ctx) + toolTokens + conversationTokens + guidance.total;
+	const staticActive =
+		systemTokens(prompt, embedded) + toolTokens + conversationTokens + guidance.total;
 	const active = Math.max(reportedActive, staticActive);
 	const pending = estimateTokens({ role: "user", content: followUp, timestamp: 0 });
 	return active + pending + PAGE_MARGIN_TOKENS < line;
@@ -475,7 +547,7 @@ export function freshWindowTokens(
 		budget.state === "enabled" ? budget.rolloverAt : undefined,
 	);
 	const reservedGuidance = reservedGuidanceTokens(ctx, guidance, guidanceTools);
-	const promptTokens = systemTokens(ctx) + reservedGuidance;
+	const promptTokens = systemTokens(ctx.getSystemPrompt()) + reservedGuidance;
 	const overhead = pendingMessages.reduce(
 		(total, message) => total + pendingMessageTokens(message, ctx.estimationModel),
 		promptTokens + toolTokens,
@@ -496,7 +568,12 @@ export function freshPayloadChars(
 }
 export function pageCapacity(ctx: PolicyContext, toolTokens: () => number): number {
 	const usage = ctx.getContextUsage();
-	if (usage === undefined || usage.tokens === null || !Number.isFinite(usage.tokens)) {
+	if (
+		usage === undefined ||
+		usage.tokens === null ||
+		!Number.isFinite(usage.tokens) ||
+		usage.tokens < 0
+	) {
 		return (
 			freshPayloadChars(ctx, toolTokens(), { cap: MAX_PAGE_CHARS, guidance: "effective" }) /
 				4 +

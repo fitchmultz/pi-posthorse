@@ -1337,7 +1337,11 @@ await test("prepared tool costs survive settlement until the active tool list ch
 				],
 			},
 		]);
-	const reset = () => run(tools, "new_context", { handoff: "continue" }, context);
+	const reset = async () => {
+		// Each probe is a separate foreground turn, including rejected handoffs.
+		await requireValue(handlers.get("turn_start"))({}, context);
+		return run(tools, "new_context", { handoff: "continue" }, context);
+	};
 	await requireValue(handlers.get("before_agent_start"))(
 		{
 			systemPromptOptions: { sections: {}, hiddenTools: ["hidden"] },

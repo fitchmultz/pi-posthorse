@@ -738,7 +738,7 @@ await test("apply_patch relative update after a move in the same batch stays cla
 		}),
 		[
 			{ path: movedSource, action: "delete" },
-			{ path: movedDest, action: "edit" },
+			{ path: movedDest, action: "create" },
 			{ path: noteTarget, action: "edit" },
 		],
 	);
@@ -801,4 +801,72 @@ await test("apply_patch treats the intermediate destination of chained moves as 
 			{ path: c, action: "create" },
 		],
 	);
+});
+
+await test("a move receipt recognizes normalized destination paths without a matching operation", () => {
+	const from = `${scope.root}/first.md`;
+	const to = `${scope.root}/final.md`;
+	assert.deepEqual(
+		verifiedNoteOperations("apply_patch", "", {
+			isError: true,
+			details: {
+				modifiedFiles: [from, to],
+				files: [
+					{
+						path: `${scope.root}/./first.md`,
+						moveTo: `${scope.root}/dir/../final.md`,
+						operation: "move",
+						bytesAfter: 0,
+					},
+				],
+			},
+		}),
+		[
+			{ path: from, action: "delete" },
+			{ path: to, action: "create" },
+		],
+	);
+});
+
+await test("repeated paths use the last action and a clear needs matching byte evidence", () => {
+	const path = `${scope.root}/task.md`;
+	const files = [
+		{ path, content: "old" },
+		{ path: `${scope.root}/./task.md`, content: "" },
+	];
+	const committed = (bytesAfter: number) =>
+		verifiedNoteOperations(
+			"write_files",
+			{ files },
+			{
+				isError: false,
+				details: {
+					modifiedFiles: [path],
+					files: [
+						{ path, operation: "rewrite", bytesAfter: 99 },
+						{ path, operation: "rewrite", bytesAfter },
+					],
+				},
+			},
+		);
+	assert.deepEqual(committed(3), [{ path, action: "clear" }]);
+	assert.deepEqual(committed(4), [{ path, action: "write" }]);
+
+	const partial = verifiedNoteOperations(
+		"write_files",
+		{
+			files: [
+				{ path: "missing-relative.md", content: "" },
+				{ path: "task.md", content: "new" },
+			],
+		},
+		{
+			isError: true,
+			details: {
+				modifiedFiles: [path],
+				files: [{ path, operation: "rewrite", bytesAfter: 3 }],
+			},
+		},
+	);
+	assert.deepEqual(partial, [{ path, action: "write" }]);
 });

@@ -75,7 +75,17 @@ export function journalImages(content: unknown): JournalImage[] {
 }
 /** Collect inline, blob-referenced, and source-backed media blocks for budgeting, search, and recovery. */
 export function journalMedia(content: unknown): JournalMedia[] {
-	return (unknownArray(content) ?? []).filter(isJournalMedia);
+	const media: JournalMedia[] = [];
+	for (const part of unknownArray(content) ?? []) {
+		const normalized =
+			isRecord(part) && part.type === "document" && part.filename === null
+				? { ...part, filename: undefined }
+				: part;
+		if (isJournalMedia(normalized)) {
+			media.push(normalized);
+		}
+	}
+	return media;
 }
 function mediaLabel(part: JournalMedia): string {
 	const mime = part.mimeType === "" ? "unknown type" : part.mimeType;
@@ -114,7 +124,8 @@ export function mediaRecoveryLine(media: readonly JournalMedia[], id: string): s
 	return other.length === 0 ? recover : `${recover}; ${mediaSummary(other)} (summary only)`;
 }
 export function toolIdentity(name?: string, namespace?: string): string {
-	return `${name ?? "tool"}${namespace === undefined ? "" : ` (namespace: ${safeJsonStringify(namespace)})`}`;
+	const identity = name ?? "";
+	return `${identity === "" ? "tool" : identity}${namespace === undefined ? "" : ` (namespace: ${safeJsonStringify(namespace)})`}`;
 }
 export function executionArgumentsText(call: ToolCallLike): string {
 	const execution =
@@ -212,7 +223,9 @@ export function skillInvocations(text: string): SkillInvocation[] {
 	const end = text.trimEnd().length;
 	let start = 0;
 	while (start < end) {
-		const skill = text.startsWith("<skill ", start) ? parseSkillBlock(text.slice(start)) : null;
+		const skill = text.startsWith("<skill ", start)
+			? parseSkillBlock(text.slice(start, end))
+			: null;
 		if (skill !== null) {
 			const previous = skills.at(-1);
 			if (previous !== undefined) {
@@ -251,11 +264,11 @@ export function replyContent(block: ReplyBlock): {
 }
 export function textOf(message: MessageLike): string {
 	const text = contentText(message.content);
-	if (text !== "" || message.role !== "system" || !isRecord(message.sections)) {
+	if (message.role !== "system" || !isRecord(message.sections)) {
 		return text;
 	}
-	return Object.values(message.sections)
-		.filter((section) => typeof section === "string" && section !== "")
+	return [text, ...Object.values(message.sections)]
+		.filter((section) => typeof section === "string" && section.trim() !== "")
 		.join("\n\n");
 }
 export function assistantFailure(message: MessageLike): string {
@@ -263,10 +276,11 @@ export function assistantFailure(message: MessageLike): string {
 		return "";
 	}
 	const error = message.errorMessage ?? "";
-	if (message.stopReason !== "error" && message.stopReason !== "aborted" && error === "") {
+	const reason = message.stopReason?.trim();
+	if (reason !== "error" && reason !== "aborted" && error === "") {
 		return "";
 	}
-	return `[${message.stopReason ?? "error"}]${error === "" ? "" : ` ${error}`}`;
+	return `[${reason === undefined || reason === "" ? "error" : reason}]${error === "" ? "" : ` ${error}`}`;
 }
 export const RECOVERY_TOOLS = ["history", "notes", "new_context"] as const;
 export function isRecoveryTool(name: unknown, namespace?: unknown): boolean {
@@ -295,7 +309,7 @@ export function excerpt(text: string, limit: number): string {
 	}
 	const marker = "\n… middle omitted …\n";
 	if (limit <= marker.length) {
-		return text.slice(0, codePointBoundary(text, limit));
+		return limit < 1 ? "" : `${text.slice(0, codePointBoundary(text, limit - 1))}…`;
 	}
 	const head = Math.floor((limit - marker.length) / 2);
 	const tail = text.length - (limit - marker.length - head);

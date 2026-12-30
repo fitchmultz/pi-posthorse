@@ -68,15 +68,19 @@ type PageAccounting =
 const NO_RESERVATIONS: PageAccounting = { kind: "estimated", tokens: 0 };
 
 function reconcile(accounting: PageAccounting, usage: number | null | undefined): PageAccounting {
-	const baseline = usage ?? null;
+	const baseline = typeof usage === "number" && Number.isFinite(usage) ? usage : null;
 	// Native usage may already include serial results, but not parallel siblings.
 	const counted =
 		accounting.kind === "pending" &&
-		typeof baseline === "number" &&
-		typeof accounting.baseline === "number"
+		baseline !== null &&
+		accounting.baseline !== null &&
+		Number.isFinite(accounting.baseline)
 			? Math.max(0, baseline - accounting.baseline)
 			: 0;
-	return { kind: "pending", baseline, tokens: Math.max(0, accounting.tokens - counted) };
+	const tokens = Number.isFinite(accounting.tokens)
+		? Math.max(0, accounting.tokens - counted)
+		: 0;
+	return { kind: "pending", baseline, tokens };
 }
 function withTokens(accounting: PageAccounting, tokens: number): PageAccounting {
 	return accounting.kind === "estimated"
@@ -131,20 +135,25 @@ export class PageReservations {
 		throw new Error(message);
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {
-		const { header, skipped } = notesHeader(page);
+		const { header, diagnostics, skipped } = notesHeader(page);
 		return this.deliver(ctx, { headerChars: header.length }, (chars) =>
-			renderNotesPage(page, header, skipped, chars),
+			renderNotesPage(page, header, diagnostics, skipped, chars),
 		);
 	}
 }
+function notesDiagnostics(page: NotesPage, skipped: number | undefined): string {
+	const notice = skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`;
+	return notice + discoveryHeader(page.notices);
+}
 function notesHeader(page: NotesPage): {
 	readonly header: string;
+	readonly diagnostics: string;
 	readonly skipped: number | undefined;
 } {
 	const skipped = page.kind === "notes-search" && page.skipped > 0 ? page.skipped : undefined;
 	const prefix = page.kind === "notes-list" ? page.header : "";
-	const notice = skipped === undefined ? "" : `${skippedNotesNotice(skipped)}\n`;
-	return { header: prefix + notice + discoveryHeader(page.notices), skipped };
+	const diagnostics = notesDiagnostics(page, skipped);
+	return { header: prefix + diagnostics, diagnostics, skipped };
 }
 function notesDetails(
 	page: NotesPage,
@@ -165,13 +174,13 @@ function notesDetails(
 		...(page.notices.length > 0 ? { warningCount: page.notices.length } : {}),
 	};
 }
-function notesPastEnd(page: NotesPage, total: number): TextResult {
+function notesPastEnd(page: NotesPage, total: number, diagnostics: string): TextResult {
 	const notice = notesTruncatedNotice(page);
-	return textResult(
+	const message =
 		notice === ""
 			? `Offset ${page.offset} is at or past the end (${total} chars); no more entries. Restart with offset 0.`
-			: notice.trimStart(),
-	);
+			: notice.trimStart();
+	return textResult(diagnostics + message);
 }
 function notesTruncatedNotice(page: NotesPage): string {
 	if (page.kind !== "notes-search" || page.truncated !== true || page.offsetLimit === undefined) {
@@ -204,9 +213,14 @@ function notesBodyEnd(
 		reserve > 0 ? Math.min(edges.rangeEnd, local + chars - reserve) : edges.rangeEnd;
 	return edges.base + pageEnd(text, local, requested);
 }
-function emptyNotesPage(page: NotesPage, header: string, skipped: number | undefined): TextResult {
+function emptyNotesPage(
+	page: NotesPage,
+	header: string,
+	diagnostics: string,
+	skipped: number | undefined,
+): TextResult {
 	if (page.offset > 0) {
-		return notesPastEnd(page, 0);
+		return notesPastEnd(page, 0, diagnostics);
 	}
 	return textResult(
 		header + page.empty,
@@ -217,6 +231,7 @@ function emptyNotesPage(page: NotesPage, header: string, skipped: number | undef
 function renderNotesPage(
 	page: NotesPage,
 	header: string,
+	diagnostics: string,
 	skipped: number | undefined,
 	chars: number,
 ): TextResult {
@@ -224,10 +239,10 @@ function renderNotesPage(
 		page.kind === "notes-list" ? page.window(chars) : { rows: page.rows, start: 0, total: 0 };
 	const empty = page.kind === "notes-list" ? window.total === 0 : window.rows.length === 0;
 	if (empty) {
-		return emptyNotesPage(page, header, skipped);
+		return emptyNotesPage(page, header, diagnostics, skipped);
 	}
 	if (page.kind === "notes-list" && window.rows.length === 0) {
-		return notesPastEnd(page, window.total);
+		return notesPastEnd(page, window.total, diagnostics);
 	}
 	const text = window.rows.join("\n");
 	const total = window.total === 0 ? text.length : window.total;
@@ -235,7 +250,7 @@ function renderNotesPage(
 	const local = codePointBoundary(text, page.offset - base);
 	const offset = base + local;
 	if (offset > 0 && offset >= total) {
-		return notesPastEnd(page, total);
+		return notesPastEnd(page, total, diagnostics);
 	}
 	const notice = notesTruncatedNotice(page);
 	const more = page.more === true;

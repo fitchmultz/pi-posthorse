@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -20,7 +20,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
 import { isToolOnlyHost, observeSessionStart, resolveAgentDir } from "../../src/host.ts";
 import { NOTES_BINDING } from "../../src/note-scopes.ts";
@@ -170,7 +170,18 @@ for (const source of ["context", "manager", "event"]) {
 }
 
 await test("tool hosts announce the same authoritative capabilities before and after startup, without eager notes", async (t) => {
-	const events = createEventBus();
+	const synchronousBus = new EventEmitter();
+	const events = {
+		on(channel: string, handler: (data: unknown) => void) {
+			synchronousBus.on(channel, handler);
+			return () => {
+				synchronousBus.off(channel, handler);
+			};
+		},
+		emit(channel: string, data: unknown) {
+			synchronousBus.emit(channel, data);
+		},
+	};
 	const { context } = await setup();
 	const ctx = { ...context, cwd: project(t) };
 	const { extension, runtime } = await loadFixture((pi) =>
@@ -192,12 +203,17 @@ await test("tool hosts announce the same authoritative capabilities before and a
 				replies.push(value);
 			},
 		});
-	events.emit(POSTHORSE_CAPABILITIES_REQUEST, {
-		requestId: "broken",
-		reply: () => {
-			throw new Error("peer failed");
-		},
-	});
+	const broken = () =>
+		events.emit(POSTHORSE_CAPABILITIES_REQUEST, {
+			requestId: "broken",
+			reply: () => {
+				throw new Error("peer failed");
+			},
+		});
+	for (const handler of requireValue(extension.handlers.get("model_select"))) {
+		await handler({}, ctx);
+	}
+	broken();
 	request("early");
 	assert.equal(replies.length, 0);
 	assert.equal(announcements.length, 0);
@@ -213,6 +229,7 @@ await test("tool hosts announce the same authoritative capabilities before and a
 	const expected = { capabilities, negotiated: negotiatePosthorseComposition(capabilities) };
 	assert.deepEqual(announcements, [expected]);
 	assert.deepEqual(replies, [{ ...expected, requestId: "early" }]);
+	assert.doesNotThrow(broken);
 	request("late");
 	assert.deepEqual(replies, [
 		{ ...expected, requestId: "early" },
@@ -258,6 +275,16 @@ await test("startup and model selection reuse the provider-summary projection un
 	manager.newSession();
 	await selectModel({}, ctx);
 	assert.equal(build.mock.callCount(), 4, "a new session can have the same empty leaf");
+
+	manager.appendMessage({
+		role: "user",
+		content: "A rotated response changed the leaf",
+		timestamp: 2,
+	});
+	await requireValue(handlers.get("turn_end"))({ outcome: "error", toolResults: [] }, ctx);
+	assert.equal(build.mock.callCount(), 5);
+	await requireValue(handlers.get("session_tree"))({}, ctx);
+	assert.equal(build.mock.callCount(), 6, "tree navigation rebuilds advertised capability state");
 });
 
 await test("tool-only hosts do not schedule resets, report invented budgets, or compact", async () => {

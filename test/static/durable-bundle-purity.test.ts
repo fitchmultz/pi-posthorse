@@ -134,7 +134,9 @@ await test("fresh in-memory durable and contract bundles have zero coding-agent,
 	assert.equal(filesByPath.has(contractEntry), true, "contract.js must be emitted");
 
 	const durableViolations = collectVirtualBundleImports(durableEntry, filesByPath).filter(
-		({ specifier }) => isForbiddenRuntimeSpecifier(specifier, new Set()),
+		({ specifier }) =>
+			specifier === "@earendil-works/pi-ai" ||
+			isForbiddenRuntimeSpecifier(specifier, new Set()),
 	);
 	assert.deepEqual(durableViolations, []);
 
