@@ -13,6 +13,8 @@ const historyRoles = new Map<string, { en: string; de: string }>([
 export const messages = posthorse.messages({
 	en: {
 		notes: "Notes",
+		otherConversationNotes: "Notes from another conversation",
+		returnToOwnNotes: "Back to this conversation’s notes",
 		checkpoint: "Task-note reminder",
 		checkpointDetail:
 			"Update the task’s current-state note if it is stale, or write one if the task has none, then continue with the next step in this run.",
@@ -94,6 +96,7 @@ export const messages = posthorse.messages({
 		noHistoryMatches: "No matching history entries",
 		noHistoryMatchesOnPage: (n: number) => `No matches on this page (${formatNumber(n)} total)`,
 		historyRole: (role: string) => historyRoles.get(role)?.en ?? role,
+		historyEntryTitle: (id: string, role: string) => `Entry ${id} · ${role}`,
 		emptyHistoryEntry: "No text in this entry",
 		usableBudget: "Usable budget",
 		used: "Used",
@@ -207,6 +210,13 @@ export const messages = posthorse.messages({
 			"A context reset or rollover is already in progress. Wait for it to finish, then try again.",
 		contextOpBusy: "Wait for the current turn or compaction to finish, then try again.",
 		contextClosing: "Context actions aren’t available while this session is closing.",
+		noConversation: "This conversation is no longer available.",
+		resetFollowUpNotSent: (reason: string) =>
+			`Context was reset, but your message wasn’t sent.${reason === "" ? "" : ` ${reason}`}`,
+		freshFollowUpNotSent: (reason: string) =>
+			`Context was already fresh, but your message wasn’t sent.${reason === "" ? "" : ` ${reason}`}`,
+		rolloverFollowUpNotSent: (reason: string) =>
+			`Context rollover finished, but your message wasn’t sent.${reason === "" ? "" : ` ${reason}`}`,
 		rolloverNoModel: "Select a model before rolling over context.",
 		rolloverNoNewMessages:
 			"No new messages follow the last checkpoint. Send a message first, then roll over again.",
@@ -220,6 +230,8 @@ export const messages = posthorse.messages({
 	},
 	de: {
 		notes: "Notizen",
+		otherConversationNotes: "Notizen aus einer anderen Unterhaltung",
+		returnToOwnNotes: "Zurück zu den Notizen dieser Unterhaltung",
 		checkpoint: "Hinweis zur Aufgabennotiz",
 		checkpointDetail:
 			"Aktualisiere die Statusnotiz der Aufgabe, wenn sie veraltet ist, oder lege eine an, falls noch keine besteht, und fahre dann im selben Lauf mit dem nächsten Schritt fort.",
@@ -304,6 +316,7 @@ export const messages = posthorse.messages({
 		noHistoryMatchesOnPage: (n: number) =>
 			`Keine Treffer auf dieser Seite (${formatNumber(n)} insgesamt)`,
 		historyRole: (role: string) => historyRoles.get(role)?.de ?? role,
+		historyEntryTitle: (id: string, role: string) => `Eintrag ${id} · ${role}`,
 		emptyHistoryEntry: "Dieser Eintrag enthält keinen Text",
 		usableBudget: "Nutzbares Budget",
 		used: "Verwendet",
@@ -368,9 +381,9 @@ export const messages = posthorse.messages({
 		softReminderThreshold: "Erinnerung ab (Budgetanteil)",
 		softReminderThresholdDescription:
 			"Anteil des nutzbaren Budgets, der verbraucht sein muss, bevor die Erinnerung erscheinen kann (größer als 0 und kleiner als 1). Gilt, wenn kein Abstand zum Kontextwechsel festgelegt ist.",
-		softReminderBandMaxTokens: "Maximaler Abstand zum Wechsel (Token)",
+		softReminderBandMaxTokens: "Maximaler Abstand zum Wechsel (Tokens)",
 		softReminderBandMaxTokensDescription:
-			"So viele Token dürfen höchstens bis zum Kontextwechsel übrig sein, wenn die Erinnerung erscheint. Gib auch den Budgetanteil an.",
+			"So viele Tokens dürfen höchstens bis zum Kontextwechsel übrig sein, wenn die Erinnerung erscheint. Gib auch den Budgetanteil an.",
 		softReminderBandFraction: "Abstand zum Wechsel (Budgetanteil)",
 		softReminderBandFractionDescription:
 			"Anteil des nutzbaren Budgets, der bis zum Kontextwechsel noch übrig sein darf, wenn die Erinnerung erscheint (größer als 0 und höchstens 1). Lege auch das Tokenlimit fest.",
@@ -419,11 +432,18 @@ export const messages = posthorse.messages({
 		rolloverWith: (text: string) => `Wechseln und senden: ${text}`,
 		contextAlreadyFresh: "Der Kontext ist bereits frisch.",
 		contextOpInProgress:
-			"Ein Kontextwechsel läuft bereits. Warte, bis er abgeschlossen ist, und versuche es erneut.",
+			"Der Kontext wird bereits zurückgesetzt oder gewechselt. Warte, bis der Vorgang abgeschlossen ist, und versuche es erneut.",
 		contextOpBusy:
 			"Warte, bis der aktuelle Durchgang oder die Komprimierung abgeschlossen ist, und versuche es erneut.",
 		contextClosing:
 			"Kontextaktionen sind nicht verfügbar, während diese Sitzung geschlossen wird.",
+		noConversation: "Diese Unterhaltung ist nicht mehr verfügbar.",
+		resetFollowUpNotSent: (reason: string) =>
+			`Der Kontext wurde zurückgesetzt, aber deine Nachricht wurde nicht gesendet.${reason === "" ? "" : ` ${reason}`}`,
+		freshFollowUpNotSent: (reason: string) =>
+			`Der Kontext war bereits frisch, aber deine Nachricht wurde nicht gesendet.${reason === "" ? "" : ` ${reason}`}`,
+		rolloverFollowUpNotSent: (reason: string) =>
+			`Der Kontextwechsel ist abgeschlossen, aber deine Nachricht wurde nicht gesendet.${reason === "" ? "" : ` ${reason}`}`,
 		rolloverNoModel: "Wähle ein Modell, bevor du den Kontext wechselst.",
 		rolloverNoNewMessages:
 			"Seit dem letzten Kontrollpunkt gibt es keine neuen Nachrichten. Sende zuerst eine Nachricht und wechsle dann erneut.",

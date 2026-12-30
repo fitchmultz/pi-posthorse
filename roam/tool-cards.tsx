@@ -7,7 +7,7 @@ import type {
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { ReactNode } from "react";
-import { NOTE_RECEIPT, isRecord } from "../src/core-contracts.ts";
+import { NOTE_RECEIPT, isRecord, validateRelativeNotePath } from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
 import { NotePath, NoteText, isConversationKey } from "./notes-pane.tsx";
 import styles from "./posthorse.module.css";
@@ -33,19 +33,8 @@ function noteConversation({ details, subject }: ToolCall) {
 	return isConversationKey(subject?.conversation) ? subject.conversation : undefined;
 }
 
-function noteOp(call: CardCall): string | undefined {
-	const op = argument(call, "op");
-	if (op !== undefined) {
-		return op;
-	}
-	return call.args.kind === "object" ? "list" : undefined;
-}
-
 function noteLabel(call: CardCall, running: boolean): Label {
-	const op = noteOp(call);
-	if (op === undefined) {
-		return { kind: "tool", verb: messages.message(running ? "usingNotes" : "usedNotes") };
-	}
+	const op = argument(call, "op");
 	const object = argument(call, op === "search" ? "query" : "path");
 	const label = (kind: Label["kind"], verb: Label["verb"]): Label =>
 		object === undefined ? { kind, verb } : { kind, verb, object };
@@ -63,8 +52,11 @@ function noteLabel(call: CardCall, running: boolean): Label {
 					? messages.message(running ? "clearing" : "cleared")
 					: messages.message(running ? "saving" : "saved"),
 			);
-		default:
+		case "list":
 			return label("read", messages.message(running ? "listing" : "listed"));
+		case undefined:
+		default:
+			return { kind: "tool", verb: messages.message(running ? "usingNotes" : "usedNotes") };
 	}
 }
 
@@ -94,14 +86,14 @@ function count(value: string): number {
 function rolloverStatus(
 	output: string,
 	hasLine: boolean,
-): "disabled" | "unsupported" | "enabled" | "unknown" {
+): "disabled" | "unsupported" | "enabled" | "unknown" | undefined {
 	const status = /^Automatic rollover: (disabled|unsupported|enabled|unknown)\b/mu.exec(
 		output,
 	)?.[1];
 	if (status === "disabled" || status === "unsupported" || status === "unknown") {
 		return status;
 	}
-	return status === "enabled" || hasLine ? "enabled" : "unknown";
+	return status === "enabled" || hasLine ? "enabled" : undefined;
 }
 
 function providerSummaryMode(output: string): "auto" | "prefix" | "window" | undefined {
@@ -121,17 +113,27 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	const { t } = useMessages(messages);
 	const conversation = noteConversation(call);
 	const lines = call.output.split("\n");
-	const rows = lines.map((line) => {
+	const rows = lines.map((line, index) => {
 		if (!line.startsWith("- ")) {
 			return null;
 		}
 		if (search) {
-			const [, path, excerpt] = /^- (.+?) \(v\d+\): (.*)$/u.exec(line) ?? [];
-			if (path === undefined) {
-				return null;
+			const [, path, excerpt] = /^- (.+) \(v\d+\): (.*)$/u.exec(line) ?? [];
+			// The plain-text receipt does not distinguish another separator in the path
+			// from one in the excerpt. Preserve the row without guessing its destination.
+			if (
+				path === undefined ||
+				!validateRelativeNotePath(path).ok ||
+				/ \(v\d+\): /u.test(path)
+			) {
+				return (
+					<li key={index} className={styles.plain}>
+						{line.slice(2)}
+					</li>
+				);
 			}
 			return (
-				<li key={path}>
+				<li key={index}>
 					<NotePath path={path} conversation={conversation} />
 					<div className={styles.excerpt}>{excerpt}</div>
 				</li>
@@ -237,20 +239,22 @@ function opWord(op: string | undefined): OpKey | null {
 
 function ScriptNoteInputs({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
-	const op = opWord(noteOp(call));
+	const op = argument(call, "op");
+	const label = opWord(op);
 	const path = argument(call, "path");
 	const query = argument(call, "query");
-	const content =
-		call.args.kind === "object" && typeof call.args.value.content === "string"
-			? call.args.value.content
-			: undefined;
+	const content = argument(call, "content");
 	return (
 		<>
-			{op !== null && <div className={styles.meta}>{t(op)}</div>}
+			{label !== null && <div className={styles.meta}>{t(label)}</div>}
 			{query !== undefined && <div className={styles.meta}>{t("queryInput", query)}</div>}
 			{path !== undefined && (
 				<div className={styles.receipt}>
-					<NotePath path={path} conversation={noteConversation(call)} />
+					<NotePath
+						path={path}
+						conversation={noteConversation(call)}
+						link={op !== "list" && (op !== "write" || content !== "")}
+					/>
 				</div>
 			)}
 			{content !== undefined && content !== "" && <NoteText text={content} path={path} />}
@@ -288,7 +292,7 @@ function EmptyNoteDetail({ call }: { call: ToolCall }) {
 	);
 }
 
-function SavedNoteDetail({ call, op }: { call: ToolCall; op: string | undefined }) {
+function SavedNoteDetail({ call, op }: { call: ToolCall; op: "read" | "write" | "append" }) {
 	const { t } = useMessages(messages);
 	const path = argument(call, "path");
 	if (path === undefined || (op === "read" && !call.output.startsWith(NOTE_RECEIPT.file))) {
@@ -309,11 +313,7 @@ function SavedNoteDetail({ call, op }: { call: ToolCall; op: string | undefined 
 	return (
 		<div className={styles.detail} data-selectable="">
 			<div className={styles.receipt}>
-				{cleared ? (
-					<span className={styles.path}>{path}</span>
-				) : (
-					<NotePath path={path} conversation={noteConversation(call)} />
-				)}
+				<NotePath path={path} conversation={noteConversation(call)} link={!cleared} />
 				<span className={styles.meta}>
 					{[action, header && t("revision", header.version, header.bytes)]
 						.filter(Boolean)
@@ -336,10 +336,13 @@ function NoteToolDetail({ call }: { call: ToolCall }) {
 	if (call.status !== "done") {
 		return <PlainOutput call={call} />;
 	}
+	const op = argument(call, "op");
+	if (op !== "search" && op !== "list" && op !== "read" && op !== "write" && op !== "append") {
+		return <PlainOutput call={call} />;
+	}
 	if (call.output === "") {
 		return <EmptyNoteDetail call={call} />;
 	}
-	const op = noteOp(call);
 	if (op === "search" || op === "list") {
 		return <NoteRows call={call} search={op === "search"} />;
 	}
@@ -450,13 +453,15 @@ function historySearchPage(output: string) {
 }
 
 function historyEntry(call: ToolCall) {
-	const header = /^(Entry #\d+ \[[^\n]+\])(?:\n|$)/u.exec(call.output);
-	if (header?.[1] === undefined) {
+	const header = /^Entry (#\d+) \[([^\n]+)\](?:\n|$)/u.exec(call.output);
+	const id = header?.[1];
+	const role = header?.[2];
+	if (header === null || id === undefined || role === undefined) {
 		return;
 	}
 	const body = call.output.slice(header[0].length);
 	const page = readPage(body, call.details);
-	return { header: header[1], text: page?.text ?? body, page };
+	return { id, role, text: page?.text ?? body, page };
 }
 
 function HistoryFileCard({ title, children }: { title: string; children: ReactNode }) {
@@ -515,9 +520,9 @@ function HistoryReadDetail({ call }: { call: ToolCall }) {
 	if (entry === undefined) {
 		return <PlainOutput call={call} />;
 	}
-	const { header, text, page } = entry;
+	const { id, role, text, page } = entry;
 	return (
-		<HistoryFileCard title={header}>
+		<HistoryFileCard title={t("historyEntryTitle", id, t("historyRole", role))}>
 			{text === "" ? (
 				<p className={styles.meta}>{t("emptyHistoryEntry")}</p>
 			) : (
@@ -561,7 +566,7 @@ export const historyCard: ToolCard = {
 				: messages.message("historyMatches", page.hits.length);
 		}
 		const page = op === "read" ? historyEntry(call)?.page : undefined;
-		return page !== undefined && page.text !== ""
+		return page !== undefined && page.text !== "" && (page.start > 1 || page.end < page.total)
 			? messages.message("pageRange", page.start, page.end, page.total)
 			: undefined;
 	},
@@ -580,7 +585,10 @@ function budget(output: string) {
 	const used = values.get("Active context usage");
 	const capacity = values.get("Context capacity");
 	const line = values.get("Rollover line");
-	const automatic = rolloverStatus(output, line !== undefined);
+	const status = rolloverStatus(output, line !== undefined);
+	const automatic = status ?? "unknown";
+	const providerSummary = providerSummaryMode(output);
+	const remainingCapacity = values.get("Remaining tokens");
 	const usableBudget = line === undefined ? undefined : Math.max(0, line - 1);
 	const share = shareOf(used, capacity);
 	const usableShare = automatic === "enabled" ? shareOf(used, usableBudget) : undefined;
@@ -595,9 +603,12 @@ function budget(output: string) {
 		share,
 		usableShare,
 		progress: usableShare ?? share,
-		remainingCapacity: values.get("Remaining tokens"),
+		remainingCapacity,
 		automatic,
-		providerSummary: providerSummaryMode(output),
+		providerSummary,
+		recognized: [used, capacity, remainingCapacity, status, providerSummary].some(
+			(value) => value !== undefined,
+		),
 	} as const;
 }
 
@@ -633,16 +644,15 @@ type ParsedBudget = ReturnType<typeof budget>;
 
 function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 	const { t } = useMessages(messages);
-	const { share, progress } = parsed;
-	if (share === undefined) {
+	const { progress } = parsed;
+	if (progress === undefined) {
 		return null;
 	}
-	const value = progress ?? share;
 	return (
 		<Meter.Root
 			aria-label={t("used")}
-			value={value * 100}
-			semantic={meterTone(value)}
+			value={progress * 100}
+			semantic={meterTone(progress)}
 			render={(props) => (
 				<div {...props}>
 					{/* Supply the track directly: Base UI adds an inline-styled spacer by default. */}
@@ -653,7 +663,7 @@ function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 								<svg
 									aria-hidden="true"
 									className={[className, styles.fill].join(" ")}
-									width={`${value * 100}%`}
+									width={`${progress * 100}%`}
 									height="100%"
 								/>
 							)}
@@ -713,6 +723,9 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 		);
 	}
 	const parsed = budget(call.output);
+	if (!parsed.recognized) {
+		return <PlainOutput call={call} />;
+	}
 	return (
 		<div className={styles.detail} data-selectable="">
 			<BudgetMeter parsed={parsed} />
@@ -726,6 +739,9 @@ export const budgetCard: ToolCard = {
 	describe: () => ({ kind: "agent", verb: messages.message("checked") }),
 	running: () => ({ kind: "agent", verb: messages.message("checking") }),
 	description(call) {
+		if (call.status !== "done") {
+			return;
+		}
 		const { share, usableShare, remainingCapacity, automatic } = budget(call.output);
 		if (automatic === "disabled") {
 			return messages.message("off", remainingCapacity ?? null);

@@ -75,14 +75,19 @@ function tokens(chars: number): number {
 	return Math.ceil(chars / CHARS_PER_TOKEN);
 }
 
+function nonNegativeHint(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function positiveHint(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+	const hint = nonNegativeHint(value);
+	return hint === 0 ? undefined : hint;
 }
 
 function videoChars(duration: unknown, options: Readonly<Record<string, unknown>>): number {
 	const end = Math.min(
 		positiveHint(duration) ?? Infinity,
-		positiveHint(options.endSec) ?? Infinity,
+		nonNegativeHint(options.endSec) ?? Infinity,
 	);
 	const seconds = end - (positiveHint(options.startSec) ?? 0);
 	if (!Number.isFinite(seconds) || seconds <= 0) {
@@ -96,17 +101,22 @@ function videoChars(duration: unknown, options: Readonly<Record<string, unknown>
 			? Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND)
 			: 0;
 	const transcript = layers?.includes("transcript") === true ? Math.ceil(seconds * 4) : 0;
+	if (frames + audio + transcript === 0) {
+		return ESTIMATED_IMAGE_CHARS;
+	}
 	const frameTokens = options.resolution === "low" ? 66 : 258;
 	return (frames * frameTokens + audio + transcript) * CHARS_PER_TOKEN;
 }
 
 // Match Fitch Roam's transcript meter for known media hints without loading attachment bytes.
-function mediaChars(part: unknown): number {
+function mediaChars(part: unknown, unrecognized = ESTIMATED_IMAGE_CHARS): number {
 	if (!isRecord(part)) {
-		return ESTIMATED_IMAGE_CHARS;
+		return unrecognized;
 	}
 	const options = isRecord(part.options) ? part.options : {};
 	switch (part.type) {
+		case "image":
+			return ESTIMATED_IMAGE_CHARS;
 		case "audio": {
 			const seconds = positiveHint(part.durationSec);
 			return seconds === undefined
@@ -128,15 +138,28 @@ function mediaChars(part: unknown): number {
 			return (isText ? positiveHint(part.size) : undefined) ?? ESTIMATED_IMAGE_CHARS;
 		}
 		default:
-			return ESTIMATED_IMAGE_CHARS;
+			return unrecognized;
+	}
+}
+
+// The TypeScript declaration omits the undefined result for unsupported top-level values.
+const stringify: (value: unknown) => string | undefined = JSON.stringify;
+
+function stringified(value: unknown): string {
+	try {
+		return stringify(value) ?? "";
+	} catch {
+		return "";
 	}
 }
 
 function toolTokens(tools: readonly unknown[] | undefined): number {
-	return tools === undefined || tools.length === 0 ? 0 : tokens(JSON.stringify(tools).length);
+	return tools === undefined || tools.length === 0 ? 0 : tokens(stringified(tools).length);
 }
 
-const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"] = (message) => {
+export const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"] = (
+	message,
+) => {
 	if (message.role === "system") {
 		const content =
 			typeof message.content === "string"
@@ -172,7 +195,10 @@ const estimateMessageTokens: PosthorseDurablePrimitives["estimateMessageTokens"]
 				chars += block.thinking.length;
 				break;
 			case "toolCall":
-				chars += block.name.length + JSON.stringify(block.arguments).length;
+				chars += block.name.length + stringified(block.arguments).length;
+				break;
+			default:
+				chars += mediaChars(block, 0);
 				break;
 		}
 	}
@@ -205,6 +231,23 @@ export type PendingManualRollover = {
 	readonly conversationId: number;
 	claimed: boolean;
 };
+
+export function manualRolloverClaim(
+	pendingTokens: ReadonlyMap<string, PendingManualRollover>,
+): ManualRolloverClaim {
+	return (compaction, api) => {
+		if (compaction.reason !== "manual" || compaction.instructions === undefined) {
+			return false;
+		}
+		const pending = pendingTokens.get(compaction.instructions);
+		if (pending === undefined || pending.conversationId !== api.conversationId) {
+			return false;
+		}
+		// Durable may select the same unsettled task again after a retry.
+		pending.claimed = true;
+		return true;
+	};
+}
 
 export type RoamPosthorseExtensionOptions = {
 	readonly proactiveNewContext?: boolean;
@@ -340,6 +383,22 @@ async function waitForCompactionTask(
 
 type CompactionTaskOutcome = Awaited<ReturnType<typeof waitForCompactionTask>>["state"]["outcome"];
 
+function hasRolloverOutput(outcome: CompactionTaskOutcome): boolean {
+	return (
+		outcome.status === "completed" &&
+		(outcome.result.entryId !== undefined || outcome.result.submissionId !== undefined)
+	);
+}
+
+function hasCompetingWork(
+	live: Awaited<ReturnType<typeof snapshotLiveDoc>>,
+	task: CompactionTaskId,
+): boolean {
+	return (
+		live?.run !== undefined || live?.compactions?.some(({ taskId }) => taskId < task) === true
+	);
+}
+
 async function stopUnsettledRolloverTask(
 	durable: ManualRolloverDurable,
 	task: CompactionTaskId,
@@ -361,7 +420,7 @@ function interpretManualRolloverOutcome(
 ): RolloverOutcomeValue {
 	switch (outcome.status) {
 		case "completed":
-			if (outcome.result.entryId === undefined && outcome.result.submissionId === undefined) {
+			if (!hasRolloverOutput(outcome)) {
 				if (entry.claimed) {
 					throw invalid(
 						"args",
@@ -441,14 +500,19 @@ export async function runManualRollover(
 		const task = await conversation.compact(token, BACKGROUND_CONTEXT);
 		scheduledTask = task;
 		const live = await open.durable.snapshot(LiveDoc, conversation.id, ctx);
-		if (
-			live?.compactions?.some(
-				({ trigger, taskId }) => trigger === "manual" && taskId < task,
-			) === true
-		) {
+		if (hasCompetingWork(live, task)) {
 			await open.durable.abortTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
-			await open.durable.waitForTask(task, BACKGROUND_CONTEXT).catch(() => undefined);
-			taskSettled = true;
+			const finished = await waitForCompactionTask(
+				open.durable,
+				task,
+				BACKGROUND_CONTEXT,
+			).catch(() => undefined);
+			if (finished !== undefined) {
+				taskSettled = true;
+				if (hasRolloverOutput(finished.state.outcome)) {
+					return "rolled-over";
+				}
+			}
 			throw invalid("args", "posthorse: wait for the current turn or compaction to finish", {
 				message: messages.message("contextOpBusy"),
 			});
@@ -511,21 +575,7 @@ export default defineFacet((host) => {
 	const { createExtension, docs } = createRoamPosthorse(piRoamWorker);
 	const pendingOps = new Set<number>();
 	const pendingRolloverTokens = new Map<string, PendingManualRollover>();
-	const claimManualRollover: ManualRolloverClaim = (compaction, api) => {
-		if (compaction.reason !== "manual" || compaction.instructions === undefined) {
-			return false;
-		}
-		const pending = pendingRolloverTokens.get(compaction.instructions);
-		if (
-			pending === undefined ||
-			pending.claimed ||
-			pending.conversationId !== api.conversationId
-		) {
-			return false;
-		}
-		pending.claimed = true;
-		return true;
-	};
+	const claimManualRollover = manualRolloverClaim(pendingRolloverTokens);
 
 	let desiredProactive = false;
 	let applyProactive: ((enabled: boolean) => void) | undefined;
@@ -671,7 +721,9 @@ export default defineFacet((host) => {
 				}
 				const found = await open.durable.conversation(id, ctx);
 				if (found === undefined) {
-					throw invalid("args", `posthorse: no conversation ${conversation} here`);
+					throw invalid("args", `posthorse: no conversation ${conversation} here`, {
+						message: messages.message("noConversation"),
+					});
 				}
 				return { open, found };
 			};

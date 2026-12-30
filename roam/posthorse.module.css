@@ -242,6 +242,15 @@
 	grid-template-rows: minmax(0, 1fr);
 }
 
+.pane:has(> .foreignNotes) {
+	grid-template-rows: auto minmax(0, 1fr);
+}
+
+.foreignNotes {
+	justify-content: space-between;
+	flex-wrap: wrap;
+}
+
 .layout {
 	min-block-size: 0;
 	display: grid;
@@ -270,8 +279,7 @@
 }
 
 .empty,
-.header,
-.scroll {
+.header {
 	padding: var(--semantic-dimension-space-padding-medium);
 }
 

@@ -45,7 +45,7 @@ Roam also reads an optional `posthorse.json` from the Pi’s config folder as a 
 }
 ```
 
-Omitted files or fields keep the built-in defaults. Official Pi 1.12 applies the token settings and `enabled` only.
+Omitted files or fields keep the built-in defaults. Official Pi 1.12 applies the token settings, `enabled`, and `proactiveNewContext`.
 
 ## Context commands
 

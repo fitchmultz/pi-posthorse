@@ -6,7 +6,7 @@ import {
 	imageLinks,
 	type MarkdownComponents,
 } from "@earendil-works/elanor-markdown/react";
-import { CopyButton, Heading, IconButton, List, Table } from "@earendil-works/elanor-react";
+import { Button, CopyButton, Heading, IconButton, List, Table } from "@earendil-works/elanor-react";
 import {
 	ArrowBackIcon,
 	CheckIcon,
@@ -18,6 +18,8 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type SidePartProps, useSessionSide } from "@earendil-works/pi-roam/v1/web/transcript";
 import { type ReactElement, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
+import { validateRelativeNotePath } from "../src/core-contracts.ts";
+import { compareNoteIndexEntries } from "../src/durable/tool-support.ts";
 import { PosthorseNotes } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { posthorse } from "./plugin.ts";
@@ -40,36 +42,36 @@ export function isConversationKey(value: unknown): value is ConversationKey {
 export const notesRoute: RouteShape<NotesRoute> = {
 	parse: (segments) => {
 		const [first, ...rest] = segments;
-		if (first === undefined) {
+		const marked = first?.startsWith(CONVERSATION_MARKER) === true;
+		const conversation = marked ? first.slice(CONVERSATION_MARKER.length) : undefined;
+		if (conversation !== undefined && !isConversationKey(conversation)) {
 			return { value: undefined, inner: [] };
 		}
-		if (first.startsWith(CONVERSATION_MARKER)) {
-			const conversation = first.slice(CONVERSATION_MARKER.length);
-			if (isConversationKey(conversation)) {
-				const names = rest.filter((part) => part.length > 0);
-				return {
-					value:
-						names.length === 0
-							? { conversation }
-							: { conversation, path: names.join("/") },
-					inner: [],
-				};
-			}
+		const path = (marked ? rest : segments).filter((part) => part.length > 0).join("/");
+		const note = validateRelativeNotePath(path);
+		if (conversation !== undefined) {
+			return {
+				value: note.ok ? { conversation, path: note.path } : { conversation },
+				inner: [],
+			};
 		}
-		const names = segments.filter((part) => part.length > 0);
-		if (names.length === 0) {
-			return { value: undefined, inner: [] };
-		}
-		return { value: { path: names.join("/") }, inner: [] };
+		return { value: note.ok ? { path: note.path } : undefined, inner: [] };
 	},
 	format: (view) => {
 		if (view === undefined) {
 			return [];
 		}
-		const path = view.path === undefined || view.path === "" ? [] : view.path.split("/");
-		return view.conversation === undefined
+		const conversation: unknown = view.conversation;
+		if (
+			(conversation !== undefined && !isConversationKey(conversation)) ||
+			(view.path !== undefined && !validateRelativeNotePath(view.path).ok)
+		) {
+			return [];
+		}
+		const path = view.path?.split("/") ?? [];
+		return conversation === undefined
 			? path
-			: [`${CONVERSATION_MARKER}${view.conversation}`, ...path];
+			: [`${CONVERSATION_MARKER}${conversation}`, ...path];
 	},
 };
 
@@ -161,10 +163,12 @@ export function NotePath({
 	path,
 	conversation,
 	metadata,
+	link = true,
 }: {
 	path: string;
 	conversation: ConversationKey | undefined;
 	metadata?: string;
+	link?: boolean;
 }): ReactElement {
 	const side = useSessionSide();
 	const { t } = useMessages(messages);
@@ -180,7 +184,7 @@ export function NotePath({
 				</span>
 			</span>
 		);
-	return side === undefined ? (
+	return side === undefined || !link || !validateRelativeNotePath(path).ok ? (
 		label
 	) : (
 		<button
@@ -331,6 +335,25 @@ function Reader({
 	);
 }
 
+function OtherConversationBanner({
+	visible,
+	onReturn,
+}: {
+	visible: boolean;
+	onReturn: () => void;
+}) {
+	const { t } = useMessages(messages);
+	if (!visible) {
+		return null;
+	}
+	return (
+		<header className={[styles.header, styles.foreignNotes].join(" ")}>
+			<span>{t("otherConversationNotes")}</span>
+			<Button onClick={onReturn}>{t("returnToOwnNotes")}</Button>
+		</header>
+	);
+}
+
 export function NotesPane(props: PaneProps): ReactElement {
 	const { session, conversation: ownConversation, route } = props;
 	const { t } = useMessages(messages);
@@ -342,14 +365,7 @@ export function NotesPane(props: PaneProps): ReactElement {
 	const closing = value !== null && "closing" in value;
 	const index = value !== null && "entries" in value ? value : null;
 	const liveIndex = index !== null;
-	const entries =
-		index !== null
-			? index.entries.toSorted((a, b) =>
-					a.updatedAt === b.updatedAt
-						? a.path.localeCompare(b.path)
-						: b.updatedAt - a.updatedAt,
-				)
-			: [];
+	const entries = index?.entries.toSorted(compareNoteIndexEntries) ?? [];
 	const pane = useRef<HTMLDivElement>(null);
 	const list = useRef<HTMLElement>(null);
 	const empty = useRef<HTMLDivElement>(null);
@@ -386,21 +402,15 @@ export function NotesPane(props: PaneProps): ReactElement {
 	}, [openedFromList, selectedKey]);
 	useLayoutEffect(() => {
 		const wasReading = reading.current;
-		if (wasReading && selected === undefined) {
+		if ((wasReading || restoreFocus.current) && selected === undefined) {
 			const owned = notesOwnFocus(pane.current, document.activeElement, paneFocused.current);
 			if (restoreFocus.current || owned) {
-				const path = previousPath.current;
-				const row = path === undefined ? undefined : rows.current.get(path);
-				const target =
-					row?.isConnected === true
-						? row
-						: (empty.current ?? list.current?.querySelector("button") ?? list.current);
-				target?.focus();
+				focusNoteList(previousPath.current, rows.current, empty.current, list.current);
 			}
 			restoreFocus.current = false;
 		}
 		reading.current = selected !== undefined;
-	}, [selected]);
+	}, [selected, conversation]);
 	const backToList = () => {
 		restoreFocus.current = true;
 		route.replace(conversation === ownConversation ? undefined : { conversation });
@@ -425,6 +435,14 @@ export function NotesPane(props: PaneProps): ReactElement {
 				backToList();
 			}}
 		>
+			<OtherConversationBanner
+				visible={conversation !== ownConversation}
+				onReturn={() => {
+					restoreFocus.current = true;
+					previousPath.current = undefined;
+					route.replace(undefined);
+				}}
+			/>
 			<div className={styles.layout} data-reading={selected !== undefined}>
 				<nav ref={list} tabIndex={-1} className={styles.list} aria-label={t("notes")}>
 					{entries.length === 0 && (
@@ -448,7 +466,7 @@ export function NotesPane(props: PaneProps): ReactElement {
 							key={path}
 							type="button"
 							className={styles.row}
-							aria-current={path === selected}
+							aria-current={path === selected ? "true" : undefined}
 							ref={(element) => {
 								if (element === null) {
 									rows.current.delete(path);
@@ -483,4 +501,16 @@ export function NotesPane(props: PaneProps): ReactElement {
 			</div>
 		</div>
 	);
+}
+
+function focusNoteList(
+	path: string | undefined,
+	rows: ReadonlyMap<string, HTMLButtonElement>,
+	empty: HTMLDivElement | null,
+	list: HTMLElement | null,
+): void {
+	const row = path === undefined ? undefined : rows.get(path);
+	const target =
+		row?.isConnected === true ? row : (empty ?? list?.querySelector("button") ?? list);
+	target?.focus();
 }
