@@ -67,16 +67,41 @@ export function startsFreshGuidanceEpoch(entry: EntryLike): boolean {
 export function chainsAncestry(entry?: EntryLike): boolean {
 	return classifyBoundary(entry)?.chainsAncestry === true;
 }
+function isCompletedVisibleAssistantTurn(entry: EntryLike): boolean {
+	return (
+		(entry.type === undefined || entry.type === "message") &&
+		entry.message?.role === "assistant" &&
+		entry.message.stopReason !== "error" &&
+		entry.message.stopReason !== "aborted" &&
+		entry.message.excludeFromContext !== true
+	);
+}
 /** Count journaled assistant turns without counting the previous rollover's replayed tail. */
 export function rapidAutomaticRollover(entries: readonly EntryLike[]): boolean {
 	let turns = 0;
+	// Last context_edit per target wins; scanning backward sees the winning edit first.
+	const editedTargets = new Map<string, boolean>();
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
+		if (entry === undefined) {
+			continue;
+		}
 		const kind = classifyBoundary(entry)?.kind;
 		if (kind !== undefined) {
 			return kind === "automatic";
 		}
-		if (entry?.message?.role === "assistant" && ++turns === 20) {
+		if (entry.type === "context_edit") {
+			const targetId = presentText(entry.targetId);
+			if (targetId !== undefined && !editedTargets.has(targetId)) {
+				editedTargets.set(
+					targetId,
+					entry.replacement === null || entry.replacement === undefined,
+				);
+			}
+			continue;
+		}
+		const omitted = entry.id !== undefined && editedTargets.get(entry.id) === true;
+		if (!omitted && isCompletedVisibleAssistantTurn(entry) && ++turns === 20) {
 			return false;
 		}
 	}

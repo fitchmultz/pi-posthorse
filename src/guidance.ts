@@ -10,7 +10,13 @@ import {
 	type GuidanceToolAvailability,
 	type GuidanceTools,
 } from "./budget.ts";
-import { isRecord, type EntryLike, type PolicyContext, type SnapshotReader } from "./contracts.ts";
+import {
+	isRecord,
+	presentText,
+	type EntryLike,
+	type PolicyContext,
+	type SnapshotReader,
+} from "./contracts.ts";
 import { startsFreshGuidanceEpoch } from "./boundary.ts";
 import {
 	createEpochCache,
@@ -65,11 +71,16 @@ type GuidanceTimeline = {
 	readonly hasMessageSinceLastUpdate: boolean;
 	readonly updates: readonly GuidanceUpdate[];
 };
+type PendingMemoryRecord = {
+	readonly afterLeafId: string | null;
+	readonly record: WindowGuidanceRecord;
+};
 type MemoryEpoch = {
 	readonly byBudget: Map<string, string>;
 	tools: GuidanceTools | undefined;
 	leadingText: string | undefined;
 	activeText: string | undefined;
+	readonly pending: PendingMemoryRecord[];
 };
 type GuidanceEpoch = GuidanceTimeline & {
 	readonly anchorKey: string;
@@ -123,11 +134,10 @@ function isMessageProducingEntry(entry: EntryLike): boolean {
 	if (entry.type === "message") {
 		return entry.message?.role !== "system" && entry.message?.excludeFromContext !== true;
 	}
-	return (
-		entry.type === "custom_message" ||
-		entry.type === "branch_summary" ||
-		entry.type === "compaction"
-	);
+	if (entry.type === "branch_summary") {
+		return presentText(entry.summary) !== undefined;
+	}
+	return entry.type === "custom_message" || entry.type === "compaction";
 }
 function nextUpdates(
 	state: GuidanceTimeline,
@@ -203,20 +213,73 @@ function emptyTimeline(): GuidanceTimeline {
  * a completed assistant reply follows the initial delivery, later text changes become mid-window
  * updates anchored to their journal entries so the leading system message stays immutable.
  */
+function stepGuidanceEntry(state: GuidanceTimeline, entry: EntryLike): GuidanceTimeline {
+	if (
+		entry.type === "custom" &&
+		entry.customType === WINDOW_GUIDANCE_TYPE &&
+		Check(guidanceRecordSchema, entry.data)
+	) {
+		return applyGuidanceRecord(state, entry.id, entry.data);
+	}
+	return stepNonGuidanceEntry(state, entry);
+}
+function applyPendingList(
+	state: GuidanceTimeline,
+	records: readonly WindowGuidanceRecord[] | undefined,
+): GuidanceTimeline {
+	if (records === undefined) {
+		return state;
+	}
+	let next = state;
+	for (const record of records) {
+		next = applyGuidanceRecord(next, undefined, record);
+	}
+	return next;
+}
+function indexPendingMemory(
+	memory: MemoryEpoch | undefined,
+): Map<string | null, WindowGuidanceRecord[]> | undefined {
+	if (memory === undefined || memory.pending.length === 0) {
+		return undefined;
+	}
+	const byLeaf = new Map<string | null, WindowGuidanceRecord[]>();
+	for (const item of memory.pending) {
+		const bucket = byLeaf.get(item.afterLeafId);
+		if (bucket === undefined) {
+			byLeaf.set(item.afterLeafId, [item.record]);
+		} else {
+			bucket.push(item.record);
+		}
+	}
+	return byLeaf;
+}
+/**
+ * Replay oldest first: the last text per budget wins, the first record fixes epoch tools, and once
+ * a completed assistant reply follows the initial delivery, later text changes become mid-window
+ * updates anchored to their journal entries so the leading system message stays immutable.
+ */
 function collectGuidanceEntries(
 	entries: readonly EntryLike[],
 	base?: GuidanceTimeline,
+	pendingByLeaf?: Map<string | null, WindowGuidanceRecord[]>,
+	anchorLeafId?: string | null,
 ): GuidanceTimeline {
 	let state = base ?? emptyTimeline();
+	if (pendingByLeaf !== undefined) {
+		const initialKey = anchorLeafId ?? null;
+		state = applyPendingList(state, pendingByLeaf.get(initialKey));
+		pendingByLeaf.delete(initialKey);
+	}
 	for (const entry of entries) {
-		if (
-			entry.type === "custom" &&
-			entry.customType === WINDOW_GUIDANCE_TYPE &&
-			Check(guidanceRecordSchema, entry.data)
-		) {
-			state = applyGuidanceRecord(state, entry.id, entry.data);
-		} else {
-			state = stepNonGuidanceEntry(state, entry);
+		state = stepGuidanceEntry(state, entry);
+		if (pendingByLeaf !== undefined && entry.id !== undefined) {
+			state = applyPendingList(state, pendingByLeaf.get(entry.id));
+			pendingByLeaf.delete(entry.id);
+		}
+	}
+	if (pendingByLeaf !== undefined) {
+		for (const records of pendingByLeaf.values()) {
+			state = applyPendingList(state, records);
 		}
 	}
 	return state;
@@ -242,14 +305,10 @@ function withMemoryEpoch(
 		activeText: collected.activeText ?? memory.activeText,
 	};
 }
-function extendPreviousEpoch(
-	previous: GuidanceEpoch,
-	tail: readonly EntryLike[],
-	memoryByEpoch: ReadonlyMap<string, MemoryEpoch> | undefined,
-): GuidanceEpoch {
+function extendPreviousEpoch(previous: GuidanceEpoch, tail: readonly EntryLike[]): GuidanceEpoch {
 	const collected = collectGuidanceEntries(tail, previous);
 	return {
-		...withMemoryEpoch(collected, memoryByEpoch?.get(previous.anchorKey)),
+		...collected,
 		anchorKey: previous.anchorKey,
 		anchorId: previous.anchorId,
 		firstPostAnchorId: previous.firstPostAnchorId ?? tail[0]?.id,
@@ -269,7 +328,7 @@ function scanGuidanceEpoch(
 		entry = sessionEntry(manager, entry.parentId)
 	) {
 		if (previous !== undefined && previous.identity.leaf === entry) {
-			return extendPreviousEpoch(previous.value, reversed.reverse(), memoryByEpoch);
+			return extendPreviousEpoch(previous.value, reversed.reverse());
 		}
 		if (startsFreshGuidanceEpoch(entry)) {
 			anchor = entry;
@@ -282,12 +341,18 @@ function scanGuidanceEpoch(
 		anchor === undefined
 			? `${identity.sessionId}:root`
 			: `${identity.sessionId}:${anchor.id ?? "boundary"}`;
-	const collected = collectGuidanceEntries(ordered);
+	const memory = memoryByEpoch?.get(anchorKey);
+	const collected = collectGuidanceEntries(
+		ordered,
+		undefined,
+		indexPendingMemory(memory),
+		anchor?.id ?? null,
+	);
 	return {
 		anchorKey,
 		anchorId: anchor?.id,
 		firstPostAnchorId: ordered[0]?.id,
-		...withMemoryEpoch(collected, memoryByEpoch?.get(anchorKey)),
+		...withMemoryEpoch(collected, memory),
 	};
 }
 /**
@@ -313,7 +378,9 @@ function recordMemoryEpoch(
 	memoryByManager: WeakMap<object, Map<string, MemoryEpoch>>,
 	manager: object,
 	anchorKey: string,
-	entry: { readonly key: string; readonly text: string; readonly tools: GuidanceTools },
+	record: WindowGuidanceRecord,
+	persisted: boolean,
+	afterLeafId: string | null,
 ): void {
 	let byEpoch = memoryByManager.get(manager);
 	if (byEpoch === undefined) {
@@ -324,16 +391,27 @@ function recordMemoryEpoch(
 	if (memory === undefined) {
 		memory = {
 			byBudget: new Map(),
-			tools: entry.tools,
-			leadingText: entry.text,
-			activeText: entry.text,
+			tools: record.tools,
+			leadingText: record.text,
+			activeText: record.text,
+			pending: [],
 		};
 		byEpoch.set(anchorKey, memory);
 	}
-	memory.byBudget.set(entry.key, entry.text);
-	memory.tools ??= entry.tools;
-	memory.leadingText ??= entry.text;
-	memory.activeText = entry.text;
+	memory.byBudget.set(record.budgetKey, record.text);
+	memory.tools ??= record.tools;
+	memory.leadingText ??= record.text;
+	memory.activeText = record.text;
+	if (!persisted) {
+		const last = memory.pending.at(-1);
+		if (
+			last === undefined ||
+			last.afterLeafId !== afterLeafId ||
+			last.record.text !== record.text
+		) {
+			memory.pending.push({ afterLeafId, record });
+		}
+	}
 }
 /** The journal and tool-registry members guidance borrows; the host's full API satisfies these. */
 export type GuidanceRegistry = ToolRegistry & Pick<ExtensionAPI, "appendEntry">;
@@ -365,19 +443,29 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 		const tools = epoch.tools ?? activeGuidanceTools(pi);
 		const desired = epoch.byBudget.get(key) ?? buildGuidance(host, tools);
 		if (epoch.activeText !== desired) {
-			const leafBefore = ctx.sessionManager.getLeafId();
-			pi.appendEntry(WINDOW_GUIDANCE_TYPE, {
+			const record: WindowGuidanceRecord = {
 				version: recordVersion(tools),
 				budgetKey: key,
 				text: desired,
 				tools,
-			} satisfies WindowGuidanceRecord);
-			recordMemoryEpoch(memoryByManager, ctx.sessionManager, epoch.anchorKey, {
-				key,
-				text: desired,
-				tools,
-			});
-			if (ctx.sessionManager.getLeafId() === leafBefore) {
+			};
+			const leafBefore = ctx.sessionManager.getLeafId();
+			pi.appendEntry(WINDOW_GUIDANCE_TYPE, record);
+			const leafAfter = ctx.sessionManager.getLeafId();
+			const persistedEntry =
+				leafAfter !== leafBefore ? sessionEntry(ctx.sessionManager, leafAfter) : undefined;
+			const persisted =
+				persistedEntry?.type === "custom" &&
+				persistedEntry.customType === WINDOW_GUIDANCE_TYPE;
+			recordMemoryEpoch(
+				memoryByManager,
+				ctx.sessionManager,
+				epoch.anchorKey,
+				record,
+				persisted,
+				leafBefore,
+			);
+			if (!persisted) {
 				epochs.reset();
 			}
 			epoch = epochs.read(ctx);
@@ -388,6 +476,7 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			leading: epoch.leadingText ?? desired,
 			current: desired,
 			updates: epoch.updates,
+			delivered: new Set(epoch.byBudget.values()),
 		};
 	};
 	return {
@@ -439,14 +528,256 @@ function writePosthorseSection(target: SystemPromptOptionsLike, text: string | u
 	}
 	Reflect.set(target.sections, "posthorse", text);
 }
-function stripSeededSection(forced: string, seeded: string): string {
-	if (forced.includes(`\n\n${seeded}`)) {
-		return forced.replace(`\n\n${seeded}`, "");
+const TOP_LEVEL_SECTION_OPEN = /^<([a-z][a-z0-9_-]*)>$/u;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/u;
+const GUIDANCE_HEADING = "## Automatic context management (Posthorse)";
+
+type TopLevelSectionMatch = {
+	readonly start: number;
+	readonly end: number;
+	readonly section: string;
+};
+type SeededStripTargets = {
+	readonly mode: "all" | "last";
+	readonly expected: ReadonlySet<string>;
+};
+
+function normalizeLineEndings(text: string): string {
+	return text.replaceAll("\r\n", "\n");
+}
+function blankSeparatorBefore(text: string, index: number): number {
+	if (index >= 4 && text.slice(index - 4, index) === "\r\n\r\n") {
+		return 4;
 	}
-	if (forced.includes(`${seeded}\n\n`)) {
-		return forced.replace(`${seeded}\n\n`, "");
+	if (
+		index >= 3 &&
+		(text.slice(index - 3, index) === "\r\n\n" || text.slice(index - 3, index) === "\n\r\n")
+	) {
+		return 3;
 	}
-	return forced.replace(seeded, "");
+	return index >= 2 && text.slice(index - 2, index) === "\n\n" ? 2 : 0;
+}
+function blankSeparatorAfter(text: string, index: number): number {
+	if (text.startsWith("\r\n\r\n", index)) {
+		return 4;
+	}
+	if (text.startsWith("\r\n\n", index) || text.startsWith("\n\r\n", index)) {
+		return 3;
+	}
+	return text.startsWith("\n\n", index) ? 2 : 0;
+}
+function trailingNewlineAtEnd(text: string, index: number): number {
+	const rest = text.slice(index);
+	return rest === "\n" || rest === "\r\n" ? rest.length : 0;
+}
+function isTopLevelSectionEnd(text: string, index: number): boolean {
+	return (
+		index === text.length ||
+		blankSeparatorAfter(text, index) > 0 ||
+		trailingNewlineAtEnd(text, index) > 0
+	);
+}
+function nextLineBreak(
+	text: string,
+	cursor: number,
+): {
+	readonly line: string;
+	readonly lineEnd: number;
+	readonly next: number;
+	readonly hasNewline: boolean;
+} {
+	const nl = text.indexOf("\n", cursor);
+	if (nl === -1) {
+		return {
+			line: text.slice(cursor),
+			lineEnd: text.length,
+			next: text.length,
+			hasNewline: false,
+		};
+	}
+	const lineEnd = nl > cursor && text[nl - 1] === "\r" ? nl - 1 : nl;
+	return { line: text.slice(cursor, lineEnd), lineEnd, next: nl + 1, hasNewline: true };
+}
+function isClosingFence(line: string, ch: string, minLen: number): boolean {
+	let start = 0;
+	while (start < 3 && line[start] === " ") {
+		start++;
+	}
+	if (line.length - start < minLen) {
+		return false;
+	}
+	for (let index = start; index < line.length; index++) {
+		if (line[index] !== ch) {
+			return false;
+		}
+	}
+	return true;
+}
+function findFenceClose(text: string, marker: string, from: number): number {
+	let cursor = from;
+	const ch = marker[0] ?? "`";
+	const minLen = marker.length;
+	while (cursor < text.length) {
+		const { line, next, hasNewline } = nextLineBreak(text, cursor);
+		if (isClosingFence(line.trimEnd(), ch, minLen)) {
+			return next;
+		}
+		if (!hasNewline) {
+			break;
+		}
+		cursor = next;
+	}
+	return -1;
+}
+function findSectionClose(text: string, tag: string, from: number): number {
+	const openLine = `<${tag}>`;
+	const closeLine = `</${tag}>`;
+	let depth = 1;
+	let cursor = from;
+	while (cursor < text.length) {
+		const { line, lineEnd, next, hasNewline } = nextLineBreak(text, cursor);
+		const fence = FENCE_OPEN.exec(line)?.[1];
+		const fenceClose =
+			fence === undefined || !hasNewline ? -1 : findFenceClose(text, fence, next);
+		if (fenceClose !== -1) {
+			cursor = fenceClose;
+			continue;
+		}
+		if (line === openLine) {
+			depth += 1;
+		} else if (line === closeLine) {
+			depth -= 1;
+			if (depth === 0) {
+				if (isTopLevelSectionEnd(text, lineEnd)) {
+					return lineEnd;
+				}
+				depth = 1;
+			}
+		}
+		if (!hasNewline) {
+			break;
+		}
+		cursor = next;
+	}
+	return -1;
+}
+function matchPosthorseBlock(
+	text: string,
+	cursor: number,
+	bodyStart: number,
+	matchesSection: (section: string, firstLine: string) => boolean,
+): { readonly next: number; readonly match?: TopLevelSectionMatch } | undefined {
+	const closeEnd = findSectionClose(text, "posthorse", bodyStart);
+	if (closeEnd === -1) {
+		return undefined;
+	}
+	const afterSep = blankSeparatorAfter(text, closeEnd);
+	const trailingEof = afterSep > 0 ? 0 : trailingNewlineAtEnd(text, closeEnd);
+	const next = closeEnd + afterSep + trailingEof;
+	const section = text.slice(cursor, closeEnd);
+	if (!matchesSection(section, nextLineBreak(text, bodyStart).line)) {
+		return { next };
+	}
+	return { next, match: { start: cursor, end: closeEnd, section } };
+}
+function findTopLevelPosthorseSections(
+	text: string,
+	matchesSection: (section: string, firstLine: string) => boolean,
+): TopLevelSectionMatch[] {
+	let cursor = 0;
+	const matches: TopLevelSectionMatch[] = [];
+	while (cursor < text.length) {
+		const { line, next, hasNewline } = nextLineBreak(text, cursor);
+		if (!hasNewline) {
+			break;
+		}
+		const fence = FENCE_OPEN.exec(line)?.[1];
+		const fenceClose = fence === undefined ? -1 : findFenceClose(text, fence, next);
+		if (fenceClose !== -1) {
+			cursor = fenceClose;
+			continue;
+		}
+		const atBlockStart = cursor === 0 || blankSeparatorBefore(text, cursor) > 0;
+		const tag = atBlockStart ? TOP_LEVEL_SECTION_OPEN.exec(line)?.[1] : undefined;
+		if (tag === "posthorse") {
+			const result = matchPosthorseBlock(text, cursor, next, matchesSection);
+			if (result !== undefined) {
+				if (result.match !== undefined) {
+					matches.push(result.match);
+				}
+				cursor = result.next;
+				continue;
+			}
+		} else if (tag !== undefined) {
+			const closeEnd = findSectionClose(text, tag, next);
+			if (closeEnd !== -1) {
+				cursor =
+					closeEnd +
+					blankSeparatorAfter(text, closeEnd) +
+					trailingNewlineAtEnd(text, closeEnd);
+				continue;
+			}
+		}
+		cursor = next;
+	}
+	return matches;
+}
+function removeSectionMatches(text: string, matches: readonly TopLevelSectionMatch[]): string {
+	let result = text;
+	for (let index = matches.length - 1; index >= 0; index--) {
+		const match = matches[index];
+		if (match === undefined) {
+			continue;
+		}
+		const beforeSep = blankSeparatorBefore(result, match.start);
+		const removeStart = match.start - beforeSep;
+		let removeEnd = match.end;
+		if (removeStart === 0) {
+			const afterSep = blankSeparatorAfter(result, match.end);
+			const trailingEof = afterSep > 0 ? 0 : trailingNewlineAtEnd(result, match.end);
+			removeEnd = match.end + afterSep + trailingEof;
+		}
+		result = result.slice(0, removeStart) + result.slice(removeEnd);
+	}
+	return result;
+}
+function stripSeededSections(forced: string, targets: SeededStripTargets): string {
+	const matches = findTopLevelPosthorseSections(forced, (section) =>
+		targets.expected.has(normalizeLineEndings(section)),
+	);
+	if (matches.length === 0) {
+		return forced;
+	}
+	if (targets.mode === "last") {
+		const last = matches.at(-1);
+		return last === undefined ? forced : removeSectionMatches(forced, [last]);
+	}
+	return removeSectionMatches(forced, matches);
+}
+function preForcedStripTargets(
+	forcedPrompt: string | undefined,
+	replayBody: string | undefined,
+): SeededStripTargets | undefined {
+	if (forcedPrompt === undefined) {
+		return undefined;
+	}
+	const replayNormalized =
+		replayBody === undefined
+			? undefined
+			: normalizeLineEndings(wrapGuidanceSection(replayBody));
+	const matches = findTopLevelPosthorseSections(
+		forcedPrompt,
+		(section, firstLine) =>
+			firstLine === GUIDANCE_HEADING ||
+			(replayNormalized !== undefined && normalizeLineEndings(section) === replayNormalized),
+	);
+	if (matches.length === 0) {
+		return undefined;
+	}
+	return {
+		mode: "all",
+		expected: new Set(matches.map((match) => normalizeLineEndings(match.section))),
+	};
 }
 function isForcedStart(entry: EntryLike): boolean {
 	return entry.type === "custom" && entry.customType === FORCED_START_TYPE;
@@ -550,9 +881,10 @@ function applyGuidancePlacement(
 	if (replaceHead) {
 		messages[head] = { ...system, sections: { ...system.sections, posthorse: wrapped } };
 	}
+	const minAt = head + 1;
 	let offset = 0;
 	for (const item of placement.insertions) {
-		messages.splice(item.at + offset, 0, guidanceUpdateMessage(item.text));
+		messages.splice(Math.max(minAt, item.at) + offset, 0, guidanceUpdateMessage(item.text));
 		offset += 1;
 	}
 	return { messages };
@@ -564,9 +896,15 @@ export function registerGuidance(
 	projection?: ProjectionCache,
 ): void {
 	let promptOptions: SystemPromptOptionsLike | undefined;
-	let seededWrapped: string | undefined;
+	let promptSessionManager: object | undefined;
+	let seededStripTargets: SeededStripTargets | undefined;
+	const clearPromptState = (): void => {
+		promptOptions = undefined;
+		promptSessionManager = undefined;
+		seededStripTargets = undefined;
+	};
 	pi.events.on("system-prompt:preview-sections", (payload) => {
-		if (!isRecord(payload) || !isPreviewContext(payload.ctx)) {
+		if (!isRecord(payload) || !isPreviewContext(payload.ctx) || isToolOnlyHost(payload.ctx)) {
 			return;
 		}
 		const sections = unsetPreviewSections(payload.sections);
@@ -579,8 +917,13 @@ export function registerGuidance(
 		}
 	});
 	pi.on("before_agent_start", (event, ctx) => {
+		clearPromptState();
+		if (isToolOnlyHost(ctx)) {
+			return;
+		}
 		const options: SystemPromptOptionsLike = event.systemPromptOptions;
 		promptOptions = options;
+		promptSessionManager = ctx.sessionManager;
 		const forced = options.forceSystemPrompt !== undefined;
 		// Pi still diffs structured sections when the request uses forced text.
 		const body = runStartGuidanceBody(ctx, policy, windowGuidance, {
@@ -598,14 +941,22 @@ export function registerGuidance(
 		} else {
 			writePosthorseSection(options, body);
 		}
-		seededWrapped = forced || body === undefined ? undefined : wrapGuidanceSection(body);
+		if (forced) {
+			seededStripTargets = preForcedStripTargets(options.forceSystemPrompt, body);
+		} else {
+			seededStripTargets =
+				body === undefined
+					? undefined
+					: {
+							mode: "last",
+							expected: new Set([normalizeLineEndings(wrapGuidanceSection(body))]),
+						};
+		}
 	});
 
-	pi.on("agent_settled", () => {
-		// Prompt options belong to one run, never to later idle context evaluation.
-		promptOptions = undefined;
-		seededWrapped = undefined;
-	});
+	pi.on("session_start", clearPromptState);
+	pi.on("session_tree", clearPromptState);
+	pi.on("agent_settled", clearPromptState);
 	onReadOnlyContext(pi, (event, ctx) => {
 		if (isToolOnlyHost(ctx)) {
 			return;
@@ -616,16 +967,17 @@ export function registerGuidance(
 			return;
 		}
 		const plan = windowGuidance.plan(ctx, policy(ctx));
-		if (promptOptions?.forceSystemPrompt !== undefined) {
-			if (
-				seededWrapped !== undefined &&
-				promptOptions.forceSystemPrompt.includes(seededWrapped)
-			) {
-				Reflect.set(
-					promptOptions,
-					"forceSystemPrompt",
-					stripSeededSection(promptOptions.forceSystemPrompt, seededWrapped),
+		const activePromptOptions =
+			promptSessionManager === ctx.sessionManager ? promptOptions : undefined;
+		if (activePromptOptions?.forceSystemPrompt !== undefined) {
+			if (seededStripTargets !== undefined) {
+				const stripped = stripSeededSections(
+					activePromptOptions.forceSystemPrompt,
+					seededStripTargets,
 				);
+				if (stripped !== activePromptOptions.forceSystemPrompt) {
+					Reflect.set(activePromptOptions, "forceSystemPrompt", stripped);
+				}
 			}
 			// ponytail: Pi applies forced prompts after this hook; keep request-local guidance
 			// until the host projects forced text before context_with_system.
@@ -646,7 +998,7 @@ export function registerGuidance(
 		}
 		const pruned = pruneReplayedGuidancePatches(event.messages, system, plan);
 		const placement = resolveGuidancePlacement(pruned ?? event.messages, ctx, plan, projection);
-		syncLeadingSection(promptOptions, placement.leading);
+		syncLeadingSection(activePromptOptions, placement.leading);
 		return applyGuidancePlacement(event.messages, head, pruned, placement);
 	});
 }

@@ -33,12 +33,19 @@ function userText(model: unknown): string {
 		unknownArray(content)
 			?.flatMap((part) => {
 				const text =
-					isRecord(part) && part.type === "text" ? optionalString(part.text) : undefined;
+					isRecord(part) && part.type === "text" ? presentText(part.text) : undefined;
 				return text === undefined ? [] : [text];
 			})
 			.join("\n") ??
 		""
 	);
+}
+
+function durableFirstKeptId(head: unknown): string | number | null {
+	if (typeof head === "number") {
+		return Number.isSafeInteger(head) && head >= 0 ? head : null;
+	}
+	return presentText(head) ?? null;
 }
 
 function codingAgentBoundary(
@@ -64,6 +71,43 @@ function codingAgentBoundary(
 	};
 }
 
+function durableCompactionBoundary(
+	entry: Readonly<Record<string, unknown>>,
+	base: Omit<
+		UniversalBoundaryRecord,
+		"kind" | "reason" | "window" | "chainsAncestry" | "summaryText"
+	>,
+	text: string,
+): UniversalBoundaryRecord | undefined {
+	const stripped = stripDurableSummaryEnvelope(text.trim());
+	const body = stripped.wrapped ? stripped.body : text;
+	const reason = isRecord(entry.data) ? entry.data.reason : undefined;
+	if (reason !== "threshold" && reason !== "overflow" && reason !== "manual") {
+		if (!base.providerSummaryBlocked) {
+			return;
+		}
+		return {
+			...base,
+			kind: "native",
+			reason: optionalString(reason),
+			window: false,
+			chainsAncestry: false,
+			summaryText: body,
+		};
+	}
+	const handoff = body.trim().startsWith(AUTO_HANDOFF_PREFIX);
+	const posthorseWindow = handoff || base.providerSummaryBlocked;
+	const kind = reason === "manual" ? "rollover" : "automatic";
+	return {
+		...base,
+		kind: posthorseWindow ? kind : "native",
+		reason,
+		window: posthorseWindow,
+		chainsAncestry: handoff,
+		summaryText: body,
+	};
+}
+
 export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryRecord | undefined {
 	if (!isRecord(entry)) {
 		return;
@@ -79,8 +123,7 @@ export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryReco
 	const base = {
 		source: "durable",
 		freshGuidance: !providerSummaryBlocked,
-		firstKeptId:
-			typeof entry.head === "number" ? entry.head : (optionalString(entry.head) ?? null),
+		firstKeptId: durableFirstKeptId(entry.head),
 		providerSummaryBlocked,
 	} as const;
 	const text = userText(entry.model);
@@ -94,19 +137,5 @@ export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryReco
 			summaryText: text,
 		};
 	}
-	const reason = isRecord(entry.data) ? entry.data.reason : undefined;
-	if (reason !== "threshold" && reason !== "overflow" && reason !== "manual") {
-		return;
-	}
-	const { body } = stripDurableSummaryEnvelope(text);
-	const handoff = body.trim().startsWith(AUTO_HANDOFF_PREFIX);
-	const kind = reason === "manual" ? "rollover" : "automatic";
-	return {
-		...base,
-		kind: handoff ? kind : "native",
-		reason,
-		window: handoff,
-		chainsAncestry: handoff,
-		summaryText: body,
-	};
+	return durableCompactionBoundary(entry, base, text);
 }

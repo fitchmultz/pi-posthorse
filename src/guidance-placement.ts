@@ -1,4 +1,10 @@
-import type { MessageLike, ProjectedEntry } from "./contracts.ts";
+import {
+	isRecord,
+	safeJsonStringify,
+	unknownArray,
+	type MessageLike,
+	type ProjectedEntry,
+} from "./contracts.ts";
 import type { ProjectionCache, SessionContext } from "./epoch-cache.ts";
 import { sessionProjection, type BorrowedMessage } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
@@ -14,6 +20,7 @@ export type GuidancePlan = {
 	readonly leading: string;
 	readonly current: string;
 	readonly updates: readonly GuidanceUpdate[];
+	readonly delivered?: ReadonlySet<string> | undefined;
 };
 type GuidanceInsertion = {
 	readonly at: number;
@@ -52,12 +59,31 @@ export function guidanceUpdateMessage(text: string): {
 	};
 }
 
+const STANDARD_SYSTEM_KEYS = new Set([
+	"role",
+	"content",
+	"sections",
+	"toolsAdded",
+	"toolsRemoved",
+	"timestamp",
+]);
+
+function hasExtraSystemMetadata(message: SystemMessage): boolean {
+	for (const key of Object.keys(message)) {
+		if (!STANDARD_SYSTEM_KEYS.has(key) && Reflect.get(message, key) !== undefined) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function hasSystemPatch(message: SystemMessage): boolean {
 	return (
 		message.content !== "" ||
 		Object.keys(message.sections ?? {}).length > 0 ||
 		(message.toolsAdded?.length ?? 0) > 0 ||
-		(message.toolsRemoved?.length ?? 0) > 0
+		(message.toolsRemoved?.length ?? 0) > 0 ||
+		hasExtraSystemMetadata(message)
 	);
 }
 
@@ -69,6 +95,7 @@ function replaysGuidance(posthorse: string | null | undefined, plan: GuidancePla
 	return (
 		text === plan.leading ||
 		text === plan.current ||
+		plan.delivered?.has(text) === true ||
 		plan.updates.some((update) => update.text === text)
 	);
 }
@@ -101,6 +128,74 @@ export function pruneReplayedGuidancePatches(
 	return edited;
 }
 
+function normalizedArrayField(message: MessageLike, key: string): readonly unknown[] {
+	return unknownArray(Reflect.get(message, key)) ?? [];
+}
+function nonPosthorseSections(message: MessageLike): readonly [string, unknown][] {
+	if (!isRecord(message.sections)) {
+		return [];
+	}
+	return Object.entries(message.sections)
+		.filter(([key, value]) => key !== "posthorse" && value !== undefined)
+		.sort(([left], [right]) => left.localeCompare(right));
+}
+function hasPosthorseSection(message: MessageLike): boolean {
+	return isRecord(message.sections) && message.sections.posthorse !== undefined;
+}
+function sameSerialized(left: unknown, right: unknown): boolean {
+	return left === right || safeJsonStringify(left) === safeJsonStringify(right);
+}
+function isPosthorseOnlySystem(
+	message: MessageLike,
+	nonPosthorseCount: number,
+	toolsCount: number,
+	hasProviderMetadata: boolean,
+): boolean {
+	return (
+		hasPosthorseSection(message) &&
+		(message.content === undefined || message.content === "") &&
+		nonPosthorseCount === 0 &&
+		toolsCount === 0 &&
+		!hasProviderMetadata
+	);
+}
+function sameSystemProviderMetadata(journal: MessageLike, candidate: ContextMessage): boolean {
+	const journalBoundary: unknown = Reflect.get(journal, "providerSummaryBoundary");
+	const journalSummary: unknown = Reflect.get(journal, "providerSummary");
+	return (
+		sameSerialized(
+			journalBoundary ?? false,
+			Reflect.get(candidate, "providerSummaryBoundary") ?? false,
+		) &&
+		sameSerialized(journalSummary ?? null, Reflect.get(candidate, "providerSummary") ?? null)
+	);
+}
+function sameSystemMessage(journal: MessageLike, candidate: ContextMessage): boolean {
+	if (candidate.role !== "system" || candidate.timestamp !== journal.timestamp) {
+		return false;
+	}
+	const journalSections = nonPosthorseSections(journal);
+	const journalToolsAdded = normalizedArrayField(journal, "toolsAdded");
+	const journalToolsRemoved = normalizedArrayField(journal, "toolsRemoved");
+	if (
+		!sameSerialized(journal.content ?? "", candidate.content ?? "") ||
+		!sameSerialized(journalSections, nonPosthorseSections(candidate)) ||
+		!sameSerialized(journalToolsAdded, normalizedArrayField(candidate, "toolsAdded")) ||
+		!sameSerialized(journalToolsRemoved, normalizedArrayField(candidate, "toolsRemoved")) ||
+		!sameSystemProviderMetadata(journal, candidate)
+	) {
+		return false;
+	}
+	const hasProviderMetadata =
+		Reflect.get(journal, "providerSummaryBoundary") !== undefined ||
+		Reflect.get(journal, "providerSummary") !== undefined;
+	const toolsCount = journalToolsAdded.length + journalToolsRemoved.length;
+	return (
+		!isPosthorseOnlySystem(journal, journalSections.length, toolsCount, hasProviderMetadata) ||
+		hasPosthorseSection(candidate)
+	);
+}
+
 function findProjectedMessage(
 	messages: readonly ContextMessage[],
 	from: number,
@@ -114,7 +209,7 @@ function findProjectedMessage(
 		}
 		if (
 			journal.role === "system"
-				? candidate.role === "system" && candidate.timestamp === journal.timestamp
+				? sameSystemMessage(journal, candidate)
 				: matches(journal, candidate)
 		) {
 			return index;
@@ -215,7 +310,13 @@ function collectUpdateInsertions(
 	plan: GuidancePlan,
 ): GuidanceInsertion[] {
 	const updateById = buildUpdateMap(plan.updates);
+	const head = messages.findIndex((message) => message.role === "system");
 	const held = messagesHeldByProviderSummary(messages);
+	const heldFloor =
+		held > 0 && messages[held]?.role === "compactionSummary"
+			? Math.min(messages.length, held + 1)
+			: held;
+	const minInsertAt = Math.max(head >= 0 ? head + 1 : 0, heldFloor);
 	const summaryEntryIndex = projection.findLastIndex(isCompactionSummaryEntry);
 	const carried =
 		held > 0
@@ -233,23 +334,38 @@ function collectUpdateInsertions(
 		}
 		cursor = advanceCursor(messages, cursor, item.messages, matches);
 		if (carried !== undefined && index === summaryEntryIndex) {
-			insertions.push({ at: cursor, text: carried });
+			insertions.push({ at: Math.max(minInsertAt, cursor), text: carried });
 			carriedInserted = true;
 			continue;
 		}
 		const updateText =
 			item.sourceEntry.id === undefined ? undefined : updateById.get(item.sourceEntry.id);
 		if (updateText !== undefined) {
-			insertions.push({ at: cursor, text: updateText });
+			insertions.push({ at: Math.max(minInsertAt, cursor), text: updateText });
 		}
 	}
-	if (carried !== undefined && !carriedInserted) {
-		return [
-			{ at: held, text: carried },
-			...insertions.map((item) => ({ at: Math.max(held, item.at), text: item.text })),
-		];
+	const resolved =
+		carried !== undefined && !carriedInserted
+			? [
+					{ at: minInsertAt, text: carried },
+					...insertions.map((item) => ({
+						at: Math.max(minInsertAt, item.at),
+						text: item.text,
+					})),
+				]
+			: insertions;
+	return appendUnanchoredCurrent(resolved, minInsertAt, messages.length, plan.current);
+}
+function appendUnanchoredCurrent(
+	insertions: readonly GuidanceInsertion[],
+	minInsertAt: number,
+	messageCount: number,
+	current: string,
+): GuidanceInsertion[] {
+	if (insertions.length === 0 || insertions.at(-1)?.text === current) {
+		return [...insertions];
 	}
-	return insertions;
+	return [...insertions, { at: Math.max(minInsertAt, messageCount), text: current }];
 }
 /**
  * Computes the immutable leading guidance text and anchored mid-conversation section updates.
