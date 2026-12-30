@@ -246,10 +246,7 @@ export function resolveContextWindow(
 	peer: PosthorsePeerCapabilitiesV1,
 	model: Pick<Model<Api>, "contextWindow"> | undefined,
 ): number | undefined {
-	return (
-		validContextWindow(peer.contextBudget?.contextWindow) ??
-		validContextWindow(model?.contextWindow)
-	);
+	return peer.contextBudget?.contextWindow ?? validContextWindow(model?.contextWindow);
 }
 
 function validReserveTokens(value: number | undefined): number | undefined {

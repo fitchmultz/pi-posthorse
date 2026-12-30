@@ -78,7 +78,6 @@ import {
 	effectiveProviderSummary,
 	hostCompactionPolicy,
 	hostContextPrimitives,
-	resolveContextWindow,
 	storedProviderSummary,
 } from "../../src/durable/host.ts";
 import { createBeforeCompactHook, hostProviderSummaryRequest } from "../../src/durable/recovery.ts";
@@ -6624,49 +6623,15 @@ await test("IMP-122: activeContextUsage handles providerSummary without replay e
 	}
 });
 
-await test("IMP-123: non-positive peer contextWindow falls back to model window and measuredUsage retains replay signatures without estimateContentTokens", async () => {
+await test("IMP-123: non-positive peer contextWindow is rejected and measuredUsage retains replay signatures without estimateContentTokens", async () => {
 	const { faux, models } = makeModels(16_000);
 	const peerWithZeroWindow: PosthorsePeerCapabilitiesV1 = {
 		...createDefaultPeerCapabilities("durable"),
 		contextBudget: { contextWindow: 0, reserveTokens: 2_000 },
 	};
-	// Protocol negotiation rejects invalid non-positive peer contextWindow values upfront.
 	assert.throws(
 		() => makeExtension({ peer: peerWithZeroWindow }),
 		/Invalid Posthorse peer capabilities\./,
-	);
-	// resolveContextWindow still defensively falls back to model.contextWindow on non-positive/NaN peer budgets.
-	assert.equal(resolveContextWindow(peerWithZeroWindow, { contextWindow: 16_000 }), 16_000);
-	assert.equal(
-		resolveContextWindow(
-			{
-				...createDefaultPeerCapabilities("durable"),
-				contextBudget: { contextWindow: -1, reserveTokens: 2_000 },
-			},
-			{ contextWindow: 16_000 },
-		),
-		16_000,
-	);
-	assert.equal(
-		resolveContextWindow(
-			{
-				...createDefaultPeerCapabilities("durable"),
-				contextBudget: { contextWindow: Number.NaN, reserveTokens: 2_000 },
-			},
-			{ contextWindow: 16_000 },
-		),
-		16_000,
-	);
-	assert.equal(resolveContextWindow(peerWithZeroWindow, undefined), undefined);
-	assert.equal(
-		resolveContextWindow(
-			{
-				...createDefaultPeerCapabilities("durable"),
-				contextBudget: { contextWindow: 32_000, reserveTokens: 2_000 },
-			},
-			{ contextWindow: 16_000 },
-		),
-		32_000,
 	);
 
 	const peerWithReserveOnly: PosthorsePeerCapabilitiesV1 = {
