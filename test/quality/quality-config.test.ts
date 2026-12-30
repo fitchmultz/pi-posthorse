@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseDocument, stringify } from "yaml";
-import { checkWorkflows } from "../../scripts/check-workflows.ts";
+import { checkWorkflows, findExecutable } from "../../scripts/check-workflows.ts";
 import { checkConfiguration } from "../../scripts/config-policy.ts";
 import { objectValue } from "../../scripts/quality-settings.ts";
 import { repository, runCli, changeConfiguration as change } from "../quality-support.ts";
@@ -23,6 +23,11 @@ const REQUIRED_LANES = JSON.stringify([
 	{ os: "ubuntu-26.04", host: "floor", node: "26" },
 	{ os: "ubuntu-26.04", host: "fork", node: "26" },
 ]);
+
+const CANONICAL_QUALIFICATION_IF =
+	"!cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.coverage.result == 'success' && needs.plan.outputs.release == 'true' && (needs.checks.result == 'success' || (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))";
+const LOCKFILE_JQ_RUN =
+	'jq -e \'(.packages | type == "object" and length > 1) and all(.packages | to_entries[] | select(.key != "") | .value; (.resolved | type == "string" and startswith("https://registry.npmjs.org/")) and (.integrity | type == "string" and startswith("sha512-")))\' package-lock.json';
 
 function configurationFixture() {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-config-"));
@@ -47,6 +52,7 @@ function configurationFixture() {
 						{
 							run: 'pm="$(node -p \'require("./package.json").packageManager\')"\n[ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"',
 						},
+						{ run: "npm run check:runtime" },
 					],
 				},
 				resolve: {
@@ -54,6 +60,7 @@ function configurationFixture() {
 					with: { "automation-ref": "${{ inputs.automation-ref }}" },
 				},
 				qualify: {
+					if: "${{ !cancelled() }}",
 					"timeout-minutes": 30,
 					strategy: { matrix: { host: ["official", "fork"] } },
 					steps: [
@@ -65,7 +72,12 @@ function configurationFixture() {
 							},
 						},
 						{
+							if: "matrix.host == 'official'",
 							run: "qualify floor 1.9.0",
+						},
+						{
+							if: "matrix.host == 'fork'",
+							run: 'node automation/scripts/qualify.mjs --runtime-only --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" --host fork --target "$RUNNER_TEMP/fork-package" --output "$RUNNER_TEMP/posthorse-fork"',
 						},
 					],
 				},
@@ -110,7 +122,7 @@ function configurationFixture() {
 				publish: planned("npm-release-qualified.yml"),
 				qualification: {
 					needs: ["plan", "prepare", "coverage", "checks"],
-					if: "!cancelled() && needs.plan.outputs.release == 'true'",
+					if: CANONICAL_QUALIFICATION_IF,
 					"timeout-minutes": 10,
 					steps: [
 						{
@@ -175,6 +187,7 @@ function configurationFixture() {
 							id: "controls-scope",
 							run: 'node scripts/release-quality-scope.ts --event "$EVENT_NAME" --base "$BASE" --head "$HEAD_SHA" --release-source "$RELEASE_SOURCE"',
 						},
+						{ run: LOCKFILE_JQ_RUN },
 						{ run: "npm run check:assets" },
 						{ run: "npm run check:static" },
 						{
@@ -539,6 +552,15 @@ await test("configuration policy enforces typebox alignment, forbidden host dep 
 						peerDependencies: { "@earendil-works/pi-roam": "*" },
 					}),
 				);
+				// Missing roam/plugin.json alongside roam/package.json must be rejected.
+				assert.match(
+					checkConfiguration(project.root)[0] ?? "",
+					/roam\/plugin\.json: missing sibling plugin manifest/u,
+				);
+				writeFileSync(
+					join(project.root, "roam/plugin.json"),
+					JSON.stringify({ name: "posthorse", version: "1.0.0" }),
+				);
 				assert.deepEqual(checkConfiguration(project.root), []);
 
 				change(project.root, "roam/package.json", ["version"], "0.9.0");
@@ -625,7 +647,7 @@ await test("configuration policy validates workflow pinning, release qualificati
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 2, "run"],
+					["jobs", "quality", "steps", 3, "run"],
 					"echo hi",
 				);
 				assert.match(checkConfiguration(project.root)[0] ?? "", /npm run check:assets/u);
@@ -633,13 +655,13 @@ await test("configuration policy validates workflow pinning, release qualificati
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 2, "run"],
+					["jobs", "quality", "steps", 3, "run"],
 					"npm run check:assets",
 				);
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 3, "run"],
+					["jobs", "quality", "steps", 4, "run"],
 					"echo hi",
 				);
 				assert.match(checkConfiguration(project.root)[0] ?? "", /npm run check:static/u);
@@ -647,13 +669,13 @@ await test("configuration policy validates workflow pinning, release qualificati
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 3, "run"],
+					["jobs", "quality", "steps", 4, "run"],
 					"npm run check:static",
 				);
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 4, "if"],
+					["jobs", "quality", "steps", 5, "if"],
 					"always()",
 				);
 				assert.match(
@@ -664,7 +686,7 @@ await test("configuration policy validates workflow pinning, release qualificati
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 4, "if"],
+					["jobs", "quality", "steps", 5, "if"],
 					"steps.controls-scope.outputs.controls-required == 'true'",
 				);
 				change(project.root, QUALIFICATION, ["env", "PI_AUTOMATION_REF"], NEXT_REF);
@@ -674,7 +696,7 @@ await test("configuration policy validates workflow pinning, release qualificati
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 2, "if"],
+					["jobs", "quality", "steps", 3, "if"],
 					"${{ false }}",
 				);
 				assert.match(
@@ -682,13 +704,13 @@ await test("configuration policy validates workflow pinning, release qualificati
 					/npm run check:assets must run unconditionally/u,
 				);
 
-				change(project.root, QUALIFICATION, ["jobs", "quality", "steps", 2], {
+				change(project.root, QUALIFICATION, ["jobs", "quality", "steps", 3], {
 					run: "npm run check:assets",
 				});
 				change(
 					project.root,
 					QUALIFICATION,
-					["jobs", "quality", "steps", 3, "if"],
+					["jobs", "quality", "steps", 4, "if"],
 					"${{ false }}",
 				);
 				assert.match(
@@ -696,7 +718,7 @@ await test("configuration policy validates workflow pinning, release qualificati
 					/npm run check:static must run unconditionally/u,
 				);
 
-				change(project.root, QUALIFICATION, ["jobs", "quality", "steps", 3], {
+				change(project.root, QUALIFICATION, ["jobs", "quality", "steps", 4], {
 					run: "npm run check:static",
 				});
 				change(project.root, QUALIFICATION, ["jobs", "helper"], {
@@ -877,19 +899,26 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 			[
 				QUALIFICATION,
 				["jobs", "quality", "steps", 2, "continue-on-error"],
-				/check:assets must not set continue-on-error/u,
+				/lockfile jq check must not set continue-on-error/u,
 			],
 			[
 				QUALIFICATION,
 				["jobs", "quality", "steps", 3, "continue-on-error"],
-				/check:static must not set continue-on-error/u,
+				/check:assets must not set continue-on-error/u,
 			],
 			[
 				QUALIFICATION,
 				["jobs", "quality", "steps", 4, "continue-on-error"],
+				/check:static must not set continue-on-error/u,
+			],
+			[
+				QUALIFICATION,
+				["jobs", "quality", "steps", 5, "continue-on-error"],
 				/release-quality-controls\.sh must not set continue-on-error/u,
 			],
 			[CI, ["jobs", "qualify", "continue-on-error"], /continue-on-error/u],
+			[CI, ["jobs", "macos", "steps", 3, "continue-on-error"], /continue-on-error/u],
+			[CI, ["jobs", "qualify", "steps", 2, "continue-on-error"], /continue-on-error/u],
 		];
 		for (const [file, path, pattern] of cases) {
 			const project = configurationFixture();
@@ -903,6 +932,45 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 			}
 		}
 	});
+
+	await t.test(
+		"falsy if overrides on ci.yml and release workflows and echoed lockfile jq are rejected",
+		() => {
+			const cases: readonly (readonly [
+				string,
+				readonly (string | number)[],
+				unknown,
+				RegExp,
+			])[] = [
+				[CI, ["jobs", "qualify", "steps", 1, "if"], "${{ false }}", /floor step if guard/u],
+				[CI, ["jobs", "qualify", "steps", 2, "if"], "${{ false }}", /fork step if guard/u],
+				[CI, ["jobs", "macos", "steps", 3, "if"], "${{ false }}", /check:runtime/u],
+				[
+					RELEASE,
+					["jobs", "qualification", "if"],
+					"false && needs.plan.outputs.release == 'true'",
+					/canonical release qualification guard/u,
+				],
+				[
+					QUALIFICATION,
+					["jobs", "quality", "steps", 2, "run"],
+					`echo "${LOCKFILE_JQ_RUN}"`,
+					/lockfile jq registry and sha512 integrity check step/u,
+				],
+			];
+			for (const [file, path, value, pattern] of cases) {
+				const project = configurationFixture();
+				try {
+					change(project.root, file, path, value);
+					const problems = checkConfiguration(project.root);
+					assert.equal(problems.length, 1, problems.join("\n"));
+					assert.match(problems[0] ?? "", pattern);
+				} finally {
+					project.dispose();
+				}
+			}
+		},
+	);
 
 	await t.test("missing or renamed controls-scope step is rejected", () => {
 		const project = configurationFixture();
@@ -1173,7 +1241,11 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 
 	await t.test(
 		"release-qualification.yml lockfile jq check rejects missing resolved, missing integrity, and falsy values",
-		() => {
+		(sub) => {
+			if (findExecutable("jq") === undefined) {
+				sub.skip("jq not available on PATH");
+				return;
+			}
 			const parsed: unknown = parseDocument(
 				readFileSync(join(repository, QUALIFICATION), "utf8"),
 			).toJS();
@@ -1229,20 +1301,58 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 	);
 
 	await t.test(
-		"check:workflows scopes actionlint queue ignore strictly to npm-version.yml",
+		"check:workflows requires actionlint/shellcheck on PATH and scopes queue ignore strictly to npm-version.yml",
+		{ skip: process.platform === "win32" },
 		() => {
 			const project = mkdtempSync(join(tmpdir(), "posthorse-actionlint-"));
 			try {
+				const fakeBin = join(project, "bin");
+				const invocationsLog = join(project, "invocations.log");
+				mkdirSync(fakeBin, { recursive: true });
 				mkdirSync(join(project, ".github/workflows"), { recursive: true });
-				writeFileSync(
-					join(project, ".github/workflows/npm-version.yml"),
-					readFileSync(join(repository, VERSION), "utf8"),
+				writeFileSync(join(project, ".github/workflows/npm-version.yml"), "name: v\n");
+				writeFileSync(join(project, ".github/workflows/ci.yml"), "name: ci\n");
+				writeFileSync(join(fakeBin, "shellcheck"), "#!/bin/sh\nexit 0\n", {
+					mode: 0o755,
+				});
+
+				// Missing actionlint throws instead of falsely returning false.
+				assert.throws(
+					() => checkWorkflows(project, { PATH: fakeBin }),
+					/requires actionlint on PATH/u,
 				);
+
 				writeFileSync(
-					join(project, ".github/workflows/ci.yml"),
-					`name: Bad\non: push\nconcurrency:\n  group: bad\n  queue: max\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`,
+					join(fakeBin, "actionlint"),
+					`#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(invocationsLog)}
+exit 0
+`,
+					{ mode: 0o755 },
 				);
-				assert.equal(checkWorkflows(project), false);
+				assert.equal(checkWorkflows(project, { PATH: fakeBin }), true);
+				const lines = readFileSync(invocationsLog, "utf8").trim().split("\n");
+				assert.equal(lines.length, 2);
+				assert.doesNotMatch(lines[0] ?? "", /-ignore/u);
+				assert.match(lines[0] ?? "", /\.github\/workflows\/ci\.yml/u);
+				assert.match(lines[1] ?? "", /-ignore/u);
+				assert.match(lines[1] ?? "", /\.github\/workflows\/npm-version\.yml/u);
+
+				// Real actionlint check when installed on PATH.
+				if (
+					findExecutable("actionlint") !== undefined &&
+					findExecutable("shellcheck") !== undefined
+				) {
+					writeFileSync(
+						join(project, ".github/workflows/npm-version.yml"),
+						readFileSync(join(repository, VERSION), "utf8"),
+					);
+					writeFileSync(
+						join(project, ".github/workflows/ci.yml"),
+						`name: Bad\non: push\nconcurrency:\n  group: bad\n  queue: max\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`,
+					);
+					assert.equal(checkWorkflows(project), false);
+				}
 			} finally {
 				rmSync(project, { recursive: true, force: true });
 			}

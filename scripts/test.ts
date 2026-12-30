@@ -66,7 +66,13 @@ results.on("error", (error) => {
 	console.error(error);
 	process.exitCode = 1;
 });
-results.on("test:fail", () => {
+results.on("test:fail", (data) => {
+	if (
+		(data.todo !== undefined && data.todo !== false) ||
+		(data.skip !== undefined && data.skip !== false)
+	) {
+		return;
+	}
 	process.exitCode = 1;
 });
 results.on("test:summary", ({ success }) => {

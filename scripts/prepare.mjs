@@ -3,11 +3,11 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire, findPackageJSON } from "node:module";
 import { constants, tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve, basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
 import { build } from "./build.mjs";
-import { isMainModule } from "./main-module.mjs";
+import { canonicalPath, isMainModule } from "./main-module.mjs";
 
 const RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 const SANITIZED_NPM_ENV_KEYS = new Set([
@@ -91,6 +91,24 @@ function readJsonObject(path) {
 
 /**
  * @param {string} cli
+ * @param {string} pkgPath
+ * @param {Record<string, unknown>} pkg
+ * @returns {boolean}
+ */
+function matchesNpmBinEntry(cli, pkgPath, pkg) {
+	const bin = pkg.bin;
+	if (typeof bin === "string") {
+		return canonicalPath(cli) === canonicalPath(resolve(dirname(pkgPath), bin));
+	}
+	if (isRecord(bin) && typeof bin.npm === "string") {
+		return canonicalPath(cli) === canonicalPath(resolve(dirname(pkgPath), bin.npm));
+	}
+	const file = basename(cli).toLowerCase();
+	return file === "npm-cli.js" || file === "npm.js" || file === "npm.mjs" || file === "npm.cjs";
+}
+
+/**
+ * @param {string} cli
  * @returns {boolean}
  */
 function isValidNpmCliPath(cli) {
@@ -106,7 +124,7 @@ function isValidNpmCliPath(cli) {
 			return false;
 		}
 		const pkg = readJsonObject(pkgPath);
-		return pkg?.name === "npm";
+		return pkg !== undefined && pkg.name === "npm" && matchesNpmBinEntry(cli, pkgPath, pkg);
 	} catch {
 		return false;
 	}

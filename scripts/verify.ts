@@ -25,23 +25,48 @@ function getReceivedSignal(): NodeJS.Signals | undefined {
 	return receivedSignal;
 }
 
+function terminateChild(child: ChildProcess, signal: NodeJS.Signals): void {
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return;
+	}
+	const pid = child.pid;
+	if (pid !== undefined && process.platform !== "win32") {
+		try {
+			process.kill(-pid, signal);
+		} catch {
+			// Process group may already be gone.
+		}
+		const timer = setTimeout(() => {
+			if (child.exitCode === null && child.signalCode === null) {
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}, 150);
+		timer.unref();
+		return;
+	}
+	child.kill(signal);
+}
+
 function forwardSignal(signal: NodeJS.Signals): void {
 	receivedSignal = signal;
-	if (
-		activeChild !== undefined &&
-		activeChild.exitCode === null &&
-		activeChild.signalCode === null
-	) {
-		activeChild.kill(signal);
+	if (activeChild !== undefined) {
+		terminateChild(activeChild, signal);
 	}
 }
 
 function runGate(npmCli: string, gate: string): Promise<GateResult> {
 	return new Promise((resolveResult) => {
-		const child = spawn(process.execPath, [npmCli, "run", gate], { stdio: "inherit" });
+		const child = spawn(process.execPath, [npmCli, "run", gate], {
+			stdio: "inherit",
+			detached: process.platform !== "win32",
+		});
 		activeChild = child;
 		if (receivedSignal !== undefined) {
-			child.kill(receivedSignal);
+			terminateChild(child, receivedSignal);
 		}
 		let settled = false;
 		const finish = (result: GateResult): void => {
@@ -84,6 +109,10 @@ try {
 		);
 		if (result.signal !== null) {
 			process.exitCode = signalExitCode(result.signal);
+			break;
+		}
+		if (result.status !== null && result.status >= 129 && result.status <= 159) {
+			process.exitCode = result.status;
 			break;
 		}
 		const signalAfterGate = getReceivedSignal();

@@ -185,7 +185,7 @@ function hasStrictFloatingPromisesOptions(entry: unknown): boolean {
 		opt !== undefined &&
 		opt.ignoreVoid === false &&
 		opt.ignoreIIFE === false &&
-		opt.checkThenables !== false &&
+		opt.checkThenables === true &&
 		isEmptyOrAbsentArray(opt.allowForKnownSafeCalls) &&
 		isEmptyOrAbsentArray(opt.allowForKnownSafePromises)
 	);

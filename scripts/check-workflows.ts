@@ -55,19 +55,41 @@ export function listWorkflowFiles(root: string): readonly string[] {
 		.toSorted();
 }
 
-function runActionlint(root: string, args: readonly string[]): boolean {
+function runActionlint(
+	actionlint: string,
+	root: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv,
+): boolean {
 	try {
-		execFileSync("actionlint", args, { cwd: root, stdio: "inherit" });
+		execFileSync(actionlint, args, { cwd: root, stdio: "inherit", env });
 		return true;
-	} catch {
-		return false;
+	} catch (error) {
+		if (
+			typeof error === "object" &&
+			error !== null &&
+			"status" in error &&
+			typeof error.status === "number" &&
+			error.status !== 0
+		) {
+			return false;
+		}
+		throw error;
 	}
 }
 
-export function checkWorkflows(root: string): boolean {
-	const shellcheck = findExecutable("shellcheck");
+export function checkWorkflows(
+	root: string,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	const shellcheck = findExecutable("shellcheck", env, platform);
 	if (shellcheck === undefined) {
 		throw new Error("check:workflows requires shellcheck on PATH.");
+	}
+	const actionlint = findExecutable("actionlint", env, platform);
+	if (actionlint === undefined) {
+		throw new Error("check:workflows requires actionlint on PATH.");
 	}
 	const files = listWorkflowFiles(root);
 	if (files.length === 0) {
@@ -77,17 +99,16 @@ export function checkWorkflows(root: string): boolean {
 	const otherFiles = files.filter((file) => file !== ".github/workflows/npm-version.yml");
 	let ok = true;
 	if (otherFiles.length > 0) {
-		ok = runActionlint(root, ["-shellcheck", shellcheck, ...otherFiles]) && ok;
+		ok = runActionlint(actionlint, root, ["-shellcheck", shellcheck, ...otherFiles], env) && ok;
 	}
 	if (versionFiles.length > 0) {
 		ok =
-			runActionlint(root, [
-				"-shellcheck",
-				shellcheck,
-				"-ignore",
-				VERSION_QUEUE_IGNORE,
-				...versionFiles,
-			]) && ok;
+			runActionlint(
+				actionlint,
+				root,
+				["-shellcheck", shellcheck, "-ignore", VERSION_QUEUE_IGNORE, ...versionFiles],
+				env,
+			) && ok;
 	}
 	return ok;
 }

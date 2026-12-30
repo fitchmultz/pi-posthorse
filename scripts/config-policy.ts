@@ -1,9 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 import { listWorkflowFiles } from "./check-workflows.ts";
 import { isMainModule } from "./main-module.mjs";
+import { floorProblems } from "./manifest-policy.ts";
 import { objectValue, readObject } from "./quality-settings.ts";
 
 type Configuration = Readonly<Record<string, unknown>>;
@@ -14,16 +15,7 @@ const QUALIFICATION = ".github/workflows/release-qualification.yml";
 const CORE_SHARED_WORKFLOWS = new Set([CI, RELEASE, VERSION]);
 const SHARED_WORKFLOWS = "fitchmultz/.github/.github/workflows/";
 const SHARED_REPO = "fitchmultz/.github";
-const PI_SCOPE = "@earendil-works/";
-const PI_CODING_AGENT = "@earendil-works/pi-coding-agent";
-const REQUIRED_PI_PACKAGES: readonly string[] = [
-	"@earendil-works/pi-ai",
-	PI_CODING_AGENT,
-	"@earendil-works/pi-tui",
-];
-const EXPECTED_NODE_ENGINE = ">=24 <25 || >=26.13.1";
 const ACTION_SHA_REF = /@[a-f0-9]{40}$/u;
-const EXACT_SEMVER = /^\d+\.\d+\.\d+$/u;
 const CONTROLS_GUARD = "steps.controls-scope.outputs.controls-required == 'true'";
 const FLOOR_COMMAND = /^qualify\s+floor\s+1\.9\.0(?:\s|&|;|\||$)/u;
 const SCOPE_COMMAND = /^node\s+scripts\/release-quality-scope\.ts(?:\s|$)/u;
@@ -45,6 +37,9 @@ const EXPECTED_RELEASE_CI_INPUTS = {
 	"official-version": "${{ needs.plan.outputs.official-version }}",
 	"fork-ref": "${{ needs.plan.outputs.fork-ref }}",
 } as const;
+
+const EXPECTED_QUALIFICATION_IF =
+	"!cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.coverage.result == 'success' && needs.plan.outputs.release == 'true' && (needs.checks.result == 'success' || (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))";
 
 const EXPECTED_QUALIFY_BIND_ENV = {
 	SOURCE_REF: "${{ needs.plan.outputs.source }}",
@@ -82,6 +77,28 @@ function continueOnErrorProblems(target: unknown, path: string): string[] {
 	return value === undefined || value === false
 		? []
 		: [`${path}.continue-on-error must not be enabled`];
+}
+function workflowContinueOnErrorProblems(config: Configuration, file: string): string[] {
+	const problems: string[] = [];
+	for (const [name, job] of jobEntries(config)) {
+		problems.push(...continueOnErrorProblems(job, `${file}:jobs.${name}`));
+		for (const [index, step] of stepEntries(job)) {
+			problems.push(...continueOnErrorProblems(step, `${file}:jobs.${name}.steps[${index}]`));
+		}
+	}
+	return problems;
+}
+function normalizedActiveRun(run: unknown): string {
+	if (typeof run !== "string") {
+		return "";
+	}
+	return run
+		.split(/\r?\n/u)
+		.map((line) => line.replace(/#.*$/u, "").trim())
+		.filter((line) => line.length > 0)
+		.join(" ")
+		.replace(/\s+/gu, " ")
+		.trim();
 }
 function timeoutProblems(job: unknown, path: string): string[] {
 	const value = field(job, "timeout-minutes");
@@ -267,6 +284,34 @@ function controlsScopeStepProblems(qualitySteps: readonly unknown[]): string[] {
 	}
 	return problems;
 }
+function isLockfileRegistryStep(step: unknown): boolean {
+	const active = normalizedActiveRun(field(step, "run"));
+	return (
+		/^jq -e '.*' package-lock\.json$/u.test(active) &&
+		active.includes('type == "object" and length > 1') &&
+		active.includes('select(.key != "")') &&
+		active.includes('startswith("https://registry.npmjs.org/")') &&
+		active.includes('startswith("sha512-")')
+	);
+}
+function lockfileStepProblems(qualitySteps: readonly unknown[]): string[] {
+	const lockSteps = qualitySteps.filter(isLockfileRegistryStep);
+	if (lockSteps.length === 0) {
+		return [
+			`${QUALIFICATION}: must retain a lockfile jq registry and sha512 integrity check step`,
+		];
+	}
+	const problems: string[] = [];
+	if (!lockSteps.some((step) => field(step, "if") === undefined)) {
+		problems.push(
+			`${QUALIFICATION}: lockfile jq check must run unconditionally without an if guard`,
+		);
+	}
+	if (lockSteps.some(stepAllowsContinueOnError)) {
+		problems.push(`${QUALIFICATION}: lockfile jq check must not set continue-on-error`);
+	}
+	return problems;
+}
 function releaseQualificationProblems(config: Configuration): string[] {
 	const problems = hardcodedAutomationRefProblems(
 		config,
@@ -286,7 +331,10 @@ function releaseQualificationProblems(config: Configuration): string[] {
 		...timeoutProblems(qualityJob, `${QUALIFICATION}:jobs.quality`),
 	);
 	const qualitySteps = stepEntries(qualityJob).map(([, step]) => step);
-	problems.push(...controlsScopeStepProblems(qualitySteps));
+	problems.push(
+		...controlsScopeStepProblems(qualitySteps),
+		...lockfileStepProblems(qualitySteps),
+	);
 	for (const command of ["npm run check:assets", "npm run check:static"] as const) {
 		const matchingSteps = qualitySteps.filter((step) => stepRunsCommand(step, command));
 		if (matchingSteps.length === 0) {
@@ -383,38 +431,36 @@ function hasDownloadArtifact(steps: readonly unknown[], name: string): boolean {
 	});
 }
 function isObservationStep(step: unknown): boolean {
-	const run = field(step, "run");
-	if (typeof run !== "string") {
-		return false;
-	}
-	return [
-		"jq -e",
-		".hosts.official.observation",
-		".hosts.fork.observation",
-		"new_context",
-		"get_context_remaining",
-		"notes",
-		"history",
-		"new-context",
-		"rollover",
-		"$RUNNER_TEMP/npm-candidate/release.json",
-	].every((token) => run.includes(token));
+	const active = normalizedActiveRun(field(step, "run"));
+	return (
+		active.startsWith("jq -e '") &&
+		[
+			".hosts.official.observation",
+			".hosts.fork.observation",
+			"new_context",
+			"get_context_remaining",
+			"notes",
+			"history",
+			"new-context",
+			"rollover",
+			'"$RUNNER_TEMP/npm-candidate/release.json"',
+		].every((token) => active.includes(token))
+	);
 }
 function isQualifyBindStep(step: unknown): boolean {
-	const run = field(step, "run");
-	if (typeof run !== "string") {
-		return false;
-	}
-	return [
-		"node automation/scripts/npm-release.mjs qualify",
-		'--artifact "$RUNNER_TEMP/npm-candidate"',
-		'--fork "$RUNNER_TEMP/fork-package"',
-		'--source-ref "$SOURCE_REF"',
-		'--release-source "$RELEASE_SOURCE"',
-		'--official-version "$OFFICIAL_VERSION"',
-		'--fork-ref "$FORK_REF"',
-		'--output "$RUNNER_TEMP/npm-release-qualification"',
-	].every((token) => run.includes(token));
+	const active = normalizedActiveRun(field(step, "run"));
+	return (
+		active.startsWith("node automation/scripts/npm-release.mjs qualify ") &&
+		[
+			'--artifact "$RUNNER_TEMP/npm-candidate"',
+			'--fork "$RUNNER_TEMP/fork-package"',
+			'--source-ref "$SOURCE_REF"',
+			'--release-source "$RELEASE_SOURCE"',
+			'--official-version "$OFFICIAL_VERSION"',
+			'--fork-ref "$FORK_REF"',
+			'--output "$RUNNER_TEMP/npm-release-qualification"',
+		].every((token) => active.includes(token))
+	);
 }
 function releaseQualificationStepsProblems(steps: readonly unknown[], path: string): string[] {
 	const problems: string[] = [];
@@ -493,11 +539,10 @@ function releaseQualificationJobProblems(config: Configuration): string[] {
 		}
 	}
 	const condition = field(job, "if");
-	if (
-		typeof condition !== "string" ||
-		!condition.includes("needs.plan.outputs.release == 'true'")
-	) {
-		problems.push(`${path}.if must gate on needs.plan.outputs.release == 'true'`);
+	const normalizedIf =
+		typeof condition === "string" ? condition.replace(/\s+/gu, " ").trim() : "";
+	if (normalizedIf !== EXPECTED_QUALIFICATION_IF) {
+		problems.push(`${path}.if must match the canonical release qualification guard`);
 	}
 	const steps = stepEntries(job).map(([, step]) => step);
 	problems.push(...releaseQualificationStepsProblems(steps, path));
@@ -577,40 +622,88 @@ function ciMacosProblems(ci: Configuration): string[] {
 		return [];
 	}
 	const path = `${CI}:jobs.macos`;
-	const problems = [...continueOnErrorProblems(macos, path), ...timeoutProblems(macos, path)];
+	const problems = timeoutProblems(macos, path);
+	if (field(macos, "if") !== undefined) {
+		problems.push(`${path} must run unconditionally without an if guard`);
+	}
 	const steps = stepEntries(macos).map(([, step]) => step);
-	const checksSource = steps.some((step) =>
-		runsUncommentedPattern(field(step, "run"), /git rev-parse HEAD/u),
+	const checksSource = steps.some(
+		(step) =>
+			field(step, "if") === undefined &&
+			runsUncommentedPattern(field(step, "run"), /git rev-parse HEAD/u),
 	);
 	if (!checksSource) {
-		problems.push(`${path} must verify candidate source commit`);
+		problems.push(`${path} must unconditionally verify candidate source commit`);
 	}
-	const selectsNpm = steps.some((step) =>
-		runsUncommentedPattern(field(step, "run"), /packageManager/u),
+	const selectsNpm = steps.some(
+		(step) =>
+			field(step, "if") === undefined &&
+			runsUncommentedPattern(field(step, "run"), /packageManager/u),
 	);
 	if (!selectsNpm) {
-		problems.push(`${path} must select package.json packageManager npm version`);
+		problems.push(
+			`${path} must unconditionally select package.json packageManager npm version`,
+		);
+	}
+	const runsRuntime = steps.some(
+		(step) => field(step, "if") === undefined && stepRunsCommand(step, "npm run check:runtime"),
+	);
+	if (!runsRuntime) {
+		problems.push(`${path} must unconditionally run npm run check:runtime`);
+	}
+	return problems;
+}
+function isForkQualifyStep(step: unknown): boolean {
+	const active = normalizedActiveRun(field(step, "run"));
+	return (
+		active.startsWith("node automation/scripts/qualify.mjs ") && active.includes("--host fork")
+	);
+}
+function ciQualifyStepsProblems(qualify: unknown): string[] {
+	const problems: string[] = [];
+	const qualifySteps = stepEntries(qualify).map(([, step]) => step);
+	const floorSteps = qualifySteps.filter((step) =>
+		runsUncommentedPattern(field(step, "run"), FLOOR_COMMAND),
+	);
+	if (floorSteps.length === 0) {
+		problems.push(`${CI}:jobs.qualify must retain the qualify floor 1.9.0 step`);
+	} else if (
+		!floorSteps.some((step) => {
+			const cond = field(step, "if");
+			return cond === undefined || cond === "matrix.host == 'official'";
+		})
+	) {
+		problems.push(
+			`${CI}:jobs.qualify floor step if guard must be omitted or matrix.host == 'official'`,
+		);
+	}
+	const forkSteps = qualifySteps.filter(isForkQualifyStep);
+	if (forkSteps.length === 0) {
+		problems.push(`${CI}:jobs.qualify must retain the fork qualification step`);
+	} else if (
+		!forkSteps.some((step) => {
+			const cond = field(step, "if");
+			return cond === undefined || cond === "matrix.host == 'fork'";
+		})
+	) {
+		problems.push(
+			`${CI}:jobs.qualify fork step if guard must be omitted or matrix.host == 'fork'`,
+		);
 	}
 	return problems;
 }
 function ciQualifyProblems(ci: Configuration): string[] {
-	const problems: string[] = [
-		...continueOnErrorProblems(field(ci, "jobs", "quality"), `${CI}:jobs.quality`),
-		...continueOnErrorProblems(field(ci, "jobs", "resolve"), `${CI}:jobs.resolve`),
-		...ciMacosProblems(ci),
-	];
+	const problems: string[] = [...workflowContinueOnErrorProblems(ci, CI), ...ciMacosProblems(ci)];
 	const receipt = field(ci, "jobs", "receipt");
 	if (objectValue(receipt)) {
-		problems.push(
-			...continueOnErrorProblems(receipt, `${CI}:jobs.receipt`),
-			...timeoutProblems(receipt, `${CI}:jobs.receipt`),
-		);
+		problems.push(...timeoutProblems(receipt, `${CI}:jobs.receipt`));
 	}
 	const qualify = field(ci, "jobs", "qualify");
-	problems.push(
-		...continueOnErrorProblems(qualify, `${CI}:jobs.qualify`),
-		...timeoutProblems(qualify, `${CI}:jobs.qualify`),
-	);
+	problems.push(...timeoutProblems(qualify, `${CI}:jobs.qualify`));
+	const qualifyIf = field(qualify, "if");
+	if (qualifyIf !== undefined && qualifyIf !== "${{ !cancelled() }}") {
+		problems.push(`${CI}:jobs.qualify.if must not override the required qualification guard`);
+	}
 	const hosts = field(qualify, "strategy", "matrix", "host");
 	if (!Array.isArray(hosts) || !hosts.includes("official") || !hosts.includes("fork")) {
 		problems.push(`${CI}:jobs.qualify.strategy.matrix.host must include official and fork`);
@@ -625,311 +718,8 @@ function ciQualifyProblems(ci: Configuration): string[] {
 			}
 		}
 	}
-	const floorSteps = stepEntries(qualify)
-		.map(([, step]) => step)
-		.filter((step) => runsUncommentedPattern(field(step, "run"), FLOOR_COMMAND));
-	if (floorSteps.length === 0) {
-		problems.push(`${CI}:jobs.qualify must retain the qualify floor 1.9.0 step`);
-	} else if (floorSteps.some(stepAllowsContinueOnError)) {
-		problems.push(`${CI}:jobs.qualify floor step must not set continue-on-error`);
-	}
+	problems.push(...ciQualifyStepsProblems(qualify));
 	return problems;
-}
-function isHostProvidedPackage(name: string): boolean {
-	return name.startsWith(PI_SCOPE) || name === "typebox";
-}
-function forbiddenHostDepsProblems(manifest: Configuration, file: string): string[] {
-	const problems: string[] = [];
-	for (const section of ["dependencies", "optionalDependencies"] as const) {
-		const deps = field(manifest, section);
-		if (!objectValue(deps)) {
-			continue;
-		}
-		for (const name of Object.keys(deps).toSorted()) {
-			if (isHostProvidedPackage(name)) {
-				problems.push(
-					`${file}:${section}.${name}: host-provided package must not be declared in ${section}`,
-				);
-			}
-		}
-	}
-	for (const section of ["bundledDependencies", "bundleDependencies"] as const) {
-		const bundled = field(manifest, section);
-		if (!Array.isArray(bundled)) {
-			continue;
-		}
-		for (const entry of bundled) {
-			if (typeof entry === "string" && isHostProvidedPackage(entry)) {
-				problems.push(
-					`${file}:${section}: host-provided package ${JSON.stringify(entry)} must not be bundled`,
-				);
-			}
-		}
-	}
-	return problems;
-}
-function piPackageNames(section: unknown): readonly string[] {
-	const declared = objectValue(section)
-		? Object.keys(section).filter((name) => name.startsWith(PI_SCOPE))
-		: [];
-	return [...new Set([...REQUIRED_PI_PACKAGES, ...declared])].toSorted();
-}
-function piPeerProblems(manifest: Configuration): string[] {
-	const peers = field(manifest, "peerDependencies");
-	const peerMeta = field(manifest, "peerDependenciesMeta");
-	const problems: string[] = [];
-	for (const name of piPackageNames(peers)) {
-		problems.push(
-			...mismatch(
-				`package.json:peerDependencies.${name} (Pi peers must use wildcard "*")`,
-				field(peers, name),
-				"*",
-			),
-			...mismatch(
-				`package.json:peerDependenciesMeta.${name}.optional (Pi peers must be optional)`,
-				field(peerMeta, name, "optional"),
-				true,
-			),
-		);
-	}
-	return problems;
-}
-function typeboxProblems(root: string, manifest: Configuration): string[] {
-	const peers = field(manifest, "peerDependencies");
-	const peerMeta = field(manifest, "peerDependenciesMeta");
-	const devDeps = field(manifest, "devDependencies");
-	const peerTypebox = field(peers, "typebox");
-	const devTypebox = field(devDeps, "typebox");
-	const metaTypebox = field(peerMeta, "typebox");
-	const problems: string[] = [];
-	if (peerTypebox !== undefined || devTypebox !== undefined || metaTypebox !== undefined) {
-		problems.push(
-			...mismatch(
-				'package.json:peerDependencies.typebox (typebox peer must use wildcard "*")',
-				peerTypebox,
-				"*",
-			),
-			...mismatch(
-				"package.json:peerDependenciesMeta.typebox.optional (typebox peer must be optional)",
-				field(peerMeta, "typebox", "optional"),
-				true,
-			),
-		);
-	}
-	if (devTypebox !== undefined) {
-		const lockPath = resolve(root, "package-lock.json");
-		if (!existsSync(lockPath)) {
-			problems.push(
-				"package-lock.json: required to verify package.json:devDependencies.typebox alignment",
-			);
-			return problems;
-		}
-		const lock = readObject(lockPath);
-		const lockedTypebox = field(
-			lock,
-			"packages",
-			`node_modules/${PI_CODING_AGENT}`,
-			"dependencies",
-			"typebox",
-		);
-		if (typeof lockedTypebox !== "string") {
-			problems.push(
-				`package-lock.json: expected packages["node_modules/${PI_CODING_AGENT}"].dependencies.typebox`,
-			);
-		} else {
-			problems.push(
-				...mismatch(
-					`package.json:devDependencies.typebox (match ${PI_CODING_AGENT}'s locked typebox)`,
-					devTypebox,
-					lockedTypebox,
-				),
-			);
-		}
-	}
-	return problems;
-}
-function esbuildPinProblems(root: string, manifest: Configuration): string[] {
-	const esbuild = field(manifest, "devDependencies", "esbuild");
-	if (typeof esbuild !== "string" || !EXACT_SEMVER.test(esbuild)) {
-		return ["package.json:devDependencies.esbuild must declare an exact x.y.z version pin"];
-	}
-	const lockPath = resolve(root, "package-lock.json");
-	if (!existsSync(lockPath)) {
-		return [];
-	}
-	const lock = readObject(lockPath);
-	const lockedEsbuild = field(lock, "packages", "node_modules/esbuild", "version");
-	if (lockedEsbuild === undefined) {
-		return [];
-	}
-	if (typeof lockedEsbuild !== "string") {
-		return ['package-lock.json: expected string packages["node_modules/esbuild"].version'];
-	}
-	return mismatch(
-		"package.json:devDependencies.esbuild (match locked esbuild version)",
-		esbuild,
-		lockedEsbuild,
-	);
-}
-function piDevCohortProblems(manifest: Configuration, version: string): string[] {
-	const devDeps = field(manifest, "devDependencies");
-	const problems: string[] = [];
-	for (const name of piPackageNames(devDeps)) {
-		// Elanor's UI packages ship independently of the Pi release train.
-		if (name === PI_CODING_AGENT || name.startsWith("@earendil-works/elanor-")) {
-			continue;
-		}
-		problems.push(
-			...mismatch(
-				`package.json:devDependencies.${name} (use ${PI_CODING_AGENT}'s support-floor baseline)`,
-				field(devDeps, name),
-				version,
-			),
-		);
-	}
-	return problems;
-}
-function pluginPiNames(manifest: Configuration): readonly string[] {
-	const peers = field(manifest, "peerDependencies");
-	const devDeps = field(manifest, "devDependencies");
-	const names = new Set<string>();
-	for (const section of [peers, devDeps]) {
-		if (!objectValue(section)) {
-			continue;
-		}
-		for (const name of Object.keys(section)) {
-			if (name.startsWith(PI_SCOPE) && !name.startsWith("@earendil-works/elanor-")) {
-				names.add(name);
-			}
-		}
-	}
-	return [...names].toSorted();
-}
-function pluginTypeboxProblems(
-	pluginFile: string,
-	pluginManifest: Configuration,
-	rootManifest: Configuration,
-): string[] {
-	const peerTypebox = field(pluginManifest, "peerDependencies", "typebox");
-	const devTypebox = field(pluginManifest, "devDependencies", "typebox");
-	if (peerTypebox === undefined && devTypebox === undefined) {
-		return [];
-	}
-	const problems = mismatch(
-		`${pluginFile}:peerDependencies.typebox (typebox peer must use wildcard "*")`,
-		peerTypebox,
-		"*",
-	);
-	const rootDevTypebox = field(rootManifest, "devDependencies", "typebox");
-	if (devTypebox !== undefined) {
-		if (typeof rootDevTypebox === "string") {
-			problems.push(
-				...mismatch(
-					`${pluginFile}:devDependencies.typebox (match root package.json typebox)`,
-					devTypebox,
-					rootDevTypebox,
-				),
-			);
-		} else {
-			problems.push(
-				`${pluginFile}:devDependencies.typebox must not declare typebox when root package.json does not`,
-			);
-		}
-	}
-	return problems;
-}
-function chordPluginProblems(
-	root: string,
-	manifest: Configuration,
-	baseline: string | undefined,
-): string[] {
-	const plugins = field(manifest, "chord", "plugins");
-	if (!Array.isArray(plugins)) {
-		return [];
-	}
-	const problems: string[] = [];
-	for (const plugin of plugins) {
-		if (typeof plugin !== "string" || plugin.length === 0) {
-			continue;
-		}
-		const pluginFile = `${plugin}/package.json`;
-		const pluginPath = resolve(root, pluginFile);
-		if (!existsSync(pluginPath)) {
-			continue;
-		}
-		const pluginManifest = readObject(pluginPath);
-		if (typeof manifest.version === "string") {
-			problems.push(
-				...mismatch(
-					`${pluginFile}:version (match root package.json version)`,
-					pluginManifest.version,
-					manifest.version,
-				),
-			);
-			const metaFile = `${plugin}/plugin.json`;
-			const metaPath = resolve(root, metaFile);
-			if (existsSync(metaPath)) {
-				problems.push(
-					...mismatch(
-						`${metaFile}:version (match root package.json version)`,
-						readObject(metaPath).version,
-						manifest.version,
-					),
-				);
-			}
-		}
-		problems.push(
-			...forbiddenHostDepsProblems(pluginManifest, pluginFile),
-			...pluginTypeboxProblems(pluginFile, pluginManifest, manifest),
-		);
-		const peers = field(pluginManifest, "peerDependencies");
-		const devDeps = field(pluginManifest, "devDependencies");
-		for (const name of pluginPiNames(pluginManifest)) {
-			problems.push(
-				...mismatch(
-					`${pluginFile}:peerDependencies.${name} (Pi peers must use wildcard "*")`,
-					field(peers, name),
-					"*",
-				),
-			);
-			if (baseline !== undefined) {
-				problems.push(
-					...mismatch(
-						`${pluginFile}:devDependencies.${name} (use ${PI_CODING_AGENT}'s support-floor baseline)`,
-						field(devDeps, name),
-						baseline,
-					),
-				);
-			}
-		}
-	}
-	return problems;
-}
-function floorProblems(root: string, manifest: Configuration): string[] {
-	const problems = [
-		...mismatch(
-			"package.json:engines.node (preserve permissive Node 24 range and >=26.13.1 floor)",
-			field(manifest, "engines", "node"),
-			EXPECTED_NODE_ENGINE,
-		),
-		...esbuildPinProblems(root, manifest),
-		...forbiddenHostDepsProblems(manifest, "package.json"),
-		...piPeerProblems(manifest),
-		...typeboxProblems(root, manifest),
-	];
-	const baseline = field(manifest, "devDependencies", PI_CODING_AGENT);
-	if (typeof baseline !== "string" || !EXACT_SEMVER.test(baseline)) {
-		return [
-			...problems,
-			`package.json:devDependencies.${PI_CODING_AGENT} must declare the exact x.y.z Pi support-floor baseline`,
-			...chordPluginProblems(root, manifest, undefined),
-		];
-	}
-	return [
-		...problems,
-		...piDevCohortProblems(manifest, baseline),
-		...chordPluginProblems(root, manifest, baseline),
-	];
 }
 /** Validate shared @main reusable-workflow refs, dynamic automation checkouts, and Pi support floors. */
 export function checkConfiguration(root: string): readonly string[] {

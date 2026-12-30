@@ -254,6 +254,20 @@ async function recoverAfterSwapFailure(backup, outdir, renameDir, swapError) {
 	}
 }
 
+class BuildSignalError extends Error {
+	/** @type {NodeJS.Signals} */
+	signal;
+
+	/**
+	 * @param {NodeJS.Signals} signal
+	 */
+	constructor(signal) {
+		super(`Build interrupted by ${signal}`);
+		this.name = "BuildSignalError";
+		this.signal = signal;
+	}
+}
+
 /**
  * @param {string} staging
  * @param {string} outdir
@@ -266,25 +280,47 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 		? join(root, `.dist-previous-${process.pid}-${Date.now()}`)
 		: undefined;
 	let swapped = false;
+	/** @type {NodeJS.Signals | undefined} */
+	let interruptedSignal;
+	/** @type {((error: Error) => void) | undefined} */
+	let rejectOnSignal;
+	const signalPromise = new Promise((_, reject) => {
+		rejectOnSignal = reject;
+	});
+	signalPromise.catch(() => {
+		// Handled if swap completes normally or via interruptedSignal.
+	});
 	/** @param {NodeJS.Signals} signal */
 	const onSignal = (signal) => {
+		if (interruptedSignal !== undefined) {
+			return;
+		}
+		interruptedSignal = signal;
 		if (!swapped && backup !== undefined && !existsSync(outdir) && existsSync(backup)) {
 			try {
 				renameSync(backup, outdir);
 			} catch {
-				// Best-effort synchronous restore before exiting on signal.
+				// Best-effort synchronous restore before unwinding.
 			}
 		}
-		process.exit(128 + constants.signals[signal]);
+		rejectOnSignal?.(new BuildSignalError(signal));
 	};
 	process.once("SIGINT", onSignal);
 	process.once("SIGTERM", onSignal);
 	try {
 		if (backup !== undefined) {
-			await renameDir(outdir, backup);
+			const backupRename = renameDir(outdir, backup);
+			backupRename.catch(() => {
+				// Ignored if interrupted by signal; handled by Promise.race below.
+			});
+			await Promise.race([backupRename, signalPromise]);
 		}
 		try {
-			await renameDir(staging, outdir);
+			const swapRename = renameDir(staging, outdir);
+			swapRename.catch(() => {
+				// Ignored if interrupted by signal; handled by Promise.race below.
+			});
+			await Promise.race([swapRename, signalPromise]);
 			swapped = true;
 		} catch (error) {
 			if (backup !== undefined) {
@@ -339,5 +375,13 @@ export async function build(esbuild, root = join(import.meta.dirname, ".."), ren
 }
 
 if (isMainModule(import.meta.url)) {
-	await build(await import("esbuild"));
+	try {
+		await build(await import("esbuild"));
+	} catch (error) {
+		if (error instanceof BuildSignalError) {
+			process.exitCode = 128 + constants.signals[error.signal];
+		} else {
+			throw error;
+		}
+	}
 }

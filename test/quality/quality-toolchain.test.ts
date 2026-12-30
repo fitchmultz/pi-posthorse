@@ -638,6 +638,67 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 			);
 		},
 	);
+
+	await t.test(
+		"SIGTERM during swap restores previous dist AND cleans up .dist-staging-* without bypassing finally",
+		{ skip: process.platform === "win32" },
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-build-sigterm-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(root, "index.ts"), "export const next = 2;\n");
+			mkdirSync(join(root, "dist"));
+			writeFileSync(join(root, "dist/index.js"), "export const previous = true;\n");
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`import { rename } from "node:fs/promises";
+import { build } from ${JSON.stringify(pathToFileURL(join(repository, "scripts/build.mjs")).href)};
+import * as esbuild from "esbuild";
+let step = 0;
+let hold;
+try {
+	await build(esbuild, ${JSON.stringify(root)}, async (oldPath, newPath) => {
+		step++;
+		if (step === 2) {
+			process.kill(process.pid, "SIGTERM");
+			await new Promise((resolve) => {
+				hold = setTimeout(resolve, 5000);
+			});
+		}
+		await rename(oldPath, newPath);
+	});
+} catch (error) {
+	if (error && typeof error === "object" && "signal" in error && error.signal === "SIGTERM") {
+		process.exitCode = 143;
+	} else {
+		throw error;
+	}
+} finally {
+	clearTimeout(hold);
+	await esbuild.stop();
+}`,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.status, 143, result.stderr);
+			assert.equal(
+				readFileSync(join(root, "dist/index.js"), "utf8"),
+				"export const previous = true;\n",
+			);
+			assert.deepEqual(
+				readdirSync(root).filter((n) => n.startsWith(".dist-")),
+				[],
+			);
+		},
+	);
 });
 
 await test("prepare isolates npm_config_* env, validates npm_execpath and esbuild version, falls back on broken local compiler, and cleans up on SIGTERM", async (t) => {
@@ -656,7 +717,7 @@ await test("prepare isolates npm_config_* env, validates npm_execpath and esbuil
 			const stopLog = join(root, "stop.json");
 			writeFileSync(
 				join(root, "package.json"),
-				JSON.stringify({ name: "npm", version: "12.2.3" }),
+				JSON.stringify({ name: "npm", version: "12.2.3", bin: { npm: "fake-npm.mjs" } }),
 			);
 			const fakeNpm = join(root, "fake-npm.mjs");
 			writeFileSync(
@@ -728,7 +789,7 @@ writeFileSync(
 		t.after(() => rmSync(root, { recursive: true, force: true }));
 		writeFileSync(
 			join(root, "package.json"),
-			JSON.stringify({ name: "npm", version: "12.2.3" }),
+			JSON.stringify({ name: "npm", version: "12.2.3", bin: { npm: "fake-npm.mjs" } }),
 		);
 		const fakeNpm = join(root, "fake-npm.mjs");
 		writeFileSync(
@@ -781,7 +842,7 @@ writeFileSync(join(pkgDir, "index.cjs"), "exports.version = '0.0.0'; exports.bui
 			t.after(() => rmSync(root, { recursive: true, force: true }));
 			writeFileSync(
 				join(root, "package.json"),
-				JSON.stringify({ name: "npm", version: "12.2.3" }),
+				JSON.stringify({ name: "npm", version: "12.2.3", bin: { npm: "fake-npm.mjs" } }),
 			);
 			const fakeNpm = join(root, "fake-npm.mjs");
 			writeFileSync(
@@ -834,6 +895,24 @@ writeFileSync(join(pkgDir, "index.cjs"), "exports.version = " + JSON.stringify($
 			writeFileSync(pnpmCli, "");
 			assert.equal(isValidNpmCli(pnpmCli), false);
 
+			// npm's own npx-cli.js must be rejected while bin.npm (npm-cli.js) is accepted.
+			const npmDir = join(root, "npm-pkg");
+			mkdirSync(join(npmDir, "bin"), { recursive: true });
+			writeFileSync(
+				join(npmDir, "package.json"),
+				JSON.stringify({
+					name: "npm",
+					version: "12.2.3",
+					bin: { npm: "bin/npm-cli.js", npx: "bin/npx-cli.js" },
+				}),
+			);
+			const npmCli = join(npmDir, "bin", "npm-cli.js");
+			const npxCli = join(npmDir, "bin", "npx-cli.js");
+			writeFileSync(npmCli, "");
+			writeFileSync(npxCli, "");
+			assert.equal(isValidNpmCli(npmCli), true);
+			assert.equal(isValidNpmCli(npxCli), false);
+
 			const spacePrefix = "C:\\Users\\John Doe\\Temp\\posthorse-build-1";
 			const winFallback = resolveNpmInvocation(
 				["install", "--prefix", spacePrefix],
@@ -866,7 +945,7 @@ writeFileSync(join(pkgDir, "index.cjs"), "exports.version = " + JSON.stringify($
 			const prefixFile = join(root, "prefix.txt");
 			writeFileSync(
 				join(root, "package.json"),
-				JSON.stringify({ name: "npm", version: "12.2.3" }),
+				JSON.stringify({ name: "npm", version: "12.2.3", bin: { npm: "fake-npm.mjs" } }),
 			);
 			const fakeNpm = join(root, "fake-npm.mjs");
 			writeFileSync(
@@ -911,18 +990,24 @@ await test("verify stops early on SIGTERM/SIGKILL, forwards direct signals, and 
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const logPath = join(root, "gates.log");
 	const pidPath = join(root, "child.pid");
+	const grandchildPath = join(root, "grandchild.pid");
 	const fakeNpm = join(root, "fake-npm.mjs");
 	writeFileSync(
 		fakeNpm,
-		`import { appendFileSync, writeFileSync } from "node:fs";
+		`import { spawn } from "node:child_process";
+import { appendFileSync, writeFileSync } from "node:fs";
 const gate = process.argv[3];
 appendFileSync(${JSON.stringify(logPath)}, gate + "\\n");
 if (gate === "sigterm") {
 	process.kill(process.pid, "SIGTERM");
 } else if (gate === "sigkill") {
 	process.kill(process.pid, "SIGKILL");
+} else if (gate === "exit137") {
+	process.exit(137);
 } else if (gate === "kill-parent") {
 	writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+	const grand = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"]);
+	writeFileSync(${JSON.stringify(grandchildPath)}, String(grand.pid));
 	process.kill(process.ppid, "SIGTERM");
 	setTimeout(() => {}, 30_000);
 } else if (gate === "fail") {
@@ -973,7 +1058,22 @@ if (gate === "sigterm") {
 	);
 
 	await t.test(
-		"forwards direct SIGTERM to child without orphaning",
+		"aborts immediately when child forwards signal exit code 137",
+		{ skip: process.platform === "win32" },
+		() => {
+			writeFileSync(logPath, "");
+			const result = spawnSync(
+				process.execPath,
+				[join(repository, "scripts/verify.ts"), "exit137", "after"],
+				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
+			);
+			assert.equal(result.status, 137);
+			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["exit137"]);
+		},
+	);
+
+	await t.test(
+		"forwards direct SIGTERM to entire child process group without orphaning grandchildren",
 		{ skip: process.platform === "win32" },
 		() => {
 			writeFileSync(logPath, "");
@@ -984,7 +1084,9 @@ if (gate === "sigterm") {
 			);
 			assert.equal(result.status, 143);
 			const childPid = Number(readFileSync(pidPath, "utf8"));
+			const grandPid = Number(readFileSync(grandchildPath, "utf8"));
 			assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+			assert.throws(() => process.kill(grandPid, 0), { code: "ESRCH" });
 			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["kill-parent"]);
 		},
 	);
@@ -1031,6 +1133,18 @@ await test("test runner rejects unowned, noncanonical test files, and extra CLI 
 	);
 	assert.equal(extra.status, 1);
 	assert.match(extra.stderr, /Unexpected extra arguments: extra/u);
+
+	// { todo: true } failing tests must exit 0 matching native node --test.
+	symlinkSync(join(repository, "test/pi-loader.ts"), join(root, "test/pi-loader.ts"));
+	writeFileSync(
+		join(root, "test/static/ok.test.ts"),
+		'import { test } from "node:test";\ntest("planned failure", { todo: true }, () => { throw new Error("todo"); });\n',
+	);
+	const todoRun = spawnSync(process.execPath, [join(repository, "scripts/test.ts"), "static"], {
+		cwd: root,
+		encoding: "utf8",
+	});
+	assert.equal(todoRun.status, 0, todoRun.stderr);
 });
 
 await test("isMainModule handles missing argv and symlinks, and no CLI script relies on bare import.meta.main", (t) => {

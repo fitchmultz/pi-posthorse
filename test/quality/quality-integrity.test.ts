@@ -231,7 +231,7 @@ await test("native JSONC lint config can add strict rules without weakening gate
 			".oxlintrc.json:rules.typescript/no-unsafe-type-assertion must be error",
 		]);
 
-		// Weakened rule options at root must be rejected.
+		// Weakened rule options at root must be rejected (including omitted checkThenables).
 		config.rules = {
 			...strictRules,
 			complexity: ["error", { max: 999, variant: "modified" }],
@@ -239,7 +239,7 @@ await test("native JSONC lint config can add strict rules without weakening gate
 			"max-params": ["error", { max: 20 }],
 			"max-lines": ["error", { max: 99999 }],
 			eqeqeq: ["error", "smart"],
-			"typescript/no-floating-promises": ["error", { ignoreVoid: true, ignoreIIFE: true }],
+			"typescript/no-floating-promises": ["error", { ignoreVoid: false, ignoreIIFE: false }],
 			"typescript/strict-boolean-expressions": [
 				"error",
 				{ allowAny: true, allowString: true, allowNumber: true },
