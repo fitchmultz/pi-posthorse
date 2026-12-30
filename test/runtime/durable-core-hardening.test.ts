@@ -738,7 +738,7 @@ if (peerSkipReason !== undefined) {
 		const defaults = createDefaultPeerCapabilities("roam");
 		const peer = {
 			...defaults,
-			history: { owner: "host", toolNames: [] },
+			history: { owner: "host", toolNames: ["history"] },
 			contextBudget: { contextWindow: 16_000 },
 		} as const;
 		const ext = createPosthorseDurableExtensionWithPrimitives(primitives, {
