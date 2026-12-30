@@ -7,7 +7,7 @@ Deterministic context rollover, durable conversation-scoped task notes, and cros
 Open **Global Settings -> Tools and plugins -> Posthorse settings** to inspect and edit Posthorse rollover settings in Roam. Changes apply live to running sessions without a restart.
 
 - **Workspace overrides**: add or override **Posthorse settings** in a workspace to customize sessions in that workspace and its subfolders. A closer workspace’s settings take precedence.
-- **Unset fields**: leaving a field blank or choosing its default uses the [settings file](#file-fallback-posthorsejson) when it has a value, or the built-in default otherwise.
+- **Unset fields**: leaving a field blank or choosing its default uses the [settings file](#file-fallback-posthorsejson) when it has a value, or the built-in default where one exists. The reminder window has no built-in values and only takes effect when both the token limit and the budget share are set.
 - **Device policy (`pi.json`)**: set `kinds["posthorse.settings"].value` in `pi.json` to push defaults to the seeded settings, and `"lock": true` to prevent edits from the UI.
 
 Settings fields:
@@ -23,7 +23,7 @@ Settings fields:
 
 ### File fallback (`posthorse.json`)
 
-Roam also reads an optional `posthorse.json` from the Pi’s config folder as a live fallback for any field left unset in **Posthorse settings**. Find the folder with `pi-roam paths --json` (`config`). For the default Pi it is usually `~/.config/pi/server/default/`. `pi-roam config` shows the settings layers and applied entries; `pi-roam config check` validates the file.
+Roam also reads an optional `posthorse.json` from the Pi’s config folder as a live fallback for any field left unset in **Posthorse settings**. The file accepts JSON with comments (JSONC). An optional admin layer can override values from the Pi’s file. Find the Pi’s folder with `pi-roam paths --json` (`config`). For the default Pi it is usually `~/.config/pi/server/default/`. `pi-roam config` shows the settings layers and applied entries; `pi-roam config check` validates the file.
 
 ```json
 {
@@ -45,7 +45,7 @@ Roam also reads an optional `posthorse.json` from the Pi’s config folder as a 
 }
 ```
 
-Omitted files or fields keep the built-in defaults. Official Pi 1.12 applies the token settings, `enabled`, and `proactiveNewContext`.
+Omitted files or fields keep any built-in defaults. Official Pi 1.12 applies the token settings, `enabled`, and `proactiveNewContext`.
 
 ## Context commands
 
@@ -58,11 +58,14 @@ Open the command menu (`Cmd+K` / `Ctrl+K`) inside a session to trigger Posthorse
 
 Ask the agent to check the context budget. Its run steps show a **Context budget** card with:
 
-- **Usable budget**, **Remaining budget**, and **Used**: your budget after the reply reserve, how much of it is left, and current usage.
-- **Summary at rollover**: what the model will be asked to summarize.
+- **Used**: current context usage.
+- **Usable budget** and **Remaining budget**: the budget after the reply reserve and how much remains. These rows appear when automatic rollover is enabled and the budget is known. When rollover is disabled or unsupported, the card description shows remaining context-window tokens if known.
+- **Summary at rollover**: how the model will be asked to summarize, when the host reports a summary mode.
 - **Automatic rollover**: whether rollover is enabled. Background compaction can start rollover before the remaining budget runs out.
 
-Open **Notes** from a session’s **Add a view** menu to read or copy the current task note. Notes update live and are read-only in Roam. On a phone or in a narrow pane, use **Back to notes** to return to the list. A note path in a run’s steps opens its current version in **Notes**. Each conversation, including a fork, has its own notes.
+The transcript also has cards for **History** tool searches and reads (`history`) and for the handoff supplied with a fresh-context request (`new_context`).
+
+Open **Notes** from a session’s **Add a view** menu to read or copy the current task note. Notes update live and are read-only in Roam. Press **Escape** while focused in Notes to return to the list, or use **Back to notes** in a narrow pane. A note path in a run’s steps opens its current version in **Notes**. Each conversation, including a fork, has its own notes.
 
 ## What it provides
 
@@ -70,4 +73,4 @@ Open **Notes** from a session’s **Add a view** menu to read or copy the curren
 - **Task-note reminder** prompts the agent to refresh its current-state note near rollover in supported versions of Pi. The reminder appears in the transcript.
 - **Conversation-scoped `notes`** stores rewindable, `asOf`-forkable task notes with atomic idempotency receipts.
 - **`get_context_remaining`** reports the model-resolved context window, active usage, effective budget, rollover point, and remaining tokens.
-- **The `posthorse` prompt section** adapts to the available tools and delegates handoff and history retrieval to Pi Roam without duplicating its `history` section.
+- **The `posthorse` prompt section** adapts to the available tools and leaves history retrieval to Pi Roam’s `history` section. Handoffs go through Roam’s user-requested `handoff` tool by default. Turning on `proactiveNewContext` also lets the agent request a fresh context with `new_context`.

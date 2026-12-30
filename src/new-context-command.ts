@@ -9,18 +9,27 @@ import {
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { classifyBoundary } from "./boundary.ts";
-import { budgetFor, fitsActiveWindow, freshPayloadChars, unsupportedMessage } from "./budget.ts";
+import {
+	INVALID_RESERVE,
+	budgetFor,
+	fitsActiveWindow,
+	freshCapacityRemedy,
+	freshPayloadChars,
+	unsupportedMessage,
+} from "./budget.ts";
 import {
 	EMPTY_HANDOFF,
 	POSTHORSE_COMPACTION,
 	formatCount,
 	isRecord,
+	safeJsonStringify,
 	type MessageLike,
 	type PolicyContext,
 	type SnapshotReader,
 } from "./contracts.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
-import { sessionBranchMetadata, tokenEstimates } from "./host.ts";
+import { activeGuidanceTools } from "./guidance.ts";
+import { isToolOnlyHost, sessionBranchMetadata, tokenEstimates } from "./host.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { journalRetainedIds } from "./retained-tail.ts";
@@ -132,14 +141,32 @@ function projectedConversationTokens(window: WindowSnapshot): number {
 	let first = true;
 	for (const entry of window.projected) {
 		for (const message of entry.messages) {
-			// The leading system message (or compaction checkpoint) is already accounted for by
-			// fitsActiveWindow via getSystemPrompt() + toolTokens; count every subsequent message,
-			// including mid-window system updates and non-image media.
-			const isLeadingSystem = first && message.role === "system";
-			first = false;
-			if (!isLeadingSystem) {
+			if (message.role !== "system") {
 				tokens += tokenEstimates.replay(message, window.host.estimationModel);
+			} else if (first) {
+				// Pi's prompt and tool costs exclude any opaque provider block on the head.
+				const summary = "providerSummary" in message ? message.providerSummary : undefined;
+				if (isRecord(summary) && isRecord(summary.block)) {
+					const measured = summary.outputTokens;
+					tokens +=
+						typeof measured === "number" && Number.isFinite(measured) && measured > 0
+							? measured
+							: Math.ceil(safeJsonStringify(summary.block).length / 4);
+				}
+			} else {
+				// Active tool declarations and Posthorse's anchored guidance are counted separately.
+				const { posthorse: _posthorse, ...sections } = message.sections ?? {};
+				tokens += tokenEstimates.replay(
+					{
+						role: "system",
+						content: message.content,
+						sections,
+						timestamp: message.timestamp,
+					},
+					window.host.estimationModel,
+				);
 			}
+			first = false;
 		}
 	}
 	return tokens;
@@ -193,25 +220,26 @@ function cleanSummary(
 		: `${EMPTY_HANDOFF}\n\n${notesSection}`;
 }
 
-function supportsRollover(ctx: ExtensionContext, host: PolicyContext): boolean {
+function supportsRollover(pi: ExtensionAPI, ctx: ExtensionContext, host: PolicyContext): boolean {
 	const budget = budgetFor(host);
 	if (budget !== undefined && budget.state !== "unsupported") {
 		return true;
 	}
-	notify(
-		ctx,
-		budget === undefined
-			? "Cannot determine context capacity for /rollover."
-			: unsupportedMessage(budget),
-		"error",
-	);
+	const window = host.getContextUsage()?.contextWindow;
+	let message = "Cannot determine context capacity for /rollover.";
+	if (budget !== undefined) {
+		message = unsupportedMessage(budget, activeGuidanceTools(pi).newContext);
+	} else if (window !== undefined && Number.isFinite(window) && window > 0) {
+		message = `Cannot run /rollover with invalid compaction settings. ${INVALID_RESERVE}`;
+	}
+	notify(ctx, message, "error");
 	return false;
 }
 
-export function capacityError(command: Command, hasFollowUp: boolean): string {
+export function capacityError(command: Command, hasFollowUp: boolean, host: PolicyContext): string {
 	return hasFollowUp
 		? `Too little fresh context capacity for /${command} and this follow-up. Shorten the message or run /${command} without a message.`
-		: `Too little fresh context capacity for /${command}. Lower compaction.reserveTokens or select a larger-context model.`;
+		: `Too little fresh context capacity for /${command}. ${freshCapacityRemedy(host)}`;
 }
 
 function preflight(
@@ -221,7 +249,7 @@ function preflight(
 	{ command, followUp }: { readonly command: Command; readonly followUp: string },
 ): ManualPlan | undefined {
 	const host = resources.policy(ctx);
-	if (command === "rollover" && !supportsRollover(ctx, host)) {
+	if (command === "rollover" && !supportsRollover(pi, ctx, host)) {
 		return;
 	}
 	const window: WindowSnapshot = {
@@ -249,7 +277,7 @@ function preflight(
 	) {
 		return { reason: "rollover", pendingMessages };
 	}
-	notify(ctx, capacityError(command, followUp !== ""), "error");
+	notify(ctx, capacityError(command, followUp !== "", host), "error");
 	return;
 }
 
@@ -265,37 +293,35 @@ function matchesDraft(request: PendingCommand, result: CompactionResult): boolea
 	);
 }
 
+function errorMessage(error: unknown): string {
+	if (error instanceof Error) {
+		return error.message;
+	}
+	return typeof error === "string" ? error : safeJsonStringify(error);
+}
+
 async function commitCommand(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	request: PendingCommand,
 	followUp: string,
 ): Promise<void> {
-	const { token } = request;
+	let result: CompactionResult;
 	try {
-		const result = await new Promise<CompactionResult>((onComplete, onError) => {
-			ctx.compact({ customInstructions: token, onComplete, onError });
+		result = await new Promise<CompactionResult>((onComplete, onError) => {
+			ctx.compact({ customInstructions: request.token, onComplete, onError });
 		});
-		if (!matchesDraft(request, result)) {
-			notify(
-				ctx,
-				`Pi did not commit the requested ${actionOf(request.plan.reason)}.`,
-				"error",
-			);
-		} else if (followUp !== "") {
-			pi.sendUserMessage(followUp, { deliverAs: "followUp" });
-		}
 	} catch (error) {
 		const cause = request.failure ?? error;
-		const message = cause instanceof Error ? cause.message : String(cause);
+		const message = errorMessage(cause);
 		const suffix = followUp === "" ? "." : "; no message was sent.";
-		if (/Already compacted/.test(message)) {
+		if (request.failure === undefined && /Already compacted/.test(message)) {
 			notify(
 				ctx,
 				`No new messages follow the last checkpoint. Your context is unchanged${suffix}`,
 				"warning",
 			);
-		} else if (/Nothing to compact/.test(message)) {
+		} else if (request.failure === undefined && /Nothing to compact/.test(message)) {
 			notify(
 				ctx,
 				`Pi found no earlier safe cut to compact. Your context is unchanged${suffix}`,
@@ -303,6 +329,28 @@ async function commitCommand(
 			);
 		} else {
 			notify(ctx, message, "error");
+		}
+		return;
+	}
+	const action = actionOf(request.plan.reason);
+	if (request.failure !== undefined) {
+		notify(ctx, errorMessage(request.failure), "error");
+		return;
+	}
+	if (!matchesDraft(request, result)) {
+		notify(ctx, `Pi did not commit the requested ${action}.`, "error");
+		return;
+	}
+	if (followUp !== "") {
+		try {
+			pi.sendUserMessage(followUp, { deliverAs: "followUp" });
+		} catch (error) {
+			const message = errorMessage(error);
+			notify(
+				ctx,
+				`The ${action} succeeded, but Pi could not send your follow-up: ${message}`,
+				"error",
+			);
 		}
 	}
 }
@@ -316,6 +364,10 @@ export function registerContextCommands(
 		pi.registerCommand(command, {
 			description: commands[command],
 			async handler(args, ctx) {
+				if (isToolOnlyHost(ctx)) {
+					notify(ctx, `/${command} is unavailable on tool-only hosts.`, "error");
+					return;
+				}
 				const manager = ctx.sessionManager;
 				if (pending.has(manager)) {
 					notify(

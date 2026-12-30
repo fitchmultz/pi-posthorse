@@ -207,24 +207,20 @@ await test("concurrent first writes in a fork never read a partial manifest", as
 			{ ...context, cwd, sessionManager },
 		);
 	// Pause the first exclusive write after creation, before any bytes are visible.
-	const { writeFile } = fsPromises;
-	const writing = mock.method(
-		fsPromises,
-		"writeFile",
-		async (...args: Parameters<typeof writeFile>) => {
+	const { open } = fsPromises;
+	const writing = mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (pathModule.dirname(String(args[0])) === pathModule.dirname(scope) && args[1] === "wx") {
 			writing.mock.restore();
 			syncBuiltinESMExports();
-			const [path, data, options] = args;
-			assert.equal(typeof path, "string");
-			const handle = await fsPromises.open(stringValue(path), "wx");
-			try {
+			const stage = handle.writeFile.bind(handle);
+			handle.writeFile = async (...input) => {
 				await write("second");
-				await handle.writeFile(data, options);
-			} finally {
-				await handle.close();
-			}
-		},
-	);
+				await stage(...input);
+			};
+		}
+		return handle;
+	});
 	syncBuiltinESMExports();
 	try {
 		await write("first");
@@ -332,7 +328,7 @@ await test("a short in-flight identity probe cannot degrade a concurrent fork or
 		let now = 0;
 		Object.defineProperty(process, "platform", { value: "win32" });
 		performance.now = () => now;
-		const { lstat, mkdir, rename } = fs;
+		const { lstat, rename } = fs;
 		fs.lstat = async (file, ...args) => {
 			// Both probes request 900 ms, but the second deadline is 100 ms later.
 			if (file === path(first) || file === path(second)) now += 100;
@@ -345,16 +341,13 @@ await test("a short in-flight identity probe cannot degrade a concurrent fork or
 		};
 		fs.link = async () => { throw Object.assign(new Error("no links"), {code:"EPERM"}); };
 		let raced = false;
-		fs.mkdir = async (file, ...args) => {
-			if (file === path(first) + ".claim" && !raced) {
+		fs.rename = async (from,to) => {
+			if (to === path(first) + ".claim" && !raced) {
 				raced = true;
 				throw Object.assign(new Error("another writer"), {code:"EEXIST"});
 			}
-			return mkdir(file, ...args);
-		};
-		fs.rename = async (from,to) => {
-			if (to.startsWith(path(first)+".claim") || to.startsWith(path(second)+".claim")) {
-				identities.push(await fs.readFile(from,"utf8"));
+			if (to === path(first)+".claim" || to === path(second)+".claim") {
+				identities.push(await fs.readFile(join(from,(await fs.readdir(from))[0]),"utf8"));
 			}
 			return rename(from,to);
 		};
@@ -423,8 +416,8 @@ await test("an earlier fork stops waiting without cancelling a later fork's iden
 		};
 		fs.link=async()=>{throw Object.assign(new Error("no links"),{code:"EPERM"});};
 		fs.rename=async(from,to)=>{
-			if (to.startsWith(path(first)+".claim") || to.startsWith(path(second)+".claim")) {
-				identities.push(await fs.readFile(from,"utf8"));
+			if (to === path(first)+".claim" || to === path(second)+".claim") {
+				identities.push(await fs.readFile(join(from,(await fs.readdir(from))[0]),"utf8"));
 			}
 			return rename(from,to);
 		};
@@ -490,11 +483,11 @@ for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
 				false,
 			);
 			assert.deepEqual(
-				renames.mock.calls.map(({ arguments: [, destination] }) =>
-					String(destination).startsWith(`${path}.claim${sep}`)
-						? `${path}.claim`
-						: destination,
-				),
+				renames.mock.calls
+					.map(({ arguments: [, destination] }) => destination)
+					.filter(
+						(destination) => destination === `${path}.claim` || destination === path,
+					),
 				[`${path}.claim`, path],
 			);
 			assert.equal(copies.mock.callCount(), 0);
@@ -624,7 +617,7 @@ await test("without hard links an unmarked legacy claim fails closed and a dead 
 	}
 });
 
-for (const contention of ["claimed", "win32 EPERM", "win32 EACCES"]) {
+for (const contention of ["claimed", "win32 EPERM", "win32 EACCES", "win32 EBUSY"]) {
 	await test(`a fallback publisher rechecks for a winner after a claim race (${contention})`, async (t) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-exclusive-")));
 		t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -645,13 +638,13 @@ for (const contention of ["claimed", "win32 EPERM", "win32 EACCES"]) {
 		const links = t.mock.method(fsPromises, "link", () => {
 			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 		});
-		const { mkdir } = fsPromises;
+		const { rename } = fsPromises;
 		const platform = requireValue(Object.getOwnPropertyDescriptor(process, "platform"));
 		const creates = t.mock.method(
 			fsPromises,
-			"mkdir",
-			async (...args: Parameters<typeof mkdir>) => {
-				if (args[0] === `${path}.claim`) {
+			"rename",
+			async (...args: Parameters<typeof rename>) => {
+				if (args[1] === `${path}.claim`) {
 					writeFileSync(path, winner, { flag: "wx" });
 					if (contention.startsWith("win32 ")) {
 						Object.defineProperty(process, "platform", { value: "win32" });
@@ -660,7 +653,7 @@ for (const contention of ["claimed", "win32 EPERM", "win32 EACCES"]) {
 						});
 					}
 				}
-				await mkdir(...args);
+				await rename(...args);
 			},
 		);
 		syncBuiltinESMExports();
@@ -676,8 +669,8 @@ for (const contention of ["claimed", "win32 EPERM", "win32 EACCES"]) {
 	});
 }
 
-for (const race of ["ENOTEMPTY", "EEXIST", "ENOENT"]) {
-	await test(`manifest cleanup preserves a successor after marker removal (${race})`, async (t) => {
+for (const race of ["EACCES", "EBUSY", "ENOENT"]) {
+	await test(`manifest cleanup preserves a successor after atomic claim release (${race})`, async (t) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-release-")));
 		t.after(() => rmSync(root, { recursive: true, force: true }));
 		const owner = requireValue(SessionManager.inMemory(root).getHeader());
@@ -698,29 +691,27 @@ for (const race of ["ENOTEMPTY", "EEXIST", "ENOENT"]) {
 		const links = t.mock.method(fsPromises, "link", () => {
 			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 		});
-		const { rmdir, unlink } = fsPromises;
-		const markers = t.mock.method(
-			fsPromises,
-			"unlink",
-			async (file: Parameters<typeof unlink>[0]) => {
-				if (race === "ENOENT" && typeof file === "string" && file.startsWith(claim + sep)) {
-					unlinkSync(file);
-				}
-				await unlink(file);
-			},
-		);
+		const { rename } = fsPromises;
+		let blocked = false;
 		const cleanup = t.mock.method(
 			fsPromises,
-			"rmdir",
-			async (...args: Parameters<typeof rmdir>) => {
+			"rename",
+			async (...args: Parameters<typeof rename>) => {
 				if (args[0] === claim) {
-					assert.deepEqual(readdirSync(claim), []);
-					writeFileSync(successor, "next publisher");
-					if (race === "EEXIST") {
-						throw Object.assign(new Error("successor exists"), { code: "EEXIST" });
+					assert.equal(readdirSync(claim).length, 1);
+					if (race !== "ENOENT" && !blocked) {
+						blocked = true;
+						throw Object.assign(new Error("release contended"), { code: race });
 					}
+					await rename(...args);
+					mkdirSync(claim);
+					writeFileSync(successor, "next publisher");
+					if (race === "ENOENT") {
+						throw Object.assign(new Error("already released"), { code: race });
+					}
+					return;
 				}
-				await rmdir(...args);
+				await rename(...args);
 			},
 		);
 		syncBuiltinESMExports();
@@ -729,7 +720,6 @@ for (const race of ["ENOTEMPTY", "EEXIST", "ENOENT"]) {
 			assert.equal(readFileSync(path, "utf8"), JSON.stringify(binding));
 			assert.equal(readFileSync(successor, "utf8"), "next publisher");
 		} finally {
-			markers.mock.restore();
 			cleanup.mock.restore();
 			links.mock.restore();
 			syncBuiltinESMExports();
@@ -769,7 +759,7 @@ await test("a recycled live PID with a different start time cannot retain a mani
 	}
 });
 
-for (const window of ["readdir", "unlink", "mkdir"] as const) {
+for (const window of ["readdir", "marker rename"] as const) {
 	await test(`losing the stale claim ${window} race accepts the in-flight winner's manifest`, async (t) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-recovery-race-")));
 		t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -816,7 +806,7 @@ for (const window of ["readdir", "unlink", "mkdir"] as const) {
 		const links = t.mock.method(fsPromises, "link", () => {
 			throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 		});
-		const { mkdir, readdir, unlink } = fsPromises;
+		const { readdir, rename } = fsPromises;
 		// Start the peer before the bounded claim wait; SDK loading is not contention.
 		const publishing = promisify(execFile)(
 			process.execPath,
@@ -847,19 +837,13 @@ for (const window of ["readdir", "unlink", "mkdir"] as const) {
 		const listings = t.mock.method(fsPromises, "readdir", async (file: string) =>
 			window === "readdir" && file === claim ? race(() => readdir(file)) : readdir(file),
 		);
-		const unlinks = t.mock.method(
+		const renames = t.mock.method(
 			fsPromises,
-			"unlink",
-			async (file: Parameters<typeof unlink>[0]) =>
-				window === "unlink" && file === marker ? race(() => unlink(file)) : unlink(file),
-		);
-		const mkdirs = t.mock.method(
-			fsPromises,
-			"mkdir",
-			async (...args: Parameters<typeof mkdir>) =>
-				window === "mkdir" && args[0] === claim
-					? race(() => mkdir(...args))
-					: mkdir(...args),
+			"rename",
+			async (...args: Parameters<typeof rename>) =>
+				window === "marker rename" && args[0] === marker
+					? race(() => rename(...args))
+					: rename(...args),
 		);
 		syncBuiltinESMExports();
 		try {
@@ -871,8 +855,7 @@ for (const window of ["readdir", "unlink", "mkdir"] as const) {
 			assert.deepEqual(readdirSync(container), ["manifest.json"]);
 		} finally {
 			listings.mock.restore();
-			unlinks.mock.restore();
-			mkdirs.mock.restore();
+			renames.mock.restore();
 			links.mock.restore();
 			syncBuiltinESMExports();
 			if (peer.stdin?.writable === true) {
@@ -974,7 +957,7 @@ await test("staging cleanup failure cannot strand an installed manifest claim", 
 	const links = t.mock.method(fsPromises, "link", () => {
 		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 	});
-	const stagingPrefix = join(container, ".staging-");
+	const stagingPrefix = join(container, ".posthorse-append-stage-");
 	const busy = (target: Parameters<typeof rm>[0]) => {
 		if (typeof target === "string" && target.startsWith(stagingPrefix)) {
 			throw Object.assign(new Error("staging busy"), { code: "EBUSY" });
@@ -1029,19 +1012,19 @@ await test("staging cleanup failure on claim contention preserves the competing 
 	const links = t.mock.method(fsPromises, "link", () => {
 		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 	});
-	const { mkdir } = fsPromises;
+	const { rename } = fsPromises;
 	const creates = t.mock.method(
 		fsPromises,
-		"mkdir",
-		async (...args: Parameters<typeof mkdir>) => {
-			if (args[0] === claim) {
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			if (args[1] === claim) {
 				writeFileSync(path, winner, { flag: "wx" });
 				throw Object.assign(new Error("claim exists"), { code: "EEXIST" });
 			}
-			await mkdir(...args);
+			await rename(...args);
 		},
 	);
-	const stagingPrefix = join(container, ".staging-");
+	const stagingPrefix = join(container, ".posthorse-append-stage-");
 	const busy = (target: Parameters<typeof rm>[0]) => {
 		if (typeof target === "string" && target.startsWith(stagingPrefix)) {
 			throw Object.assign(new Error("staging busy"), { code: "EBUSY" });
@@ -1093,22 +1076,21 @@ await test("manifest claim staging write failure removes the created marker", as
 	const links = t.mock.method(fsPromises, "link", () => {
 		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 	});
-	const stagingPrefix = join(container, ".staging-");
+	const stagingPrefix = join(container, ".posthorse-append-stage-");
 	const staged: string[] = [];
-	const { open } = fsPromises;
-	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
-		const handle = await open(...args);
-		const [file, flags] = args;
-		if (typeof file === "string" && file.startsWith(stagingPrefix) && flags === "wx") {
-			staged.push(file);
-			const write = handle.writeFile.bind(handle);
-			handle.writeFile = async (data, options) => {
-				await write(data, options);
+	const { writeFile } = fsPromises;
+	const writes = t.mock.method(
+		fsPromises,
+		"writeFile",
+		async (...args: Parameters<typeof writeFile>) => {
+			await writeFile(...args);
+			const [file] = args;
+			if (typeof file === "string" && file.startsWith(stagingPrefix)) {
+				staged.push(pathModule.dirname(file));
 				throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
-			};
-		}
-		return handle;
-	});
+			}
+		},
+	);
 	syncBuiltinESMExports();
 	try {
 		await assert.rejects(ensureManifest(binding), { code: "ENOSPC" });
@@ -1116,7 +1098,7 @@ await test("manifest claim staging write failure removes the created marker", as
 		assert.equal(existsSync(requireValue(staged[0])), false);
 		assert.deepEqual(readdirSync(container), []);
 	} finally {
-		opens.mock.restore();
+		writes.mock.restore();
 		links.mock.restore();
 		syncBuiltinESMExports();
 	}
@@ -1141,27 +1123,25 @@ await test("manifest claim staging collision preserves another writer's marker",
 	const links = t.mock.method(fsPromises, "link", () => {
 		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
 	});
-	const stagingPrefix = join(container, ".staging-");
+	const stagingPrefix = join(container, ".posthorse-append-stage-");
 	const foreign: string[] = [];
-	const { open } = fsPromises;
-	const opens = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
-		const [file, flags] = args;
-		if (typeof file === "string" && file.startsWith(stagingPrefix) && flags === "wx") {
-			writeFileSync(file, "other publisher");
-			foreign.push(file);
-			throw Object.assign(new Error("staging exists"), { code: "EEXIST" });
-		}
-		return open(...args);
+	const collisions = t.mock.method(fsPromises, "mkdtemp", (prefix: string) => {
+		assert.equal(prefix, stagingPrefix);
+		const directory = `${prefix}foreign`;
+		mkdirSync(directory);
+		writeFileSync(join(directory, "marker"), "other publisher");
+		foreign.push(directory);
+		throw Object.assign(new Error("staging exists"), { code: "EEXIST" });
 	});
 	syncBuiltinESMExports();
 	try {
 		await assert.rejects(ensureManifest(binding), { code: "EEXIST" });
 		assert.equal(foreign.length, 1);
 		const marker = requireValue(foreign[0]);
-		assert.equal(readFileSync(marker, "utf8"), "other publisher");
+		assert.equal(readFileSync(join(marker, "marker"), "utf8"), "other publisher");
 		assert.deepEqual(readdirSync(container), [relative(container, marker)]);
 	} finally {
-		opens.mock.restore();
+		collisions.mock.restore();
 		links.mock.restore();
 		syncBuiltinESMExports();
 	}
@@ -2629,15 +2609,22 @@ await test("appends from concurrent Pi processes never merge records", async () 
 			}
 		`;
 		const execFileAsync = promisify(execFile);
-		await Promise.all(
+		const writes = await Promise.allSettled(
 			["A", "B"].map((letter) =>
 				execFileAsync(
 					process.execPath,
 					["--input-type=module", "-e", script, dir, letter],
-					{ timeout: 15_000 },
+					// Bound a stuck child without counting SDK startup and loaded CI
+					// scheduling against the contention limit exercised by the append loop.
+					{ timeout: 60_000 },
 				),
 			),
 		);
+		for (const write of writes) {
+			if (write.status === "rejected") {
+				assert.fail(String(write.reason));
+			}
+		}
 		const lines = readFileSync(join(dir, ".pi", "notes", "shared.md"), "utf8").split("\n");
 		assert.equal(lines.pop(), "", "file ends with a newline");
 		// A torn read of an in-flight append may add a blank separator line; records themselves never merge.
@@ -2867,16 +2854,14 @@ await test("concurrent inherited edits claim one physical target before copying 
 	const directory = join(root, binding.scope);
 	const inside = Promise.withResolvers<undefined>();
 	const release = Promise.withResolvers<undefined>();
-	const { copyFile } = fsPromises;
-	const copies = t.mock.method(
-		fsPromises,
-		"copyFile",
-		async (...args: Parameters<typeof copyFile>) => {
+	const { open } = fsPromises;
+	const copies = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === join(root, "Task.md")) {
 			inside.resolve(undefined);
 			await release.promise;
-			await copyFile(...args);
-		},
-	);
+		}
+		return open(...args);
+	});
 	syncBuiltinESMExports();
 	const edit = async (path: string) =>
 		call(
@@ -2899,7 +2884,11 @@ await test("concurrent inherited edits claim one physical target before copying 
 		release.resolve(undefined);
 		await Promise.all([first, second]);
 		assert.ok(hasClaim, "the adoption is inside the physical mutation claim");
-		assert.equal(copies.mock.callCount(), 1);
+		assert.equal(
+			copies.mock.calls.filter(({ arguments: [file] }) => file === join(root, "Task.md"))
+				.length,
+			1,
+		);
 		assert.equal(readFileSync(join(directory, "Task.md"), "utf8"), "borrowed");
 	} finally {
 		release.resolve(undefined);
@@ -3079,24 +3068,31 @@ await test("failed exclusive copies leave neither truncated private notes nor ch
 	const target = join(root, binding.scope, address.path);
 	writeFileSync(join(root, address.path), "parent");
 	const failure = Object.assign(new Error("injected short copy"), { code: "EIO" });
-	const copies = t.mock.method(
-		fsPromises,
-		"copyFile",
-		async (_source: string, destination: string) => {
-			writeFileSync(destination, "partial");
-			throw failure;
-		},
-	);
+	const { open } = fsPromises;
+	const copies = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (
+			pathModule.dirname(String(args[0])) === pathModule.dirname(target) &&
+			args[1] === "wx"
+		) {
+			const write = handle.writeFile.bind(handle);
+			handle.writeFile = async () => {
+				await write("partial");
+				throw failure;
+			};
+		}
+		return handle;
+	});
 	syncBuiltinESMExports();
 	try {
-		await assert.rejects(
-			adoptNote(binding, {
+		assert.deepEqual(
+			await adoptNote(binding, {
 				path: address.path,
 				source: address,
 				lineage: address,
 				anchors: [],
 			}),
-			failure,
+			{ kind: "failed", error: failure },
 		);
 		assert.equal(existsSync(target), false);
 	} finally {
@@ -3528,28 +3524,23 @@ await test("a vanished copy source cannot unlink an already published private or
 	mkdirSync(pathModule.dirname(target), { recursive: true });
 	writeFileSync(source, "parent");
 	writeFileSync(target, "private checkpoint");
-	const { copyFile } = fsPromises;
-	const copies = t.mock.method(
-		fsPromises,
-		"copyFile",
-		async (...args: Parameters<typeof copyFile>) => {
-			if (args[0] === source) {
-				unlinkSync(source);
-			}
-			await copyFile(...args);
-		},
-	);
+	const { open } = fsPromises;
+	const copies = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === source) {
+			unlinkSync(source);
+		}
+		return open(...args);
+	});
 	syncBuiltinESMExports();
 	try {
-		await assert.rejects(
-			adoptNote(binding, {
-				path: address.path,
-				source: address,
-				lineage: address,
-				anchors: [],
-			}),
-			{ code: "ENOENT" },
-		);
+		const result = await adoptNote(binding, {
+			path: address.path,
+			source: address,
+			lineage: address,
+			anchors: [],
+		});
+		assert.equal(result.kind, "failed");
+		assert.match(result.error.message, /ENOENT/u);
 		assert.equal(readFileSync(target, "utf8"), "private checkpoint");
 	} finally {
 		copies.mock.restore();

@@ -17,7 +17,7 @@ import {
 	useOverriddenStart,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { type ReactElement, useEffect, useMemo, useState } from "react";
+import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import { messages } from "./messages.ts";
 import {
 	applySettingsPatch,
@@ -38,13 +38,19 @@ import {
 } from "./own.ts";
 import styles from "./settings-ui.module.css";
 
-type SettingsGroup = "rollover" | "budgets" | "reminders";
+type NumericGroup = "budgets" | "reminders";
+type SettingsGroup = "rollover" | NumericGroup | "reset";
 type EnabledChoice = "default" | "enabled" | "disabled";
 type ProviderSummaryChoice = "default" | ProviderSummaryMode;
 type NumericField = PosthorseNumericField;
 type DraftMap = Partial<Record<NumericField, string>>;
-type SubmittedDrafts = { readonly fields: DraftMap };
 type ValidationKey = NumericValidationKey;
+type ValidationProblem = {
+	readonly field: NumericField;
+	readonly group: NumericGroup;
+	readonly key: ValidationKey;
+};
+type Problems = Partial<Record<NumericField, ValidationProblem>>;
 type SettingsMakeProps = MakeProps<InputOf<typeof PosthorseSettingsKind>>;
 type OverriddenValues = {
 	readonly values: PosthorseSettingsState;
@@ -58,7 +64,7 @@ const DEFAULT_START: OverriddenValues = {
 	hostDefaults: undefined,
 };
 
-const NUMERIC_GROUPS: Readonly<Record<NumericField, SettingsGroup>> = {
+const NUMERIC_GROUPS: Readonly<Record<NumericField, NumericGroup>> = {
 	reserveTokens: "budgets",
 	keepRecentTokens: "budgets",
 	backgroundTokens: "budgets",
@@ -199,6 +205,8 @@ function NumericSettingRow({
 	fallbackKnown,
 	unsupported,
 	pending,
+	saving,
+	problem,
 	mode,
 	onDraft,
 	onCommit,
@@ -211,6 +219,8 @@ function NumericSettingRow({
 	readonly fallbackKnown: boolean;
 	readonly unsupported: boolean;
 	readonly pending: boolean;
+	readonly saving: boolean;
+	readonly problem: ValidationProblem | undefined;
 	readonly mode: "readonly" | "live" | "make";
 	readonly onDraft?: (field: NumericField, text: string) => void;
 	readonly onCommit?: (field: NumericField) => void;
@@ -270,8 +280,22 @@ function NumericSettingRow({
 	const canSave = dirty && !pending;
 	return (
 		<InputRow
-			data={{ "data-posthorse-setting": field }}
-			description={description}
+			data={{
+				"data-posthorse-setting": field,
+				...(problem === undefined ? {} : { "data-posthorse-invalid": "" }),
+			}}
+			description={
+				problem === undefined ? (
+					description
+				) : (
+					<>
+						{description}{" "}
+						<span role="alert">
+							{label}: {t(problem.key)}
+						</span>
+					</>
+				)
+			}
 			label={label}
 			onChange={(next) => {
 				onDraft?.(field, next);
@@ -287,15 +311,18 @@ function NumericSettingRow({
 						},
 						end: (
 							<Button
+								aria-label={`${t("save")}: ${label}`}
 								data-posthorse-save={field}
 								disabled={!canSave}
+								focusableWhenDisabled
 								hierarchy="secondary"
 								onClick={() => {
 									if (canSave) {
 										onCommit(field);
 									}
 								}}
-								pending={pending && dirty}
+								pending={saving}
+								tabIndex={canSave || saving ? undefined : -1}
 							>
 								{t("save")}
 							</Button>
@@ -478,23 +505,27 @@ function NumericGroupSection({
 	fileFallback,
 	hostDefaults,
 	drafts,
+	problems,
 	unsupported = false,
 	pending,
+	savingField,
 	mode,
 	note,
 	error,
 	onDraft,
 	onCommitField,
 }: {
-	readonly group: SettingsGroup;
+	readonly group: NumericGroup;
 	readonly heading: string;
 	readonly fields: readonly NumericField[];
 	readonly values: PosthorseSettingsState;
 	readonly fileFallback: FileFallbackValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
+	readonly problems: Problems | undefined;
 	readonly unsupported?: boolean;
 	readonly pending: boolean;
+	readonly savingField: NumericField | undefined;
 	readonly mode: "readonly" | "live" | "make";
 	readonly note?: ReactElement | null;
 	readonly error?: string | undefined;
@@ -515,6 +546,8 @@ function NumericGroupSection({
 						key={field}
 						mode={mode}
 						pending={pending}
+						problem={problems?.[field]}
+						saving={savingField === field}
 						unsupported={unsupported}
 						value={values[field]}
 						{...(onDraft === undefined ? {} : { onDraft })}
@@ -544,9 +577,11 @@ function SettingsFields({
 	fileFallback,
 	hostDefaults,
 	drafts,
+	problems,
 	error,
 	errorGroup,
 	pending,
+	savingField,
 	mode,
 	onPatch,
 	onDraft,
@@ -557,16 +592,19 @@ function SettingsFields({
 	readonly fileFallback: FileFallbackValue | undefined;
 	readonly hostDefaults: HostDefaultsValue | undefined;
 	readonly drafts: DraftMap;
+	readonly problems?: Problems | undefined;
 	readonly error?: string | undefined;
 	readonly errorGroup?: SettingsGroup | undefined;
 	readonly pending: boolean;
+	readonly savingField?: NumericField | undefined;
 	readonly mode: "readonly" | "live" | "make";
 	readonly onPatch?: (patch: PosthorseSettingsPatch, group: SettingsGroup) => void;
 	readonly onDraft?: (field: NumericField, text: string) => void;
 	readonly onCommitField?: (field: NumericField) => void;
-	readonly onResetAll?: () => void;
+	readonly onResetAll?: (afterReset: () => void) => void;
 }): ReactElement {
 	const { t } = useMessages(messages);
+	const form = useRef<HTMLDivElement>(null);
 	const showReset = mode === "live" && onResetAll !== undefined && hasAnySettingsOverride(values);
 	const groupError = (group: SettingsGroup): string | undefined =>
 		errorGroup === group ? error : undefined;
@@ -599,6 +637,7 @@ function SettingsFields({
 			className={styles.settings}
 			data-posthorse-settings=""
 			gap="xxSmall"
+			ref={form}
 		>
 			{hasFileFallback(fileFallback, hostDefaults) ? (
 				<RowNote data={{ "data-posthorse-file-fallback": "" }}>
@@ -627,6 +666,8 @@ function SettingsFields({
 				hostDefaults={hostDefaults}
 				mode={mode}
 				pending={pending}
+				problems={problems}
+				savingField={savingField}
 				values={values}
 				{...numericHandlers}
 			/>
@@ -642,21 +683,44 @@ function SettingsFields({
 				mode={mode}
 				note={reminderNote}
 				pending={pending}
+				problems={problems}
+				savingField={savingField}
 				unsupported={remindersUnsupported}
 				values={values}
 				{...numericHandlers}
 			/>
 
 			{showReset ? (
-				<RowList data={{ "data-posthorse-group": "reset" }}>
-					<ActionRow
-						Icon={RestartAltIcon}
-						data={{ "data-posthorse-reset-all": "" }}
-						disabled={pending}
-						label={t("resetAll")}
-						onChoose={onResetAll}
-					/>
-				</RowList>
+				<div data-posthorse-group="reset">
+					<RowList>
+						<ActionRow
+							Icon={RestartAltIcon}
+							data={{ "data-posthorse-reset-all": "" }}
+							disabled={pending}
+							label={t("resetAll")}
+							onChoose={() => {
+								const reset = form.current?.querySelector(
+									"[data-posthorse-reset-all]",
+								);
+								const focused = reset?.contains(document.activeElement) === true;
+								onResetAll(() => {
+									if (
+										focused &&
+										(document.activeElement === document.body ||
+											reset.contains(document.activeElement))
+									) {
+										Array.from(form.current?.querySelectorAll("input") ?? [])
+											.at(-1)
+											?.focus();
+									}
+								});
+							}}
+						/>
+					</RowList>
+					{groupError("reset") === undefined ? null : (
+						<ErrorLine text={groupError("reset") ?? ""} />
+					)}
+				</div>
 			) : null}
 		</Stack>
 	);
@@ -666,14 +730,12 @@ export function PosthorseSettingsView({
 	held,
 	readOnly,
 }: ThingSettingsProps<typeof PosthorseSettingsKind, typeof SETTINGS_READ>): ReactElement {
-	const { t } = useMessages(messages);
 	const edit = readOnly ? undefined : held.can.edit;
 	const action = useAction(held);
 	const [drafts, setDrafts] = useState<DraftMap>({});
-	const [problem, setProblem] = useState<
-		{ readonly group: SettingsGroup; readonly text: string } | undefined
-	>(undefined);
-	const [errorGroup, setErrorGroup] = useState<SettingsGroup | undefined>(undefined);
+	const [problems, setProblems] = useState<Problems>({});
+	const [error, setError] = useState<{ readonly group: SettingsGroup; readonly text: string }>();
+	const [savingField, setSavingField] = useState<NumericField>();
 
 	const {
 		reserveTokens,
@@ -694,6 +756,14 @@ export function PosthorseSettingsView({
 		softReminderBandMaxTokens,
 		softReminderBandFraction,
 	};
+
+	const editable = edit !== undefined;
+	useEffect(() => {
+		if (!editable) {
+			setProblems({});
+			setError(undefined);
+		}
+	}, [editable]);
 
 	useEffect(() => {
 		if (action.pending) {
@@ -736,17 +806,29 @@ export function PosthorseSettingsView({
 	const runPatch = (
 		patch: PosthorseSettingsPatch,
 		group: SettingsGroup,
-		submitted?: SubmittedDrafts,
+		submitted?: DraftMap,
+		submittingField?: NumericField,
+		afterReset?: () => void,
 	): void => {
-		if (edit === undefined) {
+		if (edit === undefined || action.pending) {
 			return;
 		}
-		setProblem(undefined);
-		setErrorGroup(group);
+		setError(undefined);
+		setSavingField(submittingField);
 		action
 			.run((ctx) => edit.configure(patch, ctx))
 			.then((result) => {
-				if (result.kind !== "done" || submitted === undefined) {
+				if (result.kind === "failed") {
+					setError({ group, text: result.error });
+				}
+				if (result.kind !== "done") {
+					return;
+				}
+				afterReset?.();
+				if (group === "reset") {
+					setProblems({});
+				}
+				if (submitted === undefined) {
 					return;
 				}
 				setDrafts((current) => {
@@ -757,10 +839,7 @@ export function PosthorseSettingsView({
 						if (text === undefined) {
 							continue;
 						}
-						if (
-							Object.hasOwn(submitted.fields, field) &&
-							submitted.fields[field] === text
-						) {
+						if (Object.hasOwn(submitted, field) && submitted[field] === text) {
 							changed = true;
 							continue;
 						}
@@ -769,32 +848,47 @@ export function PosthorseSettingsView({
 					return changed ? next : current;
 				});
 			})
-			.catch((error: unknown) => reportError("posthorse settings", error));
+			.finally(() => setSavingField(undefined))
+			.catch((failure: unknown) => reportError("posthorse settings", failure));
+	};
+
+	const clearProblem = (field: NumericField) => {
+		setProblems((current) => {
+			if (current[field] === undefined) {
+				return current;
+			}
+			const { [field]: _removed, ...rest } = current;
+			return rest;
+		});
 	};
 
 	const commitField = (field: NumericField): void => {
+		if (action.pending) {
+			return;
+		}
 		const raw = drafts[field] ?? formatPosthorseNumericInput(values[field]);
 		const parsed = parsePosthorseNumericInput(field, raw);
 		const group = NUMERIC_GROUPS[field];
 		if (!parsed.ok) {
-			setProblem({ group, text: t(parsed.key) });
+			setError(undefined);
+			setProblems((current) => ({ ...current, [field]: { field, group, key: parsed.key } }));
 			return;
 		}
-		runPatch({ [field]: parsed.value }, group, { fields: { [field]: raw } });
+		clearProblem(field);
+		runPatch({ [field]: parsed.value }, group, { [field]: raw }, field);
 	};
-
-	const activeError = problem?.text ?? action.error;
-	const activeGroup = problem?.group ?? errorGroup;
 
 	return (
 		<SettingsFields
 			drafts={drafts}
-			error={activeError}
-			errorGroup={activeGroup}
+			error={editable ? error?.text : undefined}
+			errorGroup={error?.group}
 			fileFallback={held.data.fileFallback}
 			hostDefaults={held.data.hostDefaults}
 			mode={edit === undefined ? "readonly" : "live"}
 			pending={action.pending}
+			problems={editable ? problems : undefined}
+			savingField={savingField}
 			values={values}
 			{...(edit === undefined
 				? {}
@@ -814,35 +908,27 @@ export function PosthorseSettingsView({
 								}
 								return { ...current, [field]: text };
 							});
-							setProblem((current) =>
-								current?.group === NUMERIC_GROUPS[field] ? undefined : current,
-							);
+							clearProblem(field);
+							setError(undefined);
 						},
 						onCommitField: commitField,
-						onResetAll: () => {
-							runPatch(DEFAULT_POSTHORSE_SETTINGS, "rollover", {
-								fields: { ...drafts },
-							});
+						onResetAll: (afterReset) => {
+							runPatch(
+								DEFAULT_POSTHORSE_SETTINGS,
+								"reset",
+								drafts,
+								undefined,
+								afterReset,
+							);
 						},
 					})}
 		/>
 	);
 }
 
-function validateMakeDrafts(
-	base: PosthorseSettingsState,
-	drafts: DraftMap,
-):
-	| { readonly ok: true; readonly input: PosthorseSettingsState }
-	| { readonly ok: false; readonly group: SettingsGroup; readonly key: ValidationKey } {
-	const next: Record<NumericField, number | null> = {
-		reserveTokens: base.reserveTokens,
-		keepRecentTokens: base.keepRecentTokens,
-		backgroundTokens: base.backgroundTokens,
-		softReminderThreshold: base.softReminderThreshold,
-		softReminderBandMaxTokens: base.softReminderBandMaxTokens,
-		softReminderBandFraction: base.softReminderBandFraction,
-	};
+function validateMakeDrafts(base: PosthorseSettingsState, drafts: DraftMap) {
+	const previewValues = { ...base };
+	let firstProblem: ValidationProblem | undefined;
 	for (const field of ALL_NUMERIC_FIELDS) {
 		const raw = drafts[field];
 		if (raw === undefined) {
@@ -850,11 +936,12 @@ function validateMakeDrafts(
 		}
 		const parsed = parsePosthorseNumericInput(field, raw);
 		if (!parsed.ok) {
-			return { ok: false, group: NUMERIC_GROUPS[field], key: parsed.key };
+			firstProblem ??= { field, group: NUMERIC_GROUPS[field], key: parsed.key };
+		} else {
+			previewValues[field] = parsed.value;
 		}
-		next[field] = parsed.value;
 	}
-	return { ok: true, input: { ...base, ...next } };
+	return { previewValues, firstProblem };
 }
 
 function MakeForm({
@@ -873,22 +960,20 @@ function MakeForm({
 	useMakeState(
 		onState,
 		() =>
-			checked.ok
-				? { kind: "ready", input: checked.input }
-				: { kind: "missing", line: t(checked.key) },
+			checked.firstProblem === undefined
+				? { kind: "ready", input: checked.previewValues }
+				: { kind: "missing", line: t(checked.firstProblem.key) },
 		[checked, t],
 	);
 
 	return (
 		<SettingsFields
 			drafts={drafts}
-			error={checked.ok ? undefined : t(checked.key)}
-			errorGroup={checked.ok ? undefined : checked.group}
 			fileFallback={start.fileFallback}
 			hostDefaults={start.hostDefaults}
 			mode={blocked ? "readonly" : "make"}
-			pending={blocked}
-			values={checked.ok ? checked.input : values}
+			pending={false}
+			values={checked.previewValues}
 			{...(blocked
 				? {}
 				: {
@@ -940,7 +1025,7 @@ export function PosthorseSettingsMake({
 	...props
 }: SettingsMakeProps): ReactElement | null {
 	if (overrides === undefined) {
-		return <MakeForm {...props} start={DEFAULT_START} />;
+		return <MakeForm key="default" {...props} start={DEFAULT_START} />;
 	}
-	return <FromOverridden {...props} thing={overrides} />;
+	return <FromOverridden key={overrides} {...props} thing={overrides} />;
 }

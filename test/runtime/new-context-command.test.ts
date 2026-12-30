@@ -16,6 +16,7 @@ import {
 	RETAINED_MARKER_PREFIX,
 	posthorseDetails,
 } from "../../src/contracts.ts";
+import { observeSessionStart } from "../../src/host.ts";
 import { loadFixture, record, requireValue, stringValue } from "../harness.ts";
 
 type Command = "new-context" | "rollover";
@@ -26,13 +27,14 @@ async function commandFixture(
 		readonly tokens?: number;
 		readonly keepRecentTokens?: number;
 		readonly enabled?: boolean;
+		readonly reserveTokens?: number;
 		readonly systemPrompt?: string;
 	} = {},
 ) {
 	const manager = SessionManager.inMemory();
 	const settings = {
 		enabled: options.enabled ?? true,
-		reserveTokens: 16_384,
+		reserveTokens: options.reserveTokens ?? 16_384,
 		keepRecentTokens: options.keepRecentTokens ?? 1,
 	};
 	const { extension, runtime } = await loadFixture(createPosthorse(() => settings));
@@ -97,6 +99,9 @@ async function commandFixture(
 	}
 	return {
 		manager,
+		context,
+		runtime,
+		sourceInfo: extension.sourceInfo,
 		sent,
 		notices,
 		compactions,
@@ -119,7 +124,7 @@ async function commandFixture(
 			name: Command,
 			args = "",
 			overrides: Partial<
-				Pick<ExtensionCommandContext, "model" | "isIdle" | "getContextUsage">
+				Pick<ExtensionCommandContext, "model" | "isIdle" | "getContextUsage" | "hasUI">
 			> = {},
 		) {
 			const command = requireValue(extension.commands.get(name));
@@ -127,6 +132,169 @@ async function commandFixture(
 		},
 	};
 }
+
+await test("manual Posthorse commands are unavailable on tool-only hosts before calling compact", async () => {
+	const f = await commandFixture();
+	f.seed();
+	observeSessionStart({ toolHost: true }, f.context);
+	for (const command of ["new-context", "rollover"] as const) {
+		await f.run(command, "do not send");
+	}
+	assert.deepEqual(f.compactions, []);
+	assert.deepEqual(f.sent, []);
+	assert.deepEqual(
+		f.notices.map(({ message }) => message),
+		[
+			"/new-context is unavailable on tool-only hosts.",
+			"/rollover is unavailable on tool-only hosts.",
+		],
+	);
+});
+
+await test("/rollover locates the active new_context availability and distinguishes invalid settings", async () => {
+	const unsupported = await commandFixture({ contextWindow: 8_192 });
+	await unsupported.run("rollover");
+	assert.doesNotMatch(
+		requireValue(unsupported.notices[0]).message,
+		/new_context remains available/u,
+	);
+	const invalid = await commandFixture({ reserveTokens: NaN });
+	await invalid.run("rollover");
+	assert.match(
+		requireValue(invalid.notices[0]).message,
+		/invalid compaction settings.*reserveTokens/u,
+	);
+});
+
+await test("follow-up delivery errors do not misreport an already-committed context reset", async () => {
+	const f = await commandFixture();
+	f.seed();
+	f.runtime.sendUserMessage = () => {
+		throw new Error("Already compacted");
+	};
+	const running = f.run("new-context", "continue");
+	f.complete(await f.draft());
+	await running;
+	assert.deepEqual(f.notices, [
+		{
+			level: "error",
+			message:
+				"The context reset succeeded, but Pi could not send your follow-up: Already compacted",
+		},
+	]);
+});
+
+await test("foreign completion and late callbacks preserve a recorded Posthorse draft failure", async () => {
+	for (const onErrorFirst of [false, true]) {
+		const f = await commandFixture();
+		const firstKeptEntryId = f.seed();
+		f.runtime.appendEntry = () => {
+			throw new Error("Nothing to compact: Posthorse could not write its marker");
+		};
+		const running = f.run("new-context", "continue");
+		const request = requireValue(f.compactions[0]);
+		assert.deepEqual(await f.prepare(request.customInstructions), { cancel: true });
+		const foreign = () =>
+			requireValue(request.onComplete)({
+				firstKeptEntryId,
+				summary: "not the Posthorse draft",
+				tokensBefore: 1,
+			});
+		const rejected = () => requireValue(request.onError)(new Error("Compaction cancelled"));
+		if (onErrorFirst) {
+			rejected();
+			foreign();
+		} else {
+			foreign();
+			rejected();
+		}
+		await running;
+		assert.deepEqual(f.notices, [
+			{
+				level: "error",
+				message: "Nothing to compact: Posthorse could not write its marker",
+			},
+		]);
+		assert.deepEqual(f.sent, []);
+	}
+});
+
+await test("headless commands route unchanged and follow-up notices to info and capacity refusals to error", async (t) => {
+	const info: string[] = [];
+	const errors: string[] = [];
+	t.mock.method(console, "info", (message: string) => {
+		info.push(message);
+	});
+	t.mock.method(console, "error", (message: string) => {
+		errors.push(message);
+	});
+	const f = await commandFixture({ contextWindow: 28_000 });
+	await f.run("new-context", "", { hasUI: false });
+	await f.run("new-context", "x".repeat(60_000), { hasUI: false });
+	await f.run("new-context", "continue", { hasUI: false });
+	assert.deepEqual(info, [
+		"Context is already fresh.",
+		"Context is already fresh; sending your message.",
+	]);
+	assert.deepEqual(errors, [
+		"Too little context capacity for this follow-up message. Shorten the message and retry.",
+	]);
+	assert.deepEqual(f.notices, []);
+	assert.deepEqual(
+		f.sent.map(({ message }) => message),
+		["continue"],
+	);
+});
+
+await test("unchanged requests count the provider block but not duplicate tool or guidance declarations", async (t) => {
+	const summarized = await commandFixture({ contextWindow: 27_384 });
+	const leading = {
+		role: "system" as const,
+		content: "",
+		timestamp: 1,
+		providerSummary: {
+			provider: "openai",
+			api: "openai-responses",
+			model: "gpt-5.4",
+			block: { text: "b".repeat(48_000) },
+		} as const,
+	};
+	const messageId = summarized.manager.appendMessage(leading);
+	const actual = summarized.manager.buildSessionProjection();
+	t.mock.method(summarized.manager, "buildSessionProjection", () => ({
+		...actual,
+		entries: [
+			{
+				sourceEntry: requireValue(summarized.manager.getEntry(messageId)),
+				messages: [leading],
+			},
+		],
+	}));
+	await summarized.run("new-context", "do not send");
+	assert.deepEqual(summarized.sent, []);
+	assert.match(requireValue(summarized.notices[0]).message, /Too little context capacity/u);
+
+	const updated = await commandFixture({ contextWindow: 27_384, keepRecentTokens: 20_000 });
+	const tool = { name: "test", description: "d".repeat(22_000), parameters: {} };
+	updated.runtime.getActiveTools = () => [tool.name];
+	updated.runtime.getAllTools = () => [
+		{ ...tool, exposure: "direct", sourceInfo: updated.sourceInfo },
+	];
+	updated.seed();
+	updated.manager.appendMessage({
+		role: "system",
+		content: "",
+		timestamp: 3,
+		toolsAdded: [tool],
+		sections: { posthorse: "p".repeat(30_000) },
+	});
+	await updated.run("rollover", "continue");
+	assert.deepEqual(updated.compactions, []);
+	assert.deepEqual(
+		updated.sent.map(({ message }) => message),
+		["continue"],
+	);
+});
 
 for (const command of ["new-context", "rollover"] as const) {
 	await test(`/${command} rejects busy and missing-model requests before changing anything`, async () => {

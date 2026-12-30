@@ -64,3 +64,37 @@ await test("a different session or manager resets the cached value", () => {
 	cache.reset();
 	assert.equal(cache.read(replacement), 4);
 });
+
+await test("a null leaf id never aliases a missing non-null leaf id", () => {
+	let leafId: string | null = null;
+	const entries = new Map<string, EntryLike>();
+	const ctx: { sessionManager: SessionHost } = {
+		sessionManager: {
+			getSessionId: () => "session-1",
+			getSessionFile: () => "/tmp/session.jsonl",
+			getLeafId: () => leafId,
+			getEntry: (id: string) => entries.get(id),
+			getBranch: () => [...entries.values()],
+			buildSessionProjection: () => ({ entries: [], messages: [] }),
+		},
+	};
+	let computed = 0;
+	const cache = createEpochCache<number>(() => {
+		computed += 1;
+		return computed;
+	});
+	assert.equal(cache.read(ctx), 1);
+	assert.equal(cache.read(ctx), 1);
+	leafId = "missing-a";
+	assert.equal(cache.read(ctx), 2);
+	leafId = "missing-b";
+	assert.equal(cache.read(ctx), 3);
+	leafId = null;
+	assert.equal(cache.read(ctx), 4);
+	leafId = "missing-a";
+	assert.equal(cache.read(ctx), 5);
+	entries.set("missing-a", { type: "message", id: "missing-a" });
+	assert.equal(cache.read(ctx), 6);
+	assert.equal(cache.read(ctx), 6);
+	assert.equal(computed, 6);
+});

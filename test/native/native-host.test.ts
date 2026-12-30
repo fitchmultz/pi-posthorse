@@ -8,6 +8,7 @@ import fs, {
 	utimesSync,
 	unlinkSync,
 	mkdirSync,
+	mkdtempDisposableSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
@@ -73,6 +74,7 @@ import {
 	forkFixture,
 	hostFixture,
 	isolateAgentDir,
+	isolateNativeEnvironment,
 	lastToolResult,
 	messageEntry,
 	posthorseBoundaries,
@@ -97,6 +99,10 @@ import { bindingsOf, scopeDirectory, touchRecords } from "../../src/note-scopes.
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { retainSession, runFixtureGit } from "../fixture-files.ts";
+
+const environment = isolateNativeEnvironment();
+// Serial top-level tests can outlive a root test hook. Unwind before the base fixture environment.
+process.prependOnceListener("exit", () => environment.dispose());
 
 const fixture = hostFixture;
 const nextCursor = (text: string) =>
@@ -567,15 +573,17 @@ await test("fork adoption reports a private copy left by failed source verificat
 	await child.session.navigateTree(otherBranch, { summarize: false });
 	const source = join(parent.cwd, ".pi", "notes", "changing.md");
 	const destination = join(directory, "changing.md");
-	const copyFile = fsPromises.copyFile;
-	const copy = t.mock.method(
+	const stat = fsPromises.stat;
+	let changed = false;
+	const verification = t.mock.method(
 		fsPromises,
-		"copyFile",
-		async (...args: Parameters<typeof copyFile>) => {
-			await copyFile(...args);
-			if (args[0] === source) {
+		"stat",
+		async (...args: Parameters<typeof stat>) => {
+			if (!changed && args[0] === source && existsSync(destination)) {
+				changed = true;
 				writeFileSync(source, "source changed after the copy");
 			}
+			return stat(...args);
 		},
 	);
 	syncBuiltinESMExports();
@@ -592,7 +600,7 @@ await test("fork adoption reports a private copy left by failed source verificat
 		assert.equal(readFileSync(destination, "utf8"), "original reference");
 		assert.equal(readFileSync(source, "utf8"), "source changed after the copy");
 	} finally {
-		copy.mock.restore();
+		verification.mock.restore();
 		syncBuiltinESMExports();
 	}
 	assert.match(
@@ -1411,28 +1419,26 @@ for (const earlyRequest of [true, false]) {
 
 async function loadedHistory(t: TestContext) {
 	t.diagnostic(`native history SDK: ${sdkEntry}`);
-	const cwd = mkdtempSync(join(tmpdir(), "posthorse-history-"));
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
+	const { path: cwd } = cleanup.use(mkdtempDisposableSync(join(tmpdir(), "posthorse-history-")));
 	const evidence = process.env.PI_COMPAT_EVIDENCE_DIR;
 	const managers =
 		evidence !== undefined && evidence !== ""
 			? new Map<string | SessionManager, SessionManager>()
 			: undefined;
+	cleanup.defer(() => {
+		Array.from(managers?.values() ?? []).forEach((manager, index) => {
+			retainSession(cwd, manager, `history-${index}`);
+		});
+	});
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
 		modelsPath: null,
 	});
+	cleanup.defer(() => disposeModelRuntime(modelRuntime));
 	const models = new ModelRegistry(modelRuntime);
 	const model = fauxProvider({ models: [{ id: "offline", contextWindow: 400_000 }] }).getModel();
-	t.after(async () => {
-		try {
-			await disposeModelRuntime(modelRuntime);
-		} finally {
-			Array.from(managers?.values() ?? []).forEach((manager, index) => {
-				retainSession(cwd, manager, `history-${index}`);
-			});
-			rmSync(cwd, { recursive: true, force: true });
-		}
-	});
 	const { extensions, errors, runtime } = await discoverAndLoadExtensions(
 		[fileURLToPath(new URL("../../index.ts", import.meta.url))],
 		cwd,

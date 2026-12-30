@@ -3,6 +3,7 @@ import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord, type PolicyContext } from "./contracts.ts";
 import { tokenEstimates } from "./host.ts";
 import { journalMedia } from "./message-text.ts";
+import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 type Projection = readonly ProjectedSessionEntry[];
@@ -60,12 +61,12 @@ function promptTokens({ usage }: Assistant): number {
 	);
 }
 function modalityTokens({ usage }: Assistant): number | undefined {
-	const counts: unknown = Reflect.get(usage, "inputTokensByModality");
+	const counts = isRecord(usage) ? Reflect.get(usage, "inputTokensByModality") : undefined;
 	if (!isRecord(counts)) {
 		return undefined;
 	}
 	return [counts.image, counts.audio, counts.video, counts.document].reduce<number>(
-		(sum, value) => sum + finiteTokens(value),
+		(sum, value) => sum + Math.max(0, finiteTokens(value)),
 		0,
 	);
 }
@@ -84,11 +85,6 @@ type Span = {
 	mediaTokens: number;
 	last: number;
 };
-function modalityGrowth(previous: Assistant | undefined, next: Assistant): number {
-	const currentMedia = modalityTokens(next);
-	const priorMedia = previous === undefined ? 0 : modalityTokens(previous);
-	return currentMedia !== undefined && priorMedia !== undefined ? currentMedia - priorMedia : 0;
-}
 /** The prompt for `next` contains the preceding reply and all intervening input. Charge only
  * the excess above their static cost and update the accounted prefix media total. */
 function chargeSpan(
@@ -99,29 +95,32 @@ function chargeSpan(
 	prefixMediaTokens: number,
 ): number {
 	const { previous, start, media, last } = span;
-	if (
-		last < start ||
-		(previous === undefined ? start !== 0 || media < start : !comparable(previous, next))
-	) {
+	if (last < start || (previous !== undefined && !comparable(previous, next))) {
 		return prefixMediaTokens;
 	}
-	const target = media >= start ? media : last;
-	const measured = media >= start ? modalityGrowth(previous, next) : 0;
-	let uplift = measured > 0 ? measured - span.mediaTokens : 0;
-	if (measured <= 0 && previous !== undefined) {
+	const inSpan = media >= start;
+	const target = inSpan ? media : last;
+	const currentMedia = modalityTokens(next);
+	let uplift = 0;
+	if (inSpan && currentMedia !== undefined) {
+		// An omitted breakdown is common before the first attachment. Otherwise use
+		// the already priced prefix, including across a reset with no comparable reply.
+		const priorMedia =
+			(previous === undefined ? undefined : modalityTokens(previous)) ??
+			Math.max(0, prefixMediaTokens - span.mediaTokens);
+		uplift = currentMedia - priorMedia - span.mediaTokens;
+	} else if (previous !== undefined) {
 		uplift =
 			promptTokens(next) -
 			promptTokens(previous) -
 			weights.slice(start, end).reduce((sum, value) => sum + value, 0);
 	}
 	const charged = Math.max(0, uplift);
-	weights.splice(target, 1, (weights[target] ?? 0) + charged);
-	if (target !== media) {
-		return prefixMediaTokens;
+	if (charged > 0) {
+		weights[target] = (weights[target] ?? 0) + charged;
 	}
-	// A measured span can be priced as a delta without knowing how much of the earlier
-	// prompt was retained. Keep the total as a baseline for the first post-checkpoint reply.
-	return Math.max(prefixMediaTokens + charged, measured > 0 ? (modalityTokens(next) ?? 0) : 0);
+	// Keep the latest measured total for a post-checkpoint reply, even if it shrank.
+	return currentMedia ?? prefixMediaTokens + (inSpan ? charged : 0);
 }
 function hasMedia(message: AgentMessage): boolean {
 	return "content" in message && journalMedia(message.content).length > 0;
@@ -137,12 +136,14 @@ function blockHasOpaqueSignature(block: Assistant["content"][number]): boolean {
 	}
 }
 /** Opaque provider replay fields that content sizing excludes. */
-export function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
+function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
 	return (
 		entry.sourceEntry.type !== "compaction" &&
 		entry.messages.some(
 			(message) =>
-				message.role === "assistant" && message.content.some(blockHasOpaqueSignature),
+				message.role === "assistant" &&
+				Array.isArray(message.content) &&
+				message.content.some((part) => isRecord(part) && blockHasOpaqueSignature(part)),
 		)
 	);
 }
@@ -166,10 +167,13 @@ function measureSpans(
 	const boundary = checkpointId(entries);
 	const edited = new Set(
 		entries.flatMap(({ sourceEntry }) =>
-			sourceEntry.type === "context_edit" ? [sourceEntry.targetId] : [],
+			sourceEntry.type === "context_edit" && typeof sourceEntry.targetId === "string"
+				? [sourceEntry.targetId]
+				: [],
 		),
 	);
 	let span = newSpan(0);
+	let prefixLast = -1;
 	let prefixMedia = -1;
 	let prefixMediaTokens = 0;
 	for (const [index, { sourceEntry, messages }] of entries.entries()) {
@@ -180,6 +184,7 @@ function measureSpans(
 		if (boundary !== undefined && sourceEntry.parentId === boundary) {
 			span.previous = undefined;
 			span.start = 0;
+			span.last = prefixLast;
 			if (span.media < 0) {
 				span.media = prefixMedia;
 			}
@@ -202,6 +207,7 @@ function measureSpans(
 		}
 		if (messages.some((message) => message.role !== "system")) {
 			span.last = index;
+			prefixLast = index;
 		}
 	}
 }
@@ -210,69 +216,126 @@ function resetsUsage(type: string, afterInput: boolean): boolean {
 		type === "context_edit" || type === "compaction" || (type === "model_change" && afterInput)
 	);
 }
-function staticTokens(
-	entry: ProjectedSessionEntry,
-	model: PolicyContext["estimationModel"],
-	estimate: typeof tokenEstimates.content,
-): number {
-	return entry.messages.reduce((sum, message) => sum + estimate(message, model), 0);
+function validContent(message: AgentMessage): AgentMessage {
+	const invalid = (part: unknown) => !isRecord(part) || typeof part.type !== "string";
+	if (message.role === "assistant") {
+		if (!Array.isArray(message.content)) {
+			return { ...message, content: [] };
+		}
+		return message.content.some(invalid)
+			? { ...message, content: message.content.filter((part) => !invalid(part)) }
+			: message;
+	}
+	if (!("content" in message)) {
+		return message;
+	}
+	if (message.role === "system") {
+		if (!Array.isArray(message.content)) {
+			return typeof message.content === "string" ? message : { ...message, content: [] };
+		}
+		return message.content.some(invalid)
+			? { ...message, content: message.content.filter((part) => !invalid(part)) }
+			: message;
+	}
+	if (Array.isArray(message.content)) {
+		return message.content.some(invalid)
+			? { ...message, content: message.content.filter((part) => !invalid(part)) }
+			: message;
+	}
+	return typeof message.content === "string" ? message : { ...message, content: [] };
 }
-/** Subtract only attachment tokens when the provider reports a modality breakdown. */
-function staticMediaTokens(
+function staticCosts(
 	entry: ProjectedSessionEntry,
 	model: PolicyContext["estimationModel"],
-): number {
-	let total = 0;
-	for (const message of entry.messages) {
+): { content: number; media: number } {
+	let content = 0;
+	let media = 0;
+	for (const original of entry.messages) {
+		const message = validContent(original);
+		const tokens = tokenEstimates.content(message, model);
+		content += tokens;
 		if (
 			(message.role === "user" ||
 				message.role === "custom" ||
 				message.role === "toolResult") &&
-			typeof message.content !== "string"
+			Array.isArray(message.content) &&
+			hasMedia(message)
 		) {
-			const content = message.content.filter((part) => part.type === "text");
-			total +=
-				tokenEstimates.content(message, model) -
-				tokenEstimates.content({ ...message, content }, model);
+			const text = message.content.filter((part) => part.type === "text");
+			media += tokens - tokenEstimates.content({ ...message, content: text }, model);
 		}
 	}
-	return total;
+	return { content, media };
 }
+
 export type Costs = readonly {
 	readonly entry: ProjectedSessionEntry;
 	readonly content: number;
 	readonly replay: number;
 	readonly media: boolean;
+	readonly opaque: boolean;
+	readonly strippedReplay: number;
 }[];
 export function retentionCosts(
 	entries: Projection,
 	model: PolicyContext["estimationModel"],
 ): Costs {
-	const media = entries.map((entry) => entry.messages.some(hasMedia));
 	let content = tokenEstimates.computeEntryTokenWeights?.(entries, model);
-	let staticContent: readonly number[] | undefined;
+	let fallback: ReturnType<typeof staticCosts>[] | undefined;
 	if (content === undefined) {
-		staticContent = entries.map((entry) => staticTokens(entry, model, tokenEstimates.content));
-		content = [...staticContent];
+		fallback = entries.map((entry) => staticCosts(entry, model));
+		content = fallback.map((cost) => cost.content);
 		measureSpans(
 			entries,
 			content,
-			entries.map((entry, index) =>
-				media[index] === true ? staticMediaTokens(entry, model) : 0,
-			),
+			fallback.map((cost) => cost.media),
 		);
 	}
 	return entries.map((entry, index) => {
 		const cost = content[index] ?? 0;
-		const replay =
-			staticContent !== undefined && media[index] !== true && !entryHasOpaqueSignatures(entry)
-				? (staticContent[index] ?? 0)
-				: staticTokens(entry, model, tokenEstimates.replay);
+		const media = entry.messages.some(hasMedia);
+		const estimated = fallback?.[index]?.content;
+		let opaque: boolean | undefined;
+		const hasOpaque = () => {
+			opaque ??= entryHasOpaqueSignatures(entry);
+			return opaque;
+		};
+		const estimateReplay = (stripThinking: boolean) =>
+			Math.max(
+				cost,
+				entry.messages.reduce((sum, original) => {
+					const message = validContent(original);
+					return (
+						sum +
+						tokenEstimates.replay(
+							stripThinking && message.role === "assistant"
+								? stripResponsesThinkingSignatures(message)
+								: message,
+							model,
+						)
+					);
+				}, 0),
+			);
+		let replay: number | undefined;
+		let strippedReplay: number | undefined;
 		return {
 			entry,
-			media: media[index] === true,
+			media,
 			content: cost,
-			replay: Math.max(cost, replay),
+			get opaque() {
+				return hasOpaque();
+			},
+			get replay() {
+				replay ??=
+					estimated !== undefined && !media && !hasOpaque()
+						? Math.max(cost, estimated)
+						: estimateReplay(false);
+				return replay;
+			},
+			get strippedReplay() {
+				strippedReplay ??= estimateReplay(true);
+				return strippedReplay;
+			},
 		};
 	});
 }

@@ -77,21 +77,44 @@ export function fixture(options: FixtureOptions): {
 	}
 }
 
-/** Run a CLI without blocking other probes; spawn failures reject. */
-export function runCli(command: string, args: readonly string[], cwd: string): Promise<CliResult> {
+/** Run a CLI without blocking other probes; spawn failures and timeouts reject. */
+export function runCli(
+	command: string,
+	args: readonly string[],
+	cwd: string,
+	timeoutMs = 30_000,
+): Promise<CliResult> {
 	return new Promise((resolveResult, reject) => {
-		const child = spawn(command, args, { cwd, timeout: 30_000 });
+		const child = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
 		let stdout = "";
 		let stderr = "";
+		let escalation: NodeJS.Timeout | undefined;
+		const timeout = setTimeout(() => {
+			child.kill("SIGTERM");
+			escalation = setTimeout(() => {
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill("SIGKILL");
+				}
+				// A descendant may still hold a copy of either pipe after the child exits.
+				child.stdout.destroy();
+				child.stderr.destroy();
+			}, 200);
+		}, timeoutMs);
 		child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
 			stdout += chunk;
 		});
 		child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
 			stderr += chunk;
 		});
-		child.on("error", reject);
-		child.on("close", (status, signal) => {
-			resolveResult({ status, signal, stdout, stderr });
+		child.once("error", reject);
+		child.once("close", (status, signal) => {
+			clearTimeout(timeout);
+			clearTimeout(escalation);
+			if (escalation !== undefined) {
+				reject(new Error(`${command} timed out after ${timeoutMs} ms in ${cwd}`));
+			} else {
+				resolveResult({ status, signal, stdout, stderr });
+			}
 		});
 	});
 }

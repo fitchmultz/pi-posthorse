@@ -17,44 +17,102 @@ export function caret(expanded: boolean): "▸" | "▾" {
 	return expanded ? "▾" : "▸";
 }
 
+function isBellTerminatedOpener(token: string): boolean {
+	return token === "\x1b]" || token === "\x1b_" || token === "\x9d" || token === "\x9f";
+}
+
+function closesControlString(token: string, acceptsBell: boolean): boolean {
+	return (
+		token === "\x1b\\" ||
+		token === "\x9c" ||
+		token === "\x18" ||
+		token === "\x1a" ||
+		(acceptsBell && token === "\x07")
+	);
+}
+
+function isControlStringTerminator(token: string): boolean {
+	return (
+		token === "\x1b\\" ||
+		token === "\x9c" ||
+		token === "\x18" ||
+		token === "\x1a" ||
+		token === "\x07"
+	);
+}
+
+function shouldOpenControlString(
+	token: string,
+	index: number,
+	acceptsBell: boolean,
+	lastEnds: { readonly st: number; readonly bell: number; readonly cancel: number },
+): boolean {
+	return (
+		token.startsWith("\x1b") ||
+		index < lastEnds.st ||
+		index < lastEnds.cancel ||
+		(acceptsBell && index < lastEnds.bell)
+	);
+}
+
 function stripControlStrings(value: string): string {
-	// Find the last terminators once so a run of unterminated openers cannot rescan the suffix.
-	const lastST = Math.max(value.lastIndexOf("\x1b\\"), value.lastIndexOf("\x9c"));
-	const lastBell = value.lastIndexOf("\x07");
-	const lastEnd = Math.max(lastST, lastBell);
-	if (lastEnd < 0) {
+	// Find the last terminators once so a run of unterminated C1 openers cannot rescan the suffix.
+	const lastEnds = {
+		st: Math.max(value.lastIndexOf("\x1b\\"), value.lastIndexOf("\x9c")),
+		bell: value.lastIndexOf("\x07"),
+		cancel: Math.max(value.lastIndexOf("\x18"), value.lastIndexOf("\x1a")),
+	};
+	if (Math.max(lastEnds.st, lastEnds.bell, lastEnds.cancel) < 0 && !value.includes("\x1b")) {
 		return value;
 	}
 	let result = "";
 	let from = 0;
 	let start = -1;
 	let acceptsBell = false;
-	for (const { 0: token, index } of value.matchAll(/\x1b[\]_PX^\\]|[\x07\x90\x98\x9c-\x9f]/g)) {
-		if (index > lastEnd) {
-			break;
-		}
-		const st = token === "\x1b\\" || token === "\x9c";
-		if (st || token === "\x07") {
-			if (start >= 0 && (st || acceptsBell)) {
+	for (const { 0: token, index } of value.matchAll(
+		/\x1b[\]_PX^\\]|\x1b|[\x07\x18\x1a\x90\x98\x9c-\x9f]/g,
+	)) {
+		if (isControlStringTerminator(token)) {
+			if (start >= 0 && closesControlString(token, acceptsBell)) {
 				result += value.slice(from, start);
 				from = index + token.length;
 				start = -1;
 			}
-		} else if (start < 0) {
-			// In addition to ST, terminals accept BEL for OSC and APC.
-			acceptsBell = /^(?:\x1b[\]_]|[\x9d\x9f])$/.test(token);
-			if (index < lastST || (acceptsBell && index < lastBell)) {
-				start = index;
+			continue;
+		}
+		if (start >= 0) {
+			if (!token.startsWith("\x1b")) {
+				continue;
 			}
+			// A new ESC aborts an in-progress control string and starts the next sequence.
+			result += value.slice(from, start);
+			from = index;
+			start = -1;
+		}
+		if (token === "\x1b") {
+			continue;
+		}
+		acceptsBell = isBellTerminatedOpener(token);
+		if (shouldOpenControlString(token, index, acceptsBell, lastEnds)) {
+			start = index;
 		}
 	}
-	return result + value.slice(from);
+	return start >= 0 ? result + value.slice(from, start) : result + value.slice(from);
 }
 
+const CONTROL_OR_ESCAPE =
+	/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\x20-\x2f]*[\x30-\x7e]|\u034f|[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b\u2028\u2029\u2060\u3164\ufeff\ufff9-\ufffb\p{Bidi_Control}]/gu;
+
+const HINT_CONTROL_OR_ESCAPE =
+	/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\x20-\x2f]*[\x30-\x7e]|\u034f|[\x00-\x1f\x7f-\x9f\u00ad\u200b\u2028\u2029\u2060\u3164\ufeff\ufff9-\ufffb\p{Bidi_Control}]/gu;
+
 export function clean(value: string): string {
-	return stripControlStrings(value.toWellFormed()).replace(
-		/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\p{Bidi_Control}\ufff9-\ufffb]/gu,
-		"",
+	return stripControlStrings(value.toWellFormed()).replace(CONTROL_OR_ESCAPE, "");
+}
+
+function sanitizeKeyHint(value: string): string {
+	return stripControlStrings(value.toWellFormed()).replace(HINT_CONTROL_OR_ESCAPE, (match) =>
+		/^\x1b\[[\d;:]*m$/u.test(match) ? match : "",
 	);
 }
 
@@ -100,28 +158,39 @@ export function leadingRows(
 	color: OutputColor,
 	count: number,
 ): (width: number) => readonly string[] {
-	// One line past `count` already wraps to more rows when the text continues.
+	if (!Number.isFinite(count) || count <= 0) {
+		return () => [];
+	}
+	const limitCount = Math.floor(count);
+	if (limitCount <= 0) {
+		return () => [];
+	}
+	// One line past `limitCount` already wraps to more rows when the text continues.
 	const head = clean(text)
-		.split("\n", count + 1)
+		.split("\n", limitCount + 1)
 		.join("\n");
 	if (head.length === 0) {
 		return () => [];
 	}
 	const segments = graphemes.segment(head);
 	const wrap = (width: number): readonly string[] => {
-		for (let limit = (count + 1) * width + 1024; ; limit *= 2) {
-			// pi-tui wraps greedily by grapheme, so text cut between graphemes wraps like the
-			// whole text in every row but its last.
+		const initial = Math.max(1, (limitCount + 1) * width + 1024);
+		for (let limit = initial; ; limit *= 2) {
+			// pi-tui wraps by word and breaks tokens wider than `width`, so growing `limit`
+			// exponentially across grapheme boundaries reaches `limitCount + 1` rows cheaply.
 			const end = segments.containing(limit)?.index ?? head.length;
 			const rows =
 				end > 0 ? new Text(theme.fg(color, head.slice(0, end)), 0, 0).render(width) : [];
-			if (end === head.length || rows.length > count) {
+			if (end === head.length || rows.length > limitCount) {
 				return rows;
 			}
 		}
 	};
 	let cached: { readonly width: number; readonly rows: readonly string[] } | undefined;
 	return (width) => {
+		if (!Number.isFinite(width) || width < 1) {
+			return [];
+		}
 		if (cached?.width !== width) {
 			cached = { width, rows: wrap(width) };
 		}
@@ -130,10 +199,14 @@ export function leadingRows(
 }
 
 export function hint(theme: Theme, width: number, keyHint: string): string {
-	const plain = stripTerminalSequences(keyHint).trim();
+	if (!Number.isFinite(width) || width < 1) {
+		return "";
+	}
+	const safeHint = sanitizeKeyHint(keyHint);
+	const plain = stripTerminalSequences(safeHint).trim();
 	const text =
 		plain.length === 0 || plain === "to expand"
 			? theme.fg("dim", "… details hidden")
-			: `${theme.fg("dim", "… ")}${keyHint}`;
+			: `${theme.fg("dim", "… ")}${safeHint}`;
 	return truncateToWidth(text, width);
 }

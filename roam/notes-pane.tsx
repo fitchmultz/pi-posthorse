@@ -16,8 +16,9 @@ import {
 	useHeld,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
+import { usePaneShown } from "@earendil-works/pi-roam/v1/web/layout";
 import { type SidePartProps, useSessionSide } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type ReactElement, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactElement, type RefObject, useId, useLayoutEffect, useMemo, useRef } from "react";
 import { validateRelativeNotePath } from "../src/core-contracts.ts";
 import { compareNoteIndexEntries } from "../src/durable/tool-support.ts";
 import { PosthorseNotes } from "./contract.ts";
@@ -41,21 +42,30 @@ export function isConversationKey(value: unknown): value is ConversationKey {
 
 export const notesRoute: RouteShape<NotesRoute> = {
 	parse: (segments) => {
+		if (segments.some((part) => part.length === 0 || part.includes("/"))) {
+			return;
+		}
 		const [first, ...rest] = segments;
 		const marked = first?.startsWith(CONVERSATION_MARKER) === true;
 		const conversation = marked ? first.slice(CONVERSATION_MARKER.length) : undefined;
 		if (conversation !== undefined && !isConversationKey(conversation)) {
-			return { value: undefined, inner: [] };
+			return;
 		}
-		const path = (marked ? rest : segments).filter((part) => part.length > 0).join("/");
-		const note = validateRelativeNotePath(path);
-		if (conversation !== undefined) {
-			return {
-				value: note.ok ? { conversation, path: note.path } : { conversation },
-				inner: [],
-			};
+		const parts = marked ? rest : segments;
+		if (parts.length === 0) {
+			return { value: conversation === undefined ? undefined : { conversation }, inner: [] };
 		}
-		return { value: note.ok ? { path: note.path } : undefined, inner: [] };
+		const note = validateRelativeNotePath(parts.join("/"));
+		if (!note.ok) {
+			return;
+		}
+		return {
+			value:
+				conversation === undefined
+					? { path: note.path }
+					: { conversation, path: note.path },
+			inner: [],
+		};
 	},
 	format: (view) => {
 		if (view === undefined) {
@@ -104,6 +114,25 @@ const components: Partial<MarkdownComponents> = {
 				</span>
 				{children}
 			</List.Item>
+		);
+	},
+	table: function NoteTable({ head, body, caption }) {
+		const captionId = useId();
+		const hasCaption = caption !== undefined && caption !== null;
+		return (
+			<Table.Container
+				className={styles.table}
+				fade
+				tabIndex={0}
+				role="group"
+				aria-labelledby={hasCaption ? captionId : undefined}
+			>
+				<Table.Root data-reveal="with-next">
+					{hasCaption ? <caption id={captionId}>{caption}</caption> : null}
+					{head === null ? null : <Table.Head>{head}</Table.Head>}
+					<Table.Body>{body}</Table.Body>
+				</Table.Root>
+			</Table.Container>
 		);
 	},
 	tableCell: ({ head, align, colSpan, rowSpan, children }) =>
@@ -202,14 +231,15 @@ export function NotePath({
 	);
 }
 
-function notesOwnFocus(
-	pane: HTMLElement | null,
-	active: Element | null,
-	focused: boolean,
-): boolean {
+function isDisplayed(element: Element | null): boolean {
+	return element !== null && element.getClientRects().length > 0;
+}
+
+function notesOwnFocus(pane: Element | null, lastFocus: Element | null): boolean {
+	const active = document.activeElement;
 	return (
-		(pane !== null && active !== null && pane.contains(active)) ||
-		(focused && (active === null || active === document.body))
+		pane?.contains(active) === true ||
+		(active === document.body && lastFocus !== null && !isDisplayed(lastFocus))
 	);
 }
 
@@ -252,6 +282,7 @@ function Reader({
 	path,
 	external,
 	list,
+	lastFocus,
 	onBack,
 }: {
 	session: PaneProps["session"];
@@ -259,6 +290,7 @@ function Reader({
 	path: string;
 	external: boolean;
 	list: RefObject<HTMLElement | null>;
+	lastFocus: RefObject<Element | null>;
 	onBack: () => void;
 }) {
 	const { t } = useMessages(messages);
@@ -269,16 +301,43 @@ function Reader({
 	const titleId = useId();
 	const back = useRef<HTMLButtonElement>(null);
 	const scroll = useRef<HTMLDivElement>(null);
+	const shown = usePaneShown();
+	const entered = useRef(false);
+	const branch = useRef<"wide" | "narrow" | undefined>(undefined);
 	useLayoutEffect(() => {
-		// Focus follows navigation to a note, never a later live update of the same note.
+		const reader = scroll.current;
 		const button = back.current;
-		const listShown = list.current !== null && list.current.getClientRects().length > 0;
-		if (button !== null && button.getClientRects().length > 0) {
-			button.focus();
-		} else if (external || !listShown) {
-			scroll.current?.focus();
+		const pane = reader?.closest("[data-posthorse-notes-pane]");
+		if (!shown || reader === null || button === null || pane === null || pane === undefined) {
+			return;
 		}
-	}, [path, conversation, external, list]);
+		const syncFocus = () => {
+			if (!isDisplayed(reader)) {
+				return;
+			}
+			const next = isDisplayed(button) ? "narrow" : "wide";
+			if (!entered.current) {
+				entered.current = true;
+				if (next === "narrow") {
+					button.focus();
+				} else if (external || !isDisplayed(list.current)) {
+					reader.focus();
+				}
+			} else if (
+				branch.current !== next &&
+				lastFocus.current !== null &&
+				!isDisplayed(lastFocus.current) &&
+				notesOwnFocus(pane, lastFocus.current)
+			) {
+				(next === "narrow" ? button : reader).focus();
+			}
+			branch.current = next;
+		};
+		syncFocus();
+		const observer = new ResizeObserver(syncFocus);
+		observer.observe(pane);
+		return () => observer.disconnect();
+	}, [external, lastFocus, list, shown]);
 	return (
 		<section className={styles.reader} aria-labelledby={titleId}>
 			<header className={styles.header}>
@@ -318,7 +377,13 @@ function Reader({
 					/>
 				)}
 			</header>
-			<div ref={scroll} className={styles.scroll} tabIndex={0} aria-labelledby={titleId}>
+			<div
+				ref={scroll}
+				className={styles.scroll}
+				role="region"
+				tabIndex={0}
+				aria-labelledby={titleId}
+			>
 				{note ? (
 					<NoteText text={note.content} path={path} />
 				) : (
@@ -354,6 +419,26 @@ function OtherConversationBanner({
 	);
 }
 
+type NoteTarget = Pick<PaneProps, "session" | "conversation"> & { readonly path: string };
+
+function noteKey(session: PaneProps["session"], conversation: ConversationKey, path: string) {
+	return `${session}/${conversation}/${path}`;
+}
+
+function returningRow(
+	target: NoteTarget | undefined,
+	session: PaneProps["session"],
+	conversation: ConversationKey,
+	seen: { key: string; paths: readonly string[] } | undefined,
+	rows: ReadonlyMap<string, HTMLButtonElement>,
+): HTMLButtonElement | undefined {
+	if (target?.session !== session || target.conversation !== conversation) {
+		return;
+	}
+	const key = noteKey(session, conversation, target.path);
+	return nearestNoteRow(target.path, seen?.key === key ? seen.paths : [], rows);
+}
+
 export function NotesPane(props: PaneProps): ReactElement {
 	const { session, conversation: ownConversation, route } = props;
 	const { t } = useMessages(messages);
@@ -364,53 +449,46 @@ export function NotesPane(props: PaneProps): ReactElement {
 	const value = hold.kind === "ready" ? hold.held.data.note : null;
 	const closing = value !== null && "closing" in value;
 	const index = value !== null && "entries" in value ? value : null;
-	const liveIndex = index !== null;
-	const entries = index?.entries.toSorted(compareNoteIndexEntries) ?? [];
+	const entries = useMemo(() => index?.entries.toSorted(compareNoteIndexEntries) ?? [], [index]);
 	const pane = useRef<HTMLDivElement>(null);
 	const list = useRef<HTMLElement>(null);
-	const empty = useRef<HTMLDivElement>(null);
 	const rows = useRef(new Map<string, HTMLButtonElement>());
-	const previousPath = useRef<string | undefined>(undefined);
+	const previousTarget = useRef<NoteTarget | undefined>(undefined);
 	const restoreFocus = useRef(false);
-	const paneFocused = useRef(false);
-	const selectedKey = selected === undefined ? undefined : `${conversation}/${selected}`;
-	const seen = useRef<string | undefined>(undefined);
-	const reading = useRef(false);
-	const [openedFromList, setOpenedFromList] = useState<string | null>(null);
-	const listed = entries.some((entry) => entry.path === selected);
+	const lastFocus = useRef<Element | null>(null);
+	const selectedKey =
+		selected === undefined ? undefined : noteKey(session, conversation, selected);
+	const seen = useRef<{ key: string; paths: readonly string[] } | undefined>(undefined);
+	const openedFromList = useRef<string | undefined>(undefined);
 	useLayoutEffect(() => {
-		// Return only when a listed note disappears from a live index. A historical link
-		// may already be missing, and closing replaces the index without deleting the note.
-		if (liveIndex) {
-			if (selectedKey !== undefined && seen.current === selectedKey && !listed) {
-				const active = document.activeElement;
-				restoreFocus.current = notesOwnFocus(pane.current, active, paneFocused.current);
+		if (selected !== undefined && selectedKey !== undefined) {
+			previousTarget.current = { session, conversation, path: selected };
+			if (seen.current?.key !== selectedKey) {
+				seen.current = undefined;
+			}
+			if (openedFromList.current !== selectedKey) {
+				openedFromList.current = undefined;
+			}
+			if (entries.some(({ path }) => path === selected)) {
+				seen.current = { key: selectedKey, paths: entries.map(({ path }) => path) };
+			} else if (index !== null && seen.current?.key === selectedKey) {
+				// Historical links can open missing notes; a closing hold is not a deletion.
+				restoreFocus.current = notesOwnFocus(pane.current, lastFocus.current);
 				route.replace(conversation === ownConversation ? undefined : { conversation });
 			}
-			seen.current = listed ? selectedKey : undefined;
+			return;
 		}
-	}, [liveIndex, selectedKey, listed, route, conversation, ownConversation]);
-	useLayoutEffect(() => {
-		if (selected !== undefined) {
-			previousPath.current = selected;
+		const target = previousTarget.current;
+		if (restoreFocus.current || shouldReturnFocus(target, pane.current, lastFocus.current)) {
+			const row = returningRow(target, session, conversation, seen.current, rows.current);
+			// The navigation element survives both the loading placeholder and the loaded rows.
+			(row ?? list.current)?.focus();
 		}
-	}, [selected]);
-	useLayoutEffect(() => {
-		if (openedFromList !== null && openedFromList !== selectedKey) {
-			setOpenedFromList(null);
-		}
-	}, [openedFromList, selectedKey]);
-	useLayoutEffect(() => {
-		const wasReading = reading.current;
-		if ((wasReading || restoreFocus.current) && selected === undefined) {
-			const owned = notesOwnFocus(pane.current, document.activeElement, paneFocused.current);
-			if (restoreFocus.current || owned) {
-				focusNoteList(previousPath.current, rows.current, empty.current, list.current);
-			}
-			restoreFocus.current = false;
-		}
-		reading.current = selected !== undefined;
-	}, [selected, conversation]);
+		previousTarget.current = undefined;
+		seen.current = undefined;
+		openedFromList.current = undefined;
+		restoreFocus.current = false;
+	}, [conversation, entries, index, ownConversation, route, selected, selectedKey, session]);
 	const backToList = () => {
 		restoreFocus.current = true;
 		route.replace(conversation === ownConversation ? undefined : { conversation });
@@ -418,14 +496,19 @@ export function NotesPane(props: PaneProps): ReactElement {
 	return (
 		<div
 			className={styles.pane}
+			data-posthorse-notes-pane=""
 			ref={pane}
-			onFocusCapture={() => {
-				paneFocused.current = true;
+			onFocusCapture={(event) => {
+				lastFocus.current = event.target;
 			}}
 			onBlurCapture={(event) => {
-				paneFocused.current =
+				if (
 					event.relatedTarget instanceof Node &&
-					event.currentTarget.contains(event.relatedTarget);
+					event.relatedTarget !== document.body &&
+					!event.currentTarget.contains(event.relatedTarget)
+				) {
+					lastFocus.current = null;
+				}
 			}}
 			onKeyDown={(event) => {
 				if (selected === undefined || event.key !== "Escape" || event.defaultPrevented) {
@@ -439,7 +522,6 @@ export function NotesPane(props: PaneProps): ReactElement {
 				visible={conversation !== ownConversation}
 				onReturn={() => {
 					restoreFocus.current = true;
-					previousPath.current = undefined;
 					route.replace(undefined);
 				}}
 			/>
@@ -447,8 +529,6 @@ export function NotesPane(props: PaneProps): ReactElement {
 				<nav ref={list} tabIndex={-1} className={styles.list} aria-label={t("notes")}>
 					{entries.length === 0 && (
 						<div
-							ref={empty}
-							tabIndex={-1}
 							className={styles.empty}
 							role={hold.kind === "failed" ? "alert" : "status"}
 							aria-live={hold.kind === "failed" ? undefined : "polite"}
@@ -475,7 +555,7 @@ export function NotesPane(props: PaneProps): ReactElement {
 								}
 							}}
 							onClick={() => {
-								setOpenedFromList(`${conversation}/${path}`);
+								openedFromList.current = noteKey(session, conversation, path);
 								route.go({ conversation, path });
 							}}
 						>
@@ -487,14 +567,15 @@ export function NotesPane(props: PaneProps): ReactElement {
 						</button>
 					))}
 				</nav>
-				{selected !== undefined && (
+				{selected !== undefined && selectedKey !== undefined && (
 					<Reader
 						session={session}
 						conversation={conversation}
-						key={`${conversation}/${selected}`}
+						key={selectedKey}
 						path={selected}
-						external={openedFromList !== selectedKey}
+						external={openedFromList.current !== selectedKey}
 						list={list}
+						lastFocus={lastFocus}
 						onBack={backToList}
 					/>
 				)}
@@ -503,14 +584,33 @@ export function NotesPane(props: PaneProps): ReactElement {
 	);
 }
 
-function focusNoteList(
-	path: string | undefined,
+function nearestNoteRow(
+	path: string,
+	previous: readonly string[],
 	rows: ReadonlyMap<string, HTMLButtonElement>,
-	empty: HTMLDivElement | null,
-	list: HTMLElement | null,
-): void {
-	const row = path === undefined ? undefined : rows.get(path);
-	const target =
-		row?.isConnected === true ? row : (empty ?? list?.querySelector("button") ?? list);
-	target?.focus();
+): HTMLButtonElement | undefined {
+	const current = rows.get(path);
+	const position = previous.indexOf(path);
+	if (current !== undefined || position < 0) {
+		return current;
+	}
+	for (let distance = 1; distance < previous.length; distance += 1) {
+		const after = previous[position + distance];
+		const before = previous[position - distance];
+		const row =
+			(after === undefined ? undefined : rows.get(after)) ??
+			(before === undefined ? undefined : rows.get(before));
+		if (row !== undefined) {
+			return row;
+		}
+	}
+	return undefined;
+}
+
+function shouldReturnFocus(
+	target: NoteTarget | undefined,
+	pane: Element | null,
+	lastFocus: Element | null,
+): boolean {
+	return target !== undefined && notesOwnFocus(pane, lastFocus);
 }

@@ -10,7 +10,6 @@ import {
 	type EntryLike,
 	type WindowedEntry,
 } from "./contracts.ts";
-import { ignoreMissingPath } from "./files.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
@@ -30,8 +29,8 @@ import {
 	headerReader,
 	isEncodedSessionDir,
 	isIgnorableDiscoveryError,
+	isNonProjectSessionsDir,
 	isSubagentFile,
-	isSubagentRunsDir,
 	newestFirst,
 	resolveProjectLayout,
 	searchRootFor,
@@ -45,29 +44,37 @@ import {
 /** Newest archive bytes searched before the rest; common queries finish within them. */
 const FIRST_SEARCH_BYTES = 4 * 1024 * 1024;
 const MAX_SEARCH_BYTES = 256 * 1024 * 1024;
+// Header probes hold a single descriptor, unlike a note copy's source and destination.
+const HEADER_SCAN_BATCH = 64;
 const MEDIA_TYPES = [
-	["images", '"type":"image"'],
-	["audio", '"type":"audio"'],
-	["videos", '"type":"video"'],
-	["documents", '"type":"document"'],
+	["images", '"image"'],
+	["audio", '"audio"'],
+	["videos", '"video"'],
+	["documents", '"document"'],
 ] as const;
 const MEDIA_NEEDLES: readonly string[] = MEDIA_TYPES.map(([, needle]) => needle);
 /** Label text normalization adds, and raw JSONL that every entry showing it contains. */
 const LABEL_SOURCES: readonly (readonly [label: string, needles: readonly string[]])[] = [
-	["call id", ['"type":"toolCall"', '"toolCallId"']],
+	["call id", ['"toolCall"', '"toolCallId"']],
 	["execution arguments", ['"executionArguments"']],
 	["arguments error", ['"argumentsError"']],
 	[PARENT_TASK_LABEL, ['"user"']],
 	["owner answer", [NESTED_QUESTION_TYPE]],
 	["context only", [NESTED_QUESTION_TYPE]],
-	["excluded from model context by pi", ['"excludeFromContext":true']],
-	["images", ['"type":"image"']],
-	["audio", ['"type":"audio"']],
-	["videos", ['"type":"video"']],
-	["documents", ['"type":"document"']],
+	["excluded from model context by pi", ['"excludeFromContext"']],
+	...[
+		"provider summary",
+		"provider summary: prefix",
+		"provider summary: window (encrypted content)",
+	].map((label) => [label, ['"providerSummary"']] as const),
+	...MEDIA_TYPES.map(([label, needle]) => [label, [needle]] as const),
 	["unknown type", MEDIA_NEEDLES],
-	["unknown", ['"type":"custom_message"']],
+	["unknown", ['"custom_message"']],
 ];
+function withJsonEscapes(needles: readonly string[]): string[] {
+	// Both rendered text and exact entry IDs may contain JSON-escaped characters.
+	return [...new Set([...needles, "\\u", "\\/"])];
+}
 function mediaLabelNeedles(fragment: string): readonly string[] {
 	if (fragment.includes(",")) {
 		return MEDIA_NEEDLES;
@@ -91,13 +98,13 @@ const UNSAFE_RG_CASE_FOLD =
 export function prefilterNeedles(query: string): string[] | undefined {
 	// A match contains every fragment between characters that JSON escapes or labels may add.
 	const [fragment = ""] = query
-		.split(/["\\[\](){}:$\p{Cc}\p{Cs}]/u)
+		.split(/["\\/[\](){}:$\p{Cc}\p{Cs}]/u)
 		.map((part) => part.trim())
 		.sort((a, b) => b.length - a.length);
 	if (fragment === "" || UNSAFE_RG_CASE_FOLD.test(fragment)) {
 		return undefined;
 	}
-	return [
+	return withJsonEscapes([
 		fragment,
 		...LABEL_SOURCES.filter(([label]) => label.includes(fragment)).flatMap(
 			([, needles]) => needles,
@@ -105,7 +112,7 @@ export function prefilterNeedles(query: string): string[] | undefined {
 		...mediaLabelNeedles(fragment),
 		// İ lowercases to i + U+0307, which case-insensitive raw matching cannot see.
 		...(/i|\u0307/u.test(fragment) ? ["\u0130"] : []),
-	];
+	]);
 }
 /** UTF-8 of the only non-ASCII characters that case-fold to ASCII letters, read as Latin-1. */
 const ASCII_FOLDS: Readonly<Partial<Record<string, string>>> = {
@@ -114,7 +121,8 @@ const ASCII_FOLDS: Readonly<Partial<Record<string, string>>> = {
 };
 const DOTTED_I = Buffer.from("\u0130").toString("latin1");
 /** Raw-line matcher for prefilterNeedles, ignoring case like the rendered text would. */
-export function needleLines(needles: readonly string[]): LineMatcher {
+export function needleLines(rawNeedles: readonly string[]): LineMatcher {
+	const needles = withJsonEscapes(rawNeedles);
 	const overlap =
 		4 * needles.reduce((longest, needle) => Math.max(longest, needle.length), 0) + 4;
 	const others = needles.filter((needle) => needle !== "\u0130");
@@ -180,7 +188,9 @@ export async function* sessionWindowEntries(
 		}
 	} catch (error) {
 		signal?.throwIfAborted();
-		ignoreMissingPath(error);
+		if (!isIgnorableDiscoveryError(error)) {
+			throw error;
+		}
 	}
 }
 /** Bound each prefilter batch while preserving the order chosen by newestFirst. */
@@ -193,7 +203,7 @@ async function* searchPhases(
 	const prefilter =
 		scope.needles === undefined
 			? () => undefined
-			: ripgrepFilter(root, scope.needles, scope.signal, scope.agentDir);
+			: ripgrepFilter(root, withJsonEscapes(scope.needles), scope.signal, scope.agentDir);
 	let phase: SessionFile[] = [];
 	let bytes = 0;
 	let budget = FIRST_SEARCH_BYTES;
@@ -407,7 +417,8 @@ async function siblingSessionDirs(
 		return dirs
 			.filter(
 				(name) =>
-					!isSubagentRunsDir(name) && (!requireEncoded || isEncodedSessionDir(name)),
+					!isNonProjectSessionsDir(name) &&
+					(!requireEncoded || isEncodedSessionDir(name)),
 			)
 			.map((name) => join(layout.sessionsRoot, name))
 			.filter((dir) => !excluded.has(pathComparisonKey(dir)));
@@ -435,13 +446,16 @@ type ProjectFileDiscovery = {
 // The ten-character key hashes the entire relative path. Keep the reverse mapping for
 // results we actually yielded, and consult the persisted index after a process restart.
 const runLocators = new BoundedCache<string, string>({ maxEntries: 4096, touchOnGet: true });
+function runLocatorKey(sessionsRoot: string, fileKey: string): string {
+	return `${pathComparisonKey(sessionsRoot)}\0${fileKey}`;
+}
 function indexedRun(input: ProjectFileDiscovery): { file: string; owner: string } | undefined {
 	const { fileKey, agentDir, layout } = input;
 	if (fileKey === undefined || layout.agentRunsDir === undefined) {
 		return;
 	}
 	const file =
-		runLocators.get(`${layout.sessionsRoot}\0${fileKey}`) ??
+		runLocators.get(runLocatorKey(layout.sessionsRoot, fileKey)) ??
 		(agentDir === undefined ? undefined : archivedRun(agentDir, layout.sessionsRoot, fileKey));
 	if (file === undefined) {
 		return;
@@ -479,8 +493,7 @@ async function indexSiblingParents(
 	siblingFiles: readonly string[],
 	readHeader: HeaderReader,
 ): Promise<Map<string, string[]>> {
-	// A header probe holds a single descriptor, not a note copy's source and destination.
-	const headers = await mapBatch(siblingFiles, readHeader, 64);
+	const headers = await mapBatch(siblingFiles, readHeader, HEADER_SCAN_BATCH);
 	const childrenByParent = new Map<string, string[]>();
 	for (const [index, file] of siblingFiles.entries()) {
 		const parent = presentText(headers[index]?.parentSession);
@@ -592,15 +605,12 @@ async function directRun(
 		if (candidates.length === 0) {
 			continue;
 		}
-		const owners = await matchingProjectOwners(
-			candidates,
-			new Set([run.owner]),
-			input.readHeader,
-		);
-		const owner = owners.get(run.owner);
-		if (owner !== undefined && (await input.belongs(owner))) {
-			input.ownerByFile.set(pathComparisonKey(run.file), owner);
-			return [run.file];
+		const headers = await mapBatch(candidates, input.readHeader, HEADER_SCAN_BATCH);
+		for (const [index, file] of candidates.entries()) {
+			if (headers[index]?.id === run.owner && (await input.belongs(file))) {
+				input.ownerByFile.set(pathComparisonKey(run.file), resolve(file));
+				return [run.file];
+			}
 		}
 	}
 	return [];
@@ -687,6 +697,10 @@ export async function* scopedSessionFiles(
 ): AsyncGenerator<ScopedSessionFile> {
 	scope.signal?.throwIfAborted();
 	const layout = resolvedLayout ?? (await resolveProjectLayout(scope, readHeader));
+	const activeSessionId =
+		scope.currentFile === undefined && scope.detachedCurrentFile !== undefined
+			? undefined
+			: scope.currentSessionId;
 	const ownerByFile = new Map<string, string>();
 	const directOwnerFiles = new Set<string>();
 	let baseFilesPromise: Promise<string[]> | undefined;
@@ -717,18 +731,17 @@ export async function* scopedSessionFiles(
 				scan.files = files;
 			}
 			while (scan.index < files.length) {
-				const file = files[scan.index];
-				const id = file === undefined ? undefined : (await readHeader(file))?.id;
-				scan.index += 1;
-				if (file === undefined || id === undefined) {
-					continue;
+				const batch = files.slice(scan.index, scan.index + HEADER_SCAN_BATCH);
+				const headers = await mapBatch(batch, readHeader, HEADER_SCAN_BATCH);
+				scan.index += batch.length;
+				for (const [index, file] of batch.entries()) {
+					const id = headers[index]?.id;
+					if (id !== undefined && !indexedOwnerFiles.has(id)) {
+						indexedOwnerFiles.set(id, resolve(file));
+					}
 				}
-				let ownerFile = indexedOwnerFiles.get(id);
-				if (ownerFile === undefined) {
-					ownerFile = resolve(file);
-					indexedOwnerFiles.set(id, ownerFile);
-				}
-				if (id === ownerId) {
+				const ownerFile = indexedOwnerFiles.get(ownerId);
+				if (ownerFile !== undefined) {
 					return ownerFile;
 				}
 			}
@@ -756,7 +769,7 @@ export async function* scopedSessionFiles(
 			if (ownerId === undefined) {
 				return;
 			}
-			if (ownerId === scope.currentSessionId || ownerId === layout.currentRunOwnerId) {
+			if (ownerId === activeSessionId || ownerId === layout.currentRunOwnerId) {
 				return { kind: "current" };
 			}
 			const resolvedOwner = await findOwnerFile(ownerId);
@@ -771,7 +784,7 @@ export async function* scopedSessionFiles(
 		{
 			layout,
 			currentFile: scope.currentFile,
-			currentSessionId: scope.currentSessionId,
+			currentSessionId: activeSessionId,
 			fileKey: scope.fileKey,
 			agentDir: scope.agentDir,
 			fileKeyMatch,
@@ -805,7 +818,7 @@ export async function* scopedSessionFiles(
 		if (await canScan(file)) {
 			const source = fileSource(file, layout);
 			if (source.startsWith("agent-runs/")) {
-				runLocators.set(`${layout.sessionsRoot}\0${shortKey(source)}`, file);
+				runLocators.set(runLocatorKey(layout.sessionsRoot, shortKey(source)), file);
 			}
 			yield {
 				file,

@@ -130,3 +130,115 @@ await test("universal boundary normalizes empty firstKeptEntryId, joins multi-pa
 	assert.equal(multiPart.chainsAncestry, true);
 	assert.equal(multiPart.summaryText, `  \n${AUTO_HANDOFF_PREFIX}\nLine two.`);
 });
+
+await test("Durable summary envelopes unwrap cleanly with empty text parts and surrounding whitespace", () => {
+	const inner = `${AUTO_HANDOFF_PREFIX}\nRecovered durable inputs.`;
+	const wrapped = `  The conversation history before this point was compacted into the following summary:\n\n<summary>\n${inner}\n</summary>\n`;
+	const entry = {
+		kind: "pi.compaction",
+		head: 12,
+		data: { reason: "threshold" },
+		model: [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "" },
+					{ type: "text", text: wrapped },
+					{ type: "text", text: "" },
+				],
+			},
+		],
+	};
+	assert.deepEqual(classifyUniversalBoundary(entry), {
+		source: "durable",
+		kind: "automatic",
+		reason: "threshold",
+		window: true,
+		chainsAncestry: true,
+		freshGuidance: true,
+		firstKeptId: 12,
+		providerSummaryBlocked: false,
+		summaryText: inner,
+	});
+});
+
+await test("Durable head validates non-negative safe integers and non-empty strings", () => {
+	for (const [head, expected] of [
+		[0, 0],
+		[42, 42],
+		["kept", "kept"],
+		["", null],
+		[Number.NaN, null],
+		[Number.POSITIVE_INFINITY, null],
+		[-1, null],
+		[1.5, null],
+	] as const) {
+		assert.equal(classifyUniversalBoundary({ kind: "pi.reset", head })?.firstKeptId, expected);
+	}
+});
+
+await test("Durable pi.compaction preserves provider-summary blocks and Posthorse window classification", () => {
+	const storedBlock = [
+		{
+			type: "providerSummary",
+			provider: "anthropic",
+			mode: "prefix",
+			boundaryEntry: 5,
+			leadingDeclarations: [{ role: "system", content: "sys", timestamp: 1 }],
+			payload: {
+				provider: "anthropic",
+				api: "anthropic-messages",
+				model: "claude-sonnet-5-5",
+				scope: "prefix",
+				block: { type: "compaction", content: "one-line summary" },
+			},
+		},
+	];
+	for (const [reason, expectedKind] of [
+		["threshold", "automatic"],
+		["overflow", "automatic"],
+		["manual", "rollover"],
+	] as const) {
+		assert.deepEqual(
+			classifyUniversalBoundary({
+				kind: "pi.compaction",
+				head: 5,
+				data: { reason, providerSummary: storedBlock },
+			}),
+			{
+				source: "durable",
+				kind: expectedKind,
+				reason,
+				window: true,
+				chainsAncestry: false,
+				freshGuidance: false,
+				firstKeptId: 5,
+				providerSummaryBlocked: true,
+				summaryText: "",
+			},
+		);
+	}
+	for (const reason of [undefined, "future"] as const) {
+		assert.deepEqual(
+			classifyUniversalBoundary({
+				kind: "pi.compaction",
+				head: 5,
+				data:
+					reason === undefined
+						? { providerSummary: storedBlock }
+						: { reason, providerSummary: storedBlock },
+			}),
+			{
+				source: "durable",
+				kind: "native",
+				reason,
+				window: false,
+				chainsAncestry: false,
+				freshGuidance: false,
+				firstKeptId: 5,
+				providerSummaryBlocked: true,
+				summaryText: "",
+			},
+		);
+	}
+});

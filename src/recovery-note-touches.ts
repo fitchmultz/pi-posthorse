@@ -1,15 +1,16 @@
-import { posix } from "node:path";
+import { posix, win32 } from "node:path";
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import {
 	NOTE_RECEIPT,
 	isRecord,
 	optionalString,
 	presentText,
+	unknownArray,
 	type EntryLike,
 	type MessageLike,
 	type ToolCallLike,
 } from "./contracts.ts";
-import { backgroundCodemodeCalls, nestedResultCalls, textOf, toolCalls } from "./message-text.ts";
+import { backgroundCodemodeCalls, nestedResultCalls, toolCalls } from "./message-text.ts";
 import { isCoreFileTool, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
 import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
@@ -31,9 +32,26 @@ export type NoteTarget = {
 	readonly absPath?: string | undefined;
 	readonly referenceScope?: string | undefined;
 };
-function joinSessionNotePath(sessionDir: string, notePath: string): string {
-	const dir = toPosixSlashes(sessionDir).replace(/\/+$/u, "");
-	return `${dir}/${toPosixSlashes(notePath)}`;
+/** Forward slashes alone do not identify a UNC path in an archived POSIX journal. */
+export function hasWindowsJournalPathSyntax(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	return (
+		hasWindowsDrivePrefix(path) ||
+		path.startsWith("\\\\") ||
+		(platform === "win32" && path.startsWith("//"))
+	);
+}
+
+export function joinSessionNotePath(
+	sessionDir: string,
+	notePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	return hasWindowsJournalPathSyntax(sessionDir, platform)
+		? win32.join(sessionDir, notePath)
+		: posix.join(toPosixSlashes(sessionDir), toPosixSlashes(notePath));
 }
 /** Normalize journal path spelling without resolving archived evidence against today's filesystem. */
 export function noteTargetKey(
@@ -41,17 +59,14 @@ export function noteTargetKey(
 	platform: NodeJS.Platform = process.platform,
 	sessionDir?: string,
 ): string {
+	const dir = target.referenceScope ?? sessionDir;
 	const location =
-		target.referenceScope ??
 		target.absPath ??
-		(sessionDir === undefined ? "" : joinSessionNotePath(sessionDir, target.notePath));
-	const normalizedLocation = posix.normalize(toPosixSlashes(location));
-	const normalizedPath = posix.normalize(toPosixSlashes(target.notePath));
-	const caseFold = platform === "win32" || hasWindowsDrivePrefix(normalizedLocation);
-	return JSON.stringify([
-		caseFold ? normalizedLocation.toLowerCase() : normalizedLocation,
-		caseFold ? normalizedPath.toLowerCase() : normalizedPath,
-	]);
+		(dir === undefined ? target.notePath : joinSessionNotePath(dir, target.notePath, platform));
+	const windows = platform === "win32" || hasWindowsJournalPathSyntax(location, platform);
+	return windows
+		? toPosixSlashes(win32.normalize(location)).toLowerCase()
+		: posix.normalize(toPosixSlashes(location));
 }
 export type NoteTouch = NoteTarget & {
 	readonly entryId: string;
@@ -67,7 +82,7 @@ type ToolResultInfo = {
 	readonly namespace: MessageLike["namespace"];
 	readonly isError: boolean;
 	readonly notesTool: boolean;
-	readonly text: string;
+	readonly header: string;
 	readonly details: unknown;
 };
 type TouchContext = {
@@ -127,6 +142,20 @@ function leadingLine(text: string): string {
 	const end = text.search(/[\r\n]/u);
 	return end < 0 ? text : text.slice(0, end);
 }
+function leadingResultLine(message: MessageLike): string {
+	if (typeof message.content === "string") {
+		return leadingLine(message.content);
+	}
+	for (const part of unknownArray(message.content) ?? []) {
+		if (isRecord(part) && part.type === "text") {
+			const text = optionalString(part.text);
+			if (text !== undefined && text !== "") {
+				return leadingLine(text);
+			}
+		}
+	}
+	return "";
+}
 function leadingReceipt(text: string, prefix: string): string | undefined {
 	const line = leadingLine(text);
 	if (!line.startsWith(prefix)) {
@@ -139,11 +168,13 @@ function leadingReceipt(text: string, prefix: string): string | undefined {
 function receiptPattern(prefix: string): RegExp {
 	return new RegExp(`^${RegExp.escape(prefix)}([^\\r\\n]+)$`, "mu");
 }
-const receiptPatterns: readonly (readonly [RegExp, ContentTouchKind])[] = [
-	[receiptPattern(NOTE_RECEIPT.wrote), "full-write"],
-	[receiptPattern(NOTE_RECEIPT.appended), "partial-write"],
-	[receiptPattern(NOTE_RECEIPT.file), "read"],
-];
+const receipts = [
+	[NOTE_RECEIPT.wrote, "full-write"],
+	[NOTE_RECEIPT.appended, "partial-write"],
+	[NOTE_RECEIPT.file, "read"],
+] as const;
+const receiptPatterns = receipts.map(([prefix, kind]) => [receiptPattern(prefix), kind] as const);
+const LIVE_REFERENCE = "Read-only live reference: notes read ";
 
 function actualNotesTool(name: unknown, namespace: unknown): boolean {
 	return namespace === undefined && bareToolName(optionalString(name)) === "notes";
@@ -151,7 +182,7 @@ function actualNotesTool(name: unknown, namespace: unknown): boolean {
 
 function hasNoteReadBody(text: string): boolean {
 	const first = leadingLine(text);
-	return first.startsWith(NOTE_RECEIPT.file) || first.startsWith("Read-only live reference:");
+	return first.startsWith(NOTE_RECEIPT.file) || first.startsWith(LIVE_REFERENCE);
 }
 
 export function notesDirectoryOf(text: string): string | undefined {
@@ -216,24 +247,60 @@ export function extractNotesResultTarget(
 	}
 	return undefined;
 }
-function leadingReadTarget(
-	text: string,
-): { readonly kind: "read"; readonly rawPath: string } | undefined {
-	const rawPath = leadingReceipt(text, NOTE_RECEIPT.file);
-	return rawPath === undefined ? undefined : { kind: "read", rawPath };
+type ResultTarget = {
+	readonly kind: ContentTouchKind;
+	readonly rawPath: string;
+	readonly reference?: NoteTarget;
+};
+function liveReference(header: string): ResultTarget | undefined {
+	const raw = leadingReceipt(header, LIVE_REFERENCE);
+	const target = raw === undefined ? undefined : parsedArgs(raw);
+	const scope = presentText(target?.scope);
+	const path = presentText(target?.path);
+	if (scope === undefined || !absoluteSlashPath(toPosixSlashes(scope)) || path === undefined) {
+		return undefined;
+	}
+	const notePath = normalizeRelPath(path);
+	if (notePath === "") {
+		return undefined;
+	}
+	const absPath = joinSessionNotePath(scope, notePath);
+	return {
+		kind: "read",
+		rawPath: absPath,
+		reference: { notePath, absPath, referenceScope: scope },
+	};
 }
 /** A note read returns its note body below the header; never scan that body for receipts. */
 function notesResultTarget(
 	args: Readonly<Record<string, unknown>>,
 	text: string,
-): { readonly kind: ContentTouchKind; readonly rawPath: string } | undefined {
-	if (args.op === "list" || args.op === "search") {
+	details: unknown,
+): ResultTarget | undefined {
+	if (nonContentResult(args, details)) {
 		return undefined;
 	}
-	if (args.op === "read" || hasNoteReadBody(text)) {
-		return leadingReadTarget(text);
+	if (text.startsWith(LIVE_REFERENCE)) {
+		return liveReference(text);
 	}
-	return extractNotesResultTarget(text);
+	for (const [prefix, kind] of receipts) {
+		if (args.op === "read" && kind !== "read") {
+			continue;
+		}
+		const rawPath = leadingReceipt(text, prefix);
+		if (rawPath !== undefined) {
+			return { kind, rawPath };
+		}
+	}
+	return undefined;
+}
+
+function nonContentResult(args: Readonly<Record<string, unknown>>, details: unknown): boolean {
+	return (
+		args.op === "list" ||
+		args.op === "search" ||
+		(isRecord(details) && (details.kind === "notes-list" || details.kind === "notes-search"))
+	);
 }
 
 function collectResultMap(
@@ -249,15 +316,15 @@ function collectResultMap(
 			callId !== undefined &&
 			callId !== ""
 		) {
-			let text: string | undefined;
+			let header: string | undefined;
 			results.set(callId, {
 				sourceId: item.entry.id ?? item.entryId,
 				namespace: msg.namespace,
 				isError: msg.isError === true,
 				notesTool: actualNotesTool(msg.toolName, msg.namespace),
-				get text() {
-					text ??= textOf(msg);
-					return text;
+				get header() {
+					header ??= leadingResultLine(msg);
+					return header;
 				},
 				details: msg.details,
 			});
@@ -269,27 +336,24 @@ function collectResultMap(
 export function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
 	const slash = toPosixSlashes(rawPath);
 	const suffix = `/${callPath}`;
-	return slash.length > suffix.length && samePlatformText(slash.slice(-suffix.length), suffix)
-		? slash.slice(0, slash.length - suffix.length)
-		: undefined;
+	const platform = hasWindowsJournalPathSyntax(rawPath) ? "win32" : process.platform;
+	if (
+		slash.length <= suffix.length ||
+		!samePlatformText(slash.slice(-suffix.length), suffix, platform)
+	) {
+		return undefined;
+	}
+	const dir = slash.slice(0, -suffix.length);
+	return rawPath.startsWith("\\\\") ? win32.normalize(dir) : dir;
 }
 function inferDirFromCall(
-	call: ToolCallLike,
-	results: ReadonlyMap<string, ToolResultInfo>,
+	callArgs: Readonly<Record<string, unknown>>,
+	res: ToolResultInfo,
 ): string | undefined {
-	if (!actualNotesTool(call.name, call.namespace)) {
-		return undefined;
-	}
-	const callId = optionalString(call.id);
-	const res = callId === undefined ? undefined : results.get(callId);
-	if (res === undefined || res.isError || !res.notesTool) {
-		return undefined;
-	}
-	const callArgs = isRecord(call.arguments) ? call.arguments : {};
-	const parsed = notesResultTarget(callArgs, res.text);
+	const parsed = notesResultTarget(callArgs, res.header, res.details);
 	const rawCallPath = optionalString(callArgs.path);
 	const callPath = rawCallPath === undefined ? "" : normalizeRelPath(rawCallPath);
-	return parsed === undefined || callPath === ""
+	return parsed === undefined || parsed.reference !== undefined || callPath === ""
 		? undefined
 		: stripNotesFileSuffix(parsed.rawPath, callPath);
 }
@@ -300,23 +364,34 @@ function assistantCallsOf(entry: EntryLike): readonly ToolCallLike[] {
 		: [];
 }
 
+function admittedArgs(call: ToolCallLike | undefined): Readonly<Record<string, unknown>> {
+	const args = call?.executionArguments ?? call?.arguments;
+	return isRecord(args) ? args : {};
+}
+
 function learnNotesDirs(
-	entries: readonly ScannedNoteEntry[],
+	callers: ReadonlyMap<string, ToolCallLike>,
 	results: ReadonlyMap<string, ToolResultInfo>,
 ): ReadonlySet<string> {
 	const dirs = new Set<string>();
-	for (const info of results.values()) {
-		const match = !info.isError && info.notesTool ? notesDirectoryOf(info.text) : undefined;
-		if (match !== undefined) {
-			dirs.add(match.trim().replaceAll("\\", "/").replace(/\/+$/u, ""));
+	for (const [id, info] of results) {
+		const caller = callers.get(id);
+		const args = admittedArgs(caller);
+		if (
+			info.isError ||
+			!info.notesTool ||
+			presentText(args.scope) !== undefined ||
+			(caller !== undefined && !actualNotesTool(caller.name, caller.namespace))
+		) {
+			continue;
 		}
-	}
-	for (const item of entries) {
-		for (const call of assistantCallsOf(item.entry)) {
-			const inferred = inferDirFromCall(call, results);
-			if (inferred !== undefined) {
-				dirs.add(inferred);
-			}
+		const match =
+			notesDirectoryOf(info.header) ??
+			(caller === undefined ? undefined : inferDirFromCall(args, info));
+		if (match !== undefined) {
+			const trimmed = match.trim();
+			const spelling = trimmed.startsWith("\\\\") ? trimmed : toPosixSlashes(trimmed);
+			dirs.add(spelling.replace(/[/\\]+$/u, ""));
 		}
 	}
 	return dirs;
@@ -384,7 +459,13 @@ function mergeNoteTargets(
 	const notePath = preferredNotePath(callTarget, resTarget);
 	return notePath === undefined
 		? undefined
-		: { notePath, absPath: resTarget?.absPath ?? callTarget?.absPath };
+		: {
+				notePath,
+				absPath: resTarget?.absPath ?? callTarget?.absPath,
+				...(resTarget?.referenceScope === undefined
+					? {}
+					: { referenceScope: resTarget.referenceScope }),
+			};
 }
 
 function skipNoteInference(
@@ -403,39 +484,70 @@ function skipNoteInference(
 	);
 }
 
+function notesCallTarget(
+	args: Readonly<Record<string, unknown>>,
+	dirs: ReadonlySet<string>,
+): NoteTarget | undefined {
+	const path = optionalString(args.path);
+	const scope = presentText(args.scope);
+	return resolveNoteTarget(
+		scope !== undefined && path !== undefined ? `${scope}/${path}` : path,
+		dirs,
+		true,
+	);
+}
+
 function notesToolTouches(
 	args: Readonly<Record<string, unknown>>,
 	resultText: string | undefined,
 	details: unknown,
 	context: TouchContext,
 ): NoteTouch[] {
-	if (skipNoteInference(args, resultText, details)) {
+	if (nonContentResult(args, details) || skipNoteInference(args, resultText, details)) {
 		return [];
 	}
-	const parsed = resultText === undefined ? undefined : notesResultTarget(args, resultText);
+	const parsed =
+		resultText === undefined ? undefined : notesResultTarget(args, resultText, details);
 	const kind = notesCallKind(args) ?? parsed?.kind;
 	if (kind === "read" && resultText !== undefined && !hasNoteReadBody(resultText)) {
 		return [];
 	}
-	const path = optionalString(args.path);
-	const scope = presentText(args.scope);
-	const scopedPath = scope !== undefined && path !== undefined ? `${scope}/${path}` : path;
-	const callTarget = resolveNoteTarget(scopedPath, context.knownDirs, true);
-	const resTarget = resolveNoteTarget(parsed?.rawPath, context.knownDirs, true);
+	const callTarget = notesCallTarget(args, context.knownDirs);
+	const resTarget =
+		parsed?.reference ?? resolveNoteTarget(parsed?.rawPath, context.knownDirs, true);
 	const merged = mergeNoteTargets(callTarget, resTarget);
 	return kind === undefined || merged === undefined
 		? []
 		: [{ ...merged, kind, entryId: context.entryId, inRetained: context.inRetained }];
 }
 
-function nestedArgs(raw: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
-	if (isRecord(raw.arguments)) {
-		return raw.arguments;
+function parsedArgs(value: unknown): Readonly<Record<string, unknown>> | undefined {
+	if (typeof value === "string") {
+		try {
+			const parsed: unknown = JSON.parse(value);
+			return isRecord(parsed) ? parsed : undefined;
+		} catch {
+			return undefined;
+		}
 	}
-	if (isRecord(raw.args)) {
-		return raw.args;
+	return isRecord(value) ? value : undefined;
+}
+
+export function nestedArgs(
+	raw: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+	if (raw.executionArguments !== undefined && raw.executionArguments !== null) {
+		return parsedArgs(raw.executionArguments) ?? {};
 	}
-	return isRecord(raw.input) ? raw.input : {};
+	return parsedArgs(raw.arguments) ?? parsedArgs(raw.args) ?? parsedArgs(raw.input) ?? {};
+}
+
+export function nestedCallFailed(raw: Readonly<Record<string, unknown>>): boolean {
+	return (
+		raw.isError === true ||
+		(raw.status !== undefined && raw.status !== "ok") ||
+		(typeof raw.error === "string" && raw.error !== "")
+	);
 }
 
 function touchesFromNested(
@@ -443,13 +555,7 @@ function touchesFromNested(
 	context: TouchContext,
 ): NoteTouch[] {
 	return (calls ?? []).flatMap((raw) => {
-		if (
-			!isRecord(raw) ||
-			raw.namespace !== undefined ||
-			raw.isError === true ||
-			(raw.status !== undefined && raw.status !== "ok") ||
-			(typeof raw.error === "string" && raw.error !== "")
-		) {
+		if (!isRecord(raw) || raw.namespace !== undefined || nestedCallFailed(raw)) {
 			return [];
 		}
 		const rawName = optionalString(raw.name) ?? optionalString(raw.toolName);
@@ -493,13 +599,12 @@ function touchesFromAssistantCall(
 		return [];
 	}
 	const tool = bareToolName(call.name);
-	const input = call.executionArguments ?? call.arguments;
-	const args = isRecord(input) ? input : {};
+	const args = admittedArgs(call);
 	let touches: NoteTouch[];
 	if (tool === "notes") {
 		touches =
-			res.notesTool && !res.isError
-				? notesToolTouches(args, res.text, res.details, context)
+			res.notesTool && !res.isError && !nonContentResult(args, res.details)
+				? notesToolTouches(args, res.header, res.details, context)
 				: [];
 	} else {
 		touches = fileToolTouches(
@@ -528,8 +633,10 @@ function touchesFromToolResult(
 		return [];
 	}
 	const direct =
-		call === undefined && actualNotesTool(msg.toolName, msg.namespace)
-			? notesToolTouches({}, textOf(msg), msg.details, context)
+		call === undefined &&
+		actualNotesTool(msg.toolName, msg.namespace) &&
+		!nonContentResult({}, msg.details)
+			? notesToolTouches({}, leadingResultLine(msg), msg.details, context)
 			: [];
 	return [
 		...direct.map((touch) => Object.assign({}, touch, { toolCallId: callId })),
@@ -538,10 +645,8 @@ function touchesFromToolResult(
 }
 
 function notesDirectoryKey(directory: string): string {
-	const slash = toPosixSlashes(directory.trim()).replace(/\/+$/u, "");
-	return process.platform === "win32" || hasWindowsDrivePrefix(slash)
-		? slash.toLowerCase()
-		: slash;
+	const path = directory.trim().replace(/[/\\]+$/u, "");
+	return path === "" ? "" : noteTargetKey({ notePath: "", absPath: path });
 }
 
 function mergeKnownDirectories(
@@ -558,6 +663,23 @@ function mergeKnownDirectories(
 	return new Set(byKey.values());
 }
 
+function assistantCallIndex(entries: readonly ScannedNoteEntry[]) {
+	const assistantCalls = new Map<EntryLike, readonly ToolCallLike[]>();
+	const knownCallers = new Map<string, ToolCallLike>();
+	for (const { entry } of entries) {
+		const calls = assistantCallsOf(entry);
+		if (calls.length > 0) {
+			assistantCalls.set(entry, calls);
+		}
+		for (const call of calls) {
+			if (call.id !== undefined && call.id !== "") {
+				knownCallers.set(call.id, call);
+			}
+		}
+	}
+	return { assistantCalls, knownCallers };
+}
+
 export function collectTouches(
 	entries: readonly ScannedNoteEntry[],
 	directories: ReadonlySet<string>,
@@ -567,7 +689,8 @@ export function collectTouches(
 	readonly defaultDir?: string | undefined;
 } {
 	const results = collectResultMap(entries);
-	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(entries, results));
+	const { assistantCalls, knownCallers } = assistantCallIndex(entries);
+	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(knownCallers, results));
 	const callers = new Map<string, ToolCallLike>();
 	const touches: NoteTouch[] = [];
 	for (const item of entries) {
@@ -580,7 +703,7 @@ export function collectTouches(
 			knownDirs,
 			targets,
 		};
-		for (const call of assistantCallsOf(entry)) {
+		for (const call of assistantCalls.get(entry) ?? []) {
 			if (call.id !== undefined && call.id !== "") {
 				callers.set(call.id, call);
 			}

@@ -81,9 +81,26 @@ await test("an incomplete or unknown display is not trusted", () => {
 		{ kind: "history-search", entries: [{}] },
 		{ kind: "history-read", headerLength: 1 },
 		{ kind: "context", rollover: "sideways" },
+		{ kind: "context", usage: { tokens: -10, contextWindow: 100, percent: 10 } },
+		{ kind: "context", usage: { tokens: 10, contextWindow: 0, percent: 10 } },
+		{ kind: "context", usage: { tokens: 10, contextWindow: -100, percent: 10 } },
+		{ kind: "context", usage: { tokens: 10, contextWindow: 100, percent: -1 } },
+		{ kind: "context", rollover: "enabled", rolloverAt: -10 },
+		{ kind: "context", usage: { tokens: Number.NaN, contextWindow: 100, percent: null } },
+		{
+			kind: "context",
+			usage: { tokens: 10, contextWindow: Number.POSITIVE_INFINITY, percent: null },
+		},
 	]) {
 		assert.equal(displayOf(value), undefined);
 	}
+	const zeroUsage = {
+		kind: "context" as const,
+		usage: { tokens: 0, contextWindow: 100, percent: 0 },
+		rollover: "enabled" as const,
+		rolloverAt: 0,
+	};
+	assert.deepEqual(displayOf(zeroUsage), zeroUsage);
 });
 
 await test("extra facts do not invalidate an otherwise known display", () => {
@@ -249,6 +266,32 @@ await test("note summaries distinguish empty content, paged counts, skipped file
 		{ text: "No matches" },
 		{ text: "[Not searched: 1 note over 1 MiB.]" },
 	]);
+	assert.deepEqual(
+		displaySummary({
+			kind: "notes-search",
+			count: 1,
+			page: { offset: 0, end: 10, total: 10 },
+			more: true,
+		}).lines,
+		[
+			{ text: "1 match returned" },
+			{ text: "Chars 0–10 of 10+" },
+			{ text: "Next offset 10", priority: true },
+		],
+	);
+	assert.deepEqual(
+		displaySummary({
+			kind: "notes-list",
+			count: 1,
+			page: { offset: 0, end: 2, total: 2 },
+			more: true,
+		}).lines,
+		[
+			{ text: "1 note returned" },
+			{ text: "Chars 0–2 of 2+" },
+			{ text: "Next offset 2", priority: true },
+		],
+	);
 	assert.deepEqual(displaySummary({ kind: "note-read", offset: 0, end: 0, total: 0 }).lines, [
 		{ text: "Empty note" },
 	]);
@@ -308,6 +351,19 @@ await test("history read summaries report structured image ranges, priority cont
 			imageTotal: 5,
 		}),
 		["Chars 0–100 of 100", "Images 1–3 of 5", "Next offset 100", "Image offset 3"],
+	);
+	assert.deepEqual(
+		texts({
+			kind: "history-read",
+			headerLength: 10,
+			offset: 0,
+			end: 0,
+			total: 0,
+			imageOffset: 0,
+			imageEnd: 1,
+			imageTotal: 2,
+		}),
+		["No text", "Images 1–1 of 2", "Next offset 0", "Image offset 1"],
 	);
 	assert.deepEqual(
 		texts({
@@ -446,6 +502,29 @@ await test("notePreview and historySections slice verified spans without regexes
 		}),
 		{ body: "legacy body", trimmed: false },
 	);
+	assert.deepEqual(
+		notePreview("SECRET NOTE CONTENT", {
+			kind: "note-read",
+			headerLength: 7,
+			offset: 0,
+			end: 19,
+			total: 19,
+		}),
+		{ body: "SECRET NOTE CONTENT", trimmed: false },
+	);
+	assert.deepEqual(
+		notePreview(
+			"a.md:1: hi\n[Search truncated at offset 100; refine the query to see more matches.]",
+			{
+				kind: "notes-search",
+				count: 1,
+				headerLength: 0,
+				truncated: true,
+				page: { offset: 0, end: 10, total: 10 },
+			},
+		),
+		{ body: "a.md:1: hi", trimmed: true },
+	);
 
 	const hHeader = "2026-09-06T17:43:46Z [window w] [e1] [chars 0-5 of 20] ";
 	const hFooter = '\nMore remains; call history read with id "e1" and offset 5.';
@@ -459,6 +538,29 @@ await test("notePreview and historySections slice verified spans without regexes
 			total: 20,
 		}),
 		[{ header: hHeader.trimEnd(), body: "hello" }],
+	);
+	assert.deepEqual(
+		historySections("ab:cd\nef:gh", {
+			kind: "history-search",
+			entries: [
+				{ headerLength: 3, length: 5 },
+				{ headerLength: 3, length: 5 },
+			],
+		}),
+		[
+			{ header: "ab:", body: "cd" },
+			{ header: "ef:", body: "gh" },
+		],
+	);
+	assert.equal(
+		historySections("ab:cdXef:gh", {
+			kind: "history-search",
+			entries: [
+				{ headerLength: 3, length: 5 },
+				{ headerLength: 3, length: 5 },
+			],
+		}),
+		undefined,
 	);
 	assert.equal(
 		historySections(`${hHeader}hello`, {

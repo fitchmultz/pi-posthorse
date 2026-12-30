@@ -30,9 +30,20 @@ export class BoundedCache<Key, Value> {
 	#totalWeight = 0;
 
 	constructor(options: BoundedCacheOptions<Value>) {
-		this.#maxEntries = Math.max(1, options.maxEntries);
-		this.#maxWeight =
-			options.maxWeight === undefined ? undefined : Math.max(0, options.maxWeight);
+		if (!Number.isFinite(options.maxEntries) || options.maxEntries < 0) {
+			throw new RangeError("maxEntries must be a finite non-negative number.");
+		}
+		if (
+			options.maxWeight !== undefined &&
+			(!Number.isFinite(options.maxWeight) || options.maxWeight < 0)
+		) {
+			throw new RangeError("maxWeight must be a finite non-negative number.");
+		}
+		if (options.ttlMs !== undefined && !Number.isFinite(options.ttlMs)) {
+			throw new RangeError("ttlMs must be a finite number.");
+		}
+		this.#maxEntries = Math.floor(options.maxEntries);
+		this.#maxWeight = options.maxWeight;
 		this.#weight = options.weight;
 		this.#ttlMs = options.ttlMs;
 		this.#touchOnGet = options.touchOnGet === true;
@@ -60,7 +71,10 @@ export class BoundedCache<Key, Value> {
 	}
 
 	set(key: Key, value: Value): void {
-		this.#deleteEntry(key);
+		if (this.#maxEntries === 0 || (this.#ttlMs !== undefined && this.#ttlMs <= 0)) {
+			this.#deleteEntry(key);
+			return;
+		}
 		const weight = this.#entryWeight(value);
 		if (
 			!Number.isFinite(weight) ||
@@ -68,6 +82,7 @@ export class BoundedCache<Key, Value> {
 		) {
 			return;
 		}
+		this.#deleteEntry(key);
 		const now = this.#ttlMs === undefined ? undefined : this.#now();
 		if (now !== undefined && this.#exceedsCapacity(weight)) {
 			this.#purgeExpired(now);

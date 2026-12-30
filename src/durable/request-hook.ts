@@ -6,6 +6,7 @@ import type {
 	EntryRecord,
 	HookApi,
 	HookRegistration,
+	ProviderState,
 } from "@earendil-works/pi-durable";
 import { BoundedCache } from "../bounded-cache.ts";
 import {
@@ -16,11 +17,15 @@ import {
 	stripDurableSummaryEnvelope,
 } from "../core-contracts.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
-import { hasStoredProviderSummary, storedProviderSummary } from "./host.ts";
+import {
+	applyEntryContribution,
+	hasStoredProviderSummary,
+	pairToolResults,
+	storedProviderSummary,
+} from "./host.ts";
 import {
 	buildDurableRecoveryRecord,
 	isAbortError,
-	loadNotesIndexSnapshot,
 	resolveRecoveryComposition,
 	shouldInterceptCompaction,
 	type DurableBeforeCompactOptions,
@@ -38,6 +43,7 @@ import {
 } from "./tool-support.ts";
 import type {
 	DurableMessage,
+	NotesIndexState,
 	PosthorseContext,
 	PosthorseDurableNoteDocs,
 	PosthorseDurablePrimitives,
@@ -48,39 +54,43 @@ const SCAN_PAGE_SIZE = 128;
 const MAX_CACHED_RECOVERIES = 64;
 const MAX_CACHED_RECOVERY_CHARS = 512 * 1024;
 const MAX_CACHED_REMINDER_CHARS = 32 * 1024;
-const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
 const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
 const STAND_IN_UNAVAILABLE =
 	"The earlier conversation was summarized. Its summary is not available to this model.";
 
 type CachedProviderRecovery = {
 	readonly summary: string;
-	readonly retainedNonSystemCount: number;
+	readonly retainedAnchor: readonly string[];
 	readonly timestamp: number;
 };
 
 type ConversationRecoveryState =
-	| {
+	| ({
 			readonly kind: "inject";
 			readonly head: EntryCheckpoint;
 			readonly requestHeadTag: string;
 			readonly editFingerprint: string;
 			readonly compositionFingerprint: string;
-			readonly summary: string;
-			readonly retainedNonSystemCount: number;
-			readonly timestamp: number;
 			readonly lastScanned: EntryCheckpoint;
-	  }
+	  } & CachedProviderRecovery)
 	| {
 			readonly kind: "skip" | "unsupported";
 			readonly head: EntryCheckpoint;
+			readonly requestHeadTag: string;
+			readonly lastScanned: EntryCheckpoint;
+	  }
+	| {
+			readonly kind: "none";
 			readonly requestHeadTag: string;
 			readonly lastScanned: EntryCheckpoint;
 	  };
 
 function recoveryStateWeight(state: ConversationRecoveryState): number {
 	const base =
-		state.requestHeadTag.length + state.head.kind.length + state.lastScanned.kind.length + 64;
+		state.requestHeadTag.length +
+		(state.kind === "none" ? 0 : state.head.kind.length) +
+		state.lastScanned.kind.length +
+		64;
 	if (state.kind !== "inject") {
 		return base;
 	}
@@ -88,7 +98,8 @@ function recoveryStateWeight(state: ConversationRecoveryState): number {
 		base +
 		state.summary.length +
 		state.editFingerprint.length +
-		state.compositionFingerprint.length
+		state.compositionFingerprint.length +
+		state.retainedAnchor.reduce((weight, tag) => weight + tag.length + 8, 0)
 	);
 }
 
@@ -132,16 +143,18 @@ function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overf
 		: undefined;
 }
 
-type LatestHeadScan = {
-	readonly head: EntryRecord;
-	readonly postHeadEditEntries: readonly EntryRecord[];
-	readonly tip: EntryCheckpoint;
-};
+type LatestHeadScan =
+	| {
+			readonly head: EntryRecord;
+			readonly postHeadEditEntries: readonly EntryRecord[];
+			readonly tip: EntryCheckpoint;
+	  }
+	| { readonly head?: undefined; readonly tip: EntryCheckpoint | undefined };
 
 async function findLatestHeadMarker(
 	api: HookApi,
 	context: PosthorseContext,
-): Promise<LatestHeadScan | undefined> {
+): Promise<LatestHeadScan> {
 	const postHeadEditEntries: EntryRecord[] = [];
 	let tipEntry: EntryRecord | undefined;
 	let cursor: Cursor | undefined;
@@ -161,7 +174,7 @@ async function findLatestHeadMarker(
 			}
 		}
 		if (page.next === undefined) {
-			return undefined;
+			return { tip: tipEntry === undefined ? undefined : entryCheckpoint(tipEntry) };
 		}
 		cursor = page.next;
 	}
@@ -221,19 +234,6 @@ function activeHeadEditFingerprint(
 	return parts.join("|");
 }
 
-function applyEntryContribution(
-	entry: EntryRecord,
-	edit: ContextEdit | undefined,
-): readonly DurableMessage[] {
-	if (edit?.action === "omit") {
-		return [];
-	}
-	const raw = edit?.action === "replace" ? edit.messages : (entry.model ?? []);
-	return raw.filter(
-		(message) => message.role !== "assistant" || !EXCLUDED_STOP_REASONS.has(message.stopReason),
-	);
-}
-
 function orderedEditEntries(groups: readonly (readonly EntryRecord[])[]): readonly EntryRecord[] {
 	const byId = new Map<EntryId, EntryRecord>();
 	for (const group of groups) {
@@ -256,60 +256,8 @@ function collectEdits(groups: readonly (readonly EntryRecord[])[]): Map<EntryId,
 	return edits;
 }
 
-function assistantToolCallIds(
-	message: Extract<DurableMessage, { role: "assistant" }>,
-): readonly string[] {
-	if (!Array.isArray(message.content)) {
-		return [];
-	}
-	const ids: string[] = [];
-	for (const block of message.content) {
-		if (block.type === "toolCall" && block.id !== "") {
-			ids.push(block.id);
-		}
-	}
-	return ids;
-}
-
-/**
- * Match Durable's `orderToolResults()` pairing semantics on compacted messages:
- * drop orphan and duplicate `toolResult` messages (for example after an assistant
- * `toolCall` entry is omitted by a `ContextEdit`) without fabricating missing-result errors.
- */
-function pairCompactedToolResults(messages: readonly DurableMessage[]): readonly DurableMessage[] {
-	const paired: DurableMessage[] = [];
-	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		if (message === undefined || message.role === "toolResult") {
-			continue;
-		}
-		paired.push(message);
-		if (message.role !== "assistant") {
-			continue;
-		}
-		const callIds = assistantToolCallIds(message);
-		if (callIds.length === 0) {
-			continue;
-		}
-		const results = new Map<string, DurableMessage>();
-		for (
-			let next = index + 1;
-			next < messages.length && messages[next]?.role !== "assistant";
-			next++
-		) {
-			const candidate = messages[next];
-			if (candidate?.role === "toolResult" && !results.has(candidate.toolCallId)) {
-				results.set(candidate.toolCallId, candidate);
-			}
-		}
-		for (const callId of callIds) {
-			const matched = results.get(callId);
-			if (matched !== undefined) {
-				paired.push(matched);
-			}
-		}
-	}
-	return paired;
+function isEntryId(value: number): value is EntryId {
+	return Number.isSafeInteger(value) && value > 0;
 }
 
 /**
@@ -327,17 +275,23 @@ async function scanActiveCompactionWindow(
 	readonly retained: readonly EntryRecord[];
 	readonly editCarriers: readonly EntryRecord[];
 }> {
+	const maxEntryId = head.id - 1;
+	if (!isEntryId(maxEntryId)) {
+		return { compacted: [], retained: [], editCarriers: [] };
+	}
 	const compactedReversed: EntryRecord[] = [];
 	const retainedReversed: EntryRecord[] = [];
 	const editCarriers: EntryRecord[] = [];
 	let priorFirstKept: EntryId | undefined;
 	let cursor: Cursor | undefined;
 	for (;;) {
-		const page = await api.entries({ order: "descending" }, SCAN_PAGE_SIZE, cursor, context);
+		const page = await api.entries(
+			{ order: "descending", maxEntryId },
+			SCAN_PAGE_SIZE,
+			cursor,
+			context,
+		);
 		for (const entry of page.items) {
-			if (entry.id >= head.id) {
-				continue;
-			}
 			if (priorFirstKept !== undefined && entry.id < priorFirstKept) {
 				return {
 					compacted: compactedReversed.reverse(),
@@ -372,38 +326,19 @@ async function scanActiveCompactionWindow(
 	}
 }
 
-function toolCallCount(message: DurableMessage): number {
-	if (message.role !== "assistant" || !Array.isArray(message.content)) {
-		return 0;
+function retainedMessageTag(message: DurableMessage): string {
+	if (message.role === "toolResult") {
+		return `tool:${String(message.timestamp)}:${message.toolCallId}`;
 	}
-	let calls = 0;
-	for (const block of message.content) {
-		if (block.type === "toolCall") {
-			calls += 1;
-		}
-	}
-	return calls;
-}
-
-/**
- * Count retained non-system messages matching Durable's `orderToolResults()`:
- * orphan/duplicate `toolResult` messages are dropped and each assistant `toolCall`
- * always yields one paired `toolResult` message (matched or synthesized).
- */
-function countNonSystemMessages(
-	entries: readonly EntryRecord[],
-	edits: ReadonlyMap<EntryId, ContextEdit>,
-): number {
-	let count = 0;
-	for (const entry of entries) {
-		for (const message of applyEntryContribution(entry, edits.get(entry.id))) {
-			if (message.role === "system" || message.role === "toolResult") {
-				continue;
-			}
-			count += 1 + toolCallCount(message);
-		}
-	}
-	return count;
+	// Journal media is deferred and earlier hooks may fit it before this hook runs.
+	// Compare roles, timestamps, and visible text without reading media payloads.
+	return requestHeadTag([
+		{
+			role: "user",
+			timestamp: message.timestamp,
+			content: `${message.role}:${messageText(message.content)}`,
+		},
+	]);
 }
 
 function recoveryTimestamp(head: EntryRecord, fallback: number): number {
@@ -467,21 +402,77 @@ function advancePastToolResults(messages: readonly Message[], start: number): nu
 
 function recoveryInsertionIndex(
 	messages: readonly Message[],
-	retainedNonSystemCount: number,
+	retainedAnchor: readonly string[],
 ): number {
 	const boundary = findProviderSummaryBoundary(messages);
 	if (boundary >= 0) {
 		return advancePastToolResults(messages, boundary + 1);
 	}
-	let index = skipLeadingSystemAndStandIn(messages);
-	let skipped = 0;
-	while (index < messages.length && skipped < retainedNonSystemCount) {
-		if (messages[index]?.role !== "system") {
-			skipped += 1;
+	const start = skipLeadingSystemAndStandIn(messages);
+	let insertAt = start;
+	let retained = 0;
+	const positions = new Map<string, number[]>();
+	for (const [index, tag] of retainedAnchor.entries()) {
+		const indexes = positions.get(tag);
+		if (indexes === undefined) {
+			positions.set(tag, [index]);
+		} else {
+			indexes.push(index);
 		}
-		index += 1;
 	}
-	return advancePastToolResults(messages, index);
+	for (let index = start; index < messages.length && retained < retainedAnchor.length; index++) {
+		const message = messages[index];
+		if (message === undefined) {
+			break;
+		}
+		const tag = retainedMessageTag(message);
+		const indexes = positions.get(tag);
+		const matched = indexes?.find((position) => position >= retained);
+		if (matched !== undefined) {
+			retained = matched + 1;
+			insertAt = index + 1;
+		}
+	}
+	if (
+		insertAt === start &&
+		retainedAnchor.length > 0 &&
+		messages[start]?.role === "assistant" &&
+		messages[start + 1]?.role === "toolResult"
+	) {
+		// When an earlier hook rewrites the leading retained assistant, leave its
+		// ongoing tool exchange in front of the recovery rather than splitting it.
+		insertAt += 1;
+	}
+	return advancePastToolResults(messages, insertAt);
+}
+
+async function loadVerifiedNotesIndex(
+	api: HookApi,
+	doc: PosthorseDurableNoteDocs["index"],
+	at: EntryId,
+	context: PosthorseContext,
+): Promise<{ readonly index: Readonly<NotesIndexState> | undefined; readonly verified: boolean }> {
+	let verified = true;
+	try {
+		const index = await api.snapshotAsOf(doc, api.conversationId, at, context);
+		if (isRecord(index) && Array.isArray(index.entries)) {
+			return { index, verified };
+		}
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
+		verified = false;
+	}
+	try {
+		const index = await api.snapshot(doc, api.conversationId, context);
+		return { index, verified };
+	} catch (error) {
+		if (isAbortError(error, context)) {
+			throw error;
+		}
+		return { index: undefined, verified: false };
+	}
 }
 
 async function buildCachedProviderRecovery(
@@ -491,12 +482,12 @@ async function buildCachedProviderRecovery(
 	env: ProviderRecoveryEnv,
 	composition: RecoveryComposition,
 	context: PosthorseContext,
-): Promise<CachedProviderRecovery> {
-	const [window, notesIndex] = await Promise.all([
+): Promise<{ readonly recovery: CachedProviderRecovery; readonly verified: boolean }> {
+	const [window, notes] = await Promise.all([
 		scanActiveCompactionWindow(api, head, context),
 		composition.notesAvailable && env.negotiated.registerNotesTool
-			? loadNotesIndexSnapshot(api, env.docs, head.head, context)
-			: Promise.resolve(undefined),
+			? loadVerifiedNotesIndex(api, env.docs.index, head.head, context)
+			: undefined,
 	]);
 	const { compacted: compactedEntries, retained: retainedEntries, editCarriers } = window;
 	const editGroups = [
@@ -513,14 +504,19 @@ async function buildCachedProviderRecovery(
 		[head],
 		postHeadEditEntries,
 	]);
-	const compactedMessages = pairCompactedToolResults(
+	const compactedMessages = pairToolResults(
 		compactedEntries.flatMap((entry) => applyEntryContribution(entry, edits.get(entry.id))),
+		false,
 	);
+	const retainedAnchor = pairToolResults(
+		retainedEntries.flatMap((entry) => applyEntryContribution(entry, edits.get(entry.id))),
+		true,
+	).map(retainedMessageTag);
 	const summary = buildDurableRecoveryRecord({
 		messages: compactedMessages,
 		entries: compactedEntries,
 		postCutEntries: postCutEdits,
-		notesIndex,
+		notesIndex: notes?.index,
 		...(composition.notesAvailable
 			? {
 					notesToolName: env.negotiated.notesToolName,
@@ -534,24 +530,24 @@ async function buildCachedProviderRecovery(
 		maxChars: automaticHandoffCap(composition.contextWindow),
 	});
 	return {
-		summary,
-		retainedNonSystemCount: countNonSystemMessages(retainedEntries, edits),
-		timestamp: recoveryTimestamp(head, api.now()),
+		recovery: { summary, retainedAnchor, timestamp: recoveryTimestamp(head, api.now()) },
+		verified: notes?.verified ?? true,
 	};
 }
 
-type ProviderIdentityState = { readonly sessionId?: string };
-
 function createProviderIdentityDoc(primitives: PosthorseDurablePrimitives) {
-	return primitives.defineDoc<ProviderIdentityState>({
-		kind: "pi.provider",
-		version: 1,
-		scope: "conversation",
-		history: "latest",
-		fork: "initial",
-		initial: () => ({}),
-		checkpointWhen: () => true,
-	});
+	return (
+		primitives.ProviderDoc ??
+		primitives.defineDoc<ProviderState>({
+			kind: "pi.provider",
+			version: 1,
+			scope: "conversation",
+			history: "latest",
+			fork: "initial",
+			initial: () => ({ sessionId: "" }),
+			checkpointWhen: () => true,
+		})
+	);
 }
 
 async function conversationCacheKey(
@@ -586,7 +582,7 @@ function spliceCompanionRecovery(
 	messages: readonly Message[],
 	recovery: CachedProviderRecovery,
 ): readonly Message[] {
-	const insertAt = recoveryInsertionIndex(messages, recovery.retainedNonSystemCount);
+	const insertAt = recoveryInsertionIndex(messages, recovery.retainedAnchor);
 	return messages.toSpliced(insertAt, 0, {
 		role: "user",
 		content: [{ type: "text", text: recovery.summary }],
@@ -627,7 +623,7 @@ async function resolveIncrementalCacheHit(
 	const refresh = () => {
 		env.cache.set(convKey, { ...cached, lastScanned: delta.tip });
 	};
-	if (cached.kind === "skip") {
+	if (cached.kind === "skip" || cached.kind === "none") {
 		refresh();
 		return messages;
 	}
@@ -647,17 +643,14 @@ async function resolveIncrementalCacheHit(
 }
 
 function hasPosthorseRecoveryHead(head: EntryRecord, headEdit: ContextEdit | undefined): boolean {
-	if (hasStoredProviderSummary(head)) {
-		return false;
-	}
 	const firstUser = applyEntryContribution(head, headEdit).find(
 		(message) => message.role === "user",
 	);
 	if (firstUser === undefined) {
 		return false;
 	}
-	const unwrapped = stripDurableSummaryEnvelope(messageText(firstUser.content).trimStart()).body;
-	return unwrapped.trimStart().startsWith(AUTO_HANDOFF_PREFIX);
+	const summary = stripDurableSummaryEnvelope(messageText(firstUser.content).trimStart());
+	return summary.wrapped && summary.body.trimStart().startsWith(AUTO_HANDOFF_PREFIX);
 }
 
 function isInterceptableCompactionHead(
@@ -672,7 +665,10 @@ function isInterceptableCompactionHead(
 	if (reason === undefined || !shouldInterceptCompaction(reason, negotiated)) {
 		return false;
 	}
-	return !hasPosthorseRecoveryHead(head, headEdit);
+	return (
+		hasStoredProviderSummary(head) ||
+		(headEdit?.action !== "omit" && !hasPosthorseRecoveryHead(head, headEdit))
+	);
 }
 
 function matchesCachedInjection(
@@ -723,9 +719,17 @@ async function attachCompanionRecovery(
 		}
 	}
 	const latest = await findLatestHeadMarker(api, context);
-	if (latest === undefined) {
+	if (latest.head === undefined) {
 		if (convKey !== undefined) {
-			env.cache.delete(convKey);
+			if (latest.tip === undefined) {
+				env.cache.delete(convKey);
+			} else {
+				env.cache.set(convKey, {
+					kind: "none",
+					requestHeadTag: reqHeadTag,
+					lastScanned: latest.tip,
+				});
+			}
 		}
 		return messages;
 	}
@@ -762,7 +766,7 @@ async function attachCompanionRecovery(
 		save({ ...cached, lastScanned: tip });
 		return spliceCompanionRecovery(messages, cached);
 	}
-	const entry = await buildCachedProviderRecovery(
+	const { recovery, verified } = await buildCachedProviderRecovery(
 		head,
 		postHeadEditEntries,
 		api,
@@ -770,14 +774,16 @@ async function attachCompanionRecovery(
 		composition,
 		context,
 	);
-	save({
-		kind: "inject",
-		...base,
-		editFingerprint,
-		compositionFingerprint: compFingerprint,
-		...entry,
-	});
-	return spliceCompanionRecovery(messages, entry);
+	if (verified) {
+		save({
+			kind: "inject",
+			...base,
+			editFingerprint,
+			compositionFingerprint: compFingerprint,
+			...recovery,
+		});
+	}
+	return spliceCompanionRecovery(messages, recovery);
 }
 
 /**
@@ -855,10 +861,11 @@ export function createBeforeRequestHook(
 
 			let updated = messages;
 			try {
-				updated = await attachCompanionRecovery(
+				updated = await attachSoftReminder(
 					updated,
+					primitives,
 					api,
-					recoveryEnv,
+					recoveryEnv.consumedReminders,
 					loaders,
 					context,
 				);
@@ -868,11 +875,10 @@ export function createBeforeRequestHook(
 				}
 			}
 			try {
-				updated = await attachSoftReminder(
+				updated = await attachCompanionRecovery(
 					updated,
-					primitives,
 					api,
-					recoveryEnv.consumedReminders,
+					recoveryEnv,
 					loaders,
 					context,
 				);

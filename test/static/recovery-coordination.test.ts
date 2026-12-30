@@ -988,6 +988,90 @@ function codemodePair(
 	];
 }
 
+await test("nested coordination uses terminal results and the admitted argument shape", () => {
+	const failed = bgCompleteEntry("failed", [{ id: "job", status: "failed" }]);
+	const status = { action: "status", id: "job" };
+	const call = { name: "background_command", arguments: status, status: "ok" };
+	const terminal = { status: "succeeded", id: "job" };
+	for (const [nested, wins] of [
+		[{ name: call.name, input: status, result: terminal }, true],
+		[
+			{
+				...call,
+				arguments: { action: "status" },
+				executionArguments: JSON.stringify(status),
+				result: { details: terminal },
+			},
+			true,
+		],
+		[{ name: call.name, args: JSON.stringify(status), details: terminal }, true],
+		[{ ...call, details: { ...terminal, status: "running" } }, false],
+		[{ ...call, details: { jobs: [terminal] } }, false],
+		[{ ...call, result: { ...terminal, id: "other" } }, false],
+		[{ ...call, error: "not received" }, false],
+	] as const) {
+		const [launch, result] = codemodePair("launch", "receipt", "run", {
+			calls: [nested],
+			complete: true,
+		});
+		assert.ok(launch?.message && result?.message);
+		for (const details of [{ calls: [nested] }, { nestedCalls: { calls: [nested] } }]) {
+			const entries: EntryLike[] = [
+				failed,
+				launch,
+				{ ...result, message: { ...result.message, nestedCalls: undefined, details } },
+			];
+			assert.equal(
+				supersededCoordinationMap(entries, projectEntries(entries), {
+					retained: new Set(),
+				}).has("failed"),
+				wins,
+			);
+		}
+	}
+});
+
+await test("only a current local launch can give a background completion precedence", () => {
+	const failed = bgCompleteEntry("failed", [{ id: "job", status: "failed" }]);
+	const status = { action: "status", id: "job" };
+	const namespaced = codemodePair(
+		"foreign",
+		"unused",
+		"run",
+		{ calls: [], complete: true },
+		{ namespace: "mcp" },
+	)[0];
+	assert.ok(namespaced);
+	const completion = customEntry("done", "codemode-background", "OK", {
+		runId: "run",
+		nestedCalls: { calls: [{ name: "background_command", arguments: status, status: "ok" }] },
+	});
+	const catalog = (entries: EntryLike[], omitted?: ReadonlySet<string>) =>
+		supersededCoordinationMap(entries, projectEntries(entries, omitted), {
+			retained: new Set(),
+		});
+	assert.equal(catalog([failed, namespaced, completion]).size, 0);
+	const [local, receipt] = toolPair(
+		"local",
+		"local-result",
+		"run",
+		"background_command",
+		status,
+		{
+			details: { ...status, status: "succeeded" },
+		},
+	);
+	assert.ok(local && receipt?.message);
+	assert.equal(catalog([failed, local, completion], new Set(["local"])).size, 0);
+	const orphan = { ...receipt, message: { ...receipt.message, toolCallId: undefined } };
+	assert.equal(catalog([failed, orphan]).size, 0);
+	const cut = { type: "compaction", id: "cp", firstKeptEntryId: "cp" };
+	assert.equal(
+		catalog([namespaced, cut, failed, local, receipt]).get("failed")?.byEntryId,
+		"local-result",
+	);
+});
+
 await test("agent_runs respects exact IDs and unique prefixes of at least eight hex digits", () => {
 	const entries: EntryLike[] = [
 		customEntry("hyphen", "agent-completion", "Still active", { id: "run-1" }),

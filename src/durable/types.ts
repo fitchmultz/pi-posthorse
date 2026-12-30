@@ -14,13 +14,16 @@ import type {
 	CompactionEntry,
 	CompactionSettings,
 	CompactionTask,
+	ConversationId,
 	DEFAULT_COMPACTION_POLICY,
 	EntryRecord,
 	Extension,
 	GenerationTask,
+	ProviderDoc,
 	ResetEntry,
 	RewindableConversationDocFamilyToken,
 	RewindableConversationDocToken,
+	TaskId,
 	ToolRegistration,
 	UsageDoc,
 	defineDoc,
@@ -82,6 +85,7 @@ export interface PosthorseDurablePrimitives {
 	readonly defineDoc: typeof defineDoc;
 	readonly defineDocFamily: typeof defineDocFamily;
 	readonly AgentDoc: typeof AgentDoc;
+	readonly ProviderDoc?: typeof ProviderDoc;
 	readonly DEFAULT_COMPACTION_POLICY?: typeof DEFAULT_COMPACTION_POLICY;
 	readonly supportsAutoProviderSummary?: boolean;
 	readonly UsageDoc?: typeof UsageDoc;
@@ -108,6 +112,40 @@ export type ManualRolloverClaim = (
 	api: { readonly conversationId: number },
 ) => boolean;
 
+export type ReminderBand = { readonly maxTokens: number; readonly fraction: number };
+
+export type ReminderInput = {
+	readonly conversationId: ConversationId;
+	readonly taskId: TaskId;
+	readonly tokens: number;
+	readonly threshold: number;
+	readonly contextWindow: number;
+};
+
+type CompactionReminder = {
+	readonly threshold?: number;
+	readonly band?: ReminderBand;
+	readonly hook: (input: ReminderInput) => unknown;
+};
+
+export type CompactionProviderSummary = "off" | "auto" | "prefix" | "window";
+
+type SupplementalCompactionSettings = {
+	readonly providerSummary?: CompactionProviderSummary;
+	readonly softReminder?: CompactionReminder;
+};
+
+export type CompactionFallback = Omit<CompactionSettings, "providerSummary" | "modelOverrides"> &
+	SupplementalCompactionSettings & {
+		readonly modelOverrides?: Readonly<
+			Record<
+				string,
+				Omit<NonNullable<CompactionSettings["modelOverrides"]>[string], "providerSummary"> &
+					SupplementalCompactionSettings
+			>
+		>;
+	};
+
 /** Configuration for constructing the Durable-native Posthorse extension. */
 export interface PosthorseDurableOptions {
 	readonly roamInputHelpers?: RoamInputHelpers;
@@ -120,7 +158,7 @@ export interface PosthorseDurableOptions {
 	 * (such as Official Pi 1.12.0). Standalone Durable hosts install
 	 * `createPosthorseSoftReminder()` on the host's own compaction settings.
 	 */
-	readonly compaction?: CompactionSettings | (() => CompactionSettings | undefined);
+	readonly compaction?: CompactionFallback | (() => CompactionFallback | undefined);
 	/**
 	 * Optional one-shot claim predicate for manual rollover commands.
 	 * Returning `true` intercepts that manual compaction with Posthorse's deterministic
