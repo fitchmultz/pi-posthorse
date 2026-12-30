@@ -246,6 +246,39 @@ await test("R2-235 (L3-HE-03): carried root mission and priority corrections are
 	assert.ok(crowdedHandoff.includes(tailTag), crowdedHandoff);
 	assert.equal(crowdedHandoff.split("entry root-slot]").length - 1, 1);
 	assert.ok(crowdedHandoff.includes("Never deploy."), crowdedHandoff);
+
+	// Refunding a shorter promoted root fragment must never let a coordination record steal the
+	// refunded budget and evict the root completely.
+	const coordEntry: EntryLike = {
+		type: "custom_message",
+		id: "coord-1",
+		timestamp: "2026-12-29T18:00:02.000Z",
+		customType: "agent-escalation",
+		display: true,
+		content: `Escalation pending: ${"e".repeat(160)}`,
+	};
+	const competingEntries: EntryLike[] = [...crowdedPriorityEntries, coordEntry];
+	const competingPlan = recoveryInputs(competingEntries, projectFromCurrent(competingEntries), {
+		ownerQuestionRegistered: false,
+		retained: new Set(),
+		maxChars: 20_000,
+		edits: contextEdits(competingEntries),
+	});
+	// At optionalLimit = 4,100: newer-corr (~3,796) + promotedRoot (~204) = 4,000.
+	// Refunding promotedRoot leaves ~304, which fits coord OR rootMission separately, not both.
+	const competingSelected = competingPlan.select(4_100, 4_100);
+	assert.ok(
+		competingSelected.selected.some((record) => record.id === "root-slot"),
+		"root-slot must never disappear when coordination competes for refunded space",
+	);
+	assert.ok(competingSelected.used <= 4_100);
+	// Even when optionalLimit leaves no room to expand rootMission after refund, keep the fragment.
+	const tighterSelected = competingPlan.select(4_010, 4_010);
+	assert.ok(
+		tighterSelected.selected.some((record) => record.id === "root-slot"),
+		"root-slot must remain via promoted fragment when replacement preview does not fit",
+	);
+	assert.ok(tighterSelected.used <= 4_010);
 });
 
 await test("R2-235 (L3-DS-04): newestThatFit does not admit a second record exceeding remaining carry allowance", () => {

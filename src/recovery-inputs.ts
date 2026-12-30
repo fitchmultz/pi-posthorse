@@ -762,22 +762,21 @@ function reconcilePromotedRoot(
 		readonly records: RecoveryRecord[];
 		readonly used: number;
 	},
-	rootMission: RecoveryRecord | undefined,
+	rootMission: RecoveryRecord,
 	used: number,
 	optionalLimit: number,
-): { readonly rootForOptional: RecoveryRecord | undefined; readonly refunded: number } {
-	if (rootMission === undefined) {
-		return { rootForOptional: undefined, refunded: 0 };
-	}
+):
+	| { readonly record: RecoveryRecord; readonly refunded: number; readonly cost: number }
+	| undefined {
 	const rootIndex = promoted.records.findIndex((record) => isSameEntry(record, rootMission));
 	if (rootIndex < 0) {
-		return { rootForOptional: rootMission, refunded: 0 };
+		return;
 	}
 	const promotedRoot = promoted.records[rootIndex];
 	const promotedText =
 		promotedRoot === undefined ? undefined : promoted.priority.get(promotedRoot);
 	if (promotedRoot === undefined || promotedText === undefined) {
-		return { rootForOptional: undefined, refunded: 0 };
+		return;
 	}
 	const promotedBody = promotedText.length - (recordHeader(promotedRoot).length + 1);
 	const rootHeaderLen = recordHeader(rootMission).length;
@@ -785,16 +784,17 @@ function reconcilePromotedRoot(
 		formatRecord(rootMission, MAX_ROOT_MISSION_CHARS).length - (rootHeaderLen + 1);
 	const refunded = promotedText.length + 2;
 	const remaining = optionalLimit - (used - refunded);
+	const minRootCost = Math.max(previewCost(rootMission), rootHeaderLen + 3 + promotedBody);
 	if (
 		promotedBody < rootSlotBody &&
-		previewCost(rootMission) <= remaining &&
+		minRootCost <= remaining &&
 		remaining > rootHeaderLen + 3 + promotedBody
 	) {
 		promoted.priority.delete(promotedRoot);
 		promoted.records.splice(rootIndex, 1);
-		return { rootForOptional: rootMission, refunded };
+		return { record: rootMission, refunded, cost: minRootCost };
 	}
-	return { rootForOptional: undefined, refunded: 0 };
+	return;
 }
 export type SelectedInputs = {
 	readonly selected: readonly RecoveryRecord[];
@@ -898,17 +898,33 @@ export function recoveryInputs(
 		used += promoted.used;
 		if (optionalLimit >= directiveCost) {
 			const coordination = fixed.filter((record) => record.kind === "coordination");
-			const { rootForOptional, refunded } = reconcilePromotedRoot(
-				promoted,
-				rootMission,
-				used,
-				optionalLimit,
-			);
-			used -= refunded;
+			const hasPromotedRoot =
+				rootMission !== undefined &&
+				promoted.records.some((record) => isSameEntry(record, rootMission));
+			if (hasPromotedRoot) {
+				for (const record of coordination) {
+					const cost = previewCost(record);
+					if (used + cost <= optionalLimit) {
+						reserved.set(record, cost - 2);
+						used += cost;
+					}
+				}
+				const replacement = reconcilePromotedRoot(
+					promoted,
+					rootMission,
+					used,
+					optionalLimit,
+				);
+				if (replacement !== undefined) {
+					used -= replacement.refunded;
+					reserved.set(replacement.record, replacement.cost - 2);
+					used += replacement.cost;
+				}
+			}
 			const optional = orderedOptionalRecords(
-				coordination,
+				hasPromotedRoot ? [] : coordination,
 				carried,
-				rootForOptional,
+				hasPromotedRoot ? undefined : rootMission,
 				carriedRoot,
 				lookup,
 			);
