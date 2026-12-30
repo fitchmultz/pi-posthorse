@@ -98,9 +98,10 @@ def _tokenize_shell(command: str) -> list[str]:
         ).split()
 
 
-def _split_segments(tokens: list[str]) -> list[list[str]]:
-    segments: list[list[str]] = []
+def _split_segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
+    segments: list[tuple[list[str], bool]] = []
     current: list[str] = []
+    prev_pipe = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -110,15 +111,17 @@ def _split_segments(tokens: list[str]) -> list[list[str]]:
             i += 2
             continue
         if SEG_SEP.fullmatch(tok):
+            next_pipe = tok in ("|", "|&")
             if current:
-                segments.append(current)
+                segments.append((current, prev_pipe or next_pipe))
                 current = []
+            prev_pipe = next_pipe
             i += 1
             continue
         current.append(tok)
         i += 1
     if current:
-        segments.append(current)
+        segments.append((current, prev_pipe))
     return segments
 
 
@@ -178,11 +181,12 @@ def whole_suite(command: str, test_dir: str) -> bool:
     if "pytest" not in command:
         return False
     cwd = ""
-    for segment in _split_segments(_tokenize_shell(command)):
+    for segment, in_pipeline in _split_segments(_tokenize_shell(command)):
         if not segment:
             continue
         if segment[0] == "cd":
-            cwd = _cd_target(cwd, segment[1] if len(segment) > 1 else "")
+            if not in_pipeline:
+                cwd = _cd_target(cwd, segment[1] if len(segment) > 1 else "")
             continue
         idx = 0
         while idx < len(segment) and ENV_ASSIGN.fullmatch(segment[idx]):

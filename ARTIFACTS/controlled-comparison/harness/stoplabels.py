@@ -19,6 +19,8 @@ import json
 import os
 import random
 import re
+import shutil
+import signal
 import sys
 import tempfile
 from collections import Counter, defaultdict
@@ -59,10 +61,14 @@ def labelled_texts(folders: list[str]) -> set[str]:
 def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
     if not prefix.strip():
         sys.exit("PREFIX must be non-empty")
-    for filename in ("items.jsonl", "key.jsonl", "labels.tsv"):
-        existing = out_dir / filename
-        if existing.exists():
-            sys.exit(f"Refusing to overwrite existing {existing}")
+    marker = out_dir / ".blind.in-progress"
+    if (out_dir / "labels.tsv").exists():
+        sys.exit(f"Refusing to overwrite existing {out_dir / 'labels.tsv'}")
+    if not marker.exists():
+        for filename in ("items.jsonl", "key.jsonl"):
+            existing = out_dir / filename
+            if existing.exists():
+                sys.exit(f"Refusing to overwrite existing {existing}")
     stops = [parse_record(line) for line in sys.stdin if line.strip()]
     done = labelled_texts(earlier)
     own = []
@@ -72,7 +78,6 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
             done.add(text)
             own.append(stop)
     random.Random(prefix).shuffle(own)
-    out_dir.mkdir(parents=True, exist_ok=True)
     items_lines: list[str] = []
     key_lines: list[str] = []
     for number, stop in enumerate(own, 1):
@@ -82,35 +87,67 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
             json.dumps({"id": name, **{k: v for k, v in stop.items() if k != "text"}})
             + "\n"
         )
-    staged: list[tuple[Path, Path]] = []
-    published: list[Path] = []
+    payloads = (
+        ("items.jsonl", "".join(items_lines)),
+        ("key.jsonl", "".join(key_lines)),
+        ("RUBRIC.txt", RUBRIC + "\n"),
+    )
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    prev_hup = signal.signal(signal.SIGHUP, _on_signal)
     try:
-        for filename, content in (
-            ("items.jsonl", "".join(items_lines)),
-            ("key.jsonl", "".join(key_lines)),
-            ("RUBRIC.txt", RUBRIC + "\n"),
-        ):
-            dest = out_dir / filename
-            fd, tmp_name = tempfile.mkstemp(
-                dir=out_dir, prefix=f".{filename}.", suffix=".tmp"
+        if not out_dir.exists():
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(
+                tempfile.mkdtemp(dir=out_dir.parent, prefix=f".{out_dir.name}.")
             )
-            tmp = Path(tmp_name)
-            staged.append((tmp, dest))
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-        for tmp, dest in staged:
-            os.replace(tmp, dest)
-            published.append(dest)
-    except BaseException:
-        for tmp, _ in staged:
-            with suppress(OSError):
-                tmp.unlink()
-        for dest in published:
-            with suppress(OSError):
-                dest.unlink()
-        raise
+            try:
+                for filename, content in payloads:
+                    path = stage_dir / filename
+                    with path.open("w", encoding="utf-8") as handle:
+                        handle.write(content)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                os.rename(stage_dir, out_dir)
+            except BaseException:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+        else:
+            marker.write_text("in-progress\n")
+            staged: list[tuple[Path, Path]] = []
+            published: list[Path] = []
+            try:
+                for filename, content in payloads:
+                    dest = out_dir / filename
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=out_dir, prefix=f".{filename}.", suffix=".tmp"
+                    )
+                    tmp = Path(tmp_name)
+                    staged.append((tmp, dest))
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(content)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                for tmp, dest in staged:
+                    published.append(dest)
+                    os.replace(tmp, dest)
+                marker.unlink(missing_ok=True)
+            except BaseException:
+                for tmp, _ in staged:
+                    with suppress(OSError):
+                        tmp.unlink()
+                for dest in published:
+                    with suppress(OSError):
+                        dest.unlink()
+                with suppress(OSError):
+                    marker.unlink(missing_ok=True)
+                raise
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGHUP, prev_hup)
     print(
         f"{len(own)} messages without a label (of {sum(s['kind'] == 'agent' for s in stops)} stops of kind agent) -> {out_dir}/items.jsonl"
     )

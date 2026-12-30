@@ -28,8 +28,6 @@ cleanup() {
         if ! mv -- "$staging/backup-$arm" "$root/agents/$arm"; then
           restore_failed=1
         fi
-      elif [[ ! -e "$staging/$arm" && -e "$root/agents/$arm" ]]; then
-        mv -- "$root/agents/$arm" "$staging/$arm" 2>/dev/null || true
       fi
     done
   fi

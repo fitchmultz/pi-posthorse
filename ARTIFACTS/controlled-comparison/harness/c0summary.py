@@ -110,7 +110,6 @@ def enrich(row: Record, once_requested: bool) -> Record:
             spent_raw = None
         else:
             working_stops = as_list(row.get("working_minutes_at_stops") or [])
-            wall_stops = as_list(row.get("minutes_at_stops") or [])
             spent_stops = as_list(row.get("spent_at_stops") or [])
             if (
                 effective_finished_at < len(working_stops)
@@ -122,11 +121,6 @@ def enrich(row: Record, once_requested: bool) -> Record:
                 and row.get("minutes_to_first_own_stop") is not None
             ):
                 minutes_to_finish = row["minutes_to_first_own_stop"]
-            elif (
-                effective_finished_at < len(wall_stops)
-                and wall_stops[effective_finished_at] is not None
-            ):
-                minutes_to_finish = wall_stops[effective_finished_at]
             elif effective_finished_at == len(effective_kinds) - 1:
                 minutes_to_finish = row["working_minutes"]
             else:

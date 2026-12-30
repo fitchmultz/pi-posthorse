@@ -69,13 +69,17 @@ def split_manifest_line(line: str) -> list[str]:
                 buf = []
                 in_token = False
             i += 1
+        elif ch == "\\" and i + 1 < n:
+            buf.append(line[i + 1])
+            in_token = True
+            i += 2
         elif ch == "\"":
             end = i + 1
             parts: list[str] = []
             closed = False
             while end < n:
                 c = line[end]
-                if c == "\\" and end + 1 < n and line[end + 1] in ("\"", "\\"):
+                if c == "\\" and end + 1 < n and line[end + 1] in ("\"", "\\", "$", "`"):
                     parts.append(line[end + 1])
                     end += 2
                 elif c == "\"":
@@ -93,16 +97,27 @@ def split_manifest_line(line: str) -> list[str]:
                 buf.append(ch)
                 in_token = True
                 i += 1
-        elif ch == "\x27" and (not in_token or (buf and buf[-1] == "=")):
-            end = line.find("\x27", i + 1)
-            if end != -1 and (end + 1 == n or line[end + 1].isspace()):
-                buf.append(line[i + 1 : end])
-                in_token = True
-                i = end + 1
-            else:
+        elif ch == "\x27":
+            mid_word = (
+                i > 0
+                and i + 1 < n
+                and line[i - 1].isalnum()
+                and line[i + 1].isalnum()
+            )
+            if mid_word:
                 buf.append(ch)
                 in_token = True
                 i += 1
+            else:
+                end = line.find("\x27", i + 1)
+                if end != -1:
+                    buf.append(line[i + 1 : end])
+                    in_token = True
+                    i = end + 1
+                else:
+                    buf.append(ch)
+                    in_token = True
+                    i += 1
         else:
             buf.append(ch)
             in_token = True

@@ -917,17 +917,9 @@ def cmd_regrade(args: argparse.Namespace) -> None:
                     patch_path.exists()
                     and patch_path.read_text(errors=PATCH_ERRORS) == patch
                 )
-                if "graded_during_run" in stop or same_patch:
+                pending = bool(stop.get("regrade_pending"))
+                if not pending and ("graded_during_run" in stop or same_patch):
                     continue
-                if out.exists():
-                    backup = run_dir / "grade" / f"stop-{stop['index']}.during-run"
-                    if backup.exists():
-                        backup = (
-                            run_dir
-                            / "grade"
-                            / f"stop-{stop['index']}.during-run-{time.time_ns()}"
-                        )
-                    out.rename(backup)
                 fields = (
                     "passed",
                     "tests",
@@ -939,15 +931,29 @@ def cmd_regrade(args: argparse.Namespace) -> None:
                     "test_seconds",
                     "test_files_changed",
                 )
-                stop["graded_during_run"] = {
-                    key: stop[key] for key in fields if key in stop
-                }
-                stop.pop("once", None)
-                stop.update(grade(task, patch, out), test_files_changed=touched)
+                if not pending:
+                    if out.exists():
+                        backup = run_dir / "grade" / f"stop-{stop['index']}.during-run"
+                        if backup.exists():
+                            backup = (
+                                run_dir
+                                / "grade"
+                                / f"stop-{stop['index']}.during-run-{time.time_ns()}"
+                            )
+                        out.rename(backup)
+                    stop["graded_during_run"] = {
+                        key: stop[key] for key in fields if key in stop
+                    }
+                    stop.pop("once", None)
+                    stop["regrade_pending"] = True
+                    (run_dir / "score.json").unlink(
+                        missing_ok=True
+                    )  # invalidate stale final and snapshot grades before overwriting patch.diff
+                    write_json_atomic(run_dir / "meta.json", meta)
+                result = grade(task, patch, out)
+                stop.pop("regrade_pending", None)
+                stop.update(result, test_files_changed=touched)
                 changed += 1
-                (run_dir / "score.json").unlink(
-                    missing_ok=True
-                )  # invalidate stale final and snapshot grades before publishing regraded stop
                 write_json_atomic(run_dir / "meta.json", meta)
             if changed:
                 meta["regraded"] = {"at": now(), "stops": changed, "why": args.why}

@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -399,21 +400,22 @@ class HarnessTests(unittest.TestCase):
             ):
                 stoplabels.join([out1, out2])
 
-            # Failure during key.jsonl publish rolls back items.jsonl so retry succeeds cleanly.
+            # SIGTERM right after first os.replace on an existing out_dir rolls back items.jsonl so retry succeeds.
             out3 = root / "round-3"
+            out3.mkdir()
             real_replace = os.replace
 
-            def fail_on_key(
+            def sigterm_after_items(
                 src: str | os.PathLike[str], dst: str | os.PathLike[str]
             ) -> None:
-                if Path(dst).name == "key.jsonl":
-                    raise OSError("injected key replace failure")
                 real_replace(src, dst)
+                if Path(dst).name == "items.jsonl":
+                    os.kill(os.getpid(), signal.SIGTERM)
 
             with (
                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps(stop_row))),
-                mock.patch.object(os, "replace", side_effect=fail_on_key),
-                self.assertRaises(OSError),
+                mock.patch.object(os, "replace", side_effect=sigterm_after_items),
+                self.assertRaises(SystemExit),
             ):
                 stoplabels.blind(out3, "z", [])
             self.assertFalse((out3 / "items.jsonl").exists())
@@ -427,6 +429,20 @@ class HarnessTests(unittest.TestCase):
                 stoplabels.blind(out3, "z", [])
             self.assertTrue((out3 / "items.jsonl").is_file())
             self.assertTrue((out3 / "key.jsonl").is_file())
+
+            # Simulated untrappable SIGKILL leaving .blind.in-progress + partial items.jsonl still allows retry.
+            out4 = root / "round-4"
+            out4.mkdir()
+            (out4 / ".blind.in-progress").write_text("in-progress\n")
+            (out4 / "items.jsonl").write_text('{"id":"w001","text":"partial"}\n')
+            with (
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(stop_row))),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                stoplabels.blind(out4, "w", [])
+            self.assertTrue((out4 / "items.jsonl").is_file())
+            self.assertTrue((out4 / "key.jsonl").is_file())
+            self.assertFalse((out4 / ".blind.in-progress").exists())
 
     def test_r2_027_and_r2_028_c0batch_sh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,6 +482,9 @@ class HarnessTests(unittest.TestCase):
                 "lib3 A 2 --label O'Brien's   \n"
                 "lib4 B 3 --label \"O'Brien's test\"   \n"
                 "lib5 A 4 --label 'quoted space'   \n"
+                r"lib6 B 5 --label hello\ world   " + "\n"
+                "lib7 A 6 --label part' two'   \n"
+                "lib8 B 7 --label 'don'\\''t stop'   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -484,6 +503,9 @@ class HarnessTests(unittest.TestCase):
                     "lib3|A|2|--label|O'Brien's|",
                     "lib4|B|3|--label|O'Brien's test|",
                     "lib5|A|4|--label|quoted space|",
+                    "lib6|B|5|--label|hello world|",
+                    "lib7|A|6|--label|part two|",
+                    "lib8|B|7|--label|don't stop|",
                 ],
             )
             log_text = (root / "logs" / "c0batch.log").read_text()
@@ -613,6 +635,47 @@ class HarnessTests(unittest.TestCase):
             self.assertNotEqual(res_term.returncode, 0)
             self.assertEqual(keep_marker.read_text(), "previous-gen")
 
+            # Concurrent overlapping report.sh runs serialize cleanly without nesting results/model-x/report/.
+            p1 = subprocess.Popen(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            p2 = subprocess.Popen(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _o1, e1 = p1.communicate()
+            _o2, e2 = p2.communicate()
+            self.assertEqual(p1.returncode, 0, e1)
+            self.assertEqual(p2.returncode, 0, e2)
+            self.assertFalse((root / "results" / "model-x" / "report").exists())
+            self.assertTrue(
+                (root / "results" / "model-x" / "end-condition.txt").is_file()
+            )
+
+            # Held publish lock rejects overlapping publisher cleanly instead of nesting.
+            lock_dir = root / "results" / ".report-model-x.lock"
+            lock_dir.mkdir()
+            try:
+                res_locked = subprocess.run(
+                    ["bash", str(report), "model-x", "A"],
+                    cwd=root,
+                    env={**os.environ, "REPORT_LOCK_TRIES": "2"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res_locked.returncode, 0)
+                self.assertFalse((root / "results" / "model-x" / "report").exists())
+            finally:
+                lock_dir.rmdir()
+
     def test_r2_030_setup_arms_sh_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -660,6 +723,37 @@ class HarnessTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res_fail_b.returncode, 0)
+            self.assertEqual(
+                (root / "agents" / "A" / "marker.txt").read_text(), "old-A"
+            )
+            self.assertEqual(
+                (root / "agents" / "B" / "marker.txt").read_text(), "old-B"
+            )
+
+            # SIGTERM arriving right after mkdir of staged A (before staged B exists) must leave live B untouched!
+            real_mkdir = subprocess.run(
+                ["which", "mkdir"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            fake_bin_early_term = root / "fake_bin_early_term"
+            _make_executable(
+                fake_bin_early_term / "mkdir",
+                "#!/usr/bin/env bash\n"
+                f'{json.dumps(real_mkdir)} "$@"\n'
+                "rc=$?\n"
+                'if [[ "$*" == *"/.setup."*"/A" ]]; then kill -TERM "$PPID"; fi\n'
+                "exit $rc\n",
+            )
+            res_early = subprocess.run(
+                ["bash", str(setup), "0.1.0"],
+                env={
+                    **os.environ,
+                    "PATH": f"{fake_bin_early_term}:{os.environ['PATH']}",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_early.returncode, 0)
             self.assertEqual(
                 (root / "agents" / "A" / "marker.txt").read_text(), "old-A"
             )
@@ -1174,6 +1268,11 @@ class HarnessTests(unittest.TestCase):
             c0rules.whole_suite("pytest tests/foo.py;\npytest tests", "tests")
         )
         self.assertTrue(c0rules.whole_suite("cd . && pytest", "tests"))
+        self.assertTrue(c0rules.whole_suite("cd tests | true; pytest tests", "tests"))
+        self.assertTrue(c0rules.whole_suite("true | cd tests; pytest tests", "tests"))
+        self.assertFalse(
+            c0rules.whole_suite("cd tests && pytest tests | tail -n 20", "tests")
+        )
         self.assertFalse(c0rules.whole_suite("cd tests && cd . && pytest", "tests"))
         self.assertFalse(c0rules.whole_suite("cd tests && cd repo && pytest", "tests"))
         self.assertFalse(c0rules.whole_suite("pytest 2>&1 -k foo", "tests"))
@@ -1478,6 +1577,25 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(once_legacy["minutes_used"], 5.0)
         self.assertIsNone(once_legacy["cost_to_finish"])
         self.assertIsNone(once_legacy["cost_used"])
+
+        # Legacy runs.jsonl without working_minutes_at_stops must NEVER substitute wall-clock minutes_at_stops
+        # (e.g. 15 agent minutes + 50-minute grading gap -> 65.0 wall minutes on stop 1).
+        legacy_gap: table.Record = {
+            **{
+                k: v
+                for k, v in earlier_finish_row.items()
+                if k not in ("working_minutes_at_stops", "spent_at_stops")
+            },
+            "passed_once_at_stops": [50, 100, 100],
+            "minutes_at_stops": [5.0, 65.0, 70.0],
+            "working_minutes": 15.0,
+        }
+        once_gap = c0summary.enrich(legacy_gap, once_requested=True)
+        self.assertTrue(once_gap["finished"])
+        self.assertIsNone(once_gap["minutes_to_finish"])
+        self.assertIsNone(once_gap["minutes_used"])
+        self.assertIsNone(once_gap["cost_to_finish"])
+        self.assertIsNone(once_gap["cost_used"])
 
         # Length mismatch disables graded_once.
         mismatch = {**base_row, "passed_once_at_stops": [100, 100]}
@@ -2257,18 +2375,20 @@ class HarnessTests(unittest.TestCase):
             (run_dir / "grade" / "stop-0.during-run").mkdir(parents=True)
             (run_dir / "grade" / "stop-1").mkdir(parents=True)
 
-            def fail_on_stop1(
-                _task: c0.Task, _patch: str, out: Path, _timeout: int = 900
+            def fail_after_patch_write(
+                _task: c0.Task, patch: str, out: Path, _timeout: int = 900
             ) -> dict[str, object]:
-                if out.name == "stop-1":
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "patch.diff").write_text(patch)
+                if out.name == "stop-0":
                     raise KeyboardInterrupt
-                return fake_score_grade(_task, _patch, out, _timeout)
+                return fake_score_grade(_task, patch, out, _timeout)
 
             with (
                 mock.patch.object(c0, "RUNS", runs),
                 mock.patch.object(c0, "CACHE", cache),
                 mock.patch.object(c0, "run_patch", return_value=("diff", [])),
-                mock.patch.object(c0, "grade", side_effect=fail_on_stop1),
+                mock.patch.object(c0, "grade", side_effect=fail_after_patch_write),
                 self.assertRaises(KeyboardInterrupt),
             ):
                 c0.cmd_regrade(
@@ -2277,16 +2397,28 @@ class HarnessTests(unittest.TestCase):
                     )
                 )
             self.assertFalse((run_dir / "score.json").exists())
+            self.assertEqual(
+                (run_dir / "grade" / "stop-0" / "patch.diff").read_text(), "diff"
+            )
             partial_meta = json.loads((run_dir / "meta.json").read_text())
             self.assertNotIn("once", partial_meta["stops"][0])
+            self.assertTrue(partial_meta["stops"][0]["regrade_pending"])
             self.assertIn("graded_during_run", partial_meta["stops"][0])
 
-            # Retry completes stop 1 cleanly with stale score.json still gone.
+            # Retry MUST still re-grade stop 0 even though stop-0/patch.diff already matches.
+            regraded_outs: list[str] = []
+
+            def track_regrade(
+                _task: c0.Task, patch: str, out: Path, _timeout: int = 900
+            ) -> dict[str, object]:
+                regraded_outs.append(out.name)
+                return fake_score_grade(_task, patch, out, _timeout)
+
             with (
                 mock.patch.object(c0, "RUNS", runs),
                 mock.patch.object(c0, "CACHE", cache),
                 mock.patch.object(c0, "run_patch", return_value=("diff", [])),
-                mock.patch.object(c0, "grade", side_effect=fake_score_grade),
+                mock.patch.object(c0, "grade", side_effect=track_regrade),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 c0.cmd_regrade(
@@ -2294,7 +2426,9 @@ class HarnessTests(unittest.TestCase):
                         model_tag="m1", runs=["lib-A-r0"], why="fix patch"
                     )
                 )
+            self.assertEqual(regraded_outs, ["stop-0", "stop-1"])
             regraded_meta = json.loads((run_dir / "meta.json").read_text())
+            self.assertNotIn("regrade_pending", regraded_meta["stops"][0])
             self.assertIn("graded_during_run", regraded_meta["stops"][1])
             self.assertFalse((run_dir / "score.json").exists())
 

@@ -21,9 +21,11 @@ mkdir -p results
 staging=$(mktemp -d "results/.report-$tag.XXXXXXXX")
 out="$staging/report"
 backup="$staging/backup"
+lockdir="results/.report-$tag.lock"
 mkdir "$out"
 child=
 committed=0
+lock_held=0
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
@@ -38,6 +40,10 @@ cleanup() {
     if (( ! restore_failed )) && ! mv -- "$backup" "$results"; then
       restore_failed=1
     fi
+  fi
+  if (( lock_held )); then
+    rmdir -- "$lockdir" 2>/dev/null || true
+    lock_held=0
   fi
   if (( restore_failed )); then
     echo "report.sh: rollback failed; backup preserved in $staging" >&2
@@ -119,11 +125,25 @@ wait "$child" || status=$?
 child=
 if (( status != 0 )); then exit "$status"; fi
 
+lock_tries="${REPORT_LOCK_TRIES:-100}"
+waited=0
+while ! mkdir "$lockdir" 2>/dev/null; do
+  if (( waited >= lock_tries )); then
+    echo "report.sh: another report publish is already in progress for $tag" >&2
+    exit 1
+  fi
+  sleep 0.05
+  waited=$((waited + 1))
+done
+lock_held=1
+
 if [[ -e "$results" ]]; then
   mv -- "$results" "$backup"
 fi
 mv -- "$out" "$results"
 committed=1
+rmdir -- "$lockdir"
+lock_held=0
 for file in "$results"/*; do
   [[ -f "$file" ]] || continue
   size=$(wc -c < "$file")
