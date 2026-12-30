@@ -1416,6 +1416,32 @@ await test("R2-251..R2-253 (L3-DS-03, L3-HE-19..22): owner question dismissals, 
 		runAnswers([askCall, pendingReceipt, dismissCall, dismissResult, blueReply]).size,
 		0,
 	);
+	// Matched dismissal tool receipt must still close pending when it has no entry id or is edited out.
+	const idLessDismissResult: EntryLike = {
+		type: "message",
+		message: dismissResult.message,
+	};
+	assert.equal(
+		runAnswers([askCall, pendingReceipt, dismissCall, idLessDismissResult, blueReply]).size,
+		0,
+	);
+	assert.equal(
+		runAnswers(
+			[askCall, pendingReceipt, dismissCall, dismissResult, blueReply],
+			new Map<string, EntryLike>([
+				[
+					"dismiss-res",
+					{
+						type: "context_edit",
+						id: "del-dismiss",
+						targetId: "dismiss-res",
+						replacement: null,
+					},
+				],
+			]),
+		).size,
+		0,
+	);
 
 	// R2-252 (L3-HE-19): id-less cancelled reply closes pending before spoofed reply.
 	assert.equal(

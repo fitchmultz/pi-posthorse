@@ -118,14 +118,65 @@ function dismissalId(data: unknown): string | undefined {
 	}
 	return isRecord(data) ? presentText(data.id) : undefined;
 }
-function takeDismissal(entry: EntryLike, pending: Set<string>): void {
-	if (entry.type !== "custom" || entry.customType !== "fitch-kit-question-dismissal") {
+function takeNestedDismissal(entry: EntryLike, pending: Set<string>): void {
+	const { data } = entry;
+	if (
+		entry.customType !== NESTED_QUESTION_TYPE ||
+		!isRecord(data) ||
+		presentText(data.parentToolCallId) === undefined ||
+		presentText(data.toolCallId) === undefined ||
+		!isRecord(data.details) ||
+		data.details.dismissed !== true
+	) {
 		return;
 	}
-	const id = dismissalId(entry.data);
+	const id = presentText(data.details.id);
 	if (id !== undefined) {
 		pending.delete(id);
 	}
+}
+function takeDirectDismissal(
+	entry: EntryLike,
+	calls: Map<string, ToolCallLike>,
+	pending: Set<string>,
+): void {
+	const { message } = entry;
+	const toolCallId = message?.role === "toolResult" ? presentText(message.toolCallId) : undefined;
+	if (
+		message === undefined ||
+		toolCallId === undefined ||
+		message.toolName !== OWNER_QUESTION_TOOL ||
+		message.namespace !== undefined ||
+		message.isError === true ||
+		!isRecord(message.details) ||
+		message.details.dismissed !== true ||
+		!calls.has(toolCallId)
+	) {
+		return;
+	}
+	calls.delete(toolCallId);
+	const id = presentText(message.details.id);
+	if (id !== undefined) {
+		pending.delete(id);
+	}
+}
+function takeDismissal(
+	entry: EntryLike,
+	calls: Map<string, ToolCallLike>,
+	pending: Set<string>,
+): void {
+	if (entry.type === "custom") {
+		if (entry.customType === "fitch-kit-question-dismissal") {
+			const id = dismissalId(entry.data);
+			if (id !== undefined) {
+				pending.delete(id);
+			}
+			return;
+		}
+		takeNestedDismissal(entry, pending);
+		return;
+	}
+	takeDirectDismissal(entry, calls, pending);
 }
 function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined {
 	const { details } = entry;
@@ -202,7 +253,7 @@ export function ownerAnswers(
 			continue;
 		}
 		// A terminal event closes the request even when the answer lacks an id or is edited out.
-		takeDismissal(entry, pending);
+		takeDismissal(entry, calls, pending);
 		const reply = takeReply(entry, pending);
 		const id = presentText(entry.id);
 		if (id === undefined) {
