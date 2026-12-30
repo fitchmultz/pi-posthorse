@@ -27,6 +27,9 @@ import { scopedSessionFiles, sessionScan } from "../../src/session-files.ts";
 import { shortKey } from "../../src/message-text.ts";
 import { archiveDatabasePath, openArchive } from "../../src/sqlite-archive.ts";
 
+const ARCHIVE_SCHEMA_VERSION = 3;
+const FUTURE_SCHEMA_VERSION = ARCHIVE_SCHEMA_VERSION + 1;
+
 function fixture(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-cache-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -424,6 +427,24 @@ await test("warm project searches skip SQLite and cold opens do not renegotiate 
 	);
 });
 
+await test("removing a zero-byte WAL on the last close keeps the next search warm", async (t) => {
+	const { dir, database, journal, search } = fixture(t);
+	writeFileSync(join(dir, "archive.jsonl"), journal("archive"));
+	const wal = `${database}-wal`;
+	let sizeBeforeClose: number | undefined;
+	const observe = t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+		observe.mock.restore();
+		sizeBeforeClose = statSync(wal, { throwIfNoEntry: false })?.size;
+		this.close();
+	});
+	await search("absent");
+	assert.equal(sizeBeforeClose, 0);
+	assert.equal(statSync(wal, { throwIfNoEntry: false }), undefined);
+	const close = t.mock.method(DatabaseSync.prototype, "close");
+	await search("absent");
+	assert.equal(close.mock.callCount(), 0);
+});
+
 await test("only project searches persist discovery; a new process skips every unchanged directory read and header open but still uses ripgrep", async (t) => {
 	const { root, dir, sessions, database, search, cold, journal } = fixture(t);
 	const other = join(sessions, "sibling");
@@ -530,13 +551,40 @@ await test("a fresh process replaces an obsolete schema and preserves the rebuil
 		CREATE TABLE listings(path TEXT PRIMARY KEY);
 		PRAGMA user_version=0;`);
 	assert.deepEqual(cold("absent").result, JSON.parse(JSON.stringify(miss)));
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
 	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
 	assert.equal(
 		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
 		2,
 	);
 	assert.equal(cold("absent").discoveryOpens, 0);
+});
+
+await test("upgrading a v2 archive rescans a cached null header for a BOM-prefixed journal", async (t) => {
+	const { root, dir, sessions, database, search, journal } = fixture(t);
+	const path = join(dir, "bom.jsonl");
+	writeFileSync(path, `\uFEFF${journal("bom")}`);
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(path, statSync(path), undefined);
+	} finally {
+		archive.close();
+	}
+	{
+		using db = new DatabaseSync(database);
+		db.exec("PRAGMA user_version=2;");
+		assert.equal(
+			db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.header_id,
+			null,
+		);
+	}
+	assert.equal((await search("shared-marker bom")).hits.length, 1);
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
+	assert.equal(
+		db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.header_id,
+		"bom",
+	);
 });
 
 await test("a busy writer or corrupt database cannot hide a changed journal", async (t) => {
@@ -615,7 +663,7 @@ await test("a corrupt rollback-journal archive rebuilds after switching the same
 		archive.close();
 	}
 	using db = new DatabaseSync(database, { readOnly: true });
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
 	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
 });
 
@@ -627,7 +675,7 @@ await test("corruption repair does not remove an archive replaced while the old 
 	{
 		using db = new DatabaseSync(replacement);
 		db.exec(
-			"PRAGMA user_version=3; CREATE TABLE future(value); INSERT INTO future VALUES ('keep');",
+			`PRAGMA user_version=${FUTURE_SCHEMA_VERSION}; CREATE TABLE future(value); INSERT INTO future VALUES ('keep');`,
 		);
 	}
 	const file = join(dir, "keep.jsonl");
@@ -644,7 +692,7 @@ await test("corruption repair does not remove an archive replaced while the old 
 		archive.close();
 	}
 	using db = new DatabaseSync(database, { readOnly: true });
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 3);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, FUTURE_SCHEMA_VERSION);
 	assert.equal(db.prepare("SELECT value FROM future").get()?.value, "keep");
 });
 
@@ -659,7 +707,7 @@ for (const missing of ["tables", "columns"]) {
 			using db = new DatabaseSync(database);
 			db.exec(
 				missing === "tables"
-					? "PRAGMA user_version=2;"
+					? `PRAGMA user_version=${ARCHIVE_SCHEMA_VERSION};`
 					: "DROP TABLE listings; CREATE TABLE listings(path TEXT PRIMARY KEY);",
 			);
 		}
@@ -679,11 +727,11 @@ await test("older clients leave newer archive schemas untouched", async (t) => {
 	mkdirSync(dirname(database), { recursive: true });
 	using db = new DatabaseSync(database);
 	db.exec(
-		"PRAGMA user_version=3; CREATE TABLE headers(future); INSERT INTO headers VALUES ('keep');",
+		`PRAGMA user_version=${FUTURE_SCHEMA_VERSION}; CREATE TABLE headers(future); INSERT INTO headers VALUES ('keep');`,
 	);
 	writeFileSync(join(dir, "archive.jsonl"), journal("future"));
 	assert.equal((await search("future")).hits.length, 1);
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 3);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, FUTURE_SCHEMA_VERSION);
 	assert.equal(db.prepare("SELECT future FROM headers").get()?.future, "keep");
 });
 

@@ -9,7 +9,8 @@ import { isRecord, optionalString } from "./contracts.ts";
 import { shortKey } from "./message-text.ts";
 import { pathComparisonKey } from "./paths.ts";
 
-const SCHEMA_VERSION = 2;
+// Rebuild v2 rows that cached BOM-prefixed journals as having no header.
+const SCHEMA_VERSION = 3;
 // Absorb short startup/write races without blocking the JS thread on a long writer.
 const BUSY_TIMEOUT_MS = 25;
 // BINARY collation orders every string starting with the separator below its successor.
@@ -55,17 +56,18 @@ function fileIdentity(file: string): string | undefined {
 	const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
 	return stat === undefined ? undefined : inodeIdentity(stat);
 }
-function fileStamp(file: string): string | undefined {
-	const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
-	// A read-only connection can create and then remove an empty WAL.
-	return stat === undefined || stat.size === 0n
-		? undefined
-		: `${inodeIdentity(stat)}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`;
+function fileStamp(stat: BigIntStats): string {
+	return `${inodeIdentity(stat)}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`;
 }
 function archiveStamp(file: string): string | undefined {
 	try {
-		const main = fileStamp(file);
-		return main === undefined ? undefined : `${main}|${fileStamp(`${file}-wal`) ?? ""}`;
+		const main = statSync(file, { bigint: true, throwIfNoEntry: false });
+		if (main === undefined || main.size === 0n) {
+			return undefined;
+		}
+		// A TRUNCATE checkpoint leaves an empty WAL until SQLite closes its last connection.
+		const wal = statSync(`${file}-wal`, { bigint: true, throwIfNoEntry: false });
+		return `${fileStamp(main)}|${wal === undefined || wal.size === 0n ? "" : fileStamp(wal)}`;
 	} catch {
 		return;
 	}
