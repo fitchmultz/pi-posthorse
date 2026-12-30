@@ -537,6 +537,7 @@ class HarnessTests(unittest.TestCase):
                 "lib11 B 10 --label O'Brien's --thinking='high'   \n"
                 "lib12 A 11 --label O'Brien --thinking='high'   \n"
                 "lib13 B 12 --label prefix'joined 'suffix   \n"
+                "lib14 A 13 --label prefix'joined - value'suffix   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -563,6 +564,7 @@ class HarnessTests(unittest.TestCase):
                     "lib11|B|10|--label|O'Brien's|--thinking=high|",
                     "lib12|A|11|--label|O'Brien|--thinking=high|",
                     "lib13|B|12|--label|prefixjoined suffix|",
+                    "lib14|A|13|--label|prefixjoined - valuesuffix|",
                 ],
             )
             log_text = (root / "logs" / "c0batch.log").read_text()
@@ -677,7 +679,7 @@ class HarnessTests(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 f'{json.dumps(real_mv)} "$@"\n'
                 "rc=$?\n"
-                'if [[ "$*" == *"/backup" ]]; then kill -TERM "$PPID"; fi\n'
+                'if [[ "$*" == *"/.report-backup-model-x" ]]; then kill -TERM "$PPID"; fi\n'
                 "exit $rc\n",
             )
             term_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
@@ -714,6 +716,47 @@ class HarnessTests(unittest.TestCase):
             self.assertFalse((root / "results" / "model-x" / "report").exists())
             self.assertTrue(
                 (root / "results" / "model-x" / "end-condition.txt").is_file()
+            )
+
+            # SIGKILL right after mv results -> backup leaves .report-backup-model-x;
+            # the next report.sh recovers it automatically and preserves stop-labels.tsv!
+            shutil.rmtree(root / "labels")
+            stop_labels = root / "results" / "model-x" / "stop-labels.tsv"
+            stop_labels.write_text("run\tstop\tlabel\nlib-A-r0\t0\tdone\n")
+            fake_bin_kill_backup = root / "fake_bin_kill_backup"
+            _make_executable(
+                fake_bin_kill_backup / "mv",
+                "#!/usr/bin/env bash\n"
+                f'{json.dumps(real_mv)} "$@"\n'
+                "rc=$?\n"
+                'if [[ "$*" == *"/.report-backup-model-x" ]]; then kill -KILL "$PPID"; fi\n'
+                "exit $rc\n",
+            )
+            res_kill = subprocess.run(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                env={
+                    **os.environ,
+                    "PATH": f"{fake_bin_kill_backup}:{os.environ['PATH']}",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_kill.returncode, 0)
+            self.assertFalse((root / "results" / "model-x").exists())
+            self.assertTrue((root / "results" / ".report-backup-model-x").is_dir())
+            res_recover = subprocess.run(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_recover.returncode, 0, res_recover.stderr)
+            self.assertFalse((root / "results" / ".report-backup-model-x").exists())
+            self.assertEqual(
+                stop_labels.read_text(), "run\tstop\tlabel\nlib-A-r0\t0\tdone\n"
             )
 
             # SIGKILL of a process holding the kernel flock immediately releases the lock for the next publisher.

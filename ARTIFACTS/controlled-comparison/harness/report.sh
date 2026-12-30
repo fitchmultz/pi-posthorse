@@ -20,10 +20,11 @@ results="results/$tag"
 mkdir -p results
 staging=$(mktemp -d "results/.report-$tag.XXXXXXXX")
 out="$staging/report"
-backup="$staging/backup"
+backup="results/.report-backup-$tag"
 lockfile="results/.report-$tag.lock"
 mkdir "$out"
 child=
+lock_held=0
 committed=0
 cleanup() {
   trap '' INT TERM
@@ -32,7 +33,7 @@ cleanup() {
     wait "$child" 2>/dev/null || true
   fi
   local restore_failed=0
-  if (( ! committed )) && [[ -e "$backup" ]]; then
+  if (( lock_held && ! committed )) && [[ -e "$backup" ]]; then
     if [[ -e "$results" ]] && ! rm -rf -- "$results"; then
       restore_failed=1
     fi
@@ -41,8 +42,12 @@ cleanup() {
     fi
   fi
   if (( restore_failed )); then
-    echo "report.sh: rollback failed; backup preserved in $staging" >&2
+    echo "report.sh: rollback failed; backup preserved at $backup" >&2
+    rm -rf -- "$staging"
     return
+  fi
+  if (( lock_held && committed )); then
+    rm -rf -- "$backup"
   fi
   rm -rf -- "$staging"
 }
@@ -50,6 +55,24 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
+
+exec 9>>"$lockfile"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' &
+child=$!
+status=0
+wait "$child" || status=$?
+child=
+if (( status != 0 )); then exit "$status"; fi
+lock_held=1
+
+# Recover from a prior SIGKILL-ed publisher that died right after moving results -> backup.
+if [[ -e "$backup" ]]; then
+  if [[ ! -e "$results" ]]; then
+    mv -- "$backup" "$results"
+  else
+    rm -rf -- "$backup"
+  fi
+fi
 
 (
   name() { case "$1" in A) echo stock;; B) echo Posthorse;; G) echo "stock + paragraph";; *) echo "$1";; esac; }
@@ -120,19 +143,12 @@ wait "$child" || status=$?
 child=
 if (( status != 0 )); then exit "$status"; fi
 
-exec 9>>"$lockfile"
-python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' &
-child=$!
-status=0
-wait "$child" || status=$?
-child=
-if (( status != 0 )); then exit "$status"; fi
-
 if [[ -e "$results" ]]; then
   mv -- "$results" "$backup"
 fi
 mv -- "$out" "$results"
 committed=1
+rm -rf -- "$backup"
 for file in "$results"/*; do
   [[ -f "$file" ]] || continue
   size=$(wc -c < "$file")

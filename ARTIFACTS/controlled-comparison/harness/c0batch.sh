@@ -109,7 +109,7 @@ def split_manifest_line(line: str) -> list[str]:
             literal_apostrophe = mid_word and (
                 end == -1
                 or not any(c.isspace() for c in inner)
-                or re.search(r"\s-", inner) is not None
+                or re.search(r"\s--[A-Za-z]", inner) is not None
             )
             if literal_apostrophe or end == -1:
                 buf.append(ch)
