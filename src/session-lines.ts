@@ -65,8 +65,9 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		const replacement = isRecord(value.replacement)
 			? { content: value.replacement.content }
 			: undefined;
+		const type = optionalString(value.type);
 		return {
-			type: optionalString(value.type),
+			type,
 			id: optionalString(value.id),
 			parentId: value.parentId === null ? null : optionalString(value.parentId),
 			timestamp: optionalString(value.timestamp),
@@ -80,6 +81,10 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 			parentSession: optionalString(value.parentSession),
 			display: value.display === true,
 			firstKeptEntryId: optionalString(value.firstKeptEntryId),
+			providerSummary:
+				type === "compaction" || type === "branch_summary"
+					? value.providerSummary
+					: undefined,
 			targetId: optionalString(value.targetId),
 			replacement: value.replacement === null ? null : replacement,
 		};

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, win32 } from "node:path";
+import { truncateHead } from "@earendil-works/pi-coding-agent";
 import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_HANDOFF_CHARS,
@@ -10,7 +12,11 @@ import {
 } from "../../src/contracts.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { FILE_TARGET } from "../../src/core-tool-paths.ts";
-import { sessionHasChangeDir } from "../../src/recovery-working-set.ts";
+import {
+	entryDirectories,
+	sessionHasChangeDir,
+	workingSet,
+} from "../../src/recovery-working-set.ts";
 
 const cwd = process.cwd();
 
@@ -62,6 +68,185 @@ function indexLines(record: string): readonly string[] {
 	const section = record.split("\n\n").find((part) => part.startsWith("Working set ("));
 	return section?.split("\n").slice(1) ?? [];
 }
+
+await test("nested covered receipts stay out of the index and prepared failures are reconciled", () => {
+	const [launch, result] = operation(
+		"script",
+		"codemode",
+		{},
+		{
+			details: {
+				calls: [
+					{
+						name: "write",
+						status: "ok",
+						error: "disk full",
+						arguments: { path: "failed.ts" },
+					},
+					{
+						name: "edit",
+						status: "ok",
+						isError: true,
+						arguments: { path: "also-failed.ts" },
+					},
+					{ name: "edit", input: { path: "covered.ts" } },
+				],
+			},
+		},
+	);
+	assert.ok(launch && result);
+	const caller = { ...launch, retained: false, prepared: true, cwd };
+	const receipt = { ...result, retained: false, prepared: false, cwd };
+	const fileOps = { written: ["failed.ts"], edited: ["also-failed.ts"] };
+	const hidden = workingSet([caller, receipt], new Set(), 2_000, { cwd, fileOps });
+	assert.deepEqual(hidden.fileLists.modifiedFiles, [join(cwd, "covered.ts")]);
+	assert.deepEqual(indexLines(hidden.index ?? ""), [`${join(cwd, "covered.ts")} (edited)`]);
+	const covered = workingSet([caller, receipt], new Set([receipt]), 2_000, { cwd, fileOps });
+	assert.deepEqual(covered.fileLists, hidden.fileLists);
+	assert.equal(covered.index, undefined);
+});
+
+await test("archived Windows file paths and directory receipts use Windows syntax on any host", () => {
+	const directory = {
+		type: "custom_message",
+		id: "directory",
+		customType: "change-working-dir:context",
+		details: { cwd: "C:\\Users\\Archive\\repo" },
+	};
+	const [launch, result] = operation(
+		"script",
+		"codemode",
+		{},
+		{
+			nestedCalls: {
+				calls: [
+					{ name: "read", args: { path: "src\\File.ts" } },
+					{ name: "read", args: '{"path":"file:///C:/Users/Archive/repo/src/file.ts"}' },
+					{ name: "change_dir", input: { path: "@/mnt/c/Users/Archive/repo" } },
+					{
+						name: "read",
+						executionArguments: { path: "c:/users/archive/repo/src/file.ts" },
+						arguments: { path: "wrong.ts" },
+					},
+					{ name: "change_dir", args: { path: "/c/Users/Archive/repo" } },
+					{ name: "write", arguments: { path: "~\\state.txt" } },
+				],
+			},
+		},
+	);
+	assert.ok(launch && result && launch.id !== undefined);
+	const directories = entryDirectories([directory, launch, result], cwd);
+	const archived = directories.get(launch.id);
+	assert.equal(archived, directory.details.cwd);
+	assert.equal(sessionHasChangeDir([launch, result]), true);
+	const recovered = workingSet(
+		[
+			{ ...launch, cwd: archived, retained: false },
+			{ ...result, cwd: archived, retained: false },
+		],
+		new Set(),
+		2_000,
+	);
+	assert.deepEqual(
+		recovered.fileLists.readFiles.map((file) => file.toLowerCase()),
+		["c:\\users\\archive\\repo\\src\\file.ts"],
+	);
+	assert.deepEqual(recovered.fileLists.modifiedFiles, [
+		win32.join(process.platform === "win32" ? homedir() : "C:\\Users\\Archive", "state.txt"),
+	]);
+});
+
+await test("double leading slashes do not turn POSIX recovery paths into Windows shares", (t) => {
+	t.mock.property(process, "platform", "linux");
+	const entries = operation(
+		"read",
+		"read",
+		{ path: "//repo/src/app.ts" },
+		{ content: "line" },
+	).map((entry) => Object.assign(entry, { retained: false }));
+	const recovered = workingSet(entries, new Set(), 2_000);
+	assert.deepEqual(recovered.fileLists.readFiles, ["/repo/src/app.ts"]);
+	assert.deepEqual(indexLines(recovered.index ?? ""), ["/repo/src/app.ts (read L1)"]);
+	const windows = entries.map((entry) => Object.assign(entry, { cwd: "C:\\project" }));
+	assert.deepEqual(workingSet(windows, new Set(), 2_000).fileLists.readFiles, [
+		"\\\\repo\\src\\app.ts",
+	]);
+});
+
+await test("Windows skips drive-less receipt targets and recorded working directories", (t) => {
+	t.mock.property(process, "platform", "win32");
+	const base = "C:\\repo";
+	const directory = {
+		type: "custom_message",
+		id: "directory",
+		customType: "change-working-dir:context",
+		details: { cwd: "/foo/bar" },
+	};
+	const fromDetail = operation(
+		"detail",
+		"read",
+		{ path: "unresolved.ts" },
+		{
+			details: { workingTarget: "/foo/bar", workingPath: "D:\\live\\detail.ts" },
+			content: "line",
+		},
+	);
+	const fromMarker = operation(
+		"marker",
+		"read",
+		{ path: "unresolved.ts" },
+		{
+			details: { workingTarget: "/foo/bar" },
+			content: "line",
+		},
+	);
+	const entries = [...fromDetail, ...fromMarker].map((entry) =>
+		Object.assign(entry, { retained: false, cwd: base }),
+	);
+	const recovered = workingSet(entries, new Set(), 2_000, {
+		fileTargets: new Map([["marker", "D:\\live\\marker.ts"]]),
+	});
+	assert.deepEqual(recovered.fileLists.readFiles, ["D:\\live\\detail.ts", "D:\\live\\marker.ts"]);
+	assert.equal(entryDirectories([directory, ...entries], base).size, 0);
+	assert.equal(sessionHasChangeDir([directory]), false);
+});
+
+await test("ranged receipts cannot hide separate JSON reads on the same file", () => {
+	const path = join(cwd, "state.json");
+	const entries = [
+		...operation("json", "read", { path, json: { path: "/rows" } }, { content: "[]" }),
+		...operation("different-lines", "read", { path, offset: 8 }, { content: "other line" }),
+		...operation("visible", "read", { path, limit: 1 }, { content: "first line" }),
+	].map((entry) =>
+		Object.assign(entry, { cwd, retained: entry.id?.startsWith("visible-") === true }),
+	);
+	assert.deepEqual(indexLines(workingSet(entries, new Set(), 2_000, { cwd }).index ?? ""), [
+		`${path} (read; read L8)`,
+	]);
+});
+
+await test("working-set line counting matches Pi without measuring read body bytes", (t) => {
+	const large = "🌲 data about the project\n".repeat(2_500);
+	const byteLength = t.mock.method(Buffer, "byteLength");
+	const bodyMeasurements = () =>
+		byteLength.mock.calls.filter(({ arguments: [value] }) => value === large).length;
+	for (const content of ["", "\n", "a", "a\n", "a\r\n\r\n", large]) {
+		const path = join(cwd, "logs");
+		const lines = truncateHead(content).totalLines;
+		const before = bodyMeasurements();
+		const entries = operation("count", "read", { path }, { content }).map((entry) =>
+			Object.assign(entry, { cwd, retained: false }),
+		);
+		let label = "read";
+		if (lines > 0) {
+			label = lines === 1 ? "read L1" : `read L1-${lines}`;
+		}
+		assert.deepEqual(indexLines(workingSet(entries, new Set(), 2_000).index ?? ""), [
+			`${path} (${label})`,
+		]);
+		assert.equal(bodyMeasurements(), before);
+	}
+});
 
 await test("working-set ranges count returned lines, not the slot after a final newline", () => {
 	const record = handoff([

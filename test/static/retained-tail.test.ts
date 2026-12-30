@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
+	createRetainedTailLookup,
 	findRetainedTailEnd,
 	journalRetainedIds,
 	retainedSpan,
@@ -69,6 +70,132 @@ await test("retention preserves exactly the first safe suffix with balanced tool
 		);
 		assert.equal(recovery?.firstKeptEntryId, ids[start], sequence);
 	}
+});
+
+await test("a reused call ID cannot satisfy a dangling call across a receipt or user turn", () => {
+	for (const interveningUser of [false, true]) {
+		const manager = SessionManager.inMemory();
+		const appendCalls = (ids: string[]) =>
+			manager.appendMessage(
+				fauxAssistantMessage(
+					ids.map((id) => ({ ...fauxToolCall("read", { path: id }), id })),
+					{ stopReason: "toolUse" },
+				),
+			);
+		const result = (id: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				isError: false,
+				timestamp: 2,
+				content: [{ type: "text", text: "File content" }],
+			});
+		const first = appendCalls(["a", "b"]);
+		result("a");
+		const next = interveningUser
+			? manager.appendMessage({ role: "user", content: "Next task", timestamp: 3 })
+			: undefined;
+		const last = appendCalls(["b"]);
+		result("b");
+		const entries = manager.getBranch();
+		assert.equal(
+			automaticRecovery(
+				entries,
+				buildSessionProjection(entries).entries,
+				{
+					host: {
+						getCompactionSettings: () => ({
+							enabled: true,
+							reserveTokens: 10_000,
+							keepRecentTokens: 20_000,
+						}),
+						getSystemPrompt: () => "",
+						getContextUsage: () => ({
+							contextWindow: 100_000,
+							tokens: 1_000,
+							percent: 1,
+						}),
+					},
+					firstKeptEntryId: first,
+					toolTokens: 0,
+					reservePending: false,
+				},
+				false,
+			)?.firstKeptEntryId,
+			next ?? last,
+		);
+	}
+});
+
+await test("an omitted image can keep its dimensions note without changing retained identity", () => {
+	const dimensions = {
+		type: "text",
+		text: "[Image: original 3024x1964, displayed at 1568x1018. Multiply coordinates by 1.93 to map to original image.]",
+	};
+	const screenshot = {
+		role: "user",
+		timestamp: 1,
+		content: [{ type: "image", data: "raw" }, dimensions],
+	};
+	const omitted = { type: "text", text: "[Image omitted: exceeds model request size limit.]" };
+	assert.equal(
+		sameRetainedMessage(screenshot, { ...screenshot, content: [omitted, dimensions] }),
+		true,
+	);
+	for (const type of ["video", "audio", "document", "reasoning"]) {
+		const message = { role: "user", timestamp: 1, content: [{ type, source: { path: "/a" } }] };
+		assert.equal(
+			sameRetainedMessage(message, {
+				...message,
+				content: [{ type, source: { path: "/b" } }],
+			}),
+			false,
+			type,
+		);
+	}
+});
+
+await test("foreign system sections cannot stand in for a retained custom message", () => {
+	const retained = {
+		role: "custom",
+		timestamp: 1,
+		customType: "posthorse-reminder",
+		content: "Check your notes.",
+	};
+	const summary = { role: "compactionSummary", summary: "Earlier" };
+	for (const sections of [{}, { posthorse: "guidance" }, { delegation_role: "child" }]) {
+		assert.equal(
+			retainedTailEnd([summary, { role: "system", timestamp: 1, sections, content: "" }], 0, [
+				retained,
+			]),
+			undefined,
+		);
+	}
+});
+
+await test("retained image rewrites build the collision index once per projection", (t) => {
+	const manager = SessionManager.inMemory();
+	const image = {
+		role: "user" as const,
+		timestamp: 1,
+		content: [{ type: "image" as const, data: "raw", mimeType: "image/png" }],
+	};
+	const id = manager.appendMessage(image);
+	manager.appendCompaction("Earlier", id, 2_000);
+	const lookup = createRetainedTailLookup();
+	const group = t.mock.method(Map, "groupBy");
+	const messages = [
+		{ role: "compactionSummary", summary: "Earlier" },
+		{ ...image, content: [{ ...image.content[0], data: "resized" }] },
+	];
+	const options = { stale: () => false, staleKey: "current" };
+	assert.equal(lookup.find(messages, 0, { sessionManager: manager }, options), 2);
+	assert.equal(lookup.find(messages, 0, { sessionManager: manager }, options), 2);
+	assert.equal(group.mock.callCount(), 1);
+	lookup.reset();
+	assert.equal(lookup.find(messages, 0, { sessionManager: manager }, options), 2);
+	assert.equal(group.mock.callCount(), 2);
 });
 
 await test("the journal tail is the entries between the kept id and the latest compaction", () => {

@@ -24,6 +24,7 @@ import {
 	type PolicyContext,
 } from "../../src/contracts.ts";
 import { NOTES_BINDING, NOTES_TOUCH, type NoteBinding } from "../../src/note-scopes.ts";
+import { tokenEstimates } from "../../src/host.ts";
 import {
 	hostMakesProviderSummary,
 	hostProviderSummaryScope,
@@ -33,7 +34,9 @@ import {
 } from "../../src/provider-summary.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
+import { retentionCosts } from "../../src/retention-cost.ts";
 import { automaticRecovery } from "../../src/retention.ts";
+import { stripRetainedThinkingSignatures } from "../../src/rollover.ts";
 import {
 	deepFreeze,
 	fixturePolicy,
@@ -223,6 +226,173 @@ await test("3A: retention sizing ignores thinkingSignature, thoughtSignature, an
 		"u1",
 		"opaque signature bytes must not starve keepRecentTokens or trust a signature-inflated cut",
 	);
+});
+
+await test("media does not make a signature-inflated host cut authoritative", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const projection = [
+		projectedMessage("u1", {
+			role: "user",
+			timestamp: 1,
+			content: [{ type: "image", data: "raw", mimeType: "image/png" }],
+		}),
+		projectedMessage(
+			"a1",
+			assistantWithSignatures({
+				text: "Image reviewed.",
+				thinkingSignature: "S".repeat(72_000),
+			}),
+		),
+		projectedMessage("u2", userMessage("Next", 3)),
+	];
+	const recovery = automaticRecovery(
+		projection.map(({ sourceEntry }) => sourceEntry),
+		projection,
+		{
+			firstKeptEntryId: "u2",
+			reservePending: false,
+			toolTokens: 0,
+			host: policyHost({ contextWindow: 100_000, keepRecentTokens: 20_000 }),
+		},
+		false,
+	);
+	assert.equal(recovery?.firstKeptEntryId, "u1");
+});
+
+await test("the fresh tail budget charges opaque replay that the context filter leaves in place", (t) => {
+	t.mock.method(tokenEstimates, "replay", (message: { content?: unknown }) =>
+		JSON.stringify(message.content ?? "").includes("thinkingSignature") ? 37_500 : 1,
+	);
+	for (const [api, first] of [
+		["anthropic-messages", "u2"],
+		["openai-responses", "u1"],
+	] as const) {
+		const projection = [
+			projectedMessage("u1", userMessage("Start")),
+			projectedMessage(
+				"a1",
+				assistantWithSignatures({
+					text: "Done",
+					thinkingSignature: "S".repeat(150_000),
+					api,
+				}),
+			),
+			projectedMessage("u2", userMessage("Next", 3)),
+		];
+		const recovery = automaticRecovery(
+			projection.map(({ sourceEntry }) => sourceEntry),
+			projection,
+			{
+				firstKeptEntryId: "u1",
+				reservePending: false,
+				toolTokens: 0,
+				host: policyHost({ contextWindow: 80_000, keepRecentTokens: 20_000 }),
+			},
+			false,
+		);
+		assert.equal(recovery?.firstKeptEntryId, first, api);
+	}
+});
+
+await test("stripped replay prices the same redacted thinking that the provider receives", (t) => {
+	const replay = t.mock.method(tokenEstimates, "replay");
+	for (const redacted of [true, false]) {
+		const original = assistantWithSignatures({
+			text: "Answer",
+			thinking: "Keep this reasoning",
+			thinkingSignature: "rs_original",
+		});
+		const assistant = {
+			...original,
+			content: original.content.map((part) =>
+				part.type === "thinking" ? Object.assign(part, { redacted }) : part,
+			),
+		};
+		const [expected] = stripRetainedThinkingSignatures([assistant]);
+		assert.ok(expected?.role === "assistant");
+		assert.deepEqual(expected.content, [
+			{ type: "thinking", thinking: "Keep this reasoning", redacted },
+			{ type: "text", text: "Answer" },
+		]);
+		const [cost] = retentionCosts([projectedMessage("assistant", assistant)], undefined);
+		assert.ok(Number.isFinite(cost?.strippedReplay));
+		assert.deepEqual(replay.mock.calls.at(-1)?.arguments[0], expected);
+		assert.equal(
+			assistant.content[0]?.type === "thinking" && assistant.content[0].thinkingSignature,
+			"rs_original",
+		);
+	}
+});
+
+await test("an omitted host cut never matches an ID-less journal entry", () => {
+	const idless = projectedMessage("unused", userMessage("No journal ID"));
+	Reflect.deleteProperty(idless.sourceEntry, "id");
+	const projection = [
+		projectedMessage("u1", userMessage("a".repeat(800))),
+		idless,
+		projectedMessage("u3", userMessage("b".repeat(800), 3)),
+	];
+	const recovery = automaticRecovery(
+		projection.map(({ sourceEntry }) => sourceEntry),
+		projection,
+		{
+			reservePending: false,
+			toolTokens: 0,
+			host: policyHost({ contextWindow: 80_000, keepRecentTokens: 100 }),
+		},
+		false,
+	);
+	assert.equal(recovery?.firstKeptEntryId, "u3");
+});
+
+await test("a failed reattempt cannot erase confirmed files from the prior compaction", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage(userMessage("Review the project."));
+	const previous = { readFiles: ["/repo/read.ts"], modifiedFiles: ["/repo/changed.ts"] };
+	manager.appendCompaction("Already inspected those files.", null, 2_000, previous);
+	manager.appendMessage(
+		PiAi.fauxAssistantMessage(
+			[
+				{ ...PiAi.fauxToolCall("read", { path: "/repo/read.ts" }), id: "read" },
+				{ ...PiAi.fauxToolCall("edit", { path: "/repo/changed.ts" }), id: "edit" },
+				{ ...PiAi.fauxToolCall("edit", { path: "/repo/new.ts" }), id: "new" },
+			],
+			{ stopReason: "toolUse" },
+		),
+	);
+	for (const [id, name] of [
+		["read", "read"],
+		["edit", "edit"],
+		["new", "edit"],
+	] as const) {
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: name,
+			isError: true,
+			timestamp: 2,
+			content: [{ type: "text", text: "File is unavailable" }],
+		});
+	}
+	manager.appendMessage(userMessage("Continue."));
+	const entries = manager.getBranch();
+	const recovery = requireValue(
+		automaticRecovery(
+			entries,
+			buildSessionProjection(entries).entries,
+			{
+				host: policyHost({ contextWindow: 80_000, keepRecentTokens: 0 }),
+				toolTokens: 0,
+				fileOps: {
+					read: previous.readFiles,
+					edited: [...previous.modifiedFiles, "/repo/new.ts"],
+				},
+			},
+			false,
+		),
+	);
+	assert.deepEqual(recovery.fileLists, previous);
+	assert.match(recovery.handoff, /\/repo\/changed\.ts \(edited\)/u);
 });
 
 await test("3A: retention sizing still bounds real visible text and thinking prose", () => {

@@ -6,7 +6,7 @@ import type {
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { activeBoundaryIndex } from "./boundary.ts";
-import { budgetFor, freshPayloadChars } from "./budget.ts";
+import { budgetFor, freshCapacityRemedy, freshPayloadChars } from "./budget.ts";
 import {
 	BOUNDARY_TYPE,
 	POSTHORSE_SOFT_REMINDER_TEXT,
@@ -59,19 +59,26 @@ type RolloverResources = {
 import {
 	NO_REMINDERS,
 	createReminderLookup,
+	isTruncatedContext,
 	persistSuppressedReminders,
 	reminderDecision,
 	reminderFilter,
 	type ReminderLookup,
 } from "./reminders.ts";
 import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-tail.ts";
+import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
-function explicitReset(event: TurnEndEvent, summary: string, limit: () => number): BoundaryResult {
-	if (summary.length > limit()) {
+function explicitReset(
+	event: TurnEndEvent,
+	summary: string,
+	limit: number,
+	host: PolicyContext,
+): BoundaryResult {
+	if (summary.length > limit) {
 		const content =
 			event.context.pendingMessages.length > 0
 				? "Posthorse reset deferred: queued messages leave too little room for the requested handoff. The current context is unchanged; process those messages, then retry with a shorter handoff."
-				: "Posthorse reset deferred: too little fresh context capacity for the requested handoff. The current context is unchanged; save fuller state in notes and retry with a shorter handoff or lower compaction.reserveTokens.";
+				: `Posthorse reset deferred: too little fresh context capacity for the requested handoff. The current context is unchanged; save fuller state in notes and retry with a shorter handoff. ${freshCapacityRemedy(host)}`;
 		return {
 			entries: [
 				...event.entries,
@@ -82,6 +89,7 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 					content,
 				},
 			],
+			continue: event.continue,
 		};
 	}
 	return {
@@ -96,32 +104,6 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 		],
 		continue: true,
 	};
-}
-const OPENAI_RESPONSES_APIS = new Set([
-	"openai-responses",
-	"openai-codex-responses",
-	"azure-openai-responses",
-]);
-function stripResponsesThinkingSignatures(
-	message: Extract<BorrowedMessage, { role: "assistant" }>,
-): Extract<BorrowedMessage, { role: "assistant" }> {
-	if (!OPENAI_RESPONSES_APIS.has(message.api)) {
-		return message;
-	}
-	type AssistantBlock = Extract<BorrowedMessage, { role: "assistant" }>["content"][number];
-	let changed = false;
-	const content: AssistantBlock[] = [];
-	for (const block of message.content) {
-		if (block.type !== "thinking" || block.thinkingSignature === undefined) {
-			content.push(block);
-		} else {
-			changed = true;
-			if (block.thinking !== "") {
-				content.push({ type: "thinking", thinking: block.thinking });
-			}
-		}
-	}
-	return changed ? { ...message, content } : message;
 }
 /**
  * Without a valid provider summary block, pre-compaction OpenAI Responses reasoning signatures
@@ -204,7 +186,15 @@ function reorderRetainedTail(
 	const prefix = filtered.slice(0, summaryIndex);
 	const rawRetained = filtered.slice(summaryIndex + 1, end);
 	const held = messagesHeldByProviderSummary(filtered);
-	const retained = held === 0 ? stripRetainedThinkingSignatures(rawRetained) : rawRetained;
+	const retained =
+		held === 0
+			? stripRetainedThinkingSignatures(rawRetained).filter(
+					(message, index) =>
+						message === rawRetained[index] ||
+						message.role !== "assistant" ||
+						message.content.length > 0,
+				)
+			: rawRetained;
 	const after = filtered.slice(end);
 	const startsWithAssistant =
 		held === 0 && retained.find((message) => message.role !== "system")?.role === "assistant";
@@ -226,7 +216,7 @@ function registerReminderFilter(
 	retainedTail: RetainedTailLookup,
 ): void {
 	onReadOnlyContext(pi, (event, ctx) => {
-		if (isToolOnlyHost(ctx)) {
+		if (isToolOnlyHost(ctx) || isTruncatedContext(event)) {
 			return;
 		}
 		const filter = reminderFilter(event.messages, ctx, policy(ctx), reminders);
@@ -242,7 +232,7 @@ function registerReminderFilter(
 				reportPersistenceFailure(ctx, error);
 			}
 		}
-		const summaryIndex = filtered.findIndex((message) => message.role !== "system");
+		const summaryIndex = filtered.findIndex((message) => message.role === "compactionSummary");
 		const summary = filtered[summaryIndex];
 		const filteredResult = filtered === event.messages ? undefined : { messages: filtered };
 		if (summary?.role !== "compactionSummary" || !hasRetainedRolloverMarker(summary.summary)) {
@@ -303,23 +293,29 @@ function rolloverDraft(
 		},
 	};
 }
-function reportAutomaticFailure(ctx: ExtensionContext, error: unknown): void {
-	const detail = error instanceof Error ? error.message : safeJsonStringify(error);
-	const message = `Posthorse automatic rollover cancelled: ${detail}`;
-	if (ctx.hasUI) {
-		ctx.ui.notify(message, "error");
-	} else {
-		console.error(message);
+function reportFailure(
+	ctx: ExtensionContext,
+	error: unknown,
+	prefix: string,
+	level: "error" | "warning",
+): void {
+	try {
+		const detail = error instanceof Error ? error.message : safeJsonStringify(error);
+		const message = `${prefix}: ${detail}`;
+		if (ctx.hasUI) {
+			ctx.ui.notify(message, level);
+		} else {
+			console.error(message);
+		}
+	} catch {
+		// Diagnostics must never change cancellation or the request projection.
 	}
 }
+function reportAutomaticFailure(ctx: ExtensionContext, error: unknown): void {
+	reportFailure(ctx, error, "Posthorse automatic rollover cancelled", "error");
+}
 function reportPersistenceFailure(ctx: ExtensionContext, error: unknown): void {
-	const detail = error instanceof Error ? error.message : safeJsonStringify(error);
-	const message = `Posthorse could not persist suppressed reminders: ${detail}`;
-	if (ctx.hasUI) {
-		ctx.ui.notify(message, "warning");
-	} else {
-		console.error(message);
-	}
+	reportFailure(ctx, error, "Posthorse could not persist suppressed reminders", "warning");
 }
 function freshWindowWithoutInput(projected: readonly ProjectedEntry[]): boolean {
 	const boundary = activeBoundaryIndex(projected);
@@ -394,12 +390,10 @@ function thresholdFallback(
 		return { kind: "delegate" };
 	}
 	const projected = event.context.contextEntries;
-	const ownerQuestionRegistered = ownerQuestionTool(pi);
-	const entries = sessionBranchMetadata(ctx.sessionManager);
 	let recovery: ReturnType<typeof automaticRecovery>;
 	try {
 		recovery = automaticRecovery(
-			entries,
+			sessionBranchMetadata(ctx.sessionManager),
 			projected,
 			{
 				host,
@@ -411,7 +405,7 @@ function thresholdFallback(
 				cwd: ctx.cwd,
 				providerSummary: automaticProviderSummary(ctx, () => projected),
 			},
-			ownerQuestionRegistered,
+			ownerQuestionTool(pi),
 		);
 	} catch (error) {
 		if (ctx.signal?.aborted !== true) {
@@ -419,7 +413,7 @@ function thresholdFallback(
 		}
 		return { kind: "delegate" };
 	}
-	if (recovery === undefined) {
+	if (recovery === undefined || ctx.signal?.aborted === true) {
 		return { kind: "delegate" };
 	}
 	// ponytail: turn_end drafts are eager. Later projection editors must replace/remove this draft;
@@ -452,6 +446,12 @@ function projectedEntries(ctx: ExtensionContext, projection: ProjectionCache | u
 		? ctx.sessionManager.buildSessionProjection().entries
 		: projection.read(ctx).entries;
 }
+function compactionBranch(ctx: ExtensionContext, event: SessionBeforeCompactEvent) {
+	// SDK hosts without a branch accessor can still supply a prepared snapshot.
+	return typeof ctx.sessionManager.getBranch === "function"
+		? sessionBranchMetadata(ctx.sessionManager)
+		: event.branchEntries;
+}
 function prepareRollover(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
@@ -460,17 +460,17 @@ function prepareRollover(
 ): RolloverPreparation {
 	const host = capacity.policy(ctx, event.preparation.settings);
 	const budget = budgetFor(host);
-	if (budget === undefined || budget.state === "unsupported") {
-		if (event.reason === "manual") {
-			throw new Error(capacityError("rollover", capacity.pendingMessages.length > 0));
-		}
+	if (event.reason !== "manual" && budget?.state !== "enabled") {
 		return { kind: "delegate" };
+	}
+	if (budget === undefined || budget.state === "unsupported") {
+		throw new Error(capacityError("rollover", capacity.pendingMessages.length > 0, host));
 	}
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
 	const projected = projectedEntries(ctx, capacity.projection);
 	const fileOps = preparationFileOps(event.preparation);
 	const recovery = automaticRecovery(
-		event.branchEntries,
+		compactionBranch(ctx, event),
 		projected,
 		{
 			host,
@@ -495,8 +495,8 @@ function prepareRollover(
 	if (recovery === undefined) {
 		throw new Error(
 			event.reason === "manual"
-				? capacityError("rollover", capacity.pendingMessages.length > 0)
-				: "Too little fresh context capacity for a rollover recovery record. Lower compaction.reserveTokens, reduce active tool declarations, or shorten the system prompt, then retry.",
+				? capacityError("rollover", capacity.pendingMessages.length > 0, host)
+				: `Too little fresh context capacity for a rollover recovery record. ${freshCapacityRemedy(host)}`,
 		);
 	}
 	if (compactionCancelled(event, ctx)) {
@@ -527,7 +527,7 @@ function prepareCompaction(
 			pendingMessages: plan.pendingMessages,
 		});
 		if (plan.handoff.length > limit) {
-			throw new Error(capacityError("new-context", plan.pendingMessages.length > 0));
+			throw new Error(capacityError("new-context", plan.pendingMessages.length > 0, host));
 		}
 		return {
 			kind: "draft",
@@ -584,6 +584,7 @@ function registerCompaction(pi: ExtensionAPI, capacity: CommandResources): void 
 /** A turn that ended in error, abort, or with an aborted request keeps its context and sends nothing. */
 function keepsContext(event: TurnEndEvent, reset: ResetOutcome): boolean {
 	return (
+		event.outcome === "error" ||
 		(event.message.role === "assistant" &&
 			(event.message.stopReason === "error" || event.message.stopReason === "aborted")) ||
 		(reset.kind === "no-reset" && reset.reason === "aborted")
@@ -627,15 +628,18 @@ export function registerRollover(
 		}
 		const aborted = event.outcome === "aborted" || ctx.signal?.aborted === true;
 		const { reset, terminates } = resetRequests.settle(event.toolResults, { aborted });
-		const host = policy(ctx);
 		if (keepsContext(event, reset)) {
 			return;
 		}
+		const host = policy(ctx);
 		if (reset.kind === "reset") {
-			return explicitReset(event, reset.handoff, () =>
+			return explicitReset(
+				event,
+				reset.handoff,
 				freshPayloadChars(host, activeToolTokens(), {
 					pendingMessages: event.context.pendingMessages,
 				}),
+				host,
 			);
 		}
 		if (aborted) {
@@ -644,6 +648,12 @@ export function registerRollover(
 		const fallback = thresholdFallback(pi, event, ctx, { ...capacity, host });
 		if (fallback.kind === "draft") {
 			return fallback.value;
+		}
+		if (
+			ctx.signal?.aborted === true ||
+			event.entries.some((entry) => entry.type === "compaction")
+		) {
+			return;
 		}
 		const reminder = reminderDecision(event, ctx, host, { reminders, terminates });
 		if (reminder.kind === "send") {

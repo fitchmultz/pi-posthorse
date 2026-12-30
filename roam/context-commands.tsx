@@ -17,7 +17,7 @@ import {
 	useCommandMenuQuery,
 } from "@earendil-works/pi-roam/v1/web/commands";
 import type { SideCommandsProps } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type ReactElement, useCallback } from "react";
+import { type ReactElement, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { handleNewContextResult, handleRolloverResult } from "./context-command-actions.ts";
 import { messages } from "./messages.ts";
 import type { NotesRoute } from "./notes-pane.tsx";
@@ -52,120 +52,200 @@ export function registerContextCommands(self: FacetSelf): void {
 	command(self, RolloverCommand);
 }
 
-function NewContextPage({
-	canSend,
-	onRun,
+type Target = Pick<SideCommandsProps<NotesRoute>, "session" | "conversation">;
+type ContextOperation = "newContext" | "rollover";
+
+function targetKey({ session, conversation }: Target): string {
+	return `${session}/${conversation}`;
+}
+
+// Roam stores the page element and closes it before running its choice. Share only the
+// current target and the in-flight operation across page mounts, not captured capabilities.
+function commandScope() {
+	const listeners = new Set<() => void>();
+	const running = new Set<string>();
+	let snapshot: { readonly target: Target | undefined; readonly pending: boolean } = {
+		target: undefined,
+		pending: false,
+	};
+	const update = (target: Target | undefined) => {
+		snapshot = { target, pending: target !== undefined && running.has(targetKey(target)) };
+		for (const listener of listeners) {
+			listener();
+		}
+	};
+	return {
+		subscribe: (listener: () => void) => {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		read: () => snapshot,
+		update,
+		begin(target: Target) {
+			const key = targetKey(target);
+			if (snapshot.target !== target || running.has(key)) {
+				return;
+			}
+			running.add(key);
+			update(target);
+			return () => {
+				running.delete(key);
+				update(snapshot.target);
+			};
+		},
+	};
+}
+
+type CommandScope = ReturnType<typeof commandScope>;
+
+function ContextPage({
+	scope,
+	operation,
 }: {
-	readonly canSend: boolean;
-	readonly onRun: (followUp: string) => Promise<Result<unknown>>;
+	readonly scope: CommandScope;
+	readonly operation: ContextOperation;
+}): ReactElement | null {
+	const { target, pending } = useSyncExternalStore(scope.subscribe, scope.read, scope.read);
+	return target === undefined ? null : (
+		<ContextChoices scope={scope} operation={operation} target={target} pending={pending} />
+	);
+}
+
+function ContextChoices({
+	target,
+	scope,
+	operation,
+	pending: inFlight,
+}: {
+	readonly target: Target;
+	readonly scope: CommandScope;
+	readonly operation: ContextOperation;
+	readonly pending: boolean;
 }): ReactElement {
 	const { t } = useMessages(messages);
 	const query = useCommandMenuQuery().trim();
-	const followUp = canSend ? query : "";
+	const action = useContextOperation(scope, target, operation);
+	const pending = inFlight || action.pending;
+	const blockedFollowUp = !action.canSend && query !== "";
+	const disabled = pending || !action.canConfigure || blockedFollowUp;
+	const copy = MENU_COPY[operation];
+	let hint: string | undefined;
+	if (pending) {
+		hint = t("contextOpInProgress");
+	} else if (blockedFollowUp) {
+		hint = `${t(copy.title)}: ${t("notSupportedOnHost")}`;
+	} else if (!action.canConfigure) {
+		hint = t("notSupportedOnHost");
+	} else if (query === "") {
+		hint = t(copy.hint);
+	}
+
 	return (
-		<CommandGroup
-			title={messages.message(canSend ? "newContextTitle" : "newContextTitleNoSend")}
-		>
+		<CommandGroup title={messages.message(action.canSend ? copy.title : copy.blockedTitle)}>
 			<CommandItem
-				hint={followUp === "" ? t("newContextHint") : undefined}
-				icon={RestartAltIcon}
-				onPick={() => onRun(followUp)}
-				title={followUp === "" ? t("newContextNow") : t("newContextWith", followUp)}
+				disabled={disabled}
+				hint={hint}
+				icon={copy.icon}
+				onPick={() => action.run(query)}
+				title={query === "" || blockedFollowUp ? t(copy.now) : t(copy.with, query)}
 			/>
 		</CommandGroup>
 	);
 }
 
-function RolloverPage({
-	canSend,
-	onRun,
-}: {
-	readonly canSend: boolean;
-	readonly onRun: (followUp: string) => Promise<Result<unknown>>;
-}): ReactElement {
+const MENU_COPY = {
+	newContext: {
+		title: "newContextTitle",
+		blockedTitle: "newContextTitleNoSend",
+		hint: "newContextHint",
+		now: "newContextNow",
+		with: "newContextWith",
+		icon: RestartAltIcon,
+	},
+	rollover: {
+		title: "rolloverTitle",
+		blockedTitle: "rolloverTitleNoSend",
+		hint: "rolloverHint",
+		now: "rolloverNow",
+		with: "rolloverWith",
+		icon: PublishedWithChangesIcon,
+	},
+} as const;
+
+function useContextOperation(scope: CommandScope, target: Target, operation: ContextOperation) {
 	const { t } = useMessages(messages);
-	const query = useCommandMenuQuery().trim();
-	const followUp = canSend ? query : "";
-	return (
-		<CommandGroup title={messages.message(canSend ? "rolloverTitle" : "rolloverTitleNoSend")}>
-			<CommandItem
-				hint={followUp === "" ? t("rolloverHint") : undefined}
-				icon={PublishedWithChangesIcon}
-				onPick={() => onRun(followUp)}
-				title={followUp === "" ? t("rolloverNow") : t("rolloverWith", followUp)}
-			/>
-		</CommandGroup>
-	);
+	const controlHold = useHeld(PosthorseContextControl, target, NO_READ);
+	const feedHold = useHeld(AgentConversation, target, NO_READ);
+	const configure = controlHold.kind === "ready" ? controlHold.held.can.configure : undefined;
+	const sender = feedHold.kind === "ready" ? feedHold.held.can.send : undefined;
+	const contextAction = useAction(configure);
+	const sendAction = useAction(sender);
+	const run = async (query: string): Promise<Result<unknown>> => {
+		if (configure === undefined || (sender === undefined && query !== "")) {
+			return { kind: "busy" };
+		}
+		const finish = scope.begin(target);
+		if (finish === undefined) {
+			return { kind: "busy" };
+		}
+		try {
+			const sendFollowUp =
+				sender === undefined
+					? undefined
+					: (text: string) =>
+							sendAction.run((ctx) =>
+								sender.submit(
+									{ parts: [text], whenBusy: "followUp", requestId: uuidv7() },
+									ctx,
+								),
+							);
+			const options = {
+				followUp: query,
+				sendFollowUp,
+				t,
+			};
+			return operation === "newContext"
+				? await handleNewContextResult(
+						await contextAction.run((ctx) => configure.newContext({}, ctx)),
+						options,
+					)
+				: await handleRolloverResult(
+						await contextAction.run((ctx) => configure.rollover({}, ctx)),
+						options,
+					);
+		} finally {
+			finish();
+		}
+	};
+
+	return {
+		canConfigure: configure !== undefined,
+		canSend: sender !== undefined,
+		pending: contextAction.pending || sendAction.pending,
+		run,
+	};
 }
 
 export function PosthorseSessionCommands({
 	session,
 	conversation,
 }: SideCommandsProps<NotesRoute>): null {
-	const { t } = useMessages(messages);
+	const [scope] = useState(commandScope);
+	useLayoutEffect(() => {
+		scope.update({ session, conversation });
+		return () => scope.update(undefined);
+	}, [scope, session, conversation]);
 	const controlHold = useHeld(PosthorseContextControl, { session, conversation }, NO_READ);
-	const feedHold = useHeld(AgentConversation, { session, conversation }, NO_READ);
 	const configure = controlHold.kind === "ready" ? controlHold.held.can.configure : undefined;
-	const sender = feedHold.kind === "ready" ? feedHold.held.can.send : undefined;
-	const contextAction = useAction(configure);
-	const sendAction = useAction(sender);
 
-	const sendFollowUp = useCallback(
-		(text: string): Promise<Result<unknown>> => {
-			if (sender === undefined) {
-				return Promise.resolve({ kind: "busy" });
-			}
-			return sendAction.overlap((ctx) =>
-				sender.submit(
-					{
-						parts: [text],
-						whenBusy: "followUp",
-						requestId: uuidv7(),
-					},
-					ctx,
-				),
-			);
-		},
-		[sendAction, sender],
-	);
-
-	const triggerNewContext = useCallback(
-		async (followUp: string): Promise<Result<unknown>> => {
-			if (configure === undefined) {
-				return { kind: "busy" };
-			}
-			const result = await contextAction.overlap((ctx) => configure.newContext({}, ctx));
-			return handleNewContextResult(result, {
-				followUp,
-				sendFollowUp: sender === undefined ? undefined : sendFollowUp,
-				t,
-			});
-		},
-		[configure, contextAction, sendFollowUp, sender, t],
-	);
-
-	const triggerRollover = useCallback(
-		async (followUp: string): Promise<Result<unknown>> => {
-			if (configure === undefined) {
-				return { kind: "busy" };
-			}
-			const result = await contextAction.overlap((ctx) => configure.rollover({}, ctx));
-			return handleRolloverResult(result, {
-				followUp,
-				sendFollowUp: sender === undefined ? undefined : sendFollowUp,
-				t,
-			});
-		},
-		[configure, contextAction, sendFollowUp, sender, t],
-	);
-
-	const canSend = sender !== undefined;
 	useCommand(
 		NewContextCommand,
 		configure === undefined
 			? undefined
 			: () => ({
-					page: <NewContextPage canSend={canSend} onRun={triggerNewContext} />,
+					page: <ContextPage scope={scope} operation="newContext" />,
 				}),
 	);
 	useCommand(
@@ -173,7 +253,7 @@ export function PosthorseSessionCommands({
 		configure === undefined
 			? undefined
 			: () => ({
-					page: <RolloverPage canSend={canSend} onRun={triggerRollover} />,
+					page: <ContextPage scope={scope} operation="rollover" />,
 				}),
 	);
 	return null;

@@ -19,6 +19,7 @@ import {
 	type SessionContext,
 } from "./epoch-cache.ts";
 import { sessionEntry, sessionProjection, type SessionHost } from "./host.ts";
+import { contentText } from "./message-text.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
 
 export const SUPPRESSED_REMINDER_TYPE = "posthorse-suppressed-reminder";
@@ -43,8 +44,45 @@ export type ContextMessage = {
 	readonly customType?: string | undefined;
 	readonly content?: unknown;
 	readonly details?: unknown;
+	readonly timestamp?: unknown;
 };
 export type StaleReminderPredicate = (message: ContextMessage) => boolean;
+
+export function isTruncatedContext(event: object): boolean {
+	return (
+		("truncated" in event && event.truncated === true) ||
+		("scope" in event && event.scope === "prefix")
+	);
+}
+
+export function endsBeforeJournalAssistant(
+	messages: readonly ContextMessage[],
+	projected: readonly ProjectedEntry[],
+	lastAssistantEntry: number,
+): boolean {
+	const journalAssistant = projected[lastAssistantEntry]?.messages.findLast(
+		(message) => message.role === "assistant",
+	);
+	const requestAssistant = messages.findLast((message) => message.role === "assistant");
+	if (requestAssistant !== undefined) {
+		return (
+			typeof journalAssistant?.timestamp === "number" &&
+			typeof requestAssistant.timestamp === "number" &&
+			requestAssistant.timestamp < journalAssistant.timestamp
+		);
+	}
+	const requestTail = messages.findLast((message) => message.role !== "system");
+	if (typeof requestTail?.timestamp !== "number" || lastAssistantEntry < 0) {
+		return false;
+	}
+	const tailEntry = projected.findLastIndex((entry) =>
+		entry.messages.some(
+			(message) =>
+				message.role === requestTail.role && message.timestamp === requestTail.timestamp,
+		),
+	);
+	return tailEntry >= 0 && tailEntry < lastAssistantEntry;
+}
 
 function reminderWindowMatches(details: unknown, windowId: string): boolean {
 	return isRecord(details) && details.windowId === windowId;
@@ -76,8 +114,18 @@ function reminderContentKey(message: {
 	readonly details?: unknown;
 }): string {
 	// Live CustomMessage timestamps (Date.now) and persisted entry ISO timestamps can differ by 1ms,
-	// so match reminders by type, payload, and fingerprint in chronological order.
-	return JSON.stringify([message.customType, message.content, message.details]);
+	// so match reminders by type, text, and the fields that make up their fingerprint.
+	const details = isRecord(message.details) ? message.details : undefined;
+	const windowId = details?.windowId;
+	const contextWindow = details?.contextWindow;
+	const reserveTokens = details?.reserveTokens;
+	return JSON.stringify([
+		message.customType,
+		contentText(message.content),
+		typeof windowId === "string" ? windowId : null,
+		typeof contextWindow === "number" ? contextWindow : null,
+		typeof reserveTokens === "number" ? reserveTokens : null,
+	]);
 }
 function fingerprintOf(windowId: string, host: PolicyContext): ReminderFingerprint {
 	const budget = budgetFor(host);
@@ -87,17 +135,28 @@ function fingerprintOf(windowId: string, host: PolicyContext): ReminderFingerpri
 		reserveTokens: budget?.reserveTokens,
 	};
 }
-type JournalReminder = { readonly id: string; readonly key: string };
-function activeJournalReminders(
-	ctx: SessionContext,
-	reminders: ReminderLookup,
-): readonly JournalReminder[] {
-	const projected: JournalReminder[] = [];
-	const entries =
-		reminders.projectionEntries === undefined
-			? sessionProjection(ctx.sessionManager)
-			: reminders.projectionEntries(ctx);
-	for (const item of entries) {
+type ReminderBuckets<Value> = Map<string, Value[]>;
+type JournalReminder = { readonly id: string; readonly timestamp: unknown };
+type RequestReminder = { readonly index: number; readonly timestamp: unknown };
+function reminderBucket<Value>(
+	buckets: ReminderBuckets<Value>,
+	message: Parameters<typeof reminderContentKey>[0],
+	trailing: boolean,
+): Value[] {
+	const key = `${trailing ? "trailing" : "sent"}:${reminderContentKey(message)}`;
+	let bucket = buckets.get(key);
+	if (bucket === undefined) {
+		bucket = [];
+		buckets.set(key, bucket);
+	}
+	return bucket;
+}
+function journalReminderBuckets(
+	entries: readonly ProjectedEntry[],
+	lastAssistantEntry: number,
+): ReminderBuckets<JournalReminder> {
+	const projected: ReminderBuckets<JournalReminder> = new Map();
+	for (const [index, item] of entries.entries()) {
 		const id = item.sourceEntry.id;
 		const first = item.messages[0];
 		if (
@@ -107,36 +166,85 @@ function activeJournalReminders(
 			isReminderType(item.sourceEntry.customType) &&
 			first !== undefined
 		) {
-			projected.push({ id, key: reminderContentKey(first) });
+			reminderBucket(projected, first, index > lastAssistantEntry).push({
+				id,
+				timestamp: first.timestamp,
+			});
 		}
 	}
 	return projected;
 }
 function matchReminderEntryIds(
 	messages: readonly ContextMessage[],
-	journal: readonly JournalReminder[],
+	lastAssistant: number,
+	journal: ReminderBuckets<JournalReminder>,
+	suppressedIds: ReadonlySet<string>,
 ): Map<number, string> {
 	const matched = new Map<number, string>();
-	if (journal.length === 0) {
+	if (journal.size === 0) {
 		return matched;
 	}
-	let cursor = 0;
-	for (let index = 0; index < messages.length && cursor < journal.length; index++) {
-		const message = messages[index];
-		if (message === undefined || !isReminderMessage(message)) {
-			continue;
+	const current: ReminderBuckets<RequestReminder> = new Map();
+	for (const [index, message] of messages.entries()) {
+		if (isReminderMessage(message)) {
+			reminderBucket(current, message, index > lastAssistant).push({
+				index,
+				timestamp: message.timestamp,
+			});
 		}
-		const key = reminderContentKey(message);
-		const found = journal.findIndex((entry, at) => at >= cursor && entry.key === key);
-		if (found >= 0) {
-			const entry = journal[found];
-			if (entry !== undefined) {
-				matched.set(index, entry.id);
-			}
-			cursor = found + 1;
+	}
+	for (const [key, positions] of current) {
+		const candidates = journal.get(key);
+		if (candidates !== undefined) {
+			matchReminderBucket(
+				positions,
+				candidates,
+				suppressedIds,
+				key.startsWith("trailing:"),
+				matched,
+			);
 		}
 	}
 	return matched;
+}
+function matchReminderBucket(
+	positions: readonly RequestReminder[],
+	candidates: readonly JournalReminder[],
+	suppressedIds: ReadonlySet<string>,
+	trailing: boolean,
+	matched: Map<number, string>,
+): void {
+	const assigned = new Set<string>();
+	if (positions.length !== candidates.length && candidates.length > 1) {
+		// A unique exact timestamp retains identity across upstream filtering when Pi replayed
+		// the entry. A new live receipt can differ by 1ms, so order is still the fallback.
+		const byTimestamp = new Map<number, string | undefined>();
+		for (const { id, timestamp } of candidates) {
+			if (typeof timestamp === "number") {
+				byTimestamp.set(timestamp, byTimestamp.has(timestamp) ? undefined : id);
+			}
+		}
+		for (const { index, timestamp } of positions) {
+			const id = typeof timestamp === "number" ? byTimestamp.get(timestamp) : undefined;
+			if (id !== undefined && !assigned.has(id)) {
+				assigned.add(id);
+				matched.set(index, id);
+			}
+		}
+	}
+	const unresolved = positions.filter(({ index }) => !matched.has(index));
+	const remaining = candidates.filter(({ id }) => !assigned.has(id));
+	// Full projections can still contain suppressed entries. If an earlier handler
+	// removed duplicates, use unsuppressed entries first and align the unsent tail at the end.
+	const visible = remaining.filter(({ id }) => !suppressedIds.has(id));
+	const ids = unresolved.length <= visible.length ? visible : remaining;
+	const skip = trailing ? Math.max(0, ids.length - unresolved.length) : 0;
+	for (const [offset, { index }] of unresolved.entries()) {
+		const candidate = ids[offset + skip];
+		if (candidate !== undefined) {
+			matched.set(index, candidate.id);
+		}
+	}
 }
 type RemovableReminderPredicate = (message: ContextMessage, index: number) => boolean;
 type ReminderFilterResult = {
@@ -221,12 +329,26 @@ export function reminderFilter(
 			isReminderMessage(message) &&
 			reminderWindowMatches(message.details, fingerprint.windowId),
 	);
-	const suppressedIds = facts.suppressedIds;
+	const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+	const projected = reminders.projectionEntries?.(ctx) ?? sessionProjection(ctx.sessionManager);
+	const lastAssistantEntry = projected.findLastIndex((entry) =>
+		entry.messages.some((message) => message.role === "assistant"),
+	);
+	// Fitch Pi also replays summary prefixes without any event flag. A journal-backed
+	// request ending before its latest assistant reply cannot establish what was unsent.
+	if (endsBeforeJournalAssistant(messages, projected, lastAssistantEntry)) {
+		return NO_REMINDERS;
+	}
+	const { suppressedIds } = facts;
 	const entryIds = hasCurrentWindow
-		? matchReminderEntryIds(messages, activeJournalReminders(ctx, reminders))
+		? matchReminderEntryIds(
+				messages,
+				lastAssistantEntry < 0 ? -1 : lastAssistant,
+				journalReminderBuckets(projected, lastAssistantEntry),
+				suppressedIds,
+			)
 		: new Map<number, string>();
 	const held = messagesHeldByProviderSummary(messages);
-	const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
 	const removable: RemovableReminderPredicate = (message, index) => {
 		if (index < held || !isReminderMessage(message)) {
 			return false;
