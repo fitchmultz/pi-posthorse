@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, rmSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, rmSync, statSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
@@ -48,12 +48,19 @@ type ArchiveIdentity = {
 // Invert the membership map: each of the last 16 archives remembers live cache
 // entries weakly, so no shared ancestor accumulates an unbounded list of roots.
 const identities = new BoundedCache<string, ArchiveIdentity>({ maxEntries: 16, touchOnGet: true });
+function inodeIdentity(stat: BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+function fileIdentity(file: string): string | undefined {
+	const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+	return stat === undefined ? undefined : inodeIdentity(stat);
+}
 function fileStamp(file: string): string | undefined {
 	const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
 	// A read-only connection can create and then remove an empty WAL.
 	return stat === undefined || stat.size === 0n
 		? undefined
-		: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`;
+		: `${inodeIdentity(stat)}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`;
 }
 function archiveStamp(file: string): string | undefined {
 	try {
@@ -75,7 +82,7 @@ function schemaToken(db: DatabaseSync, file: string): string {
 	if (typeof version !== "number") {
 		throw new Error("Missing SQLite schema version");
 	}
-	return `${info.dev}:${info.ino}:${info.birthtimeNs}:${version}`;
+	return `${inodeIdentity(info)}:${version}`;
 }
 function schemaIdentity(db: DatabaseSync, file: string): ArchiveIdentity {
 	const token = schemaToken(db, file);
@@ -494,13 +501,18 @@ function connect(file: string) {
 	try {
 		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 		closeSync(openSync(file, "a", 0o600));
-		const original = fileStamp(file);
+		const original = fileIdentity(file);
 		try {
 			return connectDatabase(file);
 		} catch (error) {
 			const code = sqlitePrimaryCode(error);
-			// Only replace the disposable archive on SQLITE_CORRUPT or SQLITE_NOTADB.
-			if ((code !== 11 && code !== 26) || original !== fileStamp(file)) {
+			// SQLITE_CORRUPT/NOTADB can follow an in-place WAL header update.
+			// Compare the inode so only a replacement, not that write, cancels repair.
+			if (
+				(code !== 11 && code !== 26) ||
+				original === undefined ||
+				original !== fileIdentity(file)
+			) {
 				return null;
 			}
 			rmSync(`${file}-wal`, { force: true });

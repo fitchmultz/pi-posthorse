@@ -5,6 +5,8 @@ import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -581,6 +583,69 @@ await test("a corrupt archive is recreated on the same open and saves fresh rows
 	}
 	using db = new DatabaseSync(database, { readOnly: true });
 	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+});
+
+await test("a corrupt rollback-journal archive rebuilds after switching the same file to WAL", (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	mkdirSync(dirname(database), { recursive: true });
+	{
+		using db = new DatabaseSync(database);
+		db.exec(
+			"PRAGMA journal_mode=DELETE; CREATE TABLE headers(legacy); INSERT INTO headers VALUES ('old');",
+		);
+		assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+		assert.equal(
+			db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='headers'").get()?.rootpage,
+			2,
+		);
+	}
+	const bytes = readFileSync(database);
+	const pageSize = bytes.readUInt16BE(16);
+	// Page 2 starts with a table b-tree page type. Zero is invalid.
+	assert.equal(bytes[pageSize], 13);
+	bytes[pageSize] = 0;
+	writeFileSync(database, bytes);
+	utimesSync(database, 1, 1);
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+	} finally {
+		archive.close();
+	}
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+});
+
+await test("corruption repair does not remove an archive replaced while the old database closes", (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	mkdirSync(dirname(database), { recursive: true });
+	writeFileSync(database, "not a SQLite database");
+	const replacement = join(root, "replacement.sqlite");
+	{
+		using db = new DatabaseSync(replacement);
+		db.exec(
+			"PRAGMA user_version=3; CREATE TABLE future(value); INSERT INTO future VALUES ('keep');",
+		);
+	}
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const close = t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+		close.mock.restore();
+		this.close();
+		renameSync(replacement, database);
+	});
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+	} finally {
+		archive.close();
+	}
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 3);
+	assert.equal(db.prepare("SELECT value FROM future").get()?.value, "keep");
 });
 
 for (const missing of ["tables", "columns"]) {

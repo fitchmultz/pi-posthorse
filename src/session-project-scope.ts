@@ -147,7 +147,8 @@ async function journalStat(
 	file: string,
 	known?: JournalStats,
 ): Promise<FileStatFingerprint | undefined> {
-	const cached = known?.get(file);
+	const key = pathComparisonKey(file);
+	const cached = known?.get(key);
 	if (cached !== undefined) {
 		return cached;
 	}
@@ -155,7 +156,7 @@ async function journalStat(
 	if (!info.isFile()) {
 		return;
 	}
-	known?.set(file, info);
+	known?.set(key, info);
 	return info;
 }
 
@@ -242,7 +243,10 @@ export function historyProjectCwd(launchCwd: string, activeCwd: string): string 
 			? launchCwd
 			: activeRoot;
 	}
-	return insideDir(realLaunch, realActive) ? launchCwd : active;
+	// A deleted descendant has no realpath, but still belongs to its lexical launch directory.
+	return insideDir(resolve(launchCwd), active) || insideDir(realLaunch, realActive)
+		? launchCwd
+		: active;
 }
 
 export function isEncodedSessionDir(name: string): boolean {
@@ -420,7 +424,7 @@ export function headerReader(
 			}
 			return pending;
 		},
-		{ archive, fingerprint: (file: string) => stats.get(resolve(file)) },
+		{ archive, fingerprint: (file: string) => stats.get(pathComparisonKey(file)) },
 	);
 }
 

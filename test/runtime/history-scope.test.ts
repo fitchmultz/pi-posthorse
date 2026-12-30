@@ -19,6 +19,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { test, mock, type TestContext as NodeTestContext } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { FileStatFingerprint } from "../../src/bounded-cache.ts";
 import { shortKey } from "../../src/message-text.ts";
 import { scopedSessionFiles, type ScopedSessionFile } from "../../src/session-files.ts";
 import { membership } from "../../src/session-membership.ts";
@@ -2488,4 +2489,36 @@ await test("project membership and launch resolution recognize symlinked cwd ali
 		ownerOf: () => undefined,
 	});
 	assert.equal(await localBelongs(main), true);
+});
+
+await test("a missing subdirectory of a symlinked launch path keeps the launch project", (t) => {
+	const { root, cwd } = discoveryFixture(t);
+	mkdirSync(join(cwd, "old"), { recursive: true });
+	const alias = join(root, "link");
+	symlinkSync(cwd, alias, "junction");
+	const deleted = join(alias, "old");
+	rmSync(join(cwd, "old"), { recursive: true });
+	assert.equal(historyProjectCwd(alias, deleted), alias);
+});
+
+await test("Windows header and journal stat caches share fingerprints for case-variant paths", async (t) => {
+	const { dir, write } = discoveryFixture(t);
+	const file = write(join(dir, "parent.jsonl"), "parent");
+	const alias = join(dir, "PARENT.JSONL");
+	const platform = process.platform;
+	Object.defineProperty(process, "platform", { value: "win32" });
+	try {
+		const known = new Map<string, FileStatFingerprint>();
+		const readHeader = headerReader(undefined, known);
+		const header = await readHeader(file);
+		assert.equal(header?.id, "parent");
+		assert.equal(await readHeader(alias), header);
+		const fingerprint = readHeader.fingerprint?.(file);
+		assert.ok(fingerprint !== undefined);
+		assert.equal(readHeader.fingerprint?.(alias), fingerprint);
+		assert.equal((await newestFirst([alias], known))[0]?.info, fingerprint);
+		assert.equal(known.size, 1);
+	} finally {
+		Object.defineProperty(process, "platform", { value: platform });
+	}
 });
