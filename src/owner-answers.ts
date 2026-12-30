@@ -69,9 +69,16 @@ function blockingAnswer(message: MessageLike, call: ToolCallLike): string | unde
 	}
 	return presentText(contentText(message.content).trim());
 }
-// Kit records the native nested result separately. The parent may never return, and
-// Pi's bounded nestedCalls list contains no answers.
-export function nestedAnswer(entry: EntryLike, pending?: Set<string>): string | undefined {
+type DirectReceipt = {
+	readonly kind: "direct";
+	readonly toolCallId: string;
+	readonly details: Details;
+	readonly message: MessageLike;
+	readonly call: ToolCallLike;
+};
+type ValidatedReceipt = { readonly kind: "nested"; readonly details: Details } | DirectReceipt;
+
+function nestedDetails(entry: EntryLike): Details | undefined {
 	const { data } = entry;
 	if (
 		entry.type !== "custom" ||
@@ -83,16 +90,12 @@ export function nestedAnswer(entry: EntryLike, pending?: Set<string>): string | 
 	) {
 		return undefined;
 	}
-	return completedAnswer(data.details, pending);
+	return data.details;
 }
-function resultAnswer(
+function matchedDirectReceipt(
 	entry: EntryLike,
-	calls: Map<string, ToolCallLike>,
-	pending: Set<string>,
-): string | undefined {
-	if (entry.type === "custom") {
-		return nestedAnswer(entry, pending);
-	}
+	calls: ReadonlyMap<string, ToolCallLike>,
+): DirectReceipt | undefined {
 	const { message } = entry;
 	const toolCallId = message?.role === "toolResult" ? presentText(message.toolCallId) : undefined;
 	if (
@@ -108,9 +111,30 @@ function resultAnswer(
 	if (call === undefined) {
 		return undefined;
 	}
-	calls.delete(toolCallId);
-	const details = isRecord(message.details) ? message.details : {};
-	return completedAnswer(details, pending, { message, call });
+	return {
+		kind: "direct",
+		toolCallId,
+		details: isRecord(message.details) ? message.details : {},
+		message,
+		call,
+	};
+}
+function validatedReceipt(
+	entry: EntryLike,
+	calls: ReadonlyMap<string, ToolCallLike>,
+): ValidatedReceipt | undefined {
+	if (entry.type === "custom") {
+		const details = nestedDetails(entry);
+		return details === undefined ? undefined : { kind: "nested", details };
+	}
+	return matchedDirectReceipt(entry, calls);
+}
+
+// Kit records the native nested result separately. The parent may never return, and
+// Pi's bounded nestedCalls list contains no answers.
+export function nestedAnswer(entry: EntryLike, pending?: Set<string>): string | undefined {
+	const details = nestedDetails(entry);
+	return details === undefined ? undefined : completedAnswer(details, pending);
 }
 function dismissalId(data: unknown): string | undefined {
 	if (typeof data === "string") {
@@ -118,65 +142,49 @@ function dismissalId(data: unknown): string | undefined {
 	}
 	return isRecord(data) ? presentText(data.id) : undefined;
 }
-function takeNestedDismissal(entry: EntryLike, pending: Set<string>): void {
-	const { data } = entry;
-	if (
-		entry.customType !== NESTED_QUESTION_TYPE ||
-		!isRecord(data) ||
-		presentText(data.parentToolCallId) === undefined ||
-		presentText(data.toolCallId) === undefined ||
-		!isRecord(data.details) ||
-		data.details.dismissed !== true
-	) {
-		return;
+function takeCustomDismissal(entry: EntryLike, pending: Set<string>): boolean {
+	if (entry.type !== "custom" || entry.customType !== "fitch-kit-question-dismissal") {
+		return false;
 	}
-	const id = presentText(data.details.id);
+	const id = dismissalId(entry.data);
 	if (id !== undefined) {
 		pending.delete(id);
 	}
+	return true;
 }
-function takeDirectDismissal(
-	entry: EntryLike,
+function consumeDismissedReceipt(
+	receipt: ValidatedReceipt | undefined,
 	calls: Map<string, ToolCallLike>,
 	pending: Set<string>,
-): void {
-	const { message } = entry;
-	const toolCallId = message?.role === "toolResult" ? presentText(message.toolCallId) : undefined;
-	if (
-		message === undefined ||
-		toolCallId === undefined ||
-		message.toolName !== OWNER_QUESTION_TOOL ||
-		message.namespace !== undefined ||
-		message.isError === true ||
-		!isRecord(message.details) ||
-		message.details.dismissed !== true ||
-		!calls.has(toolCallId)
-	) {
-		return;
+): boolean {
+	if (receipt === undefined || receipt.details.dismissed !== true) {
+		return false;
 	}
-	calls.delete(toolCallId);
-	const id = presentText(message.details.id);
+	if (receipt.kind === "direct") {
+		calls.delete(receipt.toolCallId);
+	}
+	const id = presentText(receipt.details.id);
 	if (id !== undefined) {
 		pending.delete(id);
 	}
+	return true;
 }
-function takeDismissal(
-	entry: EntryLike,
+function consumeReceiptAnswer(
+	receipt: ValidatedReceipt | undefined,
 	calls: Map<string, ToolCallLike>,
 	pending: Set<string>,
-): void {
-	if (entry.type === "custom") {
-		if (entry.customType === "fitch-kit-question-dismissal") {
-			const id = dismissalId(entry.data);
-			if (id !== undefined) {
-				pending.delete(id);
-			}
-			return;
-		}
-		takeNestedDismissal(entry, pending);
-		return;
+): string | undefined {
+	if (receipt === undefined) {
+		return undefined;
 	}
-	takeDirectDismissal(entry, calls, pending);
+	if (receipt.kind === "nested") {
+		return completedAnswer(receipt.details, pending);
+	}
+	calls.delete(receipt.toolCallId);
+	return completedAnswer(receipt.details, pending, {
+		message: receipt.message,
+		call: receipt.call,
+	});
 }
 function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined {
 	const { details } = entry;
@@ -216,6 +224,24 @@ function recordCalls(
 		}
 	}
 }
+function applyContextEdit(
+	edit: EntryLike | undefined,
+	message: MessageLike | undefined,
+	messages: readonly MessageLike[] | undefined,
+	calls: Map<string, ToolCallLike>,
+): boolean {
+	if (edit === undefined || edit.replacement === undefined) {
+		return false;
+	}
+	if (message?.role === "assistant" && edit.replacement !== null) {
+		recordCalls(
+			calls,
+			message,
+			messages ?? [{ ...message, content: edit.replacement.content }],
+		);
+	}
+	return true;
+}
 function visibleProjectedMessages(
 	projected: readonly ProjectedEntry[],
 ): Map<string, readonly MessageLike[]> {
@@ -252,8 +278,14 @@ export function ownerAnswers(
 		if (entry === undefined) {
 			continue;
 		}
-		// A terminal event closes the request even when the answer lacks an id or is edited out.
-		takeDismissal(entry, calls, pending);
+		// A terminal event closes the request even when the entry lacks an id or is edited out.
+		if (takeCustomDismissal(entry, pending)) {
+			continue;
+		}
+		const receipt = validatedReceipt(entry, calls);
+		if (consumeDismissedReceipt(receipt, calls, pending)) {
+			continue;
+		}
 		const reply = takeReply(entry, pending);
 		const id = presentText(entry.id);
 		if (id === undefined) {
@@ -264,20 +296,14 @@ export function ownerAnswers(
 		if (entry.type !== "custom" && index >= currentStart && messages === undefined) {
 			continue;
 		}
-		const edit = edits.get(id);
-		if (edit !== undefined && edit.replacement !== undefined) {
-			if (message?.role === "assistant" && edit.replacement !== null) {
-				recordCalls(
-					calls,
-					message,
-					messages ?? [{ ...message, content: edit.replacement.content }],
-				);
-			}
+		if (applyContextEdit(edits.get(id), message, messages, calls)) {
 			continue;
 		}
 		recordCalls(calls, message, messages);
 		const answer =
-			reply === undefined ? resultAnswer(entry, calls, pending) : completedAnswer(reply);
+			reply === undefined
+				? consumeReceiptAnswer(receipt, calls, pending)
+				: completedAnswer(reply);
 		if (answer !== undefined) {
 			answers.set(id, answer);
 		}
