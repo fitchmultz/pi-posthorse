@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import * as esbuild from "esbuild";
@@ -105,7 +106,7 @@ function listTypeScriptFiles(dir: string): readonly string[] {
 		if (entry.isDirectory()) {
 			return listTypeScriptFiles(full);
 		}
-		return entry.name.endsWith(".ts") ? [full] : [];
+		return entry.name.endsWith(".ts") || entry.name.endsWith(".tsx") ? [full] : [];
 	});
 }
 
@@ -153,6 +154,10 @@ await test("src/durable and roam sources contain zero forbidden runtime imports"
 		...listTypeScriptFiles(join(REPO_ROOT, "roam")),
 	];
 	assert.ok(files.length >= 6);
+	assert.ok(
+		files.some((file) => file.endsWith(".tsx")),
+		"roam/*.tsx sources must be included in bundle-purity scan",
+	);
 	for (const file of files) {
 		const isDurableAdapterEntry = file.replaceAll("\\", "/").endsWith("/src/durable/index.ts");
 		const extra = isDurableAdapterEntry
@@ -164,4 +169,47 @@ await test("src/durable and roam sources contain zero forbidden runtime imports"
 		);
 		assert.deepEqual(violations, [], `Unexpected runtime import in ${file}`);
 	}
+});
+
+await test("bundle-purity scan includes .tsx files and catches forbidden runtime imports", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-purity-tsx-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const forbiddenFile = join(dir, "forbidden.tsx");
+	const typeOnlyFile = join(dir, "type-only.tsx");
+	writeFileSync(
+		forbiddenFile,
+		[
+			'import type { Stats } from "node:fs";',
+			'import { readFileSync } from "node:fs";',
+			'import { Box } from "@earendil-works/pi-tui";',
+			"export function View(stats: Stats) {",
+			"	return <div>{String(stats.size)} {readFileSync.name} {String(Box)}</div>;",
+			"}",
+		].join("\n"),
+	);
+	writeFileSync(
+		typeOnlyFile,
+		[
+			'import type { Stats } from "node:fs";',
+			"export function PureView(stats: Stats) {",
+			"	return <span>{String(stats.size)}</span>;",
+			"}",
+		].join("\n"),
+	);
+
+	const scanned = listTypeScriptFiles(dir).toSorted();
+	assert.deepEqual(scanned, [forbiddenFile, typeOnlyFile].toSorted());
+
+	const extra = new Set(["@earendil-works/pi-durable"]);
+	const forbiddenViolations = runtimeImportSpecifiers(
+		forbiddenFile,
+		readFileSync(forbiddenFile, "utf8"),
+	).filter((specifier) => isForbiddenRuntimeSpecifier(specifier, extra));
+	assert.deepEqual(forbiddenViolations, ["node:fs", "@earendil-works/pi-tui"]);
+
+	const typeOnlyViolations = runtimeImportSpecifiers(
+		typeOnlyFile,
+		readFileSync(typeOnlyFile, "utf8"),
+	).filter((specifier) => isForbiddenRuntimeSpecifier(specifier, extra));
+	assert.deepEqual(typeOnlyViolations, []);
 });

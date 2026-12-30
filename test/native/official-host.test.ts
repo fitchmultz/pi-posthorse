@@ -2216,8 +2216,16 @@ await test("note publication retains symlinks/modes, serializes write+append, an
 });
 
 await test("default file extension keeps guidance, reminders and explicit reset despite malformed disk settings", async (t) => {
-	const h = await fixture(t, { fileExtension: true });
-	writeFileSync(join(h.agentDir, "settings.json"), "{malformed");
+	const h = await fixture(t, { fileExtension: true, settingsFile: "{malformed" });
+	const settingsErrors = h.settingsManager.drainErrors();
+	assert.ok(
+		settingsErrors.length >= 1,
+		"Expected malformed disk settings.json to record a load error",
+	);
+	for (const settingsError of settingsErrors) {
+		assert.equal(settingsError.scope, "global");
+		assert.ok(settingsError.error instanceof SyntaxError);
+	}
 	const requests: TranscriptMessages[] = [];
 	h.faux.setResponses([
 		(ctx) => {
@@ -2253,11 +2261,12 @@ await test("default file extension keeps guidance, reminders and explicit reset 
 });
 
 await test("default policy follows runtime and per-model overrides for guidance, budget and reminders", async (t) => {
-	const h = await fixture(t, { fileExtension: true, enabled: false });
-	writeFileSync(
-		join(h.agentDir, "settings.json"),
-		JSON.stringify({ compaction: { enabled: true, reserveTokens: 90_000 } }),
-	);
+	const h = await fixture(t, {
+		fileExtension: true,
+		settingsFile: JSON.stringify({ compaction: { enabled: true, reserveTokens: 90_000 } }),
+		enabled: false,
+	});
+	assert.deepEqual(h.settingsManager.drainErrors(), []);
 	h.faux.setResponses([
 		toolTurn(fauxToolCall("get_context_remaining", {})),
 		fauxAssistantMessage("Disabled."),

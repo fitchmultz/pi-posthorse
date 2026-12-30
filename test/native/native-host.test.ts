@@ -1,6 +1,5 @@
 import { sdkEntry } from "../pi-loader.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import fs, {
 	existsSync,
@@ -68,6 +67,7 @@ import { ISOLATED_LOADER_FLAGS, record, requireValue, stringValue } from "../har
 import { freshPayloadChars, policySnapshot } from "../../src/budget.ts";
 import { isRecord, MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
 import {
+	disposeModelRuntime,
 	enableBackgroundCodemode,
 	FIXTURE_PNG,
 	forkFixture,
@@ -96,7 +96,7 @@ import { fileTargets, hostPathMode } from "../../src/core-tool-paths.ts";
 import { bindingsOf, scopeDirectory, touchRecords } from "../../src/note-scopes.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
-import { retainFile, retainSession } from "../fixture-files.ts";
+import { retainSession, runFixtureGit } from "../fixture-files.ts";
 
 const fixture = hostFixture;
 const nextCursor = (text: string) =>
@@ -244,12 +244,9 @@ async function interactiveFork(h: HostFixture, entryId: string) {
 		});
 	});
 	h.cleanup.defer(async () => {
-		retainSession(
-			dirname(h.sessionManager.getSessionDir()),
-			runtime.session.sessionManager,
-			"interactive-fork",
-		);
+		const forkedManager = runtime.session.sessionManager;
 		await runtime.dispose();
+		retainSession(dirname(h.sessionManager.getSessionDir()), forkedManager, "interactive-fork");
 	});
 	assert.equal((await runtime.fork(entryId, { position: "at" })).cancelled, false);
 	return {
@@ -264,24 +261,13 @@ await test("fork notes retain deleted-worktree source roots across projects and 
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const main = join(root, "main");
 	const worktree = join(root, "task");
-	execFileSync("git", ["init", "-b", "main", main]);
-	execFileSync("git", [
-		"-C",
-		main,
-		"-c",
-		"user.name=Posthorse fixture",
-		"-c",
-		"user.email=posthorse@example.invalid",
-		"commit",
-		"--allow-empty",
-		"-m",
-		"fixture",
-	]);
-	execFileSync("git", ["-C", main, "worktree", "add", "-b", "task", worktree]);
+	runFixtureGit(["init", "-b", "main", main]);
+	runFixtureGit(["-C", main, "commit", "--allow-empty", "-m", "fixture"]);
+	runFixtureGit(["-C", main, "worktree", "add", "-b", "task", worktree]);
 	const parent = await fixture(t, { cwd: worktree });
 	await notesCall(parent, { op: "write", path: "task.md", content: "shared checkpoint" });
 	const source = requireValue(parent.sessionManager.getSessionFile());
-	execFileSync("git", ["-C", main, "worktree", "remove", worktree]);
+	runFixtureGit(["-C", main, "worktree", "remove", worktree]);
 	assert.equal(existsSync(worktree), false);
 	const child = await forkFixture(t, parent, {
 		cwd: join(root, "other-project"),
@@ -1431,18 +1417,21 @@ async function loadedHistory(t: TestContext) {
 		evidence !== undefined && evidence !== ""
 			? new Map<string | SessionManager, SessionManager>()
 			: undefined;
-	const models = new ModelRegistry(
-		await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-		}),
-	);
+	const modelRuntime = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(),
+		modelsPath: null,
+	});
+	const models = new ModelRegistry(modelRuntime);
 	const model = fauxProvider({ models: [{ id: "offline", contextWindow: 400_000 }] }).getModel();
-	t.after(() => {
-		Array.from(managers?.values() ?? []).forEach((manager, index) => {
-			retainSession(cwd, manager, `history-${index}`);
-		});
-		rmSync(cwd, { recursive: true, force: true });
+	t.after(async () => {
+		try {
+			await disposeModelRuntime(modelRuntime);
+		} finally {
+			Array.from(managers?.values() ?? []).forEach((manager, index) => {
+				retainSession(cwd, manager, `history-${index}`);
+			});
+			rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 	const { extensions, errors, runtime } = await discoverAndLoadExtensions(
 		[fileURLToPath(new URL("../../index.ts", import.meta.url))],
@@ -1825,28 +1814,17 @@ for (const all of [false, true]) {
 			textOf(await call(SessionManager.open(file, dir))),
 			/\[user\] EDIT_NEEDLE original\./,
 		);
-		const rewritten = readFileSync(file, "utf8")
-			.split("\n")
-			.map((line) => {
-				if (line === "") {
-					return line;
-				}
-				const entry = record(JSON.parse(line));
-				return JSON.stringify(
-					entry.id === id
-						? {
-								...entry,
-								message: {
-									...record(entry.message),
-									content: "Rewritten synthetic entry.",
-								},
-							}
-						: entry,
-				);
-			})
-			.join("\n");
-		retainFile(h.cwd, file, "before-rewrite");
-		writeFileSync(file, rewritten);
+		rewriteSessionJsonl(h.cwd, file, (entry) =>
+			entry.id === id
+				? {
+						...entry,
+						message: {
+							...record(entry.message),
+							content: "Rewritten synthetic entry.",
+						},
+					}
+				: entry,
+		);
 		assert.doesNotMatch(
 			textOf(await call(SessionManager.open(file, dir))),
 			new RegExp(`\\[${id}(?:@[^\\]]+)?\\]`),
@@ -4203,7 +4181,7 @@ await test("native file paths, journal targets and private adoptions agree with 
 await test("note guards resolve relative paths against active change_dir execution cwd, fall back to ctx.cwd, and surface removed-cwd errors", async (t) => {
 	const repo = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-cwd-notes-")));
 	t.after(() => rmSync(repo, { recursive: true, force: true }));
-	execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
+	runFixtureGit(["init", "-q"], { cwd: repo });
 	const startupCwd = join(repo, "packages", "app");
 	mkdirSync(startupCwd, { recursive: true });
 
@@ -4789,108 +4767,119 @@ await test("codemode only matches the declarations sent after a mid-run tool act
 for (const kind of ["fork", "agent-run"]) {
 	await test(`history keeps the active journal and follows destination peers after change_dir (${kind})`, async (t) => {
 		const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-scope-")));
-		t.after(() => rmSync(workspace, { recursive: true, force: true }));
-		const repoA = join(workspace, "repo-a");
-		isolateAgentDir(t, join(workspace, "agent"));
-		const repoB = join(workspace, "repo-b");
-		for (const [cwd, text] of [
-			[repoA, "PEER_SCOPE_NEEDLE: launch project"],
-			[repoB, "PEER_SCOPE_NEEDLE: destination project"],
-		] as const) {
-			mkdirSync(join(cwd, "sub"), { recursive: true });
-			execFileSync("git", ["init", "-q"], { cwd, stdio: "ignore" });
-			const peer = await fixture(t, {
-				cwd,
+		try {
+			const repoA = join(workspace, "repo-a");
+			isolateAgentDir(t, join(workspace, "agent"));
+			const repoB = join(workspace, "repo-b");
+			for (const [cwd, text] of [
+				[repoA, "PEER_SCOPE_NEEDLE: launch project"],
+				[repoB, "PEER_SCOPE_NEEDLE: destination project"],
+			] as const) {
+				mkdirSync(join(cwd, "sub"), { recursive: true });
+				runFixtureGit(["init", "-q"], { cwd });
+				const peer = await fixture(t, {
+					cwd,
+					manager: (project) => SessionManager.create(project),
+				});
+				peer.faux.setResponses([fauxAssistantMessage("Peer reply.")]);
+				await peer.session.prompt(text);
+			}
+
+			const parent = await fixture(t, {
+				cwd: repoA,
 				manager: (project) => SessionManager.create(project),
 			});
-			peer.faux.setResponses([fauxAssistantMessage("Peer reply.")]);
-			await peer.session.prompt(text);
-		}
-
-		const parent = await fixture(t, {
-			cwd: repoA,
-			manager: (project) => SessionManager.create(project),
-		});
-		parent.faux.setResponses([fauxAssistantMessage("Parent reply.")]);
-		await parent.session.prompt("Start a session in the launch project.");
-		const parentDir = parent.sessionManager.getSessionDir();
-		let activeCwd = join(repoA, "sub");
-		let archivedId = "";
-		const archived = "PEER_SCOPE_NEEDLE: abandoned branch";
-		const inContext = "PEER_SCOPE_NEEDLE: active branch";
-		const parentOnly = "PEER_SCOPE_NEEDLE: parent after fork";
-		const fork = await fixture(t, {
-			cwd: repoA,
-			manager: (cwd) => {
-				const dir =
-					kind === "fork"
-						? parentDir
-						: join(dirname(parentDir), "agent-runs", "owner-a", "run-a");
-				return SessionManager.forkFrom(
-					requireValue(parent.sessionManager.getSessionFile()),
-					cwd,
-					dir,
+			parent.faux.setResponses([fauxAssistantMessage("Parent reply.")]);
+			await parent.session.prompt("Start a session in the launch project.");
+			const parentDir = parent.sessionManager.getSessionDir();
+			let activeCwd = join(repoA, "sub");
+			let archivedId = "";
+			const archived = "PEER_SCOPE_NEEDLE: abandoned branch";
+			const inContext = "PEER_SCOPE_NEEDLE: active branch";
+			const parentOnly = "PEER_SCOPE_NEEDLE: parent after fork";
+			const fork = await fixture(t, {
+				cwd: repoA,
+				manager: (cwd) => {
+					const dir =
+						kind === "fork"
+							? parentDir
+							: join(dirname(parentDir), "agent-runs", "owner-a", "run-a");
+					return SessionManager.forkFrom(
+						requireValue(parent.sessionManager.getSessionFile()),
+						cwd,
+						dir,
+					);
+				},
+				seed(manager) {
+					const branchPoint = requireValue(manager.getLeafId());
+					archivedId = manager.appendMessage({
+						role: "user",
+						content: archived,
+						timestamp: 1,
+					});
+					manager.branch(branchPoint);
+					manager.appendMessage({ role: "user", content: inContext, timestamp: 2 });
+				},
+				afterExtension(pi) {
+					pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+						if (isRecord(value)) {
+							Reflect.set(value, "result", { cwd: activeCwd });
+						}
+					});
+				},
+			});
+			parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
+			await parent.session.prompt(parentOnly);
+			for (const [cwd, nextCwd, expected, other] of [
+				[repoA, repoB, "launch project", "destination project"],
+				[repoB, repoA, "destination project", "launch project"],
+			] as const) {
+				activeCwd = join(cwd, "sub");
+				const result = await nativeCall(
+					fork,
+					fauxToolCall("history", {
+						op: "search",
+						query: "PEER_SCOPE_NEEDLE",
+						all: true,
+					}),
 				);
-			},
-			seed(manager) {
-				const branchPoint = requireValue(manager.getLeafId());
-				archivedId = manager.appendMessage({
-					role: "user",
-					content: archived,
-					timestamp: 1,
-				});
-				manager.branch(branchPoint);
-				manager.appendMessage({ role: "user", content: inContext, timestamp: 2 });
-			},
-			afterExtension(pi) {
-				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
-					if (isRecord(value)) {
-						Reflect.set(value, "result", { cwd: activeCwd });
-					}
-				});
-			},
-		});
-		parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
-		await parent.session.prompt(parentOnly);
-		for (const [cwd, nextCwd, expected, other] of [
-			[repoA, repoB, "launch project", "destination project"],
-			[repoB, repoA, "destination project", "launch project"],
-		] as const) {
-			activeCwd = join(cwd, "sub");
-			const result = await nativeCall(
-				fork,
-				fauxToolCall("history", { op: "search", query: "PEER_SCOPE_NEEDLE", all: true }),
-			);
-			const output = textOf(result);
-			assert.equal(result.isError, false, output);
-			assert.ok(output.includes(`PEER_SCOPE_NEEDLE: ${expected}`), output);
-			assert.ok(!output.includes(`PEER_SCOPE_NEEDLE: ${other}`), output);
-			assert.equal(output.includes(parentOnly), cwd === repoA, output);
-			assert.ok(!output.includes(inContext), output);
-			assert.ok(output.includes(archived), output);
-			assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
+				const output = textOf(result);
+				assert.equal(result.isError, false, output);
+				assert.ok(output.includes(`PEER_SCOPE_NEEDLE: ${expected}`), output);
+				assert.ok(!output.includes(`PEER_SCOPE_NEEDLE: ${other}`), output);
+				assert.equal(output.includes(parentOnly), cwd === repoA, output);
+				assert.ok(!output.includes(inContext), output);
+				assert.ok(output.includes(archived), output);
+				assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
 
-			const [qualified] = requireValue(output.match(new RegExp(`${archivedId}@[\\w-]+`)));
-			const peer = requireValue(
-				output.match(
-					/\[([\w-]+@[\w-]+)\] \[user\] PEER_SCOPE_NEEDLE: (?:launch|destination) project/u,
-				)?.[1],
-			);
-			activeCwd = nextCwd;
-			for (const id of [archivedId, qualified]) {
-				const read = await nativeCall(fork, fauxToolCall("history", { op: "read", id }));
-				assert.equal(read.isError, false, textOf(read));
-				assert.ok(textOf(read).includes(archived), textOf(read));
-				if (id === qualified) {
-					assert.ok(textOf(read).includes(`[${id}]`), textOf(read));
+				const [qualified] = requireValue(output.match(new RegExp(`${archivedId}@[\\w-]+`)));
+				const peer = requireValue(
+					output.match(
+						/\[([\w-]+@[\w-]+)\] \[user\] PEER_SCOPE_NEEDLE: (?:launch|destination) project/u,
+					)?.[1],
+				);
+				activeCwd = nextCwd;
+				for (const id of [archivedId, qualified]) {
+					const read = await nativeCall(
+						fork,
+						fauxToolCall("history", { op: "read", id }),
+					);
+					assert.equal(read.isError, false, textOf(read));
+					assert.ok(textOf(read).includes(archived), textOf(read));
+					if (id === qualified) {
+						assert.ok(textOf(read).includes(`[${id}]`), textOf(read));
+					}
 				}
+				const excluded = await nativeCall(
+					fork,
+					fauxToolCall("history", { op: "read", id: peer }),
+				);
+				assert.equal(excluded.isError, true, textOf(excluded));
+				assert.match(textOf(excluded), /No history entry/u);
 			}
-			const excluded = await nativeCall(
-				fork,
-				fauxToolCall("history", { op: "read", id: peer }),
-			);
-			assert.equal(excluded.isError, true, textOf(excluded));
-			assert.match(textOf(excluded), /No history entry/u);
+		} finally {
+			// Register workspace deletion after fixture disposal so journals still exist during evidence retention.
+			t.after(() => rmSync(workspace, { recursive: true, force: true }));
 		}
 	});
 }
@@ -4965,141 +4954,149 @@ await test("history recovers current-session entries after change_dir is removed
 
 await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
 	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
-	t.after(() => rmSync(workspace, { recursive: true, force: true }));
-	const launchDir = join(workspace, "ecosystem");
-	const docsDir = join(launchDir, "docs");
-	const repoB = join(workspace, "repo-b");
-	const repoBSub = join(repoB, "sub");
-	mkdirSync(docsDir, { recursive: true });
-	mkdirSync(repoBSub, { recursive: true });
-	execFileSync("git", ["init", "-q"], { cwd: launchDir, stdio: "ignore" });
-	execFileSync("git", ["init", "-q"], { cwd: repoB, stdio: "ignore" });
+	try {
+		const launchDir = join(workspace, "ecosystem");
+		const docsDir = join(launchDir, "docs");
+		const repoB = join(workspace, "repo-b");
+		const repoBSub = join(repoB, "sub");
+		mkdirSync(docsDir, { recursive: true });
+		mkdirSync(repoBSub, { recursive: true });
+		runFixtureGit(["init", "-q"], { cwd: launchDir });
+		runFixtureGit(["init", "-q"], { cwd: repoB });
 
-	isolateAgentDir(t, join(workspace, "agent"));
-	const repoBSession = await fixture(t, {
-		cwd: repoB,
-		manager: (cwd) => SessionManager.create(cwd),
-	});
-	repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
-	await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE: destination session content");
+		isolateAgentDir(t, join(workspace, "agent"));
+		const repoBSession = await fixture(t, {
+			cwd: repoB,
+			manager: (cwd) => SessionManager.create(cwd),
+		});
+		repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
+		await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE: destination session content");
 
-	const repoASession = await fixture(t, {
-		cwd: launchDir,
-		manager: (cwd) => SessionManager.create(cwd),
-	});
-	repoASession.faux.setResponses([fauxAssistantMessage("Repo A historical answer.")]);
-	await repoASession.session.prompt("REPO_A_HISTORICAL_NEEDLE: launch session content");
+		const repoASession = await fixture(t, {
+			cwd: launchDir,
+			manager: (cwd) => SessionManager.create(cwd),
+		});
+		repoASession.faux.setResponses([fauxAssistantMessage("Repo A historical answer.")]);
+		await repoASession.session.prompt("REPO_A_HISTORICAL_NEEDLE: launch session content");
 
-	let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
-	const targetManagers = new Set<unknown>();
-	const main = await fixture(t, {
-		cwd: launchDir,
-		manager: (cwd) => SessionManager.create(cwd),
-		afterExtension(pi) {
-			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
-				if (!isRecord(value) || !targetManagers.has(value.sessionManager)) {
-					return;
-				}
-				if (activeReply !== undefined) {
-					Reflect.set(value, "result", activeReply);
-				}
-			});
-		},
-	});
-	targetManagers.add(main.sessionManager);
+		let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
+		const targetManagers = new Set<unknown>();
+		const main = await fixture(t, {
+			cwd: launchDir,
+			manager: (cwd) => SessionManager.create(cwd),
+			afterExtension(pi) {
+				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+					if (!isRecord(value) || !targetManagers.has(value.sessionManager)) {
+						return;
+					}
+					if (activeReply !== undefined) {
+						Reflect.set(value, "result", activeReply);
+					}
+				});
+			},
+		});
+		targetManagers.add(main.sessionManager);
 
-	activeReply = { cwd: repoB };
-	const writeReceipt = await notesCall(main, {
-		op: "write",
-		path: "slice.md",
-		content: "scoped to repoB",
-	});
-	const expectedNotePath = join(repoB, ".pi", "notes", "slice.md");
-	assert.match(
-		writeReceipt,
-		new RegExp(expectedNotePath.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"),
-	);
-	assert.equal(readFileSync(expectedNotePath, "utf8"), "scoped to repoB");
-	assert.equal(existsSync(join(launchDir, ".pi", "notes", "slice.md")), false);
-
-	const listOutput = await notesCall(main, { op: "list" });
-	assert.match(listOutput, /slice\.md/u);
-
-	assert.notEqual(
-		main.sessionManager.getSessionDir(),
-		repoBSession.sessionManager.getSessionDir(),
-	);
-	for (const [cwd, expected, other] of [
-		[docsDir, "REPO_A_HISTORICAL_NEEDLE: launch session content", "REPO_B"],
-		[repoB, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
-		[repoBSub, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
-	] as const) {
-		activeReply = { cwd };
-		const search = await nativeCall(
-			main,
-			fauxToolCall("history", { op: "search", query: "HISTORICAL_NEEDLE", all: true }),
+		activeReply = { cwd: repoB };
+		const writeReceipt = await notesCall(main, {
+			op: "write",
+			path: "slice.md",
+			content: "scoped to repoB",
+		});
+		const expectedNotePath = join(repoB, ".pi", "notes", "slice.md");
+		assert.match(
+			writeReceipt,
+			new RegExp(expectedNotePath.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"),
 		);
-		const output = textOf(search);
-		assert.equal(search.isError, false, output);
-		assert.ok(output.includes(expected), `${cwd}: ${output}`);
-		assert.ok(!output.includes(other), `${cwd}: ${output}`);
-		const id = requireValue(output.match(/\b[\w-]+@[\w-]+/u)?.[0]);
-		const read = await nativeCall(main, fauxToolCall("history", { op: "read", id }));
-		assert.equal(read.isError, false, textOf(read));
-		assert.ok(textOf(read).includes(expected), `${cwd}: ${textOf(read)}`);
+		assert.equal(readFileSync(expectedNotePath, "utf8"), "scoped to repoB");
+		assert.equal(existsSync(join(launchDir, ".pi", "notes", "slice.md")), false);
+
+		const listOutput = await notesCall(main, { op: "list" });
+		assert.match(listOutput, /slice\.md/u);
+
+		assert.notEqual(
+			main.sessionManager.getSessionDir(),
+			repoBSession.sessionManager.getSessionDir(),
+		);
+		for (const [cwd, expected, other] of [
+			[docsDir, "REPO_A_HISTORICAL_NEEDLE: launch session content", "REPO_B"],
+			[repoB, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
+			[repoBSub, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
+		] as const) {
+			activeReply = { cwd };
+			const search = await nativeCall(
+				main,
+				fauxToolCall("history", { op: "search", query: "HISTORICAL_NEEDLE", all: true }),
+			);
+			const output = textOf(search);
+			assert.equal(search.isError, false, output);
+			assert.ok(output.includes(expected), `${cwd}: ${output}`);
+			assert.ok(!output.includes(other), `${cwd}: ${output}`);
+			const id = requireValue(output.match(/\b[\w-]+@[\w-]+/u)?.[0]);
+			const read = await nativeCall(main, fauxToolCall("history", { op: "read", id }));
+			assert.equal(read.isError, false, textOf(read));
+			assert.ok(textOf(read).includes(expected), `${cwd}: ${textOf(read)}`);
+		}
+
+		// Fail closed when active change_dir directory was removed.
+		const deletedDir = join(workspace, "deleted-worktree");
+		activeReply = {
+			cwd: deletedDir,
+			error: `Working directory is no longer available: ${deletedDir}`,
+		};
+		const failedNotes = await nativeCall(main, fauxToolCall("notes", { op: "list" }));
+		assert.equal(failedNotes.isError, true);
+		assert.match(textOf(failedNotes), /Working directory is no longer available:/u);
+
+		const failedHistory = await nativeCall(
+			main,
+			fauxToolCall("history", { op: "search", query: "REPO_B", all: true }),
+		);
+		assert.equal(failedHistory.isError, true);
+		assert.match(textOf(failedHistory), /Working directory is no longer available:/u);
+
+		// A readOnly forked subagent (launch.json with readOnly: true beside its sessionFile) reads parent notes without creating .pi/notes/.forks/*.
+		const repoBParent = await fixture(t, { cwd: repoB });
+		await notesCall(repoBParent, {
+			op: "write",
+			path: "shared.md",
+			content: "parent note body",
+		});
+		const readOnlyChild = await hostFixture(t, {
+			cwd: repoB,
+			manager: (cwd, directory) => {
+				const childDir = join(directory, "agent-runs", "owner-1", "run-1");
+				mkdirSync(childDir, { recursive: true });
+				const manager = SessionManager.forkFrom(
+					requireValue(repoBParent.sessionManager.getSessionFile()),
+					cwd,
+					childDir,
+				);
+				writeFileSync(
+					join(childDir, "launch.json"),
+					JSON.stringify({
+						version: 1,
+						id: "run-1",
+						sessionFile: manager.getSessionFile(),
+						sessionId: manager.getSessionId(),
+						context: "fork",
+						readOnly: true,
+					}),
+				);
+				return manager;
+			},
+		});
+		const childListing = await notesCall(readOnlyChild, { op: "list" });
+		assert.match(childListing, /shared\.md/u);
+		const childRead = await notesCall(readOnlyChild, { op: "read", path: "shared.md" });
+		assert.match(childRead, /parent note body/u);
+		assert.equal(
+			existsSync(join(repoB, ".pi", "notes", ".forks")),
+			false,
+			"readOnly fork child must not materialize a .pi/notes/.forks copy on disk",
+		);
+	} finally {
+		// Register workspace deletion after fixture disposal so journals still exist during evidence retention.
+		t.after(() => rmSync(workspace, { recursive: true, force: true }));
 	}
-
-	// Fail closed when active change_dir directory was removed.
-	const deletedDir = join(workspace, "deleted-worktree");
-	activeReply = {
-		cwd: deletedDir,
-		error: `Working directory is no longer available: ${deletedDir}`,
-	};
-	const failedNotes = await nativeCall(main, fauxToolCall("notes", { op: "list" }));
-	assert.equal(failedNotes.isError, true);
-	assert.match(textOf(failedNotes), /Working directory is no longer available:/u);
-
-	const failedHistory = await nativeCall(
-		main,
-		fauxToolCall("history", { op: "search", query: "REPO_B", all: true }),
-	);
-	assert.equal(failedHistory.isError, true);
-	assert.match(textOf(failedHistory), /Working directory is no longer available:/u);
-
-	// A readOnly forked subagent (launch.json with readOnly: true beside its sessionFile) reads parent notes without creating .pi/notes/.forks/*.
-	const repoBParent = await fixture(t, { cwd: repoB });
-	await notesCall(repoBParent, { op: "write", path: "shared.md", content: "parent note body" });
-	const readOnlyChild = await hostFixture(t, {
-		cwd: repoB,
-		manager: (cwd, directory) => {
-			const childDir = join(directory, "agent-runs", "owner-1", "run-1");
-			mkdirSync(childDir, { recursive: true });
-			const manager = SessionManager.forkFrom(
-				requireValue(repoBParent.sessionManager.getSessionFile()),
-				cwd,
-				childDir,
-			);
-			writeFileSync(
-				join(childDir, "launch.json"),
-				JSON.stringify({
-					version: 1,
-					id: "run-1",
-					sessionFile: manager.getSessionFile(),
-					sessionId: manager.getSessionId(),
-					context: "fork",
-					readOnly: true,
-				}),
-			);
-			return manager;
-		},
-	});
-	const childListing = await notesCall(readOnlyChild, { op: "list" });
-	assert.match(childListing, /shared\.md/u);
-	const childRead = await notesCall(readOnlyChild, { op: "read", path: "shared.md" });
-	assert.match(childRead, /parent note body/u);
-	assert.equal(
-		existsSync(join(repoB, ".pi", "notes", ".forks")),
-		false,
-		"readOnly fork child must not materialize a .pi/notes/.forks copy on disk",
-	);
 });

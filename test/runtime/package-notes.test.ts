@@ -1,5 +1,4 @@
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import fs, {
 	existsSync,
@@ -19,13 +18,14 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { isPublicationTemporaryName, notesDir } from "../../src/files.ts";
+import { runFixtureGit } from "../fixture-files.ts";
 import { isolateAgentDir, requireForkCapability } from "../host-helpers.ts";
 
 function projectStore(project: string, identity = "github.com/acme/tool"): string {
 	return join(project, ".pi", "package-notes", hash("sha256", identity, "hex"), "notes");
 }
 function git(cwd: string, ...args: readonly string[]): void {
-	execFileSync("git", args, { cwd, stdio: "ignore" });
+	runFixtureGit(args, { cwd });
 }
 function packageCheckout(project: string): string {
 	const checkout = join(project, ".pi", "git", "github.com", "acme", "tool");
