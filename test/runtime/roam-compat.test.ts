@@ -1191,6 +1191,79 @@ await test("Chord builds the worker and web facets, and renders registered trans
 	}
 });
 
+await test("a Roam worker with the original v1 file-settings contract binds to the upgraded server", async (roam) => {
+	const { api, testing } = roam;
+	const { ServerRuntime } = await import("@earendil-works/pi-roam/v1/server");
+	const { PosthorseFileSettings } = await import("../../roam/own.ts");
+	// Frozen pre-#345 wire shape, independent of the server's compatibility declarations.
+	const tokens = api.int({ min: 0, max: Number.MAX_SAFE_INTEGER });
+	const compactionV1 = api.obj({
+		enabled: api.opt(api.bool()),
+		reserveTokens: api.opt(tokens),
+		keepRecentTokens: api.opt(tokens),
+		backgroundTokens: api.opt(tokens),
+		providerSummary: api.opt(api.oneOf("off", "auto", "prefix", "window")),
+		softReminder: api.opt(
+			api.obj({
+				threshold: api.opt(api.num({ min: Number.MIN_VALUE, max: 1 - Number.EPSILON / 2 })),
+				band: api.opt(
+					api.obj({
+						maxTokens: api.int({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+						fraction: api.num({ min: Number.MIN_VALUE, max: 1 }),
+					}),
+				),
+			}),
+		),
+	});
+	const legacy = api.plugin("posthorse").remote("file-settings", {
+		version: 1,
+		params: {},
+		hostAddress: () => api.Server(),
+		admission: api.obj({}),
+		state: {
+			compaction: compactionV1,
+			fallback: api.union([
+				api.obj({ kind: api.lit("hold") }),
+				api.obj({ kind: api.lit("apply"), compaction: compactionV1 }),
+			]),
+		},
+	});
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-file-settings-upgrade-"));
+	const plugin = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	let server: TestServer | undefined;
+	let harness: TestHarness | undefined;
+	try {
+		await stagePluginCopy(plugin);
+		server = await testing.testServer({ plugins: [plugin, testing.TEST_MODEL_PROVIDER] }, ctx);
+		const compaction = { enabled: false, reserveTokens: 48_000 };
+		await writeFile(
+			join(server.dataDir, "posthorse.json"),
+			JSON.stringify({ compaction, proactiveNewContext: true }),
+		);
+		const { config } = (await server.host.registry(ServerRuntime, ctx)).value;
+		await config.check(ctx);
+		harness = await testing.testHarness(server, { plugins: [] }, ctx);
+
+		const current = await harness.host.get(PosthorseFileSettings, {}, ctx);
+		assert.deepEqual(
+			await api.until(current.compaction, (value) => value.proactiveNewContext === true, ctx),
+			{ ...compaction, proactiveNewContext: true },
+		);
+		const old = await harness.host.get(legacy, {}, ctx, { readyTimeout: 10_000 });
+		assert.deepEqual(old.compaction.value, compaction);
+		assert.deepEqual(await api.until(old.fallback, (value) => value.kind === "apply", ctx), {
+			kind: "apply",
+			compaction,
+		});
+		assert.deepEqual(harness.errors, []);
+		assert.deepEqual(server.errors, []);
+	} finally {
+		await teardownRoamTest(harness, server, bounded, tempRoot);
+	}
+});
+
 await test("posthorse.json updates Roam's compaction settings and budget without restarting the worker", async (roam) => {
 	const { builtInPlugin, TEST_MODEL_PROVIDER, testHarness, testServer } = roam.testing;
 	const { HarnessSettings } = await import("@earendil-works/pi-roam/v1/worker/harness");
