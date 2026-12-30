@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TypedDict
 
@@ -137,7 +138,7 @@ def official_test_ids(lib: str) -> list[str]:
         return handle.read().split("\n")
 
 
-def cmd_prepare(args: argparse.Namespace) -> None:
+def cmd_prepare(args: argparse.Namespace, *, emit: Callable[[str], None]) -> None:
     from commit0.harness.spec import make_spec  # ty: ignore[import-not-found] -- image preparation runs in the Commit0 benchmark venv
 
     rows = task_rows()
@@ -147,7 +148,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         image = spec.repo_image_tag
         out = CACHE / lib
         if (out / "task.json").exists():
-            print(f"{lib} already prepared", flush=True)
+            emit(f"{lib} already prepared")
             continue
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
@@ -228,9 +229,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             "untracked_build_dirs_removed": built,
         }
         (out / "task.json").write_text(json.dumps(task, indent=1))
-        print(
-            f"{lib} prepared: {task['tracked_files']} files, {task['test_ids']} tests, {removed} compiled-file directories removed",
-            flush=True,
+        emit(
+            f"{lib} prepared: {task['tracked_files']} files, {task['test_ids']} tests, {removed} compiled-file directories removed"
         )
 
 

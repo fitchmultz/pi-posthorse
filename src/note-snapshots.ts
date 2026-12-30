@@ -27,7 +27,7 @@ import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout } from "node:timers/promises";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { BoundedCache, matchesStat, type StatCache } from "./bounded-cache.ts";
+import { matchesStat, type StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord } from "./core-contracts.ts";
 import {
 	APPEND_METADATA_PREFIX,
@@ -617,10 +617,8 @@ async function isUnmarkedClaim(claim: string): Promise<boolean> {
 	}
 }
 
-const abandonedOwnerTokens = new BoundedCache<string, true>({
-	maxEntries: 4096,
-	touchOnGet: true,
-});
+// An abandoned marker can still name this live process until recovery replaces it.
+const abandonedOwnerTokens = new Set<string>();
 
 async function recoverClaim(
 	claim: string,
@@ -631,8 +629,7 @@ async function recoverClaim(
 	if (
 		marker === undefined ||
 		other.length !== 0 ||
-		(abandonedOwnerTokens.get(marker) !== true &&
-			!(await deadPublisher(claim, marker, attempt)))
+		(!abandonedOwnerTokens.has(marker) && !(await deadPublisher(claim, marker, attempt)))
 	) {
 		return;
 	}
@@ -742,7 +739,7 @@ async function releaseMutationClaim(claim: string, marker: string): Promise<void
 				// Leave the marker on disk for other processes. This process can
 				// take over this exact token now that its publisher has finished.
 				if (code !== "ENOENT" && code !== "ENOTDIR") {
-					abandonedOwnerTokens.set(basename(marker), true);
+					abandonedOwnerTokens.add(basename(marker));
 				}
 				return;
 			}
