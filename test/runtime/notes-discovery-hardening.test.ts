@@ -919,11 +919,12 @@ await test("R2-097: searchNoteInventory handles concurrent EISDIR/ELOOP and fsta
 		scope: forkDir,
 		signal: undefined,
 	});
-	// Swap direct file -> escaping symlink, replace another file with a new inode, and retarget validAlias -> outsideSecret.
+	// Swap direct file -> escaping symlink, replace another file with a strictly distinct inode, and retarget validAlias -> outsideSecret.
 	unlinkSync(directSwapped);
 	symlinkSync(outsideSecret, directSwapped);
-	unlinkSync(inodeReplaced);
-	writeFileSync(inodeReplaced, "needle in swapped inode");
+	const replacementSibling = join(forkDir, ".posthorse-replacement.tmp");
+	writeFileSync(replacementSibling, "needle in swapped inode");
+	fs.renameSync(replacementSibling, inodeReplaced);
 	unlinkSync(validAlias);
 	symlinkSync(outsideSecret, validAlias);
 
