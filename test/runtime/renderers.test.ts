@@ -1150,6 +1150,7 @@ await test("terminal text drops control strings and formats while preserving rea
 		"\x00\r\x7f\x85\ufff9\ufffa\ufffb\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
 	const body = "עברית العربية\t漢字 🚀\nsecond";
 	assert.equal(cleanText(`\ud800${body}${controls}\udc00`), `�${body}�`);
+	assert.equal(cleanText("الع\u061cرب\u200eي\u200fة"), "العربية");
 	assert.equal(cleanText("start\x90-visible-\x1b]hidden\x07end"), "start-visible-end");
 	const theme = captureTheme();
 	assert.deepEqual(textBlock(controls, theme).render(80), []);

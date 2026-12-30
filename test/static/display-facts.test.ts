@@ -100,7 +100,7 @@ await test("extra facts do not invalidate an otherwise known display", () => {
 });
 
 await test("saved counts and span lengths must be nonnegative integers, and ranges must be ordered", () => {
-	const read = {
+	const partial = {
 		kind: "history-read" as const,
 		headerLength: 10,
 		footerLength: 0,
@@ -108,9 +108,10 @@ await test("saved counts and span lengths must be nonnegative integers, and rang
 		end: 5,
 		total: 10,
 		imageOffset: 0,
-		imageEnd: 1,
 		imageTotal: 2,
 	};
+	const read = { ...partial, imageEnd: 1 };
+	assert.deepEqual(displayOf(partial), partial);
 	for (const value of [
 		{ kind: "notes-list", count: -1 },
 		{ kind: "notes-search", count: 1.5 },
@@ -140,6 +141,7 @@ await test("saved counts and span lengths must be nonnegative integers, and rang
 		{ ...read, end: 11 },
 		{ ...read, imageOffset: 2 },
 		{ ...read, imageEnd: 3 },
+		{ ...partial, imageOffset: 4 },
 	]) {
 		assert.equal(displayOf(value), undefined, JSON.stringify(value));
 		assert.deepEqual(displaySummary(value, { imageCount: 1 }).lines, []);

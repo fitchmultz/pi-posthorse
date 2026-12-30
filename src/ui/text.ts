@@ -53,7 +53,7 @@ function stripControlStrings(value: string): string {
 
 export function clean(value: string): string {
 	return stripControlStrings(value.toWellFormed()).replace(
-		/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufff9-\ufffb]/g,
+		/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\p{Bidi_Control}\ufff9-\ufffb]/gu,
 		"",
 	);
 }

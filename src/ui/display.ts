@@ -114,6 +114,7 @@ function validHistoryReadRanges(display: HistoryReadDisplay): boolean {
 	const { imageOffset = 0, imageEnd, imageTotal } = display;
 	return (
 		validPageRange(display) &&
+		(imageTotal === undefined || imageOffset <= imageTotal) &&
 		(imageEnd === undefined ||
 			(imageOffset <= imageEnd && (imageTotal === undefined || imageEnd <= imageTotal)))
 	);
