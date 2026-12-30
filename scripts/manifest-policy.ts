@@ -312,6 +312,76 @@ function chordPluginProblems(
 	return problems;
 }
 
+interface ShellScanState {
+	quote: "'" | '"' | undefined;
+	escaped: boolean;
+	inComment: boolean;
+	atWordStart: boolean;
+}
+
+function advanceQuotedChar(state: ShellScanState, ch: string): boolean {
+	if (state.quote === '"' && state.escaped) {
+		state.escaped = false;
+	} else if (state.quote === '"' && ch === "\\") {
+		state.escaped = true;
+	} else if (ch === state.quote) {
+		state.quote = undefined;
+	}
+	state.atWordStart = false;
+	return true;
+}
+
+function advanceShellChar(state: ShellScanState, ch: string): boolean {
+	if (state.inComment) {
+		if (ch === "\n") {
+			state.inComment = false;
+			state.atWordStart = true;
+			return true;
+		}
+		return false;
+	}
+	if (state.quote !== undefined) {
+		return advanceQuotedChar(state, ch);
+	}
+	if (state.escaped) {
+		state.escaped = false;
+		state.atWordStart = false;
+		return true;
+	}
+	if (ch === "#" && state.atWordStart) {
+		state.inComment = true;
+		return false;
+	}
+	if (ch === "\\") {
+		state.escaped = true;
+		state.atWordStart = false;
+		return true;
+	}
+	if (ch === "'" || ch === '"') {
+		state.quote = ch;
+		state.atWordStart = false;
+		return true;
+	}
+	state.atWordStart = ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+	return true;
+}
+
+export function stripShellComments(script: string): string {
+	const state: ShellScanState = {
+		quote: undefined,
+		escaped: false,
+		inComment: false,
+		atWordStart: true,
+	};
+	let output = "";
+	for (const ch of script) {
+		if (advanceShellChar(state, ch)) {
+			output += ch;
+		}
+	}
+	return output;
+}
+
 export function floorProblems(root: string, manifest: Configuration): string[] {
 	const problems = [
 		...mismatch(

@@ -754,6 +754,53 @@ try {
 			);
 		},
 	);
+
+	await t.test(
+		"fresh checkout (no prior dist) with SIGTERM during synchronous renameSync still exits 143 via BuildSignalError and prepare CLI catches it cleanly",
+		{ skip: process.platform === "win32" },
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-build-fresh-sigterm-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(root, "index.ts"), "export const freshBuild = 7;\n");
+
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`import { renameSync } from "node:fs";
+import * as esbuild from "esbuild";
+import { build } from ${JSON.stringify(pathToFileURL(join(repository, "scripts/build.mjs")).href)};
+import { runPrepareCli } from ${JSON.stringify(pathToFileURL(join(repository, "scripts/prepare.mjs")).href)};
+try {
+	await runPrepareCli(() =>
+		build(esbuild, ${JSON.stringify(root)}, (oldPath, newPath) => {
+			renameSync(oldPath, newPath);
+			process.kill(process.pid, "SIGTERM");
+		}),
+	);
+} finally {
+	await esbuild.stop();
+}`,
+				],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.signal, null, result.stderr);
+			assert.equal(result.status, 143, result.stderr);
+			assert.equal(result.stderr, "");
+			assert.match(readFileSync(join(root, "dist/index.js"), "utf8"), /freshBuild\s*=\s*7/u);
+			assert.deepEqual(
+				readdirSync(root).filter((n) => n.startsWith(".dist-")),
+				[],
+			);
+		},
+	);
 });
 
 await test("prepare isolates npm_config_* env, validates npm_execpath and esbuild version, falls back on broken local compiler, and cleans up on SIGTERM", async (t) => {

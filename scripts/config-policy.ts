@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 import { listWorkflowFiles } from "./check-workflows.ts";
 import { isMainModule } from "./main-module.mjs";
-import { floorProblems } from "./manifest-policy.ts";
+import { floorProblems, stripShellComments } from "./manifest-policy.ts";
 import { objectValue, readObject } from "./quality-settings.ts";
 
 type Configuration = Readonly<Record<string, unknown>>;
@@ -95,33 +95,13 @@ function workflowContinueOnErrorProblems(config: Configuration, file: string): s
 	}
 	return problems;
 }
-function stripShellComment(line: string): string {
-	let quote: "'" | '"' | undefined;
-	for (let index = 0; index < line.length; index++) {
-		const ch = line[index];
-		if (quote === undefined) {
-			if (ch === "'" || ch === '"') {
-				quote = ch;
-			} else if (
-				ch === "#" &&
-				(index === 0 || line[index - 1] === " " || line[index - 1] === "\t")
-			) {
-				return line.slice(0, index);
-			}
-		} else if (ch === quote && (quote === "'" || line[index - 1] !== "\\")) {
-			quote = undefined;
-		}
-	}
-	return line;
-}
-
 function normalizedActiveRun(run: unknown): string {
 	if (typeof run !== "string") {
 		return "";
 	}
-	return run
+	return stripShellComments(run)
 		.split(/\r?\n/u)
-		.map((line) => stripShellComment(line).trim())
+		.map((line) => line.trim())
 		.filter((line) => line.length > 0)
 		.join(" ")
 		.replace(/\\\s+/gu, " ")

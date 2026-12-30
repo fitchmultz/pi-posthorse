@@ -1018,6 +1018,26 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 					project.dispose();
 				}
 			}
+
+			// Valid trailing shell comments after multiline single-quoted jq steps remain accepted.
+			const commented = configurationFixture();
+			try {
+				change(
+					commented.root,
+					QUALIFICATION,
+					["jobs", "quality", "steps", 2, "run"],
+					`jq -e '\n  (.packages | type == "object" and length > 1) and\n  all(\n    .packages | to_entries[] | select(.key != "") | .value;\n    (.resolved | type == "string" and startswith("https://registry.npmjs.org/")) and\n    (.integrity | type == "string" and startswith("sha512-"))\n  )\n' package-lock.json # harmless comment\n`,
+				);
+				change(
+					commented.root,
+					RELEASE,
+					["jobs", "qualification", "steps", 3, "run"],
+					`jq -e '\n  def names: map(if type == "string" then . else .name end);\n  [.hosts.official.observation, .hosts.fork.observation] | all(\n    (["new_context","get_context_remaining","notes","history"] - (.tools | names) == []) and\n    (["new-context","rollover"] - (.commands | names) == [])\n  )' "$RUNNER_TEMP/npm-candidate/release.json" # harmless comment\n`,
+				);
+				assert.deepEqual(checkConfiguration(commented.root), []);
+			} finally {
+				commented.dispose();
+			}
 		},
 	);
 

@@ -254,7 +254,7 @@ async function recoverAfterSwapFailure(backup, outdir, renameDir, swapError) {
 	}
 }
 
-class BuildSignalError extends Error {
+export class BuildSignalError extends Error {
 	/** @type {NodeJS.Signals} */
 	signal;
 
@@ -359,6 +359,11 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 		if (backup !== undefined) {
 			await rm(backup, RM_OPTIONS);
 		}
+		await new Promise((resolveTurn) => {
+			setImmediate(() => {
+				setImmediate(resolveTurn);
+			});
+		});
 		if (interruptedSignal !== undefined) {
 			throw new BuildSignalError(interruptedSignal);
 		}

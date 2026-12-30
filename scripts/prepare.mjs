@@ -6,7 +6,7 @@ import { constants, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
-import { build } from "./build.mjs";
+import { BuildSignalError, build } from "./build.mjs";
 import { canonicalPath, isMainModule } from "./main-module.mjs";
 
 const RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
@@ -477,14 +477,22 @@ export async function prepare(options = {}) {
 	}
 }
 
-if (isMainModule(import.meta.url)) {
+/**
+ * @param {() => Promise<void>} [run]
+ * @returns {Promise<void>}
+ */
+export async function runPrepareCli(run = prepare) {
 	try {
-		await prepare();
+		await run();
 	} catch (error) {
-		if (error instanceof SignalInterruptError) {
+		if (error instanceof SignalInterruptError || error instanceof BuildSignalError) {
 			process.exitCode = 128 + constants.signals[error.signal];
 		} else {
 			throw error;
 		}
 	}
+}
+
+if (isMainModule(import.meta.url)) {
+	await runPrepareCli();
 }
