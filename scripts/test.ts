@@ -2,6 +2,20 @@ import { globSync, statSync } from "node:fs";
 import { run } from "node:test";
 import { spec } from "node:test/reporters";
 
+const OWNED_TEST_PATH = /^test\/(?:static|quality|runtime|native)\//u;
+
+function assertOwnedTests(): void {
+	const unowned = globSync("test/**/*.test.ts")
+		.map((path) => path.replaceAll("\\", "/"))
+		.filter((path) => !OWNED_TEST_PATH.test(path))
+		.toSorted();
+	if (unowned.length > 0) {
+		throw new Error(
+			`Unowned test files outside test/{static,quality,runtime,native}/: ${unowned.join(", ")}`,
+		);
+	}
+}
+
 function testPattern(suite: string | undefined): string {
 	switch (suite) {
 		case "static":
@@ -17,6 +31,7 @@ function testPattern(suite: string | undefined): string {
 	}
 }
 
+assertOwnedTests();
 // Use file size as a proxy for run time so larger suites get workers first.
 const files = globSync(testPattern(process.argv[2]))
 	.map((path) => ({ path, size: statSync(path).size }))

@@ -92,7 +92,32 @@ await test("the real policy rejects configuration, composition and acceptance do
 
 await test("native JSONC lint config can add strict rules without weakening gates or source profiles", () => {
 	const project = policyFixture();
-	const config = {
+	const strictRules: Record<string, unknown> = {
+		eqeqeq: ["error", "always"],
+		"no-debugger": "error",
+		"no-var": "error",
+		"prefer-const": "error",
+		"typescript/no-explicit-any": "error",
+		"typescript/no-floating-promises": "error",
+		"typescript/no-misused-promises": "error",
+		"typescript/no-non-null-assertion": "error",
+		"typescript/strict-boolean-expressions": "error",
+		"promise/catch-or-return": "error",
+		"promise/always-return": "error",
+		complexity: ["error", { max: 15, variant: "modified" }],
+		"max-depth": ["error", { max: 4 }],
+		"max-params": ["error", { max: 7 }],
+		"max-lines": ["error", { max: 1000 }],
+		"no-alert": "error",
+	};
+	const config: {
+		plugins: string[];
+		options: Record<string, unknown>;
+		categories: Record<string, unknown>;
+		rules: Record<string, unknown>;
+		overrides: { files: string[]; rules: Record<string, unknown> }[];
+	} = {
+		plugins: ["eslint", "typescript", "promise"],
 		options: {
 			typeAware: true,
 			denyWarnings: true,
@@ -100,8 +125,11 @@ await test("native JSONC lint config can add strict rules without weakening gate
 			respectEslintDisableDirectives: false,
 		},
 		categories: { correctness: "error", suspicious: "error", perf: "error" },
-		rules: { "no-alert": "error" },
-		overrides: [{ files: ["test/**"], rules: { "max-lines": "off" } }],
+		rules: { ...strictRules },
+		overrides: [
+			{ files: ["test/**"], rules: { "max-lines": "off" } },
+			{ files: ["src/**"], rules: { "no-alert": "error" } },
+		],
 	};
 	const write = (): void => {
 		writeFileSync(join(project.root, ".oxlintrc.json"), `// JSONC\n${JSON.stringify(config)}`);
@@ -109,6 +137,35 @@ await test("native JSONC lint config can add strict rules without weakening gate
 	try {
 		write();
 		assert.deepEqual(checkPolicy(project.root), []);
+
+		// Root rule downgrades must be rejected.
+		config.rules = { ...strictRules, eqeqeq: "off", "no-debugger": "off" };
+		write();
+		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:rules.eqeqeq must be error",
+			".oxlintrc.json:rules.no-debugger must be error",
+		]);
+
+		// Production override bypasses must be rejected, including brace-expanded patterns.
+		config.rules = { ...strictRules };
+		config.overrides = [
+			{ files: ["test/**"], rules: { "max-lines": "off" } },
+			{ files: ["src/**"], rules: { "no-debugger": "off" } },
+		];
+		write();
+		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:overrides[1].rules.no-debugger must not weaken production source",
+		]);
+
+		config.overrides = [
+			{ files: ["test/**"], rules: { "max-lines": "off" } },
+			{ files: ["src/{**/*.test.ts,index.ts}"], rules: { "no-debugger": "off" } },
+		];
+		write();
+		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:overrides[1].rules.no-debugger must not weaken production source",
+		]);
+
 		config.options.typeAware = false;
 		config.categories.suspicious = "off";
 		config.overrides = [{ files: ["test/**", "index.ts"], rules: { "max-lines": "off" } }];
@@ -116,6 +173,7 @@ await test("native JSONC lint config can add strict rules without weakening gate
 		assert.deepEqual(checkPolicy(project.root), [
 			".oxlintrc.json:options.typeAware must be true",
 			".oxlintrc.json:categories.suspicious must be error",
+			".oxlintrc.json:overrides[0].rules.max-lines must not weaken production source",
 			"Oxlint test profile does not match source ownership: index.ts",
 		]);
 	} finally {
@@ -140,6 +198,8 @@ await test("all effective compiler minimums remain enforced", async (t) => {
 			"noUncheckedSideEffectImports",
 			"forceConsistentCasingInFileNames",
 			"checkJs",
+			"verbatimModuleSyntax",
+			"erasableSyntaxOnly",
 		]) {
 			await t.test(option, () => {
 				try {
@@ -158,24 +218,43 @@ await test("all effective compiler minimums remain enforced", async (t) => {
 				}
 			});
 		}
-		for (const [option, value, problem] of [
-			["strictNullChecks", false, "strictNullChecks must not disable the strict family"],
-			["noCheck", true, "noCheck must be false"],
+		for (const [label, edits, expected] of [
+			[
+				"strictNullChecks",
+				[[["compilerOptions", "strictNullChecks"], false]],
+				["strictNullChecks must not disable the strict family"],
+			],
+			["noCheck", [[["compilerOptions", "noCheck"], true]], ["noCheck must be false"]],
+			[
+				"module",
+				[
+					[["compilerOptions", "module"], "esnext"],
+					[["compilerOptions", "moduleResolution"], "nodenext"],
+				],
+				["module must be NodeNext"],
+			],
+			[
+				"moduleResolution",
+				[
+					[["compilerOptions", "module"], "esnext"],
+					[["compilerOptions", "moduleResolution"], "bundler"],
+				],
+				["module must be NodeNext", "moduleResolution must be NodeNext"],
+			],
 		] as const) {
-			try {
-				changeConfiguration(
-					project.root,
-					"tsconfig.json",
-					["compilerOptions", option],
-					value,
-				);
-				assert.deepEqual(
-					sourcePolicies(project.root, ["checked.ts"])[0]?.compilerProblems,
-					[problem],
-				);
-			} finally {
-				writeFileSync(join(project.root, "tsconfig.json"), original);
-			}
+			await t.test(label, () => {
+				try {
+					for (const [path, value] of edits) {
+						changeConfiguration(project.root, "tsconfig.json", path, value);
+					}
+					assert.deepEqual(
+						sourcePolicies(project.root, ["checked.ts"])[0]?.compilerProblems,
+						[...expected],
+					);
+				} finally {
+					writeFileSync(join(project.root, "tsconfig.json"), original);
+				}
+			});
 		}
 	} finally {
 		project.dispose();
@@ -251,6 +330,21 @@ await test("filesystem inventory and compiler-resolved imports preserve profile 
 		assert.deepEqual(checkPolicy(project.root), [
 			"Production source imports test-only support: src/policy-control.ts -> test/static/helper.mjs",
 		]);
+		writeFileSync(join(project.root, "test/globals.d.ts"), "declare const testOnly: number;\n");
+		changeConfiguration(
+			project.root,
+			"tsconfig.json",
+			["compilerOptions", "skipLibCheck"],
+			false,
+		);
+		writeFileSync(
+			join(project.root, "src/policy-control.ts"),
+			'/// <reference path="../test/globals.d.ts" />\nexport const result = 1;\n',
+		);
+		assert.deepEqual(checkPolicy(project.root), [
+			"Production source imports test-only support: src/policy-control.ts -> test/globals.d.ts",
+		]);
+		rmSync(join(project.root, "test/globals.d.ts"));
 		writeFileSync(join(project.root, "src/policy-control.ts"), "export const value = 1;\n");
 		mkdirSync(join(project.root, "omitted"));
 		writeFileSync(join(project.root, "omitted/handwritten.ts"), "export const value = 1;\n");

@@ -10,9 +10,10 @@ Compare a pull request against its merge base or a release's unversioned source 
 its parent. Without a source revision the controls run, as they do for unknown paths.
 
 Fast paths (the controls are skipped when every changed path matches one):
-  product source and tests: src/**, test/**, index.ts, ui.ts
-  documentation and policy: docs/**, ARTIFACTS/**, .github/readme/**, README.md, CHANGELOG.md,
-    AGENTS.md, LICENSE, renovate.json, diagram.svg, diagram.png
+  product source and tests: src/**, test/**, index.ts, ui.ts (excluding test/quality/**,
+    test/quality-support.ts, and release-control fixture files)
+  documentation and policy: docs/**, ARTIFACTS/**, .github/readme/**, changelog.d/**,
+    README.md, CHANGELOG.md, AGENTS.md, LICENSE, renovate.json, diagram.svg, diagram.png
 
 Writes controls-required=true|false to GITHUB_OUTPUT when set and a decision summary to
 GITHUB_STEP_SUMMARY when set.
@@ -38,9 +39,20 @@ const matchesAny =
 		patterns.some((pattern) => posix.matchesGlob(path, pattern));
 
 const product = matchesAny(["src/**", "test/**", "index.ts", "ui.ts"]);
-// Keep quality machinery on the controls path even when it lives under test/.
+const controlsOwned = new Set([
+	"src/core-contracts.ts",
+	"src/contracts.ts",
+	"src/boundary.ts",
+	"test/pi-loader.ts",
+	"test/static/boundary.test.ts",
+	"test/quality-support.ts",
+]);
+// Keep quality machinery and disposable control fixtures on the controls path.
 const fastPaths: ReadonlyArray<readonly [string, (path: string) => boolean]> = [
-	["product source and tests", (path) => !path.startsWith("test/quality") && product(path)],
+	[
+		"product source and tests",
+		(path) => !path.startsWith("test/quality/") && !controlsOwned.has(path) && product(path),
+	],
 	[
 		"documentation and policy",
 		matchesAny([
