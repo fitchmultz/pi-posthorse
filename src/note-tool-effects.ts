@@ -1,6 +1,6 @@
 import { isRecord, optionalString, unknownArray } from "./core-contracts.ts";
 
-export type NoteAction =
+type NoteAction =
 	| "read"
 	| "write"
 	| "clear"
@@ -171,7 +171,9 @@ function committedOperations(
 		if (typeof path !== "string") {
 			return [];
 		}
-		const fileIndex = files.findIndex((value) => value.path === path || value.moveTo === path);
+		const sourceIndex = files.findIndex((value) => value.path === path);
+		const fileIndex =
+			sourceIndex === -1 ? files.findIndex((value) => value.moveTo === path) : sourceIndex;
 		const file = files[fileIndex];
 		// Only write_files has a 1:1 receipt-index correspondence with parsed input operations
 		// (apply_patch expands a single move receipt into delete + create operations).

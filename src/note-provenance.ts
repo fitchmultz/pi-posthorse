@@ -5,13 +5,14 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { sessionBranchMetadata } from "./host.ts";
-import { pathComparisonKey } from "./paths.ts";
+import { pathComparisonKey, samePath } from "./paths.ts";
 import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
 import {
 	NOTES_BINDING,
 	NOTES_TOUCH,
+	NoteAliasEscape,
 	addressIn,
 	addressOfResolved,
 	bindingsOf,
@@ -22,6 +23,7 @@ import {
 	resolveNoteScopes,
 	sameOwner,
 	scopeDirectory,
+	scopesOf,
 	ownedPaths,
 	seedsOf,
 	touchRecords,
@@ -44,7 +46,7 @@ type SourceScan = {
 	readonly entries: readonly EntryLike[];
 	readonly missing: readonly string[];
 };
-type Candidate = SnapshotNote & { readonly cleared: boolean };
+type Candidate = SnapshotNote & { readonly cleared: boolean; readonly rank: number };
 const MAX_CACHED_JOURNAL_METADATA = 128;
 const journalMetadataCache = new StatCache<readonly EntryLike[]>(MAX_CACHED_JOURNAL_METADATA);
 function isNoteCustomType(customType: string | undefined): boolean {
@@ -140,11 +142,14 @@ function parentBinding(
 ): NoteBinding | undefined {
 	const foreign = bindings.filter((candidate) => !sameOwner(candidate.owner, binding.owner));
 	if (parentHeader?.id === undefined || parentHeader.timestamp === undefined) {
-		return foreign.findLast((candidate) => candidate.root === binding.root) ?? foreign.at(-1);
+		return (
+			foreign.findLast((candidate) => samePath(candidate.root, binding.root)) ??
+			foreign.at(-1)
+		);
 	}
 	const parentOwner = { id: parentHeader.id, timestamp: parentHeader.timestamp };
 	const owned = foreign.filter((candidate) => sameOwner(candidate.owner, parentOwner));
-	return owned.findLast((candidate) => candidate.root === binding.root) ?? owned.at(-1);
+	return owned.findLast((candidate) => samePath(candidate.root, binding.root)) ?? owned.at(-1);
 }
 type BindingSeeds = {
 	readonly seeds: readonly NoteSeed[];
@@ -192,8 +197,8 @@ function provenanceIndex(
 		seedsByBinding.set(binding, bindingSeeds(binding, entries, records));
 	}
 	const seenScopes = new Set<string>();
-	const uniqueBindings = bindings.filter((binding) => {
-		const key = scopeLookupKey(binding);
+	const uniqueScopes = scopesOf(bindings).filter((scope) => {
+		const key = scopeLookupKey(scope);
 		if (seenScopes.has(key)) {
 			return false;
 		}
@@ -203,7 +208,7 @@ function provenanceIndex(
 	return {
 		bindings,
 		records,
-		resolvedScopes: resolveNoteScopes(uniqueBindings),
+		resolvedScopes: resolveNoteScopes(uniqueScopes),
 		bindingsByScope,
 		seedsByBinding,
 	};
@@ -213,12 +218,21 @@ function hasReferencedTarget(
 	path: string,
 	includeDirectories: boolean,
 	paths?: Map<string, string>,
-): boolean {
-	const info = statSync(notePath(current, path, paths), { throwIfNoEntry: false });
-	if (info === undefined) {
-		return false;
+): boolean | undefined {
+	try {
+		const info = statSync(notePath(current, path, paths), { throwIfNoEntry: false });
+		return info?.isFile() === true || (includeDirectories && info?.isDirectory() === true);
+	} catch (error) {
+		if (error instanceof NoteAliasEscape) {
+			// An escaping alias occupies the parent path; do not reveal an older version.
+			return undefined;
+		}
+		throw error;
 	}
-	return info.isFile() || (includeDirectories && info.isDirectory());
+}
+function unavailableReference(error: unknown): boolean {
+	const code = errorCode(error);
+	return code === "ELOOP" || code === "EACCES" || code === "EPERM";
 }
 export function createReferenceResolver(
 	entries: readonly EntryLike[],
@@ -275,11 +289,21 @@ export function createReferenceResolver(
 		while (source !== null) {
 			const current: NoteScope = source;
 			const directory = scopeDirectory(current);
-			if (visited.has(directory)) {
+			const key = pathComparisonKey(directory);
+			if (visited.has(key)) {
 				throw new Error(`Cyclic note provenance at ${directory}.`);
 			}
-			visited.add(directory);
-			if (hasReferencedTarget(current, path, options.includeDirectories === true, paths)) {
+			visited.add(key);
+			const available = hasReferencedTarget(
+				current,
+				path,
+				options.includeDirectories === true,
+				paths,
+			);
+			if (available === undefined) {
+				return;
+			}
+			if (available) {
 				return addressIn(current, path);
 			}
 			// A manifest includes later adoptions; the journal includes later writes and deletions.
@@ -298,9 +322,43 @@ export function createReferenceResolver(
 	};
 	return { resolve: resolveAddress };
 }
+function provenanceRoots(scope: NoteScope, index: ProvenanceIndex): ReadonlyMap<string, number> {
+	const roots = new Map<string, number>();
+	const seen = new Set<string>();
+	let current: NoteScope | null = scope;
+	while (current !== null) {
+		const key = scopeLookupKey(current);
+		if (seen.has(key)) {
+			break;
+		}
+		seen.add(key);
+		const root = pathComparisonKey(current.root);
+		if (!roots.has(root)) {
+			roots.set(root, roots.size);
+		}
+		const binding: NoteBinding | undefined = index.bindingsByScope.get(key);
+		current = binding?.kind === "fork" ? binding.source : null;
+	}
+	return roots;
+}
+function touchedAddress(
+	absolute: string,
+	scopes: readonly ResolvedNoteScope[],
+): NoteAddress | undefined {
+	try {
+		return addressOfResolved(absolute, scopes);
+	} catch (error) {
+		if (!unavailableReference(error)) {
+			throw error;
+		}
+		return addressOfResolved(absolute, scopes, resolve(absolute));
+	}
+}
 function touchedCandidates(
 	evidence: ReturnType<typeof sessionNoteTouches>,
 	index: ProvenanceIndex,
+	scope: NoteScope,
+	roots: ReadonlyMap<string, number>,
 ): Map<string, Candidate> {
 	const selected = new Map<string, Candidate>();
 	for (const touch of evidence.touches) {
@@ -309,20 +367,30 @@ function touchedCandidates(
 			(evidence.defaultDir === undefined
 				? undefined
 				: join(evidence.defaultDir, touch.notePath));
-		const address =
-			absolute === undefined ? undefined : addressOfResolved(absolute, index.resolvedScopes);
+		if (absolute === undefined) {
+			continue;
+		}
+		const address = touchedAddress(absolute, index.resolvedScopes);
 		if (address === undefined) {
+			continue;
+		}
+		const rank = roots.get(pathComparisonKey(address.root));
+		const key = candidateKey(address.path, scope.root);
+		const prior = selected.get(key);
+		// A later ancestor touch must not undo a closer project's tombstone.
+		if (rank === undefined || (prior !== undefined && prior.rank < rank)) {
 			continue;
 		}
 		const owner = index.bindingsByScope.get(scopeLookupKey(address));
 		const seeds = owner === undefined ? undefined : index.seedsByBinding.get(owner);
 		const lineage = seeds?.byPath.get(seeds.keyOf(address.path))?.lineage ?? address;
-		selected.set(candidateKey(address.path, address.root), {
+		selected.set(key, {
 			path: address.path,
 			source: address,
 			lineage,
 			anchors: [touch.receiptId ?? touch.entryId],
 			cleared: touch.kind === "clear",
+			rank,
 		});
 	}
 	return selected;
@@ -331,6 +399,7 @@ function seedCandidates(
 	manager: NotesManager,
 	allEntries: readonly EntryLike[],
 	index: ProvenanceIndex,
+	scope: NoteScope,
 ): Candidate[] {
 	const evidence = sessionNoteTouches({
 		branch: sessionBranchMetadata(manager),
@@ -339,19 +408,29 @@ function seedCandidates(
 		projected: manager.buildSessionProjection().entries,
 		retained: new Set(),
 	});
-	const selected = touchedCandidates(evidence, index);
+	const roots = provenanceRoots(scope, index);
+	const selected = touchedCandidates(evidence, index, scope, roots);
 	for (const binding of index.bindings) {
+		const rank = roots.get(pathComparisonKey(binding.root));
+		if (rank === undefined) {
+			continue;
+		}
 		const seeds = index.seedsByBinding.get(binding);
 		if (seeds === undefined) {
 			continue;
 		}
 		for (const seed of seeds.seeds) {
-			const key = candidateKey(seed.path, binding.root);
-			if (!selected.has(key) && seed.anchors.some((id) => evidence.visibleIds.has(id))) {
+			const key = candidateKey(seed.path, scope.root);
+			const prior = selected.get(key);
+			if (
+				(prior === undefined || prior.rank > rank) &&
+				seed.anchors.some((id) => evidence.visibleIds.has(id))
+			) {
 				selected.set(key, {
 					...seed,
 					source: addressIn(binding, seed.path),
 					cleared: false,
+					rank,
 				});
 			}
 		}
@@ -397,17 +476,26 @@ async function forkBinding(
 		binding,
 		source.entries.find((entry) => entry.type === "session"),
 	);
-	const candidates = seedCandidates(manager, entries, index);
+	const candidates = seedCandidates(manager, entries, index, scope ?? binding);
 	const resolver = createReferenceResolver(entries, {
 		bindings,
 		records: index.records,
 	});
 	const files: SnapshotNote[] = [];
 	const absent: string[] = [];
-	const addressed = await mapBatch(candidates, async (candidate) => ({
-		candidate,
-		address: await resolver.resolve(scope ?? candidate.source, candidate.path),
-	}));
+	const addressed = await mapBatch(candidates, async (candidate) => {
+		try {
+			return {
+				candidate,
+				address: await resolver.resolve(scope ?? candidate.source, candidate.path),
+			};
+		} catch (error) {
+			if (!unavailableReference(error)) {
+				throw error;
+			}
+			return { candidate, address: undefined };
+		}
+	});
 	for (const { candidate, address } of addressed) {
 		// Resolve against the immediate parent's files, not a historical ancestor's version.
 		// A missing source note is not copied; a known source scope still resolves it later.
@@ -447,7 +535,7 @@ export async function loadNotesBinding(
 		throw new Error("Invalid session timestamp for notes ownership.");
 	}
 	const own = journal.bindings.findLast(
-		(binding) => sameOwner(binding.owner, owner) && binding.root === root,
+		(binding) => sameOwner(binding.owner, owner) && samePath(binding.root, root),
 	);
 	if (own !== undefined) {
 		return {

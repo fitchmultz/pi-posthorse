@@ -8,6 +8,8 @@ import {
 	canonicalPath,
 	forksDirectory,
 	inside,
+	isCaseInsensitiveNotesRoot,
+	noteOwnershipKey,
 	notePath,
 	scopeDirectory,
 	type NoteIdentity,
@@ -69,45 +71,58 @@ class ScopeInventory {
 	readonly #directories = new Map<string, Directory>();
 	readonly #files = new Map<string, NoteFile>();
 	readonly #listings = new BoundedCache<string, Listing>({ maxEntries: 64 });
+	readonly #caseInsensitive: boolean;
+
+	constructor(caseInsensitive: boolean) {
+		this.#caseInsensitive = caseInsensitive;
+	}
+
+	#key(path: string): string {
+		return noteOwnershipKey(path, this.#caseInsensitive);
+	}
 
 	// A recorded edit must replace even a file whose filesystem timestamps did not tick.
 	// Ancestor views compare their ordered leaves, including this new object, on the next walk.
-	invalidate(root: string, path: string): void {
-		if (this.#files.delete(path)) {
+	invalidate(root: string, path: string, deleted: boolean): void {
+		const known = this.#files.delete(this.#key(path));
+		if (known && !deleted) {
 			return;
 		}
 		// An unlisted leaf may have created several missing directories. Refresh the
 		// first cached parent even on filesystems with coarse directory timestamps.
 		let refreshNames = true;
 		for (let parent = dirname(path); ; parent = dirname(parent)) {
-			this.#listings.delete(parent);
-			const directory = this.#directories.get(parent);
+			const key = this.#key(parent);
+			this.#listings.delete(key);
+			const directory = this.#directories.get(key);
 			if (refreshNames && directory !== undefined) {
 				directory.identity = undefined;
 				refreshNames = false;
 			}
-			if (parent === root || parent === dirname(parent)) {
+			if (key === this.#key(root) || parent === dirname(parent)) {
 				break;
 			}
 		}
 	}
 
 	file(path: string, info: NoteIdentity): NoteFile {
-		const prior = this.#files.get(path);
-		if (prior !== undefined && matchesStat(prior, info)) {
+		const key = this.#key(path);
+		const prior = this.#files.get(key);
+		if (prior?.path === path && matchesStat(prior, info)) {
 			return prior;
 		}
 		const file = { path, ...fileIdentity(info) };
-		this.#files.set(path, file);
+		this.#files.set(key, file);
 		return file;
 	}
 
 	remove(path: string): void {
-		this.#files.delete(path);
-		this.#listings.delete(path);
-		const directory = this.#directories.get(path);
+		const key = this.#key(path);
+		this.#files.delete(key);
+		this.#listings.delete(key);
+		const directory = this.#directories.get(key);
 		if (directory !== undefined) {
-			this.#directories.delete(path);
+			this.#directories.delete(key);
 			for (const entry of directory.entries) {
 				this.remove(entry.path);
 			}
@@ -115,7 +130,8 @@ class ScopeInventory {
 	}
 
 	async entries(directory: string, info: NoteIdentity): Promise<readonly Entry[]> {
-		const prior = this.#directories.get(directory);
+		const key = this.#key(directory);
+		const prior = this.#directories.get(key);
 		if (prior?.identity !== undefined && matchesStat(prior.identity, info)) {
 			return prior.entries;
 		}
@@ -128,26 +144,26 @@ class ScopeInventory {
 				folder: entry.isDirectory(),
 			}));
 		if (prior !== undefined) {
-			const current = new Set(entries.map((entry) => entry.path));
+			const current = new Set(entries.map((entry) => this.#key(entry.path)));
 			for (const entry of prior.entries) {
-				if (!current.has(entry.path)) {
+				if (!current.has(this.#key(entry.path))) {
 					this.remove(entry.path);
 				}
 			}
 		}
-		this.#directories.set(directory, { identity: fileIdentity(info), entries });
+		this.#directories.set(key, { identity: fileIdentity(info), entries });
 		return entries;
 	}
 
 	/** With no links or name changes we can batch stats across folder boundaries. */
 	async revalidate(target: string, signal: AbortSignal | undefined) {
-		const prior = this.#listings.get(target);
+		const prior = this.#listings.get(this.#key(target));
 		if (prior === undefined || !(await validate(prior.directories, signal, matchesStat))) {
 			return;
 		}
 		let changed: NoteFile[] | undefined;
 		const complete = await validate(prior.ordered, signal, (file, info, index) => {
-			if (info.isDirectory()) {
+			if (!info.isFile()) {
 				return false;
 			}
 			const current = this.file(file.path, info);
@@ -177,12 +193,14 @@ class ScopeInventory {
 			directories.length > 0 &&
 			directories.every(
 				({ path }) =>
-					this.#directories.get(path)?.entries.every((entry) => !entry.alias) === true,
+					this.#directories
+						.get(this.#key(path))
+						?.entries.every((entry) => !entry.alias) === true,
 			)
 		) {
-			this.#listings.set(target, { ordered, sorted, directories });
+			this.#listings.set(this.#key(target), { ordered, sorted, directories });
 		} else {
-			this.#listings.delete(target);
+			this.#listings.delete(this.#key(target));
 		}
 		return sorted;
 	}
@@ -252,7 +270,7 @@ async function visit(entries: readonly Entry[], state: WalkState): Promise<void>
 			} else if (current.isDirectory()) {
 				await walk(entry.path, current, state);
 				break;
-			} else if (!entry.alias || visibleAlias(entry.path, state)) {
+			} else if (current.isFile() && (!entry.alias || visibleAlias(entry.path, state))) {
 				state.files.push(state.cache.file(entry.path, current));
 			}
 		}
@@ -267,9 +285,10 @@ function visibleAlias(path: string, state: WalkState): boolean {
 export class NoteInventory {
 	readonly #scopes = new BoundedCache<string, ScopeInventory>({ maxEntries: 64 });
 
-	invalidate(scope: NoteScope, relative: string): void {
+	invalidate(scope: NoteScope, relative: string, deleted: boolean): void {
 		const directory = scopeDirectory(scope);
-		this.#scopes.get(directory)?.invalidate(directory, join(directory, relative));
+		const key = noteOwnershipKey(directory, isCaseInsensitiveNotesRoot(scope.root));
+		this.#scopes.get(key)?.invalidate(directory, join(directory, relative), deleted);
 	}
 
 	async under(
@@ -287,8 +306,10 @@ export class NoteInventory {
 		if (isHiddenNoteName(basename(target))) {
 			return [];
 		}
-		const cache = this.#scopes.get(directory) ?? new ScopeInventory();
-		this.#scopes.set(directory, cache);
+		const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
+		const key = noteOwnershipKey(directory, caseInsensitive);
+		const cache = this.#scopes.get(key) ?? new ScopeInventory(caseInsensitive);
+		this.#scopes.set(key, cache);
 		const cached = await cache.revalidate(target, options.signal);
 		if (cached !== undefined) {
 			return cached;
@@ -300,7 +321,7 @@ export class NoteInventory {
 			return [];
 		}
 		if (!info.isDirectory()) {
-			return isHiddenNoteName(basename(canonicalPath(target)))
+			return !info.isFile() || isHiddenNoteName(basename(canonicalPath(target)))
 				? []
 				: [cache.file(target, info)];
 		}

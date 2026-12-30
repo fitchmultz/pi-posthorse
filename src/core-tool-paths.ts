@@ -1,7 +1,7 @@
 import { access, lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, normalize, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createLsTool } from "@earendil-works/pi-coding-agent";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
 import { normalizeWindowsShellPath, platformPath } from "./paths.ts";
@@ -35,6 +35,16 @@ const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu;
 export function legacySpelling(path: string): string {
 	return path.replace(UNICODE_SPACES, " ").replace(/^@/u, "");
 }
+function localFileURLPath(path: string, platform: NodeJS.Platform): string | undefined {
+	try {
+		const url = new URL(path);
+		return url.hostname === ""
+			? fileURLToPath(url, { windows: platform === "win32" })
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
 export function normalizeCoreToolPath(
 	path: string,
 	platform: NodeJS.Platform = process.platform,
@@ -48,7 +58,7 @@ export function normalizeCoreToolPath(
 		return platformPath(platform).join(home, normalized.slice(2));
 	}
 	return normalized.startsWith("file://")
-		? fileURLToPath(normalized, { windows: platform === "win32" })
+		? (localFileURLPath(normalized, platform) ?? path)
 		: normalized;
 }
 
@@ -73,23 +83,33 @@ export function corePathCandidates(
 	path: string,
 	place: (spelling: string) => string,
 	mode: CorePathMode,
+	platform: NodeJS.Platform = process.platform,
 ): readonly [string, ...string[]] {
+	const raw = mode === "legacy" ? legacySpelling(path) : path;
+	const target = place(raw);
+	const url = raw.startsWith("file://");
+	const spelling = url ? localFileURLPath(raw, platform) : raw;
+	if (spelling === undefined) {
+		return [target];
+	}
 	if (mode === "legacy") {
-		const target = place(legacySpelling(path));
 		return tool === "read" ? spellings(target, variants(target)) : [target];
 	}
-	const target = place(path);
 	if (tool === "write") {
 		return [target];
 	}
 	// Vary the argument, never cwd or the expanded home directory. Decode file URLs first.
-	const spelling = path.startsWith("file://") ? fileURLToPath(path) : path;
 	const forms = new Set([
 		...variants(spelling),
 		...variants(spelling.replace(UNICODE_SPACES, " ")),
 	]);
 	forms.delete(spelling);
-	return spellings(target, [...forms].map(place));
+	return spellings(
+		target,
+		[...forms].map((form) =>
+			place(url ? pathToFileURL(form, { windows: platform === "win32" }).href : form),
+		),
+	);
 }
 
 export async function firstExisting(
@@ -135,11 +155,10 @@ export function replayTarget(
 
 /** Unmarked native receipts predate literal paths. Never probe the current filesystem on replay. */
 export function legacyCorePath(path: string): string | undefined {
-	try {
-		return normalizeCoreToolPath(legacySpelling(path));
-	} catch {
-		return undefined;
-	}
+	const spelling = legacySpelling(path);
+	return spelling.startsWith("file://")
+		? localFileURLPath(spelling, process.platform)
+		: normalizeCoreToolPath(spelling);
 }
 
 export const FILE_TARGET = "posthorse-file-target";

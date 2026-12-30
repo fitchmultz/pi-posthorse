@@ -19,18 +19,21 @@ import {
 import {
 	hasWindowsDrivePrefix,
 	isFullyQualifiedWindowsPath,
+	pathComparisonKey,
 	platformPath,
 	samePlatformText,
 } from "./paths.ts";
 import {
 	addressOfResolved,
 	canonicalPath,
+	isCaseInsensitiveNotesRoot,
+	noteMutationTarget,
 	resolveNoteScopes,
 	sameScope,
 	type NoteAddress,
 	type NoteTouchRecord,
 } from "./note-scopes.ts";
-import { mapBatch } from "./note-snapshots.ts";
+import { mapBatch, withNoteMutationClaim } from "./note-snapshots.ts";
 import { noteOperations, verifiedNoteOperations, type NoteOperation } from "./note-tool-effects.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 
@@ -63,7 +66,7 @@ export function isAbsoluteToolPath(
 ): boolean {
 	return platformPath(platform).isAbsolute(normalizeGuardedToolPath(tool, path, platform, home));
 }
-export type GuardPathOptions = {
+type GuardPathOptions = {
 	readonly platform?: NodeJS.Platform;
 	readonly processCwd?: string;
 	readonly home?: string;
@@ -118,12 +121,13 @@ type CapturedCall = {
 function forkScopeDirectory(root: string, canonicalTarget: string): string | undefined {
 	const parts = relative(root, canonicalTarget).split(sep);
 	const [forksDir, forkName, notesDirName] = parts;
+	const platform = isCaseInsensitiveNotesRoot(root) ? "win32" : process.platform;
 	return parts.length >= 4 &&
 		forksDir !== undefined &&
 		forkName !== undefined &&
 		notesDirName !== undefined &&
-		samePlatformText(forksDir, ".forks") &&
-		samePlatformText(notesDirName, "notes")
+		samePlatformText(forksDir, ".forks", platform) &&
+		samePlatformText(notesDirName, "notes", platform)
 		? join(root, ".forks", forkName, "notes")
 		: undefined;
 }
@@ -149,11 +153,21 @@ async function noteAddress(
 	if (ancestor !== undefined) {
 		return ancestor;
 	}
-	for (const { scope } of [...session.resolvedScopes, ...resolvedAncestors]) {
-		const selector = forkScopeDirectory(scope.root, canonicalTarget);
+	const roots = new Set<string>();
+	for (const { canonicalRoot } of [...session.resolvedScopes, ...resolvedAncestors]) {
+		const key = pathComparisonKey(canonicalRoot);
+		if (roots.has(key)) {
+			continue;
+		}
+		roots.add(key);
+		const selector = forkScopeDirectory(canonicalRoot, canonicalTarget);
 		if (selector !== undefined) {
-			const selected = await session.selectScope(selector);
-			return addressOfResolved(path, resolveNoteScopes([selected]), canonicalTarget);
+			try {
+				const selected = await session.selectScope(selector);
+				return addressOfResolved(path, resolveNoteScopes([selected]), canonicalTarget);
+			} catch {
+				continue;
+			}
 		}
 	}
 	return;
@@ -179,8 +193,13 @@ async function prepareOperation(
 	if (existingEdit(tool, operation)) {
 		const access = await session.access(address.path, { includeDirectories: false });
 		if (access.kind === "inherited") {
-			await withFileMutationQueue(path, () => session.adopt(address.path, call));
 			await session.prepareWrite();
+			const { targetHash } = noteMutationTarget(session.binding, address.path);
+			await withFileMutationQueue(path, () =>
+				withNoteMutationClaim(session.binding, targetHash, path, async () => {
+					await session.adopt(address.path, call);
+				}),
+			);
 			return true;
 		}
 	}

@@ -30,7 +30,7 @@ export type NotesRecovery = NoteJournal & {
 		| undefined;
 };
 
-export type NoteEvidence = {
+type NoteEvidence = {
 	/** Active branch in native journal order; later edits and receipts supersede earlier ones. */
 	readonly branch: readonly EntryLike[];
 	/** Keep each source journal's effect order when combining durable provenance. */
