@@ -38,6 +38,13 @@ const EXPECTED_RELEASE_CI_INPUTS = {
 	"fork-ref": "${{ needs.plan.outputs.fork-ref }}",
 } as const;
 
+const EXPECTED_LOCKFILE_JQ_COMMAND =
+	'jq -e \'(.packages | type == "object" and length > 1) and all(.packages | to_entries[] | select(.key != "") | .value; (.resolved | type == "string" and startswith("https://registry.npmjs.org/")) and (.integrity | type == "string" and startswith("sha512-")))\' package-lock.json';
+const EXPECTED_OBSERVATION_JQ_COMMAND =
+	'jq -e \'def names: map(if type == "string" then . else .name end); [.hosts.official.observation, .hosts.fork.observation] | all((["new_context","get_context_remaining","notes","history"] - (.tools | names) == []) and (["new-context","rollover"] - (.commands | names) == []))\' "$RUNNER_TEMP/npm-candidate/release.json"';
+const EXPECTED_QUALIFY_BIND_COMMAND =
+	'node automation/scripts/npm-release.mjs qualify --artifact "$RUNNER_TEMP/npm-candidate" --fork "$RUNNER_TEMP/fork-package" --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF" --output "$RUNNER_TEMP/npm-release-qualification"';
+
 const EXPECTED_QUALIFICATION_IF =
 	"!cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.coverage.result == 'success' && needs.plan.outputs.release == 'true' && (needs.checks.result == 'success' || (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))";
 
@@ -97,7 +104,12 @@ function normalizedActiveRun(run: unknown): string {
 		.map((line) => line.replace(/#.*$/u, "").trim())
 		.filter((line) => line.length > 0)
 		.join(" ")
+		.replace(/\\\s+/gu, " ")
 		.replace(/\s+/gu, " ")
+		.replace(/'([^']*)'/gu, (_match, inner: string) => {
+			const compact = inner.trim().replace(/\(\s+/gu, "(").replace(/\s+\)/gu, ")");
+			return `'${compact}'`;
+		})
 		.trim();
 }
 function timeoutProblems(job: unknown, path: string): string[] {
@@ -285,14 +297,7 @@ function controlsScopeStepProblems(qualitySteps: readonly unknown[]): string[] {
 	return problems;
 }
 function isLockfileRegistryStep(step: unknown): boolean {
-	const active = normalizedActiveRun(field(step, "run"));
-	return (
-		/^jq -e '.*' package-lock\.json$/u.test(active) &&
-		active.includes('type == "object" and length > 1') &&
-		active.includes('select(.key != "")') &&
-		active.includes('startswith("https://registry.npmjs.org/")') &&
-		active.includes('startswith("sha512-")')
-	);
+	return normalizedActiveRun(field(step, "run")) === EXPECTED_LOCKFILE_JQ_COMMAND;
 }
 function lockfileStepProblems(qualitySteps: readonly unknown[]): string[] {
 	const lockSteps = qualitySteps.filter(isLockfileRegistryStep);
@@ -431,36 +436,10 @@ function hasDownloadArtifact(steps: readonly unknown[], name: string): boolean {
 	});
 }
 function isObservationStep(step: unknown): boolean {
-	const active = normalizedActiveRun(field(step, "run"));
-	return (
-		active.startsWith("jq -e '") &&
-		[
-			".hosts.official.observation",
-			".hosts.fork.observation",
-			"new_context",
-			"get_context_remaining",
-			"notes",
-			"history",
-			"new-context",
-			"rollover",
-			'"$RUNNER_TEMP/npm-candidate/release.json"',
-		].every((token) => active.includes(token))
-	);
+	return normalizedActiveRun(field(step, "run")) === EXPECTED_OBSERVATION_JQ_COMMAND;
 }
 function isQualifyBindStep(step: unknown): boolean {
-	const active = normalizedActiveRun(field(step, "run"));
-	return (
-		active.startsWith("node automation/scripts/npm-release.mjs qualify ") &&
-		[
-			'--artifact "$RUNNER_TEMP/npm-candidate"',
-			'--fork "$RUNNER_TEMP/fork-package"',
-			'--source-ref "$SOURCE_REF"',
-			'--release-source "$RELEASE_SOURCE"',
-			'--official-version "$OFFICIAL_VERSION"',
-			'--fork-ref "$FORK_REF"',
-			'--output "$RUNNER_TEMP/npm-release-qualification"',
-		].every((token) => active.includes(token))
-	);
+	return normalizedActiveRun(field(step, "run")) === EXPECTED_QUALIFY_BIND_COMMAND;
 }
 function releaseQualificationStepsProblems(steps: readonly unknown[], path: string): string[] {
 	const problems: string[] = [];

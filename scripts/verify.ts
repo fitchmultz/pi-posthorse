@@ -25,30 +25,75 @@ function getReceivedSignal(): NodeJS.Signals | undefined {
 	return receivedSignal;
 }
 
-function terminateChild(child: ChildProcess, signal: NodeJS.Signals): void {
-	if (child.exitCode !== null || child.signalCode !== null) {
+function isProcessGroupAlive(pid: number): boolean {
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return !(
+			typeof error === "object" &&
+			error !== null &&
+			"code" in error &&
+			error.code === "ESRCH"
+		);
+	}
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolveSleep) => {
+		setTimeout(resolveSleep, ms);
+	});
+}
+
+async function reapProcessGroup(pid: number, signal: NodeJS.Signals): Promise<void> {
+	if (process.platform === "win32" || !isProcessGroupAlive(pid)) {
 		return;
 	}
+	try {
+		process.kill(-pid, signal);
+	} catch {
+		// Group may have exited between check and signal.
+	}
+	for (let attempt = 0; attempt < 8 && isProcessGroupAlive(pid); attempt++) {
+		await sleep(25);
+	}
+	if (isProcessGroupAlive(pid)) {
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			// Group may have exited just before SIGKILL.
+		}
+		for (let attempt = 0; attempt < 20 && isProcessGroupAlive(pid); attempt++) {
+			await sleep(25);
+		}
+	}
+}
+
+function terminateChild(child: ChildProcess, signal: NodeJS.Signals): void {
 	const pid = child.pid;
 	if (pid !== undefined && process.platform !== "win32") {
-		try {
-			process.kill(-pid, signal);
-		} catch {
-			// Process group may already be gone.
-		}
-		const timer = setTimeout(() => {
-			if (child.exitCode === null && child.signalCode === null) {
-				try {
-					process.kill(-pid, "SIGKILL");
-				} catch {
-					// Already exited.
-				}
+		if (isProcessGroupAlive(pid)) {
+			try {
+				process.kill(-pid, signal);
+			} catch {
+				// Process group may already be gone.
 			}
-		}, 150);
-		timer.unref();
+			const timer = setTimeout(() => {
+				if (isProcessGroupAlive(pid)) {
+					try {
+						process.kill(-pid, "SIGKILL");
+					} catch {
+						// Already exited.
+					}
+				}
+			}, 150);
+			timer.unref();
+		}
 		return;
 	}
-	child.kill(signal);
+	if (child.exitCode === null && child.signalCode === null) {
+		child.kill(signal);
+	}
 }
 
 function forwardSignal(signal: NodeJS.Signals): void {
@@ -83,6 +128,21 @@ function runGate(npmCli: string, gate: string): Promise<GateResult> {
 			finish({ status: null, signal: null, error });
 		});
 		child.on("close", (status, signal) => {
+			const pid = child.pid;
+			const interrupted = getReceivedSignal();
+			const shouldReap =
+				pid !== undefined &&
+				process.platform !== "win32" &&
+				(interrupted !== undefined ||
+					signal !== null ||
+					(status !== null && status >= 129 && status <= 159));
+			if (shouldReap) {
+				void reapProcessGroup(pid, interrupted ?? signal ?? "SIGTERM").then(
+					() => finish({ status, signal, error: undefined }),
+					() => finish({ status, signal, error: undefined }),
+				);
+				return;
+			}
 			finish({ status, signal, error: undefined });
 		});
 	});

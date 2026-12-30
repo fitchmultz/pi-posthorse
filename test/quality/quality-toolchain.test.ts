@@ -1010,6 +1010,21 @@ if (gate === "sigterm") {
 	writeFileSync(${JSON.stringify(grandchildPath)}, String(grand.pid));
 	process.kill(process.ppid, "SIGTERM");
 	setTimeout(() => {}, 30_000);
+} else if (gate === "kill-parent-trap") {
+	writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+	const grand = spawn(
+		process.execPath,
+		["-e", "process.on('SIGTERM', () => {}); console.log('ready'); setTimeout(() => {}, 30_000)"],
+		{ stdio: ["ignore", "pipe", "ignore"] },
+	);
+	writeFileSync(${JSON.stringify(grandchildPath)}, String(grand.pid));
+	grand.stdout.once("data", () => {
+		process.on("SIGTERM", () => {
+			process.exit(143);
+		});
+		process.kill(process.ppid, "SIGTERM");
+	});
+	setTimeout(() => {}, 30_000);
 } else if (gate === "fail") {
 	process.exit(1);
 }
@@ -1088,6 +1103,27 @@ if (gate === "sigterm") {
 			assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
 			assert.throws(() => process.kill(grandPid, 0), { code: "ESRCH" });
 			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["kill-parent"]);
+		},
+	);
+
+	await t.test(
+		"escalates to SIGKILL for SIGTERM-trapping grandchildren even after the gate leader exits",
+		{ skip: process.platform === "win32" },
+		() => {
+			writeFileSync(logPath, "");
+			const result = spawnSync(
+				process.execPath,
+				[join(repository, "scripts/verify.ts"), "kill-parent-trap", "after"],
+				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
+			);
+			assert.equal(result.status, 143);
+			const childPid = Number(readFileSync(pidPath, "utf8"));
+			const grandPid = Number(readFileSync(grandchildPath, "utf8"));
+			assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+			assert.throws(() => process.kill(grandPid, 0), { code: "ESRCH" });
+			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), [
+				"kill-parent-trap",
+			]);
 		},
 	);
 });

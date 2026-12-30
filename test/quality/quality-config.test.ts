@@ -28,6 +28,10 @@ const CANONICAL_QUALIFICATION_IF =
 	"!cancelled() && needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.coverage.result == 'success' && needs.plan.outputs.release == 'true' && (needs.checks.result == 'success' || (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))";
 const LOCKFILE_JQ_RUN =
 	'jq -e \'(.packages | type == "object" and length > 1) and all(.packages | to_entries[] | select(.key != "") | .value; (.resolved | type == "string" and startswith("https://registry.npmjs.org/")) and (.integrity | type == "string" and startswith("sha512-")))\' package-lock.json';
+const OBSERVATION_JQ_RUN =
+	'jq -e \'def names: map(if type == "string" then . else .name end); [.hosts.official.observation, .hosts.fork.observation] | all((["new_context","get_context_remaining","notes","history"] - (.tools | names) == []) and (["new-context","rollover"] - (.commands | names) == []))\' "$RUNNER_TEMP/npm-candidate/release.json"';
+const QUALIFY_BIND_RUN =
+	'node automation/scripts/npm-release.mjs qualify --artifact "$RUNNER_TEMP/npm-candidate" --fork "$RUNNER_TEMP/fork-package" --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF" --output "$RUNNER_TEMP/npm-release-qualification"';
 
 function configurationFixture() {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-config-"));
@@ -147,7 +151,7 @@ function configurationFixture() {
 							},
 						},
 						{
-							run: 'jq -e \'[.hosts.official.observation, .hosts.fork.observation] | all(["new_context","get_context_remaining","notes","history"] and ["new-context","rollover"])\' "$RUNNER_TEMP/npm-candidate/release.json"',
+							run: OBSERVATION_JQ_RUN,
 						},
 						{
 							env: {
@@ -156,7 +160,7 @@ function configurationFixture() {
 								OFFICIAL_VERSION: "${{ needs.plan.outputs.official-version }}",
 								FORK_REF: "${{ needs.plan.outputs.fork-ref }}",
 							},
-							run: 'node automation/scripts/npm-release.mjs qualify --artifact "$RUNNER_TEMP/npm-candidate" --fork "$RUNNER_TEMP/fork-package" --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF" --output "$RUNNER_TEMP/npm-release-qualification"',
+							run: QUALIFY_BIND_RUN,
 						},
 						{
 							uses: `actions/upload-artifact@${PINNED_REF}`,
@@ -956,6 +960,39 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 					["jobs", "quality", "steps", 2, "run"],
 					`echo "${LOCKFILE_JQ_RUN}"`,
 					/lockfile jq registry and sha512 integrity check step/u,
+				],
+				[
+					QUALIFICATION,
+					["jobs", "quality", "steps", 2, "run"],
+					`${LOCKFILE_JQ_RUN} || true`,
+					/lockfile jq registry and sha512 integrity check step/u,
+				],
+				[
+					QUALIFICATION,
+					["jobs", "quality", "steps", 2, "run"],
+					LOCKFILE_JQ_RUN.replace(
+						"))' package-lock.json",
+						") or true)' package-lock.json",
+					),
+					/lockfile jq registry and sha512 integrity check step/u,
+				],
+				[
+					RELEASE,
+					["jobs", "qualification", "steps", 3, "run"],
+					`${OBSERVATION_JQ_RUN} || true`,
+					/jq exact-tarball observation check step/u,
+				],
+				[
+					RELEASE,
+					["jobs", "qualification", "steps", 3, "run"],
+					OBSERVATION_JQ_RUN.replace("))' ", ") or true)' "),
+					/jq exact-tarball observation check step/u,
+				],
+				[
+					RELEASE,
+					["jobs", "qualification", "steps", 4, "run"],
+					`${QUALIFY_BIND_RUN} || true`,
+					/qualify bind step/u,
 				],
 			];
 			for (const [file, path, value, pattern] of cases) {

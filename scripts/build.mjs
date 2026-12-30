@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { constants } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { canonicalPath, isMainModule } from "./main-module.mjs";
@@ -198,7 +198,7 @@ async function reclaimStaleBuildDirs(root, outdir) {
 		const fullPath = join(root, name);
 		if (!existsSync(outdir)) {
 			try {
-				await rename(fullPath, outdir);
+				renameSync(fullPath, outdir);
 				continue;
 			} catch {
 				// Fall through to remove stale backup if another writer won outdir.
@@ -272,13 +272,39 @@ class BuildSignalError extends Error {
  * @param {string} staging
  * @param {string} outdir
  * @param {string} root
- * @param {(oldPath: string, newPath: string) => Promise<void>} renameDir
+ * @param {(oldPath: string, newPath: string) => void | Promise<void>} renameDir
  * @returns {Promise<void>}
  */
 async function swapDirectory(staging, outdir, root, renameDir) {
 	const backup = existsSync(outdir)
 		? join(root, `.dist-previous-${process.pid}-${Date.now()}`)
 		: undefined;
+	if (renameDir === renameSync) {
+		// Synchronous renames cannot yield to the event loop or JS signal handlers mid-swap.
+		if (backup !== undefined) {
+			renameSync(outdir, backup);
+		}
+		try {
+			renameSync(staging, outdir);
+		} catch (error) {
+			if (backup !== undefined) {
+				await recoverAfterSwapFailure(
+					backup,
+					outdir,
+					(oldPath, newPath) => {
+						renameSync(oldPath, newPath);
+						return Promise.resolve();
+					},
+					error,
+				);
+			}
+			throw error;
+		}
+		if (backup !== undefined) {
+			await rm(backup, RM_OPTIONS);
+		}
+		return;
+	}
 	let swapped = false;
 	/** @type {NodeJS.Signals | undefined} */
 	let interruptedSignal;
@@ -309,14 +335,16 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 	process.once("SIGTERM", onSignal);
 	try {
 		if (backup !== undefined) {
-			const backupRename = renameDir(outdir, backup);
-			backupRename.catch(() => {
-				// Ignored if interrupted by signal; handled by Promise.race below.
-			});
-			await Promise.race([backupRename, signalPromise]);
+			await Promise.resolve(renameDir(outdir, backup));
+			if (interruptedSignal !== undefined) {
+				if (!existsSync(outdir) && existsSync(backup)) {
+					renameSync(backup, outdir);
+				}
+				throw new BuildSignalError(interruptedSignal);
+			}
 		}
 		try {
-			const swapRename = renameDir(staging, outdir);
+			const swapRename = Promise.resolve(renameDir(staging, outdir));
 			swapRename.catch(() => {
 				// Ignored if interrupted by signal; handled by Promise.race below.
 			});
@@ -324,7 +352,14 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 			swapped = true;
 		} catch (error) {
 			if (backup !== undefined) {
-				await recoverAfterSwapFailure(backup, outdir, renameDir, error);
+				await recoverAfterSwapFailure(
+					backup,
+					outdir,
+					async (oldPath, newPath) => {
+						await renameDir(oldPath, newPath);
+					},
+					error,
+				);
 			}
 			throw error;
 		}
@@ -340,10 +375,14 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 /**
  * @param {Pick<typeof import("esbuild"), "build">} esbuild
  * @param {string} [root]
- * @param {(oldPath: string, newPath: string) => Promise<void>} [renameDir]
+ * @param {(oldPath: string, newPath: string) => void | Promise<void>} [renameDir]
  * @returns {Promise<void>}
  */
-export async function build(esbuild, root = join(import.meta.dirname, ".."), renameDir = rename) {
+export async function build(
+	esbuild,
+	root = join(import.meta.dirname, ".."),
+	renameDir = renameSync,
+) {
 	const outdir = join(root, "dist");
 	await reclaimStaleBuildDirs(root, outdir);
 	const { entryPoints, expectedOutputs } = readExportEntries(root);
