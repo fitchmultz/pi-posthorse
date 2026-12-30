@@ -28,7 +28,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("results_dir")
     args, arms, names = report_arms(parser)
-    main_run = re.compile(rf"^.+-({'|'.join(map(re.escape, arms))})-r\d$")
+    main_run = re.compile(rf"^.+-({'|'.join(map(re.escape, arms))})-r\d+$")
     folder = Path(args.results_dir)
     rows = [
         row
@@ -54,19 +54,19 @@ def main() -> None:
                 print(f"{label}: 0 sessions")
                 continue
             ends = [ending(row) for row in part]
-            share = statistics.mean(
-                1.0
-                if end == "finished"
-                else number(row["passed"]) / number(row["reference_passed"])
+            shares = [
+                1.0 if end == "finished" else number(row["passed"]) / reference
                 for row, end in zip(part, ends, strict=True)
-            )
+                if (reference := number(row.get("reference_passed") or 0)) > 0
+            ]
+            share = f"{100 * statistics.mean(shares):.1f}%" if shares else "-"
             print(
                 f"{label}: {len(part)} sessions; "
                 + ", ".join(
                     f"{end} {ends.count(end)}"
                     for end in ("finished", "time limit", "nudges used up")
                 )
-                + f"; minutes {statistics.mean(number(row['working_minutes']) for row in part):.1f}; tests passing at the end {100 * share:.1f}%;"
+                + f"; minutes {statistics.mean(number(row['working_minutes']) for row in part):.1f}; tests passing at the end {share};"
                 f" times the agent quit unfinished {sum(number(row['agent_stops']) for row in part)}"
             )
         ended = {as_text(row["run"]): ending(row) for row in mine}

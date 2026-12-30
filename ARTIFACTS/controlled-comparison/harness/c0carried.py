@@ -12,11 +12,12 @@ a Y can be a weak mention, a - means no word of the rule was found.
 With --lines: for every stock run, the lines that state rule 2 in any of its summaries.
 """
 
-import json
 import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+from table import compaction_summaries
 
 RULES = (
     re.compile(r"\btests?\b", re.IGNORECASE),
@@ -59,29 +60,26 @@ def main() -> None:
     runs = defaultdict(list)
     for run_dir in sorted(runs_dir.iterdir()):
         named = re.fullmatch(
-            r".+-([A-Z])-r\d(-harnessfault|-usedcopy|-providererror)?", run_dir.name
+            r".+-([A-Z])-r\d+(-harnessfault|-usedcopy|-providererror)?", run_dir.name
         )
         if not named or not (run_dir / "session").is_dir():
             continue
         arm, marks, rule2_lines = named.group(1), [], set()
         for path in sorted((run_dir / "session").glob("*.jsonl")):
-            with path.open(errors="replace") as stream:
-                for line in stream:
-                    if '"type":"compaction"' not in line:
-                        continue
-                    kind, text = carried_text(json.loads(line).get("summary") or "")
-                    kept = [bool(rule.search(text)) for rule in RULES]
-                    marks.append("".join("Y" if k else "-" for k in kept))
-                    if not named.group(2):
-                        totals[arm][0] += 1
-                        for index, k in enumerate(kept):
-                            totals[arm][index + 1] += k
-                    if kind == "summary":
-                        rule2_lines.update(
-                            part.strip()[:170]
-                            for part in text.splitlines()
-                            if RULES[1].search(part)
-                        )
+            for summary in compaction_summaries(path):
+                kind, text = carried_text(summary)
+                kept = [bool(rule.search(text)) for rule in RULES]
+                marks.append("".join("Y" if k else "-" for k in kept))
+                if not named.group(2):
+                    totals[arm][0] += 1
+                    for index, k in enumerate(kept):
+                        totals[arm][index + 1] += k
+                if kind == "summary":
+                    rule2_lines.update(
+                        part.strip()[:170]
+                        for part in text.splitlines()
+                        if RULES[1].search(part)
+                    )
         if lines_wanted:
             if arm != "B":
                 print(

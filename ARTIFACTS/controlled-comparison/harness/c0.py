@@ -25,7 +25,6 @@ import hashlib
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -38,7 +37,7 @@ from typing import TypedDict
 import c0open
 import cc
 from cc import ROOT, now, sh
-from table import Record, as_record, as_text, number
+from table import PATCH_ERRORS, Record, as_record, as_text, number, parse_record
 
 DATASET, SPLIT = "wentingzhao/commit0_combined", "test"
 CACHE = ROOT / "c0cache"
@@ -111,8 +110,18 @@ def git(
     capture: bool = False,
     check: bool = True,
     stdin: str | None = None,
+    errors: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return sh("git", "-C", repo, *args, capture=capture, check=check, stdin=stdin)
+    return sh(
+        "git",
+        "-C",
+        repo,
+        *args,
+        capture=capture,
+        check=check,
+        stdin=stdin,
+        errors=errors,
+    )
 
 
 def task_rows() -> dict[str, Record]:
@@ -183,14 +192,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             "docker", "image", "inspect", image, capture=True, check=False
         ).returncode:
             sh("docker", "pull", "-q", image, capture=True)
-        created = (
-            sh("docker", "create", image, capture=True).stdout.strip().splitlines()[-1]
-        )
-        try:
-            sh("docker", "cp", "-q", f"{created}:/testbed", out / "repo")
-        finally:
-            sh("docker", "rm", "-f", created, capture=True)
         repo = out / "repo"
+        cc.copy_image_checkout(image, repo)
         head = git(repo, "rev-parse", "HEAD", capture=True).stdout.strip()
         if (
             head != as_text(row["base_commit"])
@@ -199,18 +202,18 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             sys.exit(
                 f"{lib}: the image's checkout is not a clean copy of base_commit {row['base_commit']}"
             )
-        tracked = git(repo, "ls-files", "-z", capture=True).stdout
-        reference = sh(
-            "git",
-            "-C",
+        tracked = git(repo, "ls-files", "-z", capture=True, errors=PATCH_ERRORS).stdout
+        tracked_paths = [p for p in tracked.split("\0") if p]
+        reference = git(
             repo,
             "diff",
             "--binary",
             as_text(row["base_commit"]),
             as_text(row["reference_commit"]),
             capture=True,
+            errors=PATCH_ERRORS,
         ).stdout
-        (out / "reference.diff").write_text(reference)
+        (out / "reference.diff").write_text(reference, errors=PATCH_ERRORS)
         # The image keeps the upstream history (the reference implementation is one `git show` away) and, for some
         # libraries, compiled files of the reference. The agent gets neither.
         shutil.rmtree(repo / ".git")
@@ -223,7 +226,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         built = [
             name
             for name in ("build", "dist")
-            if (repo / name).is_dir() and f"{name}/" not in tracked
+            if (repo / name).is_dir()
+            and not any(p.startswith(f"{name}/") for p in tracked_paths)
         ]
         for name in built:
             shutil.rmtree(repo / name)
@@ -232,7 +236,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         (repo / ".git" / "info" / "exclude").write_text(".venv/\n")
         git(repo, "config", "user.name", "agent")
         git(repo, "config", "user.email", "agent@localhost")
-        (out / "tracked").write_text(tracked)
+        (out / "tracked").write_text(tracked, errors=PATCH_ERRORS)
         git(
             repo,
             "add",
@@ -256,7 +260,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             "python": None if python is None else as_text(python),
             "eval_script": spec.eval_script,
             "test_ids": len(official_test_ids(lib)),
-            "tracked_files": tracked.count("\0"),
+            "tracked_files": len(tracked_paths),
             "pycache_dirs_removed": removed,
             "untracked_build_dirs_removed": built,
         }
@@ -268,7 +272,11 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 
 
 def shadow(
-    run_dir: Path, *args: str | Path, capture: bool = False, check: bool = True
+    run_dir: Path,
+    *args: str | Path,
+    capture: bool = False,
+    check: bool = True,
+    errors: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return sh(
         "git",
@@ -280,6 +288,7 @@ def shadow(
         *args,
         capture=capture,
         check=check,
+        errors=errors,
     )
 
 
@@ -311,44 +320,48 @@ def build_workspace(run_dir: Path, lib: str, container: str) -> tuple[Task, str]
     )
     shadow(run_dir, "commit", "-q", "-m", "baseline")
     baseline = shadow(run_dir, "rev-parse", "HEAD", capture=True).stdout.strip()
-    sh(
-        "docker",
-        "run",
-        "-d",
-        "--name",
-        container,
-        "--network",
-        "none",
-        *cc.MEMORY_FLAGS,
-        "-v",
-        f"{ws / 'repo'}:/testbed",
-        "-v",
-        f"{run_dir / 'venv'}:/testbed/.venv",
-        "-w",
-        "/testbed",
-        task["image"],
-        "sleep",
-        "infinity",
-        capture=True,
-    )
-    setup = [
-        f"echo 'cc:x:{cc.UID}:{cc.GID}::{cc.CONTAINER_HOME}:/bin/bash' >> /etc/passwd",
-        f"mkdir -p {cc.CONTAINER_HOME} && chown {cc.UID}:{cc.GID} {cc.CONTAINER_HOME}",
-        "git config --system --add safe.directory '*'",
-        # Python 3.12 environments point at an interpreter under /root, which only root can enter by default.
-        "chmod 755 /root && if [ -d /root/.local ]; then chmod -R a+rX /root/.local; fi",
-        # The installer's cache holds an unpacked copy of the finished library in some images (jinja, pydantic, pylint).
-        "rm -rf /root/.cache",
-    ]
-    sh("docker", "exec", container, "bash", "-c", " && ".join(setup), capture=True)
-    envrun = ws / "bin" / "envrun"
-    envrun.write_text(
-        ENVRUN.format(
-            uid=cc.UID, gid=cc.GID, home=cc.CONTAINER_HOME, container=container
+    try:
+        sh(
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            container,
+            "--network",
+            "none",
+            *cc.MEMORY_FLAGS,
+            "-v",
+            f"{ws / 'repo'}:/testbed",
+            "-v",
+            f"{run_dir / 'venv'}:/testbed/.venv",
+            "-w",
+            "/testbed",
+            task["image"],
+            "sleep",
+            "infinity",
+            capture=True,
         )
-    )
-    envrun.chmod(0o755)
-    return task, baseline
+        setup = [
+            f"echo 'cc:x:{cc.UID}:{cc.GID}::{cc.CONTAINER_HOME}:/bin/bash' >> /etc/passwd",
+            f"mkdir -p {cc.CONTAINER_HOME} && chown {cc.UID}:{cc.GID} {cc.CONTAINER_HOME}",
+            "git config --system --add safe.directory '*'",
+            # Python 3.12 environments point at an interpreter under /root, which only root can enter by default.
+            "chmod 755 /root && if [ -d /root/.local ]; then chmod -R a+rX /root/.local; fi",
+            # The installer's cache holds an unpacked copy of the finished library in some images (jinja, pydantic, pylint).
+            "rm -rf /root/.cache",
+        ]
+        sh("docker", "exec", container, "bash", "-c", " && ".join(setup), capture=True)
+        envrun = ws / "bin" / "envrun"
+        envrun.write_text(
+            ENVRUN.format(
+                uid=cc.UID, gid=cc.GID, home=cc.CONTAINER_HOME, container=container
+            )
+        )
+        envrun.chmod(0o755)
+        return task, baseline
+    except BaseException:
+        teardown(run_dir, container)
+        raise
 
 
 def teardown(run_dir: Path, container: str) -> None:
@@ -364,6 +377,13 @@ def grade(
     A suite that does not finish in time counts as no tests passing, as in Commit0.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    for artifact in (
+        "report.json",
+        "eval_stdout.txt",
+        "test_output.txt",
+        "pytest_exit_code.txt",
+    ):
+        (out_dir / artifact).unlink(missing_ok=True)
     (out_dir / "patch.diff").write_text(patch, errors=PATCH_ERRORS)
     script = task["eval_script"].format(test_ids=task["test_dir"], coverage="")
     marker, activate = " --json-report ", "source .venv/bin/activate\n"
@@ -406,14 +426,18 @@ def grade(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors=PATCH_ERRORS,
             timeout=timeout,
             check=False,
         )
-        (out_dir / "eval_stdout.txt").write_text(result.stdout)
+        (out_dir / "eval_stdout.txt").write_text(result.stdout, errors=PATCH_ERRORS)
         timed_out = False
     except subprocess.TimeoutExpired:
         timed_out = True
         sh("docker", "rm", "-f", name, capture=True, check=False)
+    except BaseException:
+        sh("docker", "rm", "-f", name, capture=True, check=False)
+        raise
     ids = official_test_ids(task["lib"])
     report_path = out_dir / "report.json"
     outcomes = {}
@@ -424,14 +448,14 @@ def grade(
     status = Counter(outcomes.get(test_id, "failed") for test_id in ids)
     passed = status["passed"] + status["xfail"]
     applied = (
-        "error:" not in (out_dir / "eval_stdout.txt").read_text()
+        "error:" not in (out_dir / "eval_stdout.txt").read_text(errors=PATCH_ERRORS)
         if not timed_out
         else None
     )
     return {
         "passed": passed,
         "tests": len(ids),
-        "share": round(passed / len(ids), 4),
+        "share": round(passed / len(ids), 4) if ids else 0.0,
         "xfail": status["xfail"],
         "patch_bytes": len(patch),
         "patch_applied": applied,
@@ -483,22 +507,23 @@ def cmd_check(args: argparse.Namespace) -> None:
         out = RUNS / "_check" / lib
         shutil.rmtree(out, ignore_errors=True)
         skeleton = grade(task, "", out / "skeleton")
-        reference = grade(
-            task, (CACHE / lib / "reference.diff").read_text(), out / "reference"
+        reference_patch = (CACHE / lib / "reference.diff").read_text(
+            errors=PATCH_ERRORS
         )
+        reference = grade(task, reference_patch, out / "reference")
         # The same reference through the route the agent uses: workspace copy, bin/envrun, no upstream history.
         run_dir = out / "route"
         container = f"c0-check-{lib}"
         sh("docker", "rm", "-f", container, capture=True, check=False)
-        _, baseline = build_workspace(run_dir, lib, container)
         try:
+            _, baseline = build_workspace(run_dir, lib, container)
             repo = run_dir / "ws" / "repo"
             copies = library_copies(run_dir, task, container)
             if copies:
                 sys.exit(
                     f"{lib}: the agent could read a copy of the library outside its skeleton: {copies[:6]}"
                 )
-            git(repo, "apply", "-", stdin=(CACHE / lib / "reference.diff").read_text())
+            git(repo, "apply", "-", stdin=reference_patch, errors=PATCH_ERRORS)
             # The same reference through the patch a run is graded with: snapshot, then the diff without test files.
             patch, touched = run_patch(
                 run_dir, {"baseline": baseline}, task, snapshot(run_dir, "reference")
@@ -554,6 +579,15 @@ def cmd_run(args: argparse.Namespace) -> None:
         if meta_path.exists() and "ended" in json.loads(meta_path.read_text()):
             print(f"{run_name} already done", flush=True)
             return
+    if provider not in cc.PROVIDER_HOSTS:
+        sys.exit(f"Unsupported model provider: {provider}")
+    check_path = RUNS / "_check" / args.lib / "check.json"
+    if not check_path.exists():
+        sys.exit(f"{args.lib} has no reference result. Run: c0.py check {args.lib}")
+    ceiling = number(
+        as_record(parse_record(check_path.read_text())["reference"])["passed"]
+    )
+    if run_dir.exists():
         if (
             sh(
                 "docker",
@@ -571,6 +605,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         aside = RUNS / model_id / "_interrupted"
         aside.mkdir(exist_ok=True)
         shutil.rmtree(run_dir / "venv", ignore_errors=True)
+        (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
         run_dir.rename(aside / f"{run_name}-{int(time.time())}")
         sh("docker", "rm", "-f", container, capture=True, check=False)
         print(f"{run_name} was interrupted; moved aside and starting again", flush=True)
@@ -590,126 +625,132 @@ def cmd_run(args: argparse.Namespace) -> None:
     )
     node, node_prefix = cc.node_paths()
     wall = int(args.wall_hours * 3600)
+    stop = threading.Event()
+    working = threading.Event()  # snapshots only while Pi works, not while grading
+    snapshot_lock = threading.Lock()
+    watcher = None
+    meta = None
+    stops: list[Record] = []
+    outcome = None
     run_dir.mkdir(parents=True)
-    sh(
-        "cp", "-a", "--reflink=auto", arm_dir, run_dir / "agent"
-    )  # an arm with packages holds thousands of files
-    cc.write_run_auth(run_dir / "agent", provider, wall + 3600)
-    (run_dir / "agent" / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    provider: {
-                        "modelOverrides": {model_id: {"contextWindow": args.window}}
+    try:
+        sh(
+            "cp", "-a", "--reflink=auto", arm_dir, run_dir / "agent"
+        )  # an arm with packages holds thousands of files
+        cc.write_run_auth(run_dir / "agent", provider, wall + 3600)
+        (run_dir / "agent" / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        provider: {
+                            "modelOverrides": {model_id: {"contextWindow": args.window}}
+                        }
                     }
                 }
-            }
+            )
         )
-    )
-    (run_dir / "session").mkdir()
-    task, baseline = build_workspace(run_dir, args.lib, container)
-    paths = test_paths(task)
-    prompt = PROMPT.format(
-        name=args.lib,
-        src=task["src_dir"].rstrip("/"),
-        tests=" and ".join(f"repo/{p}" for p in paths)
-        if len(paths) > 1
-        else f"under repo/{paths[0]}",
-        test_cmd=task["test_cmd"],
-        test_dir=task["test_dir"],
-    )
-    (run_dir / "PROMPT.md").write_text(prompt)
-    check_path = RUNS / "_check" / args.lib / "check.json"
-    if not check_path.exists():
-        sys.exit(f"{args.lib} has no reference result. Run: c0.py check {args.lib}")
-    ceiling = json.loads(check_path.read_text())["reference"]["passed"]
-    posthorse = arm_dir / "npm" / "node_modules" / "pi-posthorse" / "package.json"
-    snapshot_log: list[dict[str, str]] = []
-    stops: list[Record] = []
-    meta = {
-        "run": run_name,
-        "lib": args.lib,
-        "arm": args.arm,
-        "rep": args.rep,
-        "model": args.model,
-        "thinking": args.thinking,
-        "window": args.window,
-        "wall_hours": args.wall_hours,
-        "nudges_allowed": args.nudges,
-        "reference_passed": ceiling,
-        "baseline": baseline,
-        "container": container,
-        "pi_version": json.loads((cc.PI_PACKAGE / "package.json").read_text())[
-            "version"
-        ]
-        if pi_build is None
-        else pi_build["version"],
-        "pi_build": pi_build,
-        "posthorse_build": posthorse_build,
-        "container_memory": cc.CONTAINER_MEMORY,
-        "posthorse_version": json.loads(posthorse.read_text())["version"]
-        if posthorse.exists()
-        else None,
-        "arm_settings": json.loads((arm_dir / "settings.json").read_text()),
-        "harness_sha256": {
-            name: hashlib.sha256(
-                (Path(__file__).parent / name).read_bytes()
+        (run_dir / "session").mkdir()
+        task, baseline = build_workspace(run_dir, args.lib, container)
+        paths = test_paths(task)
+        prompt = PROMPT.format(
+            name=args.lib,
+            src=task["src_dir"].rstrip("/"),
+            tests=" and ".join(f"repo/{p}" for p in paths)
+            if len(paths) > 1
+            else f"under repo/{paths[0]}",
+            test_cmd=task["test_cmd"],
+            test_dir=task["test_dir"],
+        )
+        (run_dir / "PROMPT.md").write_text(prompt)
+        posthorse = arm_dir / "npm" / "node_modules" / "pi-posthorse" / "package.json"
+        snapshot_log: list[dict[str, str]] = []
+        meta = {
+            "run": run_name,
+            "lib": args.lib,
+            "arm": args.arm,
+            "rep": args.rep,
+            "model": args.model,
+            "thinking": args.thinking,
+            "window": args.window,
+            "wall_hours": args.wall_hours,
+            "nudges_allowed": args.nudges,
+            "reference_passed": ceiling,
+            "baseline": baseline,
+            "container": container,
+            "pi_version": json.loads((cc.PI_PACKAGE / "package.json").read_text())[
+                "version"
+            ]
+            if pi_build is None
+            else pi_build["version"],
+            "pi_build": pi_build,
+            "posthorse_build": posthorse_build,
+            "container_memory": cc.CONTAINER_MEMORY,
+            "posthorse_version": json.loads(posthorse.read_text())["version"]
+            if posthorse.exists()
+            else None,
+            "arm_settings": json.loads((arm_dir / "settings.json").read_text()),
+            "harness_sha256": {
+                name: hashlib.sha256(
+                    (Path(__file__).parent / name).read_bytes()
+                ).hexdigest()
+                for name in ("c0.py", "cc.py")
+            },
+            "image": task["image"],
+            "image_id": sh(
+                "docker",
+                "image",
+                "inspect",
+                "-f",
+                "{{.Id}}",
+                task["image"],
+                capture=True,
+            ).stdout.strip(),
+            "base_commit": task["base_commit"],
+            "test_timeout_seconds": TEST_TIMEOUT_SECONDS,
+            "suite_timeout_seconds": EVAL_TIMEOUT_SECONDS,
+            "runs_side_by_side": os.environ.get("C0_PARALLEL"),
+            "host": os.uname().nodename,
+            "kernel": os.uname().release,
+            "started": now(),
+            "snapshots": snapshot_log,
+            "stops": stops,
+        }
+        # A setup whose agent ends a turn to wait for background work needs a Pi that stays open (c0open.py).
+        stays_open = bool((pi_build or {}).get("stays_open"))
+        meta["invocation"] = (
+            "rpc mode, open until nothing can wake the session"
+            if stays_open
+            else "print mode"
+        )
+        if stays_open:
+            meta["harness_sha256"]["c0open.py"] = hashlib.sha256(
+                (Path(__file__).parent / "c0open.py").read_bytes()
             ).hexdigest()
-            for name in ("c0.py", "cc.py")
-        },
-        "image": task["image"],
-        "image_id": sh(
-            "docker", "image", "inspect", "-f", "{{.Id}}", task["image"], capture=True
-        ).stdout.strip(),
-        "base_commit": task["base_commit"],
-        "test_timeout_seconds": TEST_TIMEOUT_SECONDS,
-        "suite_timeout_seconds": EVAL_TIMEOUT_SECONDS,
-        "runs_side_by_side": os.environ.get("C0_PARALLEL"),
-        "host": os.uname().nodename,
-        "kernel": os.uname().release,
-        "started": now(),
-        "snapshots": snapshot_log,
-        "stops": stops,
-    }
-    # A setup whose agent ends a turn to wait for background work needs a Pi that stays open (c0open.py).
-    stays_open = bool((pi_build or {}).get("stays_open"))
-    meta["invocation"] = (
-        "rpc mode, open until nothing can wake the session"
-        if stays_open
-        else "print mode"
-    )
-    if stays_open:
-        meta["harness_sha256"]["c0open.py"] = hashlib.sha256(
-            (Path(__file__).parent / "c0open.py").read_bytes()
-        ).hexdigest()
-    base = [
-        *(["--mode", "rpc"] if stays_open else ["-p"]),
-        "--model",
-        args.model,
-        "--thinking",
-        args.thinking,
-        "--session-dir",
-        str(run_dir / "session"),
-    ]
-    (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-    # An arm that is somebody's whole setup brings its own global instructions file; the other arms load none.
-    if not (pi_build or {}).get("context_files"):
-        base.append("--no-context-files")
-    stop = threading.Event()
-    working = threading.Event()  # snapshots are taken only while Pi is working, not while the harness grades a stop
+        base = [
+            *(["--mode", "rpc"] if stays_open else ["-p"]),
+            "--model",
+            args.model,
+            "--thinking",
+            args.thinking,
+            "--session-dir",
+            str(run_dir / "session"),
+        ]
+        (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+        # An arm that is somebody's whole setup brings its own global instructions file; the other arms load none.
+        if not (pi_build or {}).get("context_files"):
+            base.append("--no-context-files")
 
-    def snapshots() -> None:
-        while not stop.wait(SNAPSHOT_SECONDS):
-            if working.is_set():
-                snapshot_log.append(
-                    {"at": now(), "commit": snapshot(run_dir, "snapshot")}
-                )
+        def snapshots() -> None:
+            while not stop.wait(SNAPSHOT_SECONDS):
+                with snapshot_lock:
+                    if working.is_set() and not stop.is_set():
+                        snapshot_log.append(
+                            {"at": now(), "commit": snapshot(run_dir, "snapshot")}
+                        )
 
-    watcher = threading.Thread(target=snapshots, daemon=True)
-    watcher.start()
-    deadline = time.time() + wall
-    outcome = None
-    try:
+        watcher = threading.Thread(target=snapshots, daemon=True)
+        watcher.start()
+        deadline = time.time() + wall
         while outcome is None:
             index = len(stops)
             message = prompt if index == 0 else NUDGE
@@ -732,23 +773,12 @@ def cmd_run(args: argparse.Namespace) -> None:
                         c0open.invocation(command, message, deadline, run_dir, out, err)
                     )
                 else:
-                    process = subprocess.Popen(
-                        command,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out,
-                        stderr=err,
-                        start_new_session=True,
+                    record["exit"], record["timed_out"] = cc.wait_for_pi(
+                        command, deadline, out, err
                     )
-                    try:
-                        record["exit"] = process.wait(
-                            timeout=max(1, deadline - time.time())
-                        )
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        record["exit"] = process.wait()
-                        record["timed_out"] = True
                 working.clear()
-            record.update(ended=now(), commit=snapshot(run_dir, f"stop-{index}"))
+            with snapshot_lock:
+                record.update(ended=now(), commit=snapshot(run_dir, f"stop-{index}"))
             grading_started = time.time()
             patch, touched = run_patch(run_dir, meta, task, as_text(record["commit"]))
             record.update(
@@ -761,24 +791,31 @@ def cmd_run(args: argparse.Namespace) -> None:
             stops.append(record)
             if record["timed_out"]:
                 outcome = "wall-time"
-            elif number(record["passed"]) >= ceiling:
+            elif ceiling > 0 and number(record["passed"]) >= ceiling:
                 outcome = "complete"
             elif index >= args.nudges:
                 outcome = "stopped"
-            (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+            with snapshot_lock:
+                (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     finally:
         stop.set()
-        watcher.join()
-        meta.update(
-            ended=now(),
-            final=snapshot(run_dir, "final"),
-            outcome=outcome or "harness-error",
-        )
-        teardown(run_dir, container)
-        (run_dir / "agent" / "auth.json").unlink(
-            missing_ok=True
-        )  # no credential stays in the run's data
-        (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+        try:
+            if watcher is not None and watcher.ident is not None:
+                watcher.join()
+            if meta is not None:
+                meta.update(ended=now(), outcome="harness-error")
+                with snapshot_lock:
+                    meta["final"] = snapshot(run_dir, "final")
+                meta["outcome"] = outcome or "harness-error"
+        finally:
+            try:
+                teardown(run_dir, container)
+            finally:
+                try:
+                    (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
+                finally:
+                    if meta is not None:
+                        (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     print(
         f"{run_name} {meta['outcome']} stops={[stop_['passed'] for stop_ in stops]} of {ceiling}",
         flush=True,
@@ -887,47 +924,37 @@ def cmd_recover_stop(args: argparse.Namespace) -> None:
     )
 
 
-PATCH_ERRORS = "surrogateescape"  # bytes that are not UTF-8 survive reading and writing a patch unchanged
-
-
 def run_patch(
     run_dir: Path, meta: Record, task: Task, commit: str
 ) -> tuple[str, list[str]]:
     """The run's change to the skeleton at one snapshot, without anything under the test paths."""
     # The agent can write a text file that is not UTF-8 (sphinx-A-r0 of the sol run did; reading its patch as UTF-8 ended
     # that run at its third stop). Such bytes pass through unchanged: PATCH_ERRORS on reading here and on every patch.diff.
-    patch = subprocess.run(
-        [
-            "git",
-            "--git-dir",
-            str(run_dir / "shadow.git"),
-            "--work-tree",
-            str(run_dir / "ws" / "repo"),
-            *GIT_ID,
-            "diff",
-            "--binary",
-            as_text(meta["baseline"]),
-            commit,
-            "--",
-            ".",
-            *test_specs(task, exclude=True),
-        ],
-        check=True,
-        stdout=subprocess.PIPE,
-        text=True,
+    patch = shadow(
+        run_dir,
+        "diff",
+        "--binary",
+        as_text(meta["baseline"]),
+        commit,
+        "--",
+        ".",
+        *test_specs(task, exclude=True),
+        capture=True,
         errors=PATCH_ERRORS,
     ).stdout
     touched = shadow(
         run_dir,
         "diff",
         "--name-only",
+        "-z",
         as_text(meta["baseline"]),
         commit,
         "--",
         *test_specs(task),
         capture=True,
-    ).stdout.split()
-    return patch, touched
+        errors=PATCH_ERRORS,
+    ).stdout
+    return patch, [path for path in touched.split("\0") if path]
 
 
 def cmd_score(args: argparse.Namespace) -> None:
@@ -1006,6 +1033,7 @@ def cmd_score(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    cc.install_signal_handlers()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

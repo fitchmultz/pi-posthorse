@@ -17,6 +17,7 @@ import json
 import sys
 
 import c0
+from table import PATCH_ERRORS
 
 TWICE = {"networkx"}
 
@@ -36,7 +37,8 @@ def once(task: c0.Task) -> c0.Task:
 def cmd_check(lib: str) -> None:
     task = c0.load_task(lib)
     out = c0.RUNS / "_check" / lib / "once"
-    result = c0.grade(once(task), (c0.CACHE / lib / "reference.diff").read_text(), out)
+    patch = (c0.CACHE / lib / "reference.diff").read_text(errors=PATCH_ERRORS)
+    result = c0.grade(once(task), patch, out)
     twice = json.loads((c0.RUNS / "_check" / lib / "check.json").read_text())[
         "reference"
     ]["passed"]
