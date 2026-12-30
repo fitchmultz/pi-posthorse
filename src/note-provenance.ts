@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
-import { sessionBranchMetadata, sessionEntriesMetadata } from "./host.ts";
+import { sessionBranchMetadata } from "./host.ts";
 import { pathComparisonKey } from "./paths.ts";
 import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
@@ -28,6 +28,7 @@ import {
 	type ForkBinding,
 	type NoteAddress,
 	type NoteBinding,
+	type NoteJournal,
 	type NoteScope,
 	type NoteSeed,
 	type NoteTouchRecord,
@@ -35,8 +36,7 @@ import {
 } from "./note-scopes.ts";
 
 type NotesManager = ExtensionContext["sessionManager"];
-export type NoteSource = {
-	readonly entries: readonly EntryLike[];
+export type NoteSource = NoteJournal & {
 	readonly file: string | undefined;
 	readonly missing: readonly string[];
 };
@@ -335,9 +335,9 @@ function seedCandidates(
 	const evidence = sessionNoteTouches({
 		branch: sessionBranchMetadata(manager),
 		allEntries,
+		bindings: index.bindings,
 		projected: manager.buildSessionProjection().entries,
 		retained: new Set(),
-		directories: new Set(index.bindings.map(scopeDirectory)),
 	});
 	const selected = touchedCandidates(evidence, index);
 	for (const binding of index.bindings) {
@@ -383,11 +383,14 @@ async function isReadOnlySubagent(manager: NotesManager, ownerId: string): Promi
 async function forkBinding(
 	manager: NotesManager,
 	binding: ForkBinding,
+	journal: NoteJournal,
 	source: NoteSource,
 	readOnly: boolean,
 ): Promise<ForkBinding> {
-	const entries = [...sessionEntriesMetadata(manager), ...source.entries];
-	const bindings = bindingsOf(entries);
+	const entries =
+		source.entries.length === 0 ? journal.entries : [...journal.entries, ...source.entries];
+	const bindings =
+		source.bindings.length === 0 ? journal.bindings : [...journal.bindings, ...source.bindings];
 	const index = provenanceIndex(entries, bindings);
 	const scope = parentBinding(
 		bindings,
@@ -429,6 +432,7 @@ async function forkBinding(
 export async function loadNotesBinding(
 	manager: NotesManager,
 	root: string,
+	journal: NoteJournal,
 ): Promise<{
 	readonly binding: NoteBinding;
 	readonly source: NoteSource;
@@ -442,13 +446,13 @@ export async function loadNotesBinding(
 	if (!Number.isFinite(Date.parse(owner.timestamp))) {
 		throw new Error("Invalid session timestamp for notes ownership.");
 	}
-	const own = bindingsOf(sessionEntriesMetadata(manager)).findLast(
+	const own = journal.bindings.findLast(
 		(binding) => sameOwner(binding.owner, owner) && binding.root === root,
 	);
 	if (own !== undefined) {
 		return {
 			binding: own,
-			source: { entries: [], file: header.parentSession, missing: [] },
+			source: { entries: [], bindings: [], file: header.parentSession, missing: [] },
 			created: false,
 		};
 	}
@@ -458,13 +462,13 @@ export async function loadNotesBinding(
 			: await scanSourceEntries(header.parentSession);
 	const source: NoteSource = {
 		entries: scan.entries,
+		bindings: bindingsOf(scan.entries),
 		file: header.parentSession,
 		missing: scan.missing,
 	};
-	const inherited = bindingsOf([...sessionEntriesMetadata(manager), ...source.entries]).filter(
-		(binding) => !sameOwner(binding.owner, owner),
-	);
-	const fork = header.parentSession !== undefined || inherited.length > 0;
+	const fork =
+		header.parentSession !== undefined ||
+		journal.bindings.some((binding) => !sameOwner(binding.owner, owner));
 	const binding: NoteBinding = fork
 		? await forkBinding(
 				manager,
@@ -478,6 +482,7 @@ export async function loadNotesBinding(
 					seeds: [],
 					absent: [],
 				},
+				journal,
 				source,
 				await isReadOnlySubagent(manager, owner.id),
 			)

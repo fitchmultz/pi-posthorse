@@ -16,11 +16,11 @@ import {
 	scopeDirectory,
 	touchRecords,
 	type NoteBinding,
+	type NoteJournal,
 	type NoteOwner,
 } from "./note-scopes.ts";
 
-export type NotesRecovery = {
-	readonly entries: readonly EntryLike[];
+export type NotesRecovery = NoteJournal & {
 	/** The selected root and its matching binding, if already initialized or persisted. */
 	readonly destination: string | undefined;
 	readonly binding: NoteBinding | undefined;
@@ -35,6 +35,7 @@ export type NoteEvidence = {
 	readonly branch: readonly EntryLike[];
 	/** Keep each source journal's effect order when combining durable provenance. */
 	readonly allEntries: readonly EntryLike[];
+	readonly bindings?: readonly NoteBinding[] | undefined;
 	readonly projected: readonly ProjectedEntry[];
 	readonly retained: ReadonlySet<string>;
 	readonly directories?: ReadonlySet<string>;
@@ -152,7 +153,7 @@ export function sessionNoteTouches(evidence: NoteEvidence): {
 } {
 	const visible = projectedNotes(evidence);
 	const directories = new Set([
-		...bindingsOf(evidence.allEntries).map(scopeDirectory),
+		...(evidence.bindings ?? bindingsOf(evidence.allEntries)).map(scopeDirectory),
 		...(evidence.directories ?? []),
 	]);
 	// Target markers describe visible receipts but need not project any messages themselves.

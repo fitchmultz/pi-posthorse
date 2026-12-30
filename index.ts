@@ -15,7 +15,7 @@ import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import { registerPosthorseMessages } from "./ui.ts";
 import { policySnapshot } from "./src/budget.ts";
 import { isRecord, type CompactionPolicy, type PolicyReader } from "./src/contracts.ts";
-import { createProjectionCache } from "./src/epoch-cache.ts";
+import { createProjectionCache, type ProjectionCache } from "./src/epoch-cache.ts";
 import { activeGuidanceTools, createWindowGuidance } from "./src/guidance.ts";
 import { registerHistory } from "./src/history.ts";
 import {
@@ -129,9 +129,11 @@ function activeToolTokens(pi: ExtensionAPI, prepared: PreparedToolCost | undefin
 			.map(({ name, description, parameters }) => ({ name, description, parameters })),
 	);
 }
-function liveCapabilities(ctx: ExtensionContext) {
+function liveCapabilities(ctx: ExtensionContext, projection: ProjectionCache) {
 	const toolHostOnly = isToolOnlyHost(ctx);
-	const summary = toolHostOnly ? undefined : automaticProviderSummary(ctx);
+	const summary = toolHostOnly
+		? undefined
+		: automaticProviderSummary(ctx, () => projection.read(ctx).entries);
 	const capabilities: PosthorsePeerCapabilitiesV1 = {
 		protocol: POSTHORSE_PEER_PROTOCOL,
 		hostKind: toolHostOnly ? "coding-agent-tool-host" : "coding-agent",
@@ -145,7 +147,10 @@ function liveCapabilities(ctx: ExtensionContext) {
 }
 
 type CapabilityRequest = { readonly requestId: unknown; readonly reply: unknown };
-function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void {
+function registerCapabilities(
+	pi: ExtensionAPI,
+	projection: ProjectionCache,
+): (ctx: ExtensionContext) => void {
 	let session: ExtensionContext | undefined;
 	let announced: string | undefined;
 	const pending: CapabilityRequest[] = [];
@@ -162,7 +167,7 @@ function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void
 	};
 	const announceChange = (ctx: ExtensionContext) => {
 		session = ctx;
-		const current = liveCapabilities(ctx);
+		const current = liveCapabilities(ctx, projection);
 		const key = JSON.stringify(current);
 		if (key === announced) {
 			return;
@@ -178,14 +183,14 @@ function registerCapabilities(pi: ExtensionAPI): (ctx: ExtensionContext) => void
 			? { requestId: payload.requestId, reply: payload.reply ?? payload.callback }
 			: { requestId: undefined, reply: payload };
 		if (session !== undefined) {
-			respond(request, liveCapabilities(session));
+			respond(request, liveCapabilities(session, projection));
 		} else {
 			pending.push(request);
 		}
 	});
 	return (ctx) => {
 		session = ctx;
-		const current = liveCapabilities(ctx);
+		const current = liveCapabilities(ctx, projection);
 		announced = JSON.stringify(current);
 		pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, current);
 		for (const request of pending.splice(0)) {
@@ -256,7 +261,7 @@ export function createPosthorse(
 		};
 		pi.on("agent_settled", resetPrompt);
 		pi.on("session_tree", resetPrepared);
-		const announce = registerCapabilities(pi);
+		const announce = registerCapabilities(pi, projection);
 		pi.on("session_start", async (event, ctx) => {
 			observeSessionStart(event, ctx);
 			announce(ctx);

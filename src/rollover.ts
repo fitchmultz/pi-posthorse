@@ -352,17 +352,14 @@ type Preparation<Draft> =
 	| { readonly kind: "draft"; readonly value: Draft };
 export function automaticProviderSummary(
 	ctx: ExtensionContext,
-	projected?: readonly ProjectedEntry[],
+	readProjected: () => readonly ProjectedEntry[],
 ): ProviderSummaryScope | undefined {
 	return hostProviderSummaryScope(ctx.model, {
 		hostSupportsProviderSummary: !isToolOnlyHost(ctx),
 		isUsingOAuth: isOAuthModel(ctx),
 		lastAssistantApi:
 			ctx.model?.provider === "chatgpt-rotate"
-				? lastAssistantApi(
-						projected ?? ctx.sessionManager.buildSessionProjection().entries,
-						ctx.model.provider,
-					)
+				? lastAssistantApi(readProjected(), ctx.model.provider)
 				: undefined,
 	});
 }
@@ -398,7 +395,7 @@ function thresholdFallback(
 			notes: capacity.notes(ctx),
 			collectEvidence: recoveryEvidenceCollector(pi.events, ctx),
 			cwd: ctx.cwd,
-			providerSummary: automaticProviderSummary(ctx, projected),
+			providerSummary: automaticProviderSummary(ctx, () => projected),
 		},
 		ownerQuestionRegistered,
 	);
@@ -472,7 +469,9 @@ function prepareRollover(
 			fileOps,
 			// Only automatic threshold rollover may ask the provider for a block.
 			providerSummary:
-				event.reason === "threshold" ? automaticProviderSummary(ctx, projected) : undefined,
+				event.reason === "threshold"
+					? automaticProviderSummary(ctx, () => projected)
+					: undefined,
 		},
 		ownerQuestionRegistered,
 	);
