@@ -431,11 +431,23 @@ class HarnessTests(unittest.TestCase):
             self.assertTrue((out3 / "items.jsonl").is_file())
             self.assertTrue((out3 / "key.jsonl").is_file())
 
-            # Simulated untrappable SIGKILL leaving .blind.in-progress + partial items.jsonl still allows retry.
+            # Simulated untrappable SIGKILL leaving .blind.in-progress + partial items.jsonl:
+            # if recovery itself fails during staging, .blind.in-progress MUST remain so a third retry succeeds!
             out4 = root / "round-4"
             out4.mkdir()
             (out4 / ".blind.in-progress").write_text("in-progress\n")
             (out4 / "items.jsonl").write_text('{"id":"w001","text":"partial"}\n')
+            with (
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(stop_row))),
+                mock.patch.object(
+                    stoplabels.tempfile,
+                    "mkstemp",
+                    side_effect=OSError("disk full during recovery staging"),
+                ),
+                self.assertRaises(OSError),
+            ):
+                stoplabels.blind(out4, "w", [])
+            self.assertTrue((out4 / ".blind.in-progress").exists())
             with (
                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps(stop_row))),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -520,6 +532,8 @@ class HarnessTests(unittest.TestCase):
                 "lib7 A 6 --label part' two'   \n"
                 "lib8 B 7 --label 'don'\\''t stop'   \n"
                 "lib9 A 8 --label prefix'joined value'suffix   \n"
+                "lib10 A 9 --label O'Brien's --thinking 'high'   \n"
+                "lib11 B 10 --label O'Brien --thinking 'high'   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -542,6 +556,8 @@ class HarnessTests(unittest.TestCase):
                     "lib7|A|6|--label|part two|",
                     "lib8|B|7|--label|don't stop|",
                     "lib9|A|8|--label|prefixjoined valuesuffix|",
+                    "lib10|A|9|--label|O'Brien's|--thinking|high|",
+                    "lib11|B|10|--label|O'Brien|--thinking|high|",
                 ],
             )
             log_text = (root / "logs" / "c0batch.log").read_text()
@@ -695,9 +711,10 @@ class HarnessTests(unittest.TestCase):
                 (root / "results" / "model-x" / "end-condition.txt").is_file()
             )
 
-            # Held publish lock rejects overlapping publisher cleanly instead of nesting.
+            # Live held publish lock rejects overlapping publisher cleanly instead of nesting.
             lock_dir = root / "results" / ".report-model-x.lock"
             lock_dir.mkdir()
+            (lock_dir / "pid").write_text(f"{os.getpid()}\n")
             try:
                 res_locked = subprocess.run(
                     ["bash", str(report), "model-x", "A"],
@@ -710,34 +727,51 @@ class HarnessTests(unittest.TestCase):
                 self.assertNotEqual(res_locked.returncode, 0)
                 self.assertFalse((root / "results" / "model-x" / "report").exists())
             finally:
-                lock_dir.rmdir()
+                shutil.rmtree(lock_dir, ignore_errors=True)
 
-            # SIGTERM right after mkdir "$lockdir" succeeds must still release the lockdir (no stale lock).
-            real_mkdir = subprocess.run(
-                ["which", "mkdir"], capture_output=True, text=True, check=True
-            ).stdout.strip()
-            fake_bin_lock_term = root / "fake_bin_lock_term"
-            _make_executable(
-                fake_bin_lock_term / "mkdir",
-                "#!/usr/bin/env bash\n"
-                f'{json.dumps(real_mkdir)} "$@"\n'
-                "rc=$?\n"
-                'if [[ "$*" == *"/.report-model-x.lock"* ]]; then kill -TERM "$PPID"; fi\n'
-                "exit $rc\n",
-            )
-            res_lock_term = subprocess.run(
+            # Dead SIGKILL stale lock (pid no longer running) is reclaimed automatically.
+            dead_proc = subprocess.Popen(["true"])
+            dead_proc.wait()
+            lock_dir.mkdir()
+            (lock_dir / "pid").write_text(f"{dead_proc.pid}\n")
+            res_reclaim = subprocess.run(
                 ["bash", str(report), "model-x", "A"],
                 cwd=root,
-                env={
-                    **os.environ,
-                    "PATH": f"{fake_bin_lock_term}:{os.environ['PATH']}",
-                },
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertNotEqual(res_lock_term.returncode, 0)
+            self.assertEqual(res_reclaim.returncode, 0, res_reclaim.stderr)
             self.assertFalse(lock_dir.exists())
+            self.assertFalse((root / "results" / "model-x" / "report").exists())
+
+            # SIGTERM (143) and SIGINT (130) right after mkdir "$lockdir" both release the lockdir cleanly.
+            real_mkdir = subprocess.run(
+                ["which", "mkdir"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            for sig_name, expected_code in (("TERM", 143), ("INT", 130)):
+                fake_bin_lock_sig = root / f"fake_bin_lock_{sig_name.lower()}"
+                _make_executable(
+                    fake_bin_lock_sig / "mkdir",
+                    "#!/usr/bin/env bash\n"
+                    f'{json.dumps(real_mkdir)} "$@"\n'
+                    "rc=$?\n"
+                    f'if [[ "$*" == *"/.report-model-x.lock"* ]]; then kill -{sig_name} "$PPID"; fi\n'
+                    "exit $rc\n",
+                )
+                res_lock_sig = subprocess.run(
+                    ["bash", str(report), "model-x", "A"],
+                    cwd=root,
+                    env={
+                        **os.environ,
+                        "PATH": f"{fake_bin_lock_sig}:{os.environ['PATH']}",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_lock_sig.returncode, expected_code)
+                self.assertFalse(lock_dir.exists())
             res_after_term = subprocess.run(
                 ["bash", str(report), "model-x", "A"],
                 cwd=root,

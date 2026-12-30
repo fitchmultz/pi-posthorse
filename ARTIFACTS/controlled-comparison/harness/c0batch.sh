@@ -106,8 +106,10 @@ def split_manifest_line(line: str) -> list[str]:
                 and line[i + 1].isalnum()
             )
             inner = line[i + 1 : end] if end != -1 else ""
+            closing_starts_token = end != -1 and line[end - 1].isspace()
             literal_apostrophe = mid_word and (
                 end == -1
+                or closing_starts_token
                 or (
                     not any(c.isspace() for c in inner)
                     and not any(c in "\"\\;&|<>`$" for c in inner)

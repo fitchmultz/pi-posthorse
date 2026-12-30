@@ -169,8 +169,12 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
                     for dest in published:
                         with suppress(OSError):
                             dest.unlink()
-                    with suppress(OSError):
-                        marker.unlink(missing_ok=True)
+                    if not any(
+                        (out_dir / name).exists()
+                        for name in ("items.jsonl", "key.jsonl", "RUBRIC.txt")
+                    ):
+                        with suppress(OSError):
+                            marker.unlink(missing_ok=True)
                     raise
             finally:
                 if locked:

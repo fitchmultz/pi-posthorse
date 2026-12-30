@@ -26,7 +26,7 @@ mkdir "$out"
 child=
 committed=0
 lock_held=0
-term_requested=0
+sig_requested=
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
@@ -43,7 +43,7 @@ cleanup() {
     fi
   fi
   if (( lock_held )); then
-    rmdir -- "$lockdir" 2>/dev/null || true
+    rm -rf -- "$lockdir" 2>/dev/null || true
     lock_held=0
   fi
   if (( restore_failed )); then
@@ -129,20 +129,39 @@ if (( status != 0 )); then exit "$status"; fi
 lock_tries="${REPORT_LOCK_TRIES:-100}"
 waited=0
 while true; do
-  trap 'term_requested=1' INT TERM
+  trap 'sig_requested=INT' INT
+  trap 'sig_requested=TERM' TERM
   if mkdir "$lockdir" 2>/dev/null; then
     lock_held=1
+    printf '%s\n' "$$" > "$lockdir/pid"
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    if (( term_requested )); then
-      exit 143
-    fi
+    case "$sig_requested" in
+      INT) exit 130 ;;
+      TERM) exit 143 ;;
+    esac
     break
   fi
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  if (( term_requested )); then
-    exit 143
+  case "$sig_requested" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+  esac
+  owner_pid=""
+  if [[ -f "$lockdir/pid" ]]; then
+    IFS= read -r owner_pid < "$lockdir/pid" 2>/dev/null || owner_pid=""
+  fi
+  if [[ "$owner_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
+    stale_dir="results/.report-$tag.stale.$$.$waited"
+    if mv -- "$lockdir" "$stale_dir" 2>/dev/null; then
+      rm -rf -- "$stale_dir" 2>/dev/null || true
+      continue
+    fi
+  elif (( waited >= 10 )) && [[ ! -e "$lockdir/pid" ]]; then
+    if rmdir -- "$lockdir" 2>/dev/null; then
+      continue
+    fi
   fi
   if (( waited >= lock_tries )); then
     echo "report.sh: another report publish is already in progress for $tag" >&2
@@ -157,7 +176,7 @@ if [[ -e "$results" ]]; then
 fi
 mv -- "$out" "$results"
 committed=1
-rmdir -- "$lockdir"
+rm -rf -- "$lockdir"
 lock_held=0
 for file in "$results"/*; do
   [[ -f "$file" ]] || continue
