@@ -303,8 +303,7 @@
 		"unicorn/require-post-message-target-origin": "off",
 		"unicorn/no-array-sort": "off",
 		"unicorn/no-array-reverse": "off",
-		"unicorn/prefer-add-event-listener": "off",
-		"no-new": "off"
+		"unicorn/prefer-add-event-listener": "off"
 	},
 	"overrides": [
 		{

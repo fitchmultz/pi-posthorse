@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -171,7 +172,7 @@ def library_copies(run_dir: Path, task: Task, container: str) -> list[str]:
     return sorted(found)
 
 
-def cmd_check(args: argparse.Namespace) -> None:
+def cmd_check(args: argparse.Namespace, *, emit: Callable[[str], None]) -> None:
     for lib in args.libs:
         task = load_task(lib)
         out = RUNS / "_check" / lib
@@ -230,14 +231,13 @@ def cmd_check(args: argparse.Namespace) -> None:
             "route": route,
         }
         (out / "check.json").write_text(json.dumps(result, indent=1))
-        print(
+        emit(
             f"{lib} tests={skeleton['tests']} skeleton={skeleton['passed']} reference={reference['passed']} ({reference['test_seconds']}s) "
-            f"agent-route={route['passed']} ({route['test_seconds']}s) applied={reference['patch_applied']}",
-            flush=True,
+            f"agent-route={route['passed']} ({route['test_seconds']}s) applied={reference['patch_applied']}"
         )
 
 
-def cmd_regrade(args: argparse.Namespace) -> None:
+def cmd_regrade(args: argparse.Namespace, *, emit: Callable[[str], None]) -> None:
     """Grade the stops of finished runs again, for runs whose grading patch was wrong during the run.
 
     The values from the run stay in each stop under `graded_during_run`, and the old grading files move aside.
@@ -281,14 +281,13 @@ def cmd_regrade(args: argparse.Namespace) -> None:
             (run_dir / "score.json").unlink(
                 missing_ok=True
             )  # its final grade and snapshots came from the wrong patch
-        print(
+        emit(
             f"{run_name} regraded stops={changed} now={[stop['passed'] for stop in meta['stops']]} "
-            f"during the run={[stop.get('graded_during_run', {}).get('passed', stop['passed']) for stop in meta['stops']]}",
-            flush=True,
+            f"during the run={[stop.get('graded_during_run', {}).get('passed', stop['passed']) for stop in meta['stops']]}"
         )
 
 
-def cmd_recover_stop(args: argparse.Namespace) -> None:
+def cmd_recover_stop(args: argparse.Namespace, *, emit: Callable[[str], None]) -> None:
     """Record and grade a stop the harness lost: Pi had ended its turn and the tree was saved, then the harness failed.
 
     The run keeps the outcome harness-error, because it ended there, short of its time limit and of the "Continue."
@@ -333,9 +332,8 @@ def cmd_recover_stop(args: argparse.Namespace) -> None:
     (run_dir / "score.json").unlink(
         missing_ok=True
     )  # its final grade was taken from the stop before
-    print(
-        f"{args.run_name} recovered stop {index}: passed={record['passed']} of {record['tests']} at {ended}",
-        flush=True,
+    emit(
+        f"{args.run_name} recovered stop {index}: passed={record['passed']} of {record['tests']} at {ended}"
     )
 
 
@@ -372,7 +370,7 @@ def run_patch(
     return patch, [path for path in touched.split("\0") if path]
 
 
-def cmd_score(args: argparse.Namespace) -> None:
+def cmd_score(args: argparse.Namespace, *, emit: Callable[[str], None]) -> None:
     for meta_path in sorted((RUNS / args.model_tag).glob("*/meta.json")):
         run_dir = meta_path.parent
         meta = json.loads(meta_path.read_text())
@@ -440,8 +438,7 @@ def cmd_score(args: argparse.Namespace) -> None:
                 previous = commit
                 score_path.write_text(json.dumps(score, indent=1))
         final = score["final"]
-        print(
+        emit(
             f"{meta['run']} {final['passed']}/{final['tests']} share={final['share']} test_files_changed={len(final['test_files_changed'])} "
-            f"applied={final['patch_applied']} snapshots_graded={len(score['snapshots'])}",
-            flush=True,
+            f"applied={final['patch_applied']} snapshots_graded={len(score['snapshots'])}"
         )

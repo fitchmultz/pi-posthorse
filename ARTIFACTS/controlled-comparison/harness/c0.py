@@ -28,6 +28,7 @@ import shutil
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import c0open
@@ -338,6 +339,10 @@ def run_locked(
     )
 
 
+def emit_status(message: str) -> None:
+    print(message, flush=True)
+
+
 def main() -> None:
     cc.install_signal_handlers()
     parser = argparse.ArgumentParser(
@@ -347,7 +352,7 @@ def main() -> None:
     for name, handler in (("prepare", cmd_prepare), ("check", cmd_check)):
         sub = commands.add_parser(name)
         sub.add_argument("libs", nargs="+")
-        sub.set_defaults(run=handler)
+        sub.set_defaults(run=partial(handler, emit=emit_status))
     run = commands.add_parser("run")
     run.add_argument("lib")
     run.add_argument("arm")
@@ -363,17 +368,17 @@ def main() -> None:
     score.add_argument("model_tag")
     score.add_argument("runs", nargs="*")
     score.add_argument("--snapshots", action="store_true")
-    score.set_defaults(run=cmd_score)
+    score.set_defaults(run=partial(cmd_score, emit=emit_status))
     regrade = commands.add_parser("regrade")
     regrade.add_argument("model_tag")
     regrade.add_argument("runs", nargs="+")
     regrade.add_argument("--why", required=True)
-    regrade.set_defaults(run=cmd_regrade)
+    regrade.set_defaults(run=partial(cmd_regrade, emit=emit_status))
     recover = commands.add_parser("recover-stop")
     recover.add_argument("model_tag")
     recover.add_argument("run_name")
     recover.add_argument("--why", required=True)
-    recover.set_defaults(run=cmd_recover_stop)
+    recover.set_defaults(run=partial(cmd_recover_stop, emit=emit_status))
     args = parser.parse_args()
     args.run(args)
 

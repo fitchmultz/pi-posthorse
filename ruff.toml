@@ -46,10 +46,8 @@ ignore = ["W191", "E501", "S311", "S606", "S607"]
 [lint.flake8-annotations]
 mypy-init-return = true
 
-[lint.per-file-ignores] # CLI benchmark commands and their stdout-emitting subcommand helpers
+[lint.per-file-ignores] # CLI benchmark commands
 "ARTIFACTS/controlled-comparison/harness/c0.py" = ["T20"]
-"ARTIFACTS/controlled-comparison/harness/c0_grade.py" = ["T20"]
-"ARTIFACTS/controlled-comparison/harness/c0_tasks.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0audit.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0carried.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0crossed.py" = ["T20"]
