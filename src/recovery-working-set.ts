@@ -1,6 +1,4 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve } from "node:path";
-import { truncateHead } from "@earendil-works/pi-coding-agent";
 import {
 	isRecord,
 	optionalString,
@@ -18,13 +16,22 @@ import {
 } from "./message-text.ts";
 import {
 	isCoreFileTool,
-	legacyCorePath,
+	legacySpelling,
 	normalizeCoreToolPath,
-	replayTarget,
 	type CoreFileTool as CoreOp,
 } from "./core-tool-paths.ts";
 import { verifiedNoteOperations } from "./note-tool-effects.ts";
-import { pathComparisonKey } from "./paths.ts";
+import {
+	hasWindowsDrivePrefix,
+	isFullyQualifiedWindowsPath,
+	pathComparisonKey,
+	platformPath,
+} from "./paths.ts";
+import {
+	hasWindowsJournalPathSyntax,
+	nestedArgs,
+	nestedCallFailed,
+} from "./recovery-note-touches.ts";
 import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-results.ts";
 
 const HEADER = "Working set (compacted window; verify live state if modified):";
@@ -42,7 +49,7 @@ export function entryDirectories(
 			entry.customType === "change-working-dir:context" &&
 			isRecord(entry.details) &&
 			typeof entry.details.cwd === "string" &&
-			isAbsolute(entry.details.cwd)
+			absolutePath(entry.details.cwd)
 		) {
 			cwd = entry.details.cwd;
 		}
@@ -66,6 +73,7 @@ export type PreparationFileOps = {
 	readonly read?: ReadonlySet<string> | readonly string[] | undefined;
 	readonly written?: ReadonlySet<string> | readonly string[] | undefined;
 	readonly edited?: ReadonlySet<string> | readonly string[] | undefined;
+	readonly confirmed?: ReconciledFileLists;
 };
 type LineRange = { readonly start: number; readonly end: number };
 type FileActivity = {
@@ -77,6 +85,7 @@ type FileCoverage = {
 	displayPath: string;
 	edited: boolean;
 	read: boolean;
+	unrangedRead: boolean;
 	ranges: LineRange[];
 	order: number;
 };
@@ -85,27 +94,91 @@ function clock(): TouchClock {
 	return { next: 0 };
 }
 
-function pathKey(path: string, cwd: string | undefined): string | undefined {
+function pathPlatform(path: string, cwd?: string, fallback = process.platform): NodeJS.Platform {
+	if (
+		hasWindowsJournalPathSyntax(path, fallback) ||
+		/^file:\/\/\/[A-Za-z]:[/\\]/u.test(path) ||
+		(cwd !== undefined &&
+			hasWindowsJournalPathSyntax(cwd, fallback) &&
+			isFullyQualifiedWindowsPath(cwd))
+	) {
+		return "win32";
+	}
+	if (cwd?.startsWith("/") === true || (fallback !== "win32" && path.startsWith("/"))) {
+		return "linux";
+	}
+	return fallback;
+}
+
+function absolutePath(path: string, platform = pathPlatform(path)): boolean {
+	return platform === "win32"
+		? isFullyQualifiedWindowsPath(path)
+		: platformPath(platform).isAbsolute(path);
+}
+
+function activityKey(path: string): string {
+	return pathComparisonKey(path, pathPlatform(path));
+}
+
+function pathKey(
+	path: string,
+	cwd: string | undefined,
+	platform = pathPlatform(path, cwd),
+): string | undefined {
 	if (path === "") {
 		return undefined;
 	}
-	if (isAbsolute(path)) {
-		return normalize(path);
+	const api = platformPath(platform);
+	if (absolutePath(path, platform)) {
+		return api.normalize(path);
 	}
-	return cwd === undefined ? undefined : resolve(cwd, path);
-}
-
-function activityPath(tool: string, path: string, cwd: string | undefined): string | undefined {
-	if (isCoreFileTool(tool)) {
-		const resolved = legacyCorePath(path);
-		return resolved === undefined ? undefined : pathKey(resolved, cwd);
-	}
-	try {
-		const resolved = normalizeCoreToolPath(path);
-		return pathKey(resolved, cwd);
-	} catch {
+	if (cwd === undefined || (platform === "win32" && !isFullyQualifiedWindowsPath(cwd))) {
 		return undefined;
 	}
+	// win32.resolve otherwise consults this process's per-drive working directory.
+	if (
+		hasWindowsDrivePrefix(path) &&
+		path.slice(0, 2).toLowerCase() !== cwd.slice(0, 2).toLowerCase()
+	) {
+		return undefined;
+	}
+	return api.resolve(cwd, path);
+}
+
+function normalizedActivityPath(
+	path: string,
+	cwd: string | undefined,
+	platform: NodeJS.Platform,
+): string | undefined {
+	let home = homedir();
+	if (
+		platform === "win32" &&
+		!isFullyQualifiedWindowsPath(home) &&
+		/^(?:~$|~[/\\])/u.test(path)
+	) {
+		// An archived Windows session cannot use the replay host's POSIX home.
+		const profile = /^[A-Za-z]:[/\\](?:Users|Documents and Settings)[/\\][^/\\]+/iu.exec(
+			cwd ?? "",
+		)?.[0];
+		if (profile === undefined) {
+			return undefined;
+		}
+		home = profile;
+	}
+	const normalized = normalizeCoreToolPath(path, platform, home);
+	return path.startsWith("file://") && path === normalized ? undefined : normalized;
+}
+
+function activityPath(
+	tool: string,
+	path: string,
+	cwd: string | undefined,
+	fallback?: NodeJS.Platform,
+): string | undefined {
+	const spelling = isCoreFileTool(tool) || tool === "change_dir" ? legacySpelling(path) : path;
+	const platform = pathPlatform(spelling, cwd, fallback);
+	const resolved = normalizedActivityPath(spelling, cwd, platform);
+	return resolved === undefined ? undefined : pathKey(resolved, cwd, platform);
 }
 
 function lineNumber(value: unknown): number | undefined {
@@ -118,6 +191,18 @@ function lineNumber(value: unknown): number | undefined {
 function returnedLines(receipt: MessageLike): number | undefined {
 	const details = isRecord(receipt.details) ? receipt.details : undefined;
 	return isRecord(details?.truncation) ? lineNumber(details.truncation.outputLines) : undefined;
+}
+
+function countLines(body: string): number {
+	let lines = Number(body.length > 0 && !body.endsWith("\n"));
+	for (
+		let newline = body.indexOf("\n");
+		newline >= 0;
+		newline = body.indexOf("\n", newline + 1)
+	) {
+		lines++;
+	}
+	return lines;
 }
 
 function measuredRange(
@@ -133,7 +218,7 @@ function measuredRange(
 	const first = fallback === null ? start : Number(fallback[1]);
 	const body = text.slice(fallback?.[0].length ?? 0);
 	// A continuation footer without truncation is only appended after the requested limit is met.
-	const lines = truncatedLines ?? Math.min(truncateHead(body).totalLines, limit);
+	const lines = truncatedLines ?? Math.min(countLines(body), limit);
 	const end = first + lines - 1;
 	return lines > 0 && Number.isSafeInteger(end) ? { start: first, end } : undefined;
 }
@@ -189,20 +274,6 @@ function activities(
 	});
 }
 
-function changedDirectory(args: unknown, cwd: string | undefined): string | undefined {
-	const path = isRecord(args) ? presentText(args.path) : undefined;
-	if (path === undefined) {
-		return undefined;
-	}
-	const expanded =
-		path === "~" ||
-		path.startsWith("~/") ||
-		(process.platform === "win32" && path.startsWith("~\\"))
-			? join(homedir(), path.slice(1))
-			: path;
-	return pathKey(expanded, cwd);
-}
-
 function addActivities(
 	target: Map<string, FileCoverage>,
 	list: readonly FileActivity[],
@@ -248,9 +319,18 @@ function hasChangeDir(calls: readonly unknown[]): boolean {
 		(call) =>
 			isRecord(call) &&
 			call.namespace === undefined &&
-			call.status === "ok" &&
+			!nestedCallFailed(call) &&
 			call.name === "change_dir",
 	);
+}
+
+function changedDirectory(
+	args: Readonly<Record<string, unknown>>,
+	cwd: string | undefined,
+	platform: NodeJS.Platform,
+): string | undefined {
+	const path = presentText(args.path);
+	return path === undefined ? undefined : activityPath("change_dir", path, cwd, platform);
 }
 
 function collectNestedCalls(
@@ -261,6 +341,7 @@ function collectNestedCalls(
 		readonly hidden: Map<string, FileCoverage>;
 		readonly visible: Map<string, FileCoverage>;
 		readonly prepared: Map<string, FileCoverage>;
+		readonly covered: ReadonlySet<RecoveryEntry>;
 		readonly fileTargets: ReadonlyMap<string, string>;
 		readonly coreReceipts: Readonly<Record<CoreOp, Map<string, CoreReceipt[]>>>;
 		readonly order: TouchClock;
@@ -270,32 +351,35 @@ function collectNestedCalls(
 		return;
 	}
 	const nestedTargets = {
-		activity: receipt.retained ? targets.visible : targets.hidden,
-		prepared: receipt.prepared === false ? undefined : targets.prepared,
+		activity:
+			receipt.retained || targets.covered.has(receipt) ? targets.visible : targets.hidden,
+		prepared: preparedReceipt(receipt, outerCall) ? targets.prepared : undefined,
 		coreReceipts: targets.coreReceipts,
 		order: targets.order,
 	};
 	// A completion-time receipt already reflects nested change_dir. Without the launch
 	// caller, relative paths before an absolute change_dir have no reliable base.
 	let nestedCwd = outerCall?.entry.cwd ?? (hasChangeDir(calls) ? undefined : receipt.cwd);
+	const directoryPlatform = pathPlatform(receipt.cwd ?? "");
 	for (const call of calls) {
 		if (!isRecord(call) || call.namespace !== undefined) {
 			continue;
 		}
 		const name = presentText(call.name);
-		const ok = call.status === "ok";
+		const args = nestedArgs(call);
+		const ok = !nestedCallFailed(call);
 		if (name === "change_dir") {
 			if (ok) {
-				nestedCwd = changedDirectory(call.arguments, nestedCwd);
+				nestedCwd = changedDirectory(args, nestedCwd, directoryPlatform);
 			}
 			continue;
 		}
 		const details = call.details ?? call.result;
-		const target = replayTarget(targets.fileTargets, call.id, details);
+		const target = activityTarget(targets.fileTargets, call.id, details);
 		recordNestedCall(
 			{
 				name,
-				args: call.arguments,
+				args,
 				ok,
 				details,
 				cwd: nestedCwd,
@@ -311,11 +395,12 @@ function addActivity(
 	activity: FileActivity,
 	order: number,
 ): void {
-	const key = pathComparisonKey(activity.path);
+	const key = activityKey(activity.path);
 	const file = files.get(key) ?? {
 		displayPath: activity.path,
 		edited: false,
 		read: false,
+		unrangedRead: false,
 		ranges: [],
 		order,
 	};
@@ -324,6 +409,7 @@ function addActivity(
 	file.displayPath = activity.path;
 	file.edited ||= activity.edit;
 	file.read ||= !activity.edit;
+	file.unrangedRead ||= !activity.edit && activity.range === undefined;
 	file.order = order;
 	if (activity.range !== undefined) {
 		file.ranges.push(activity.range);
@@ -368,12 +454,15 @@ function uncoveredRanges(ranges: readonly LineRange[], visible: readonly LineRan
 	});
 }
 
-function readTag(file: FileCoverage, visible: FileCoverage | undefined): string | undefined {
+function readTags(file: FileCoverage, visible: FileCoverage | undefined): string[] {
+	const tags = file.unrangedRead && visible?.unrangedRead !== true ? ["read"] : [];
 	const ranges = uncoveredRanges(file.ranges, mergedRanges(visible?.ranges ?? []));
 	if (ranges.length > 0) {
-		return `read ${ranges.map(({ start, end }) => (start === end ? `L${start}` : `L${start}-${end}`)).join(", ")}`;
+		tags.push(
+			`read ${ranges.map(({ start, end }) => (start === end ? `L${start}` : `L${start}-${end}`)).join(", ")}`,
+		);
 	}
-	return file.read && file.ranges.length === 0 && visible?.read !== true ? "read" : undefined;
+	return tags;
 }
 
 function fileLine(
@@ -381,8 +470,7 @@ function fileLine(
 	file: FileCoverage,
 	visible: FileCoverage | undefined,
 ): string | undefined {
-	const read = readTag(file, visible);
-	const tags = read === undefined ? [] : [read];
+	const tags = readTags(file, visible);
 	if (file.edited && visible?.edited !== true) {
 		tags.push("edited");
 	}
@@ -417,6 +505,34 @@ export type ReconciledFileLists = {
 	readonly readFiles: readonly string[];
 	readonly modifiedFiles: readonly string[];
 };
+export function compactionFileLists(entry: EntryLike | undefined): ReconciledFileLists | undefined {
+	if (!isRecord(entry?.details)) {
+		return undefined;
+	}
+	const readFiles = (unknownArray(entry.details.readFiles) ?? []).filter(
+		(file) => typeof file === "string",
+	);
+	const modifiedFiles = (unknownArray(entry.details.modifiedFiles) ?? []).filter(
+		(file) => typeof file === "string",
+	);
+	return readFiles.length + modifiedFiles.length === 0 ? undefined : { readFiles, modifiedFiles };
+}
+
+function activityTarget(
+	targets: ReadonlyMap<string, string>,
+	id: unknown,
+	details: unknown,
+): string | undefined {
+	if (isRecord(details)) {
+		for (const target of [details.workingTarget, details.workingPath]) {
+			const resolved = typeof target === "string" ? pathKey(target, undefined) : undefined;
+			if (resolved !== undefined) {
+				return resolved;
+			}
+		}
+	}
+	return typeof id === "string" ? targets.get(id) : undefined;
+}
 type CoreReceipt = { readonly resolved: string | undefined; readonly ok: boolean };
 type CoreReceipts = Readonly<Record<CoreOp, ReadonlyMap<string, readonly CoreReceipt[]>>>;
 
@@ -537,7 +653,7 @@ export function sessionHasChangeDir(entries: readonly EntryLike[]): boolean {
 			entry.customType === "change-working-dir:context" &&
 			isRecord(entry.details) &&
 			typeof entry.details.cwd === "string" &&
-			isAbsolute(entry.details.cwd)
+			absolutePath(entry.details.cwd)
 		) {
 			return true;
 		}
@@ -570,6 +686,7 @@ function collectFiles(
 		prepared,
 		coreReceipts,
 		fileTargets: targetPaths,
+		covered,
 		order,
 	};
 	for (const entry of entries) {
@@ -587,7 +704,7 @@ function collectFiles(
 		const call = calls.get(message.toolCallId ?? "");
 		const direct = entry.retained || covered.has(entry) ? visible : hidden;
 		const inPrepared = preparedReceipt(entry, call);
-		const target = replayTarget(targetPaths, message.toolCallId, message.details);
+		const target = activityTarget(targetPaths, message.toolCallId, message.details);
 		const directList = directActivities(call, message, target);
 		addActivities(direct, directList, order);
 		if (inPrepared) {
@@ -628,23 +745,22 @@ function resolvedPreparedTargets(
 		return matched.flatMap((receipt) =>
 			receipt.resolved !== undefined &&
 			(receipt.ok ||
-				confirmedAt(pathComparisonKey(receipt.resolved), options.prepared, options.edit))
+				confirmedAt(activityKey(receipt.resolved), options.prepared, options.edit))
 				? [receipt.resolved]
 				: [],
 		);
 	}
-	try {
-		// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames).
-		const path = normalizeCoreToolPath(rawPath);
-		const cwd =
-			options.cwd !== undefined && !isAbsolute(path) && options.changeDir()
-				? undefined
-				: options.cwd;
-		const resolved = pathKey(path, cwd);
-		return resolved === undefined ? [] : [resolved];
-	} catch {
+	// Preserve literal paths reported by editing extensions (e.g., U+00A0 in filenames).
+	const platform = pathPlatform(rawPath, options.cwd);
+	const path = normalizedActivityPath(rawPath, options.cwd, platform);
+	if (path === undefined) {
 		return [];
 	}
+	const absolute = absolutePath(path, platform);
+	const cwd =
+		options.cwd !== undefined && !absolute && options.changeDir() ? undefined : options.cwd;
+	const resolved = pathKey(path, cwd, platform);
+	return resolved === undefined ? [] : [resolved];
 }
 
 function addPreparedOps(
@@ -674,8 +790,11 @@ function addPreparedOps(
 			prepared: options.collected.prepared,
 		});
 		for (const resolved of targets) {
-			accepted.set(pathComparisonKey(resolved), resolved);
-			addActivity(target, { path: resolved, edit }, 0);
+			const key = activityKey(resolved);
+			accepted.set(key, resolved);
+			if (edit || !confirmedAt(key, options.collected.prepared, false)) {
+				addActivity(target, { path: resolved, edit }, 0);
+			}
 		}
 	}
 	return accepted;
@@ -734,6 +853,7 @@ function mergeTouchedCoverage(
 			displayPath: hidden.displayPath,
 			edited: hidden.edited || prior?.edited === true,
 			read: hidden.read || prior?.read === true,
+			unrangedRead: hidden.unrangedRead || prior?.unrangedRead === true,
 			ranges: [...hidden.ranges],
 			order,
 		});
@@ -782,6 +902,21 @@ function mergePreparedFileOps(
 	readonly fileLists: ReconciledFileLists;
 } {
 	const merged = new Map<string, FileCoverage>();
+	const confirmed = options.fileOps?.confirmed;
+	const priorReads = new Map<string, string>();
+	const priorEdits = new Map<string, string>();
+	for (const [paths, accepted, edit] of [
+		[confirmed?.readFiles, priorReads, false],
+		[confirmed?.modifiedFiles, priorEdits, true],
+	] as const) {
+		for (const path of paths ?? []) {
+			const resolved = pathKey(path, options.cwd);
+			if (resolved !== undefined) {
+				accepted.set(activityKey(resolved), resolved);
+				addActivity(merged, { path: resolved, edit }, 0);
+			}
+		}
+	}
 	const acceptedReads = addPreparedOps(merged, options.fileOps?.read, {
 		op: "read",
 		cwd: options.cwd,
@@ -800,9 +935,9 @@ function mergePreparedFileOps(
 	return {
 		files: mergeTouchedCoverage(merged, touchedFiles(collected)),
 		fileLists: reconcileFileLists(collected, {
-			reads: acceptedReads,
+			reads: new Map([...priorReads, ...acceptedReads]),
 			writes: acceptedWrites,
-			edits: acceptedEdits,
+			edits: new Map([...priorEdits, ...acceptedEdits]),
 		}),
 	};
 }

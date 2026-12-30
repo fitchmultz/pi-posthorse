@@ -65,6 +65,7 @@ import {
 	type ReminderLookup,
 } from "./reminders.ts";
 import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-tail.ts";
+import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
 function explicitReset(event: TurnEndEvent, summary: string, limit: () => number): BoundaryResult {
 	if (summary.length > limit()) {
@@ -96,32 +97,6 @@ function explicitReset(event: TurnEndEvent, summary: string, limit: () => number
 		],
 		continue: true,
 	};
-}
-const OPENAI_RESPONSES_APIS = new Set([
-	"openai-responses",
-	"openai-codex-responses",
-	"azure-openai-responses",
-]);
-function stripResponsesThinkingSignatures(
-	message: Extract<BorrowedMessage, { role: "assistant" }>,
-): Extract<BorrowedMessage, { role: "assistant" }> {
-	if (!OPENAI_RESPONSES_APIS.has(message.api)) {
-		return message;
-	}
-	type AssistantBlock = Extract<BorrowedMessage, { role: "assistant" }>["content"][number];
-	let changed = false;
-	const content: AssistantBlock[] = [];
-	for (const block of message.content) {
-		if (block.type !== "thinking" || block.thinkingSignature === undefined) {
-			content.push(block);
-		} else {
-			changed = true;
-			if (block.thinking !== "") {
-				content.push({ type: "thinking", thinking: block.thinking });
-			}
-		}
-	}
-	return changed ? { ...message, content } : message;
 }
 /**
  * Without a valid provider summary block, pre-compaction OpenAI Responses reasoning signatures

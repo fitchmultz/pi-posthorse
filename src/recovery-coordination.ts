@@ -9,7 +9,8 @@ import {
 	type ToolCallLike,
 } from "./contracts.ts";
 import { contextEdits } from "./history-entries.ts";
-import { backgroundCodemodeCalls, nestedToolCalls, toolCalls } from "./message-text.ts";
+import { backgroundCodemodeCalls, nestedResultCalls, toolCalls } from "./message-text.ts";
+import { nestedArgs, nestedCallFailed } from "./recovery-note-touches.ts";
 
 export type Supersession = { readonly byEntryId: string; readonly inRetainedTail: boolean };
 
@@ -45,8 +46,8 @@ function isPlainToolResultEntry(entry: EntryLike, disallowed: ReadonlySet<string
 	) {
 		return false;
 	}
-	const callId = optionalString(message.toolCallId);
-	return callId === undefined || !disallowed.has(callId);
+	const callId = presentText(message.toolCallId);
+	return callId !== undefined && !disallowed.has(callId);
 }
 
 function callArgs(
@@ -98,7 +99,8 @@ function singleJobSupersederId(
 	if (!isRecord(details) || Array.isArray(details.jobs)) {
 		return undefined;
 	}
-	const action = singleJobAction(callArgs(entry, calls), details);
+	const args = callArgs(entry, calls);
+	const action = args === undefined ? undefined : singleJobAction(args, details);
 	if (action !== "status" && action !== "cancel") {
 		return undefined;
 	}
@@ -175,22 +177,25 @@ function knownAgentRunIds(active: readonly ActiveEntry[]): ReadonlySet<string> {
 	return ids;
 }
 
-function nestedJobSupersederId(args: Readonly<Record<string, unknown>>): string | undefined {
+function nestedJobSupersederId(
+	args: Readonly<Record<string, unknown>>,
+	details: unknown,
+): string | undefined {
 	const action = optionalString(args.action);
 	const id = presentText(args.id);
 	if ((action !== "status" && action !== "cancel") || id === undefined || id === "null") {
 		return undefined;
 	}
+	if (
+		isRecord(details) &&
+		(Array.isArray(details.jobs) ||
+			(details.id !== undefined && details.id !== id) ||
+			(details.status !== undefined &&
+				!TERMINAL_JOB_STATUSES.has(optionalString(details.status) ?? "")))
+	) {
+		return undefined;
+	}
 	return id;
-}
-
-function hasNestedFailure(raw: Readonly<Record<string, unknown>>): boolean {
-	return (
-		raw.status !== "ok" ||
-		raw.isError === true ||
-		raw.namespace !== undefined ||
-		(typeof raw.error === "string" && raw.error !== "")
-	);
 }
 
 function recordNestedSuperseders(
@@ -200,13 +205,17 @@ function recordNestedSuperseders(
 	knownRuns: ReadonlySet<string>,
 ): void {
 	for (const call of calls ?? []) {
-		if (!isRecord(call) || hasNestedFailure(call) || !isRecord(call.arguments)) {
+		if (!isRecord(call) || call.namespace !== undefined || nestedCallFailed(call)) {
 			continue;
 		}
+		const args = nestedArgs(call);
+		const details =
+			call.details ??
+			(isRecord(call.result) ? (call.result.details ?? call.result) : call.result);
 		if (call.name === "agent_runs") {
-			recordAgentRunsOutcome(item, call.arguments, call.details, knownRuns, index);
+			recordAgentRunsOutcome(item, args, details, knownRuns, index);
 		} else if (call.name === "background_command") {
-			const jobId = nestedJobSupersederId(call.arguments);
+			const jobId = nestedJobSupersederId(args, details);
 			if (jobId !== undefined) {
 				index.jobLatest.set(jobId, item);
 			}
@@ -308,12 +317,10 @@ function recordToolResultSuperseder(
 			index,
 		);
 	}
-	recordNestedSuperseders(
-		item,
-		index,
-		nestedToolCalls(item.entry.message?.nestedCalls),
-		knownRuns,
-	);
+	const { message } = item.entry;
+	if (message !== undefined) {
+		recordNestedSuperseders(item, index, nestedResultCalls(message), knownRuns);
+	}
 }
 
 function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): SupersederIndex {
@@ -327,7 +334,13 @@ function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): Supe
 	for (const item of active) {
 		if (item.entry.type === "custom_message") {
 			recordCustomSuperseder(item, index);
-			if (item.entry.display === true) {
+			const runId = isRecord(item.entry.details)
+				? optionalString(item.entry.details.runId)
+				: undefined;
+			if (
+				item.entry.display === true &&
+				(runId === undefined || !catalog.disallowed.has(runId))
+			) {
 				recordNestedSuperseders(
 					item,
 					index,
@@ -426,8 +439,8 @@ export function supersededCoordinationMap(
 		...[...edits].filter(([, edit]) => edit.replacement === null).map(([id]) => id),
 	]);
 	excluded.delete("");
-	const catalog = callCatalog(entries, excluded, edits);
 	const currentWindow = options.currentWindow ?? entries.slice(contextStart(entries).start);
+	const catalog = callCatalog(currentWindow, excluded, edits);
 	const active = currentWindow
 		.filter((entry) => entry.id !== undefined && entry.id !== "" && !excluded.has(entry.id))
 		.map((entry, index): ActiveEntry => {

@@ -2,11 +2,10 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 	type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { activeBoundaryIndex } from "./boundary.ts";
+import { activeBoundaryIndex, contextStart } from "./boundary.ts";
 import { freshWindowTokens } from "./budget.ts";
 import {
 	completedAssistant,
-	entryHasOpaqueSignatures,
 	pendingTurnStart,
 	retentionCosts,
 	type Costs,
@@ -27,7 +26,11 @@ import {
 	type ProviderSummaryScope,
 } from "./provider-summary.ts";
 import { buildAutoRecovery } from "./recovery.ts";
-import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working-set.ts";
+import {
+	compactionFileLists,
+	type PreparationFileOps,
+	type ReconciledFileLists,
+} from "./recovery-working-set.ts";
 import type { RetainedTail } from "./retained-tail.ts";
 
 type RecoveryCapacity = {
@@ -128,7 +131,7 @@ function pairSuffixMessage(
 			return false;
 		}
 		needResult.add(id);
-		matched.delete(id);
+		matched.clear();
 	} else if (message?.role === "assistant") {
 		for (const part of message.content) {
 			if (part.type !== "toolCall") {
@@ -141,6 +144,8 @@ function pairSuffixMessage(
 				return false;
 			}
 		}
+	} else if (message !== undefined && CUT_ROLES.has(message.role)) {
+		matched.clear();
 	}
 	return true;
 }
@@ -165,9 +170,20 @@ function boundedTail(
 	costs: Costs,
 	start: number,
 	pending: number,
-	options: { maxTokens: number; requiresAssistantStart: boolean; paired: readonly boolean[] },
+	options: {
+		maxTokens: number;
+		requiresAssistantStart: boolean;
+		preserveThinking: boolean;
+		paired: readonly boolean[];
+	},
 ): RetainedTail | undefined {
-	let tokens = costs.slice(start, pending).reduce((sum, cost) => sum + cost.content, 0);
+	const weights = costs.slice(start, pending).map((cost) => {
+		if (!cost.opaque) {
+			return cost.content;
+		}
+		return options.preserveThinking ? cost.replay : cost.strippedReplay;
+	});
+	let tokens = weights.reduce((sum, weight) => sum + weight, 0);
 	for (let index = start; index <= pending; index++) {
 		const cost = costs[index];
 		if (cost === undefined) {
@@ -186,7 +202,7 @@ function boundedTail(
 				requiresAssistantStart,
 			};
 		}
-		tokens -= cost.content;
+		tokens -= weights[index - start] ?? 0;
 	}
 	return pending < costs.length
 		? undefined
@@ -200,27 +216,32 @@ function retainedTail(
 	paired: readonly boolean[],
 ): RetainedTail | undefined {
 	const keep = recentTokens(capacity.host);
-	const prepared = costs.findIndex(
-		({ entry }) => entry.sourceEntry.id === capacity.firstKeptEntryId,
-	);
+	const prepared =
+		capacity.firstKeptEntryId === undefined
+			? -1
+			: costs.findIndex(({ entry }) => entry.sourceEntry.id === capacity.firstKeptEntryId);
 	const history = costs.slice(0, pending);
 	const start =
 		!Number.isFinite(keep) || keep <= 0 ? pending : historyCut(history, keep, prepared);
 	return boundedTail(costs, Math.min(start, pending), pending, {
 		maxTokens: Math.max(0, maxTokens),
 		requiresAssistantStart: capacity.providerSummary === "prefix",
+		preserveThinking: capacity.providerSummary !== undefined,
 		paired,
 	});
 }
 function historyCut(history: Costs, keep: number, prepared: number): number {
+	if (prepared < 0) {
+		return projectedCut(history, keep);
+	}
 	// A provider-aware media cut can be more precise than even a measured fallback.
 	if (history.some((cost) => cost.media)) {
-		return Math.max(prepared, projectedCut(history, keep));
+		const cut = projectedCut(history, keep);
+		// An opaque reply that falls before the media cut cannot inflate the cost
+		// of its suffix: the host's backward scan never needs to price that reply.
+		return history.slice(cut).some((cost) => cost.opaque) ? cut : Math.max(prepared, cut);
 	}
-	if (prepared >= 0 && !history.some(({ entry }) => entryHasOpaqueSignatures(entry))) {
-		return prepared;
-	}
-	return projectedCut(history, keep);
+	return history.some((cost) => cost.opaque) ? projectedCut(history, keep) : prepared;
 }
 function pendingMediaStart(
 	costs: Costs,
@@ -298,6 +319,7 @@ export function automaticRecovery(
 	if (retained === undefined) {
 		return undefined;
 	}
+	const confirmed = compactionFileLists(contextStart(entries).boundary);
 	const { handoff, primaryNotePath, fileLists } = buildAutoRecovery(entries, projected, limit, {
 		sessionId: capacity.sessionId,
 		ownerQuestionRegistered,
@@ -305,7 +327,7 @@ export function automaticRecovery(
 		preparedFirstKeptEntryId: capacity.firstKeptEntryId,
 		notes: capacity.notes,
 		cwd: capacity.cwd,
-		fileOps: capacity.fileOps,
+		fileOps: confirmed === undefined ? capacity.fileOps : { ...capacity.fileOps, confirmed },
 		collectEvidence: capacity.collectEvidence,
 	});
 	if (handoff.length > limit) {
