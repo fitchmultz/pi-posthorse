@@ -1,19 +1,26 @@
 import { isAscii } from "node:buffer";
 import { hash, randomUUID } from "node:crypto";
 import {
+	closeSync,
 	copyFileSync,
 	createReadStream,
 	existsSync,
+	fchmodSync,
+	fstatSync,
 	linkSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
+	rmSync,
 	rmdirSync,
 	statSync,
 	unlinkSync,
+	writeFileSync,
 } from "node:fs";
 import {
 	access,
@@ -518,23 +525,63 @@ function tryLinkNote(source: string, target: string): boolean {
 		linkSync(source, target);
 		return true;
 	} catch (error) {
-		const code = errorCode(error);
-		if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
+		if (unsupportedNoteLink(error)) {
 			return false;
 		}
 		throw error;
 	}
 }
-function copyCheckoutFile(local: string, moved: string): void {
-	const temporary = publicationTemporaryPath(moved);
-	copyFileSync(local, temporary, constants.COPYFILE_EXCL);
+export function unsupportedNoteLink(error: unknown): boolean {
+	const code = errorCode(error);
+	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP";
+}
+/** A volume without links still needs exclusive creation and ownership-aware cleanup. */
+function writeNewCheckoutFile(source: string, destination: string): void {
+	const input = openSync(source, "r");
 	try {
-		// Some destination volumes do not support even same-directory hard links.
-		if (!tryLinkNote(temporary, moved)) {
-			copyFileSync(temporary, moved, constants.COPYFILE_EXCL);
+		const mode = fstatSync(input).mode & 0o777;
+		const output = openSync(destination, "wx", mode);
+		try {
+			const buffer = Buffer.alloc(64 * 1024);
+			for (let read = readSync(input, buffer); read > 0; read = readSync(input, buffer)) {
+				writeFileSync(output, buffer.subarray(0, read));
+			}
+			fchmodSync(output, mode);
+		} catch (error) {
+			try {
+				const owned = fstatSync(output, { bigint: true });
+				const current = lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+				if (current?.dev === owned.dev && current.ino === owned.ino) {
+					unlinkSync(destination);
+				}
+			} catch {
+				/* Preserve the copy error if cleanup also fails. */
+			}
+			throw error;
+		} finally {
+			closeSync(output);
 		}
 	} finally {
-		unlinkSync(temporary);
+		closeSync(input);
+	}
+}
+function copyCheckoutFile(local: string, moved: string): void {
+	const temporary = publicationTemporaryPath(moved);
+	// Own the staging file before the copy can fail, even before it opens its destination.
+	const staging = openSync(temporary, "wx");
+	try {
+		closeSync(staging);
+		copyFileSync(local, temporary);
+		// Some destination volumes do not support even same-directory hard links.
+		if (!tryLinkNote(temporary, moved)) {
+			writeNewCheckoutFile(temporary, moved);
+		}
+	} finally {
+		try {
+			rmSync(temporary, { force: true });
+		} catch {
+			/* A staging cleanup failure must not replace the copy outcome. */
+		}
 	}
 }
 function mergeCheckoutFile(local: string, moved: string): void {

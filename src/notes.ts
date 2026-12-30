@@ -7,11 +7,10 @@ import {
 	mkdirSync,
 	openSync,
 	readSync,
-	readlinkSync,
 	statSync,
 } from "node:fs";
 import { readFile, readdir, unlink } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative as relativeTo, sep } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
 	formatSize,
@@ -43,9 +42,15 @@ import {
 	publishFile,
 	readNoteWindow,
 } from "./files.ts";
-import { canonicalPath, notePath, noteRelative, scopeDirectory } from "./note-scopes.ts";
-import { withPublicationClaim } from "./note-snapshots.ts";
-import { noteLookupKey } from "./paths.ts";
+import {
+	canonicalPath,
+	isCaseInsensitiveNotesRoot,
+	noteMutationTarget,
+	noteRelative,
+	scopeDirectory,
+} from "./note-scopes.ts";
+import { withNoteMutationClaim, withPublicationClaim } from "./note-snapshots.ts";
+import { samePath } from "./paths.ts";
 import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
 import {
 	NoteDiscovery,
@@ -150,17 +155,12 @@ async function listNotes(
 ): Promise<TextResult> {
 	const { host, pages, signal } = access;
 	const folder = presentText(params.path);
-	const [inventory, selectedScope] = await Promise.all([
-		access.discovery.list(session, {
-			path: folder,
-			scope: params.scope,
-			signal,
-		}),
-		(async () =>
-			params.scope === undefined ? undefined : session.selectScope(params.scope))(),
-	]);
-	const { files } = inventory;
-	const dir = selectedScope === undefined ? session.directory : scopeDirectory(selectedScope);
+	const inventory = await access.discovery.list(session, {
+		path: folder,
+		scope: params.scope,
+		signal,
+	});
+	const { files, directory } = inventory;
 	const listing = { files, session, labeled: inventory.labeled };
 	const ends = await rowEnds(listing, signal);
 	const page = { offset: params.offset ?? 0, maxRows: params.limit ?? 100 };
@@ -170,7 +170,7 @@ async function listNotes(
 		notices: inventory.notices,
 		kind: "notes-list",
 		empty: folder === undefined ? "(no notes yet)" : `(no notes in ${folder})`,
-		header: notesDirectoryHeader(dir),
+		header: notesDirectoryHeader(directory),
 	});
 }
 function checkUserNote(path: string, canonicalTarget = canonicalPath(path)): void {
@@ -200,11 +200,16 @@ async function readNote(
 		throw new Error(`No note at ${relative}. Use op "list" to see available notes.`);
 	}
 	if (info.isDirectory()) {
-		return listNotes(
-			session,
-			{ ...params, path: relative, scope: scopeDirectory(target.address) },
-			access,
-		);
+		const inheritedScope =
+			params.scope === undefined &&
+			target.kind === "inherited" &&
+			!samePath(target.address.root, session.binding.root)
+				? { scope: scopeDirectory(target.address) }
+				: {};
+		return listNotes(session, { ...params, ...inheritedScope, path: relative }, access);
+	}
+	if (!info.isFile()) {
+		throw new Error(`${relative} is not a regular file. Use op "list" to see available notes.`);
 	}
 	const limit = Math.min(params.limit ?? MAX_PAGE_CHARS, MAX_PAGE_CHARS);
 	const page = await readNoteWindow(path, params.offset ?? 0, limit, access.signal);
@@ -289,43 +294,6 @@ type NoteMutation = {
 	readonly keyed: KeyedMutation | undefined;
 };
 
-function mutationTarget(session: SessionNotes, relative: string) {
-	// Keep the requested spelling for receipts, but serialize and recover by physical target.
-	// Reuse notePath's resolution of symlinks and existing ancestors of missing notes.
-	const paths = new Map<string, string>();
-	const path = notePath(session.binding, relative, paths);
-	const original = canonicalPath(path, paths);
-	let canonicalTarget = original;
-	// realpath stops at a missing destination. Follow dangling links before creation
-	// so the first mutation uses the same claim as every subsequent mutation.
-	for (
-		let hops = 0;
-		lstatSync(canonicalTarget, { throwIfNoEntry: false })?.isSymbolicLink() === true;
-		hops++
-	) {
-		if (hops >= 16) {
-			throw Object.assign(new Error(`Too many symbolic links: ${path}`), { code: "ELOOP" });
-		}
-		const link = readlinkSync(canonicalTarget);
-		canonicalTarget = canonicalPath(
-			isAbsolute(link) ? link : `${dirname(canonicalTarget)}${sep}${link}`,
-			paths,
-		);
-	}
-	if (canonicalTarget !== original) {
-		// Reapply notePath's private-fork and managed-directory checks to the destination
-		// that realpath could not resolve before the first write.
-		paths.set(path, canonicalTarget);
-		notePath(session.binding, relative, paths);
-	}
-	const target = relativeTo(canonicalPath(session.directory, paths), canonicalTarget);
-	const key = noteLookupKey(target.replaceAll(sep, "/"));
-	const targetHash = hash(
-		"sha256",
-		process.platform === "darwin" ? key.toLowerCase() : key,
-	).slice(0, 16);
-	return { path, canonicalTarget, targetHash };
-}
 function intentPrefix(targetHash: string): string {
 	return APPEND_METADATA_PREFIX + "intent-" + targetHash + "-";
 }
@@ -595,7 +563,7 @@ async function publishMutation(request: NoteMutation): Promise<MutationOutcome> 
 		await session.adopt(relative, access.call);
 		access.signal?.throwIfAborted();
 	}
-	mkdirSync(dirname(path), { recursive: true });
+	mkdirSync(dirname(request.canonicalTarget), { recursive: true });
 	let chunk = content;
 	if (keyed !== undefined) {
 		chunk = await stageMutation(request, keyed);
@@ -641,28 +609,22 @@ async function mutateNote(request: NoteMutation): Promise<MutationOutcome> {
 		// interrupted first mutation never leaves an unmanifested notes directory.
 		await session.prepareWrite();
 		access.signal?.throwIfAborted();
-		mkdirSync(session.directory, { recursive: true });
 		// Always acquire the path first, then the key. Recovery never takes a second path.
-		const claim = join(session.directory, APPEND_METADATA_PREFIX + "claim-" + targetHash);
 		let outcome: MutationOutcome = "applied";
-		await withMutationClaim(
-			claim,
-			async () => {
-				if (keyed === undefined) {
+		await withNoteMutationClaim(session.binding, targetHash, path, async () => {
+			if (keyed === undefined) {
+				outcome = await publishMutation(request);
+				return;
+			}
+			// The same key can race on different paths, each with its own path claim.
+			await withMutationClaim(
+				keyed.files.claim,
+				async () => {
 					outcome = await publishMutation(request);
-					return;
-				}
-				// The same key can race on different paths, each with its own path claim.
-				await withMutationClaim(
-					keyed.files.claim,
-					async () => {
-						outcome = await publishMutation(request);
-					},
-					path,
-				);
-			},
-			path,
-		);
+				},
+				path,
+			);
+		});
 		return outcome;
 	});
 }
@@ -735,7 +697,11 @@ async function changeNote(
 	access: NotesAccess,
 	op: "append" | "write",
 ): Promise<TextResult & { isError?: boolean }> {
-	const relative = noteRelative(requireNotePath(params));
+	const relative = noteRelative(
+		requireNotePath(params),
+		process.platform,
+		isCaseInsensitiveNotesRoot(session.binding.root),
+	);
 	const content = op === "append" ? requireValue(params.content, "content", op) : params.content;
 	if (content === undefined) {
 		throw new Error('"content" is required for op "write" (use "" to clear a note).');
@@ -743,7 +709,7 @@ async function changeNote(
 	const { idempotencyKey } = params;
 	let path = join(session.directory, relative);
 	try {
-		const target = mutationTarget(session, relative);
+		const target = noteMutationTarget(session.binding, relative);
 		path = target.path;
 		const keyed = keyedMutationFor(
 			session,

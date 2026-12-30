@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, hash, randomUUID } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { createReadStream } from "node:fs";
 import {
 	copyFile,
 	link,
@@ -25,9 +25,19 @@ import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { matchesStat, type StatCache } from "./bounded-cache.ts";
 import { errorCode } from "./contracts.ts";
-import { ignoreMissingPath, publicationTemporaryPath, publishFile } from "./files.ts";
+import {
+	APPEND_METADATA_PREFIX,
+	ignoreMissingPath,
+	publicationTemporaryPath,
+	publishFile,
+	unsupportedNoteLink,
+} from "./files.ts";
+import { samePath } from "./paths.ts";
 import {
 	addressIn,
+	canonicalPath,
+	isCaseInsensitiveNotesRoot,
+	noteOwnershipKey,
 	notePath,
 	parseBinding,
 	sameOwner,
@@ -37,6 +47,7 @@ import {
 	type NoteBinding,
 	type NoteIdentity,
 	type NoteSeed,
+	type NoteScope,
 } from "./note-scopes.ts";
 
 export function fileIdentity(info: NoteIdentity): NoteIdentity {
@@ -57,7 +68,14 @@ export async function fileDigest(path: string, signal?: AbortSignal): Promise<st
 async function parseManifest(directory: string, path: string): Promise<ForkBinding | undefined> {
 	const raw: unknown = JSON.parse(await readFile(path, "utf8"));
 	const binding = parseBinding(raw);
-	return binding?.kind === "fork" && scopeDirectory(binding) === directory ? binding : undefined;
+	if (binding?.kind !== "fork") {
+		return undefined;
+	}
+	const expected = scopeDirectory(binding);
+	return samePath(expected, directory) ||
+		samePath(canonicalPath(expected), canonicalPath(directory))
+		? binding
+		: undefined;
 }
 export async function readManifest(
 	directory: string,
@@ -80,7 +98,13 @@ export async function readManifest(
 		return binding;
 	} catch (error) {
 		const code = errorCode(error);
-		if (error instanceof SyntaxError || code === "ENOENT" || code === "ENOTDIR") {
+		if (
+			error instanceof SyntaxError ||
+			code === "ENOENT" ||
+			code === "ENOTDIR" ||
+			code === "EISDIR" ||
+			code === "ELOOP"
+		) {
 			cache?.delete(directory);
 			return;
 		}
@@ -117,13 +141,53 @@ export async function mapBatch<Input, Output>(
 type CopyResult =
 	| { readonly kind: "verified"; readonly seed: NoteSeed }
 	| { readonly kind: "unverified"; readonly error: Error };
+async function writeNewNote(source: string, destination: string, mode: number): Promise<void> {
+	const output = await open(destination, "wx", mode);
+	try {
+		await output.writeFile(createReadStream(source));
+		await output.chmod(mode);
+	} catch (error) {
+		try {
+			const owned = await output.stat({ bigint: true });
+			const current = await lstat(destination, { bigint: true }).catch(ignoreMissingPath);
+			if (current?.dev === owned.dev && current.ino === owned.ino) {
+				await unlink(destination);
+			}
+		} catch {
+			/* Preserve the copy error if cleanup also fails. */
+		}
+		throw error;
+	} finally {
+		await output.close();
+	}
+}
+async function copyNewNote(source: string, destination: string, mode: number): Promise<void> {
+	const temporary = publicationTemporaryPath(destination);
+	const staging = await open(temporary, "wx");
+	try {
+		await staging.close();
+		await copyFile(source, temporary);
+		try {
+			await link(temporary, destination);
+		} catch (error) {
+			if (!unsupportedNoteLink(error)) {
+				throw error;
+			}
+			await writeNewNote(temporary, destination, mode);
+		}
+	} finally {
+		await rm(temporary, { force: true }).catch(() => {
+			/* A staging cleanup failure must not replace the copy outcome. */
+		});
+	}
+}
 async function copyNote(note: SnapshotNote, destination: string): Promise<CopyResult> {
 	const source = notePath(note.source, note.source.path);
 	const [before] = await Promise.all([
 		stat(source),
 		mkdir(dirname(destination), { recursive: true }),
 	]);
-	await copyFile(source, destination, constants.COPYFILE_EXCL);
+	await copyNewNote(source, destination, before.mode & 0o777);
 	try {
 		const after = await stat(source);
 		if (!matchesStat(before, after)) {
@@ -173,6 +237,10 @@ async function prepareSnapshot(
 			throw error;
 		})
 	) {
+		const winner = await readManifest(directory);
+		if (winner !== undefined && sameOwner(winner.owner, binding.owner)) {
+			return { kind: "existing", binding: winner };
+		}
 		throw new Error(`Incomplete notes snapshot: preserving unexpected data at ${container}.`);
 	}
 	if (notes.length === 0) {
@@ -206,7 +274,23 @@ export async function snapshot(
 		});
 		const complete: ForkBinding = { ...binding, seeds };
 		await writeFile(join(stage, "manifest.json"), JSON.stringify(complete), { flag: "wx" });
-		await rename(stage, container);
+		try {
+			await rename(stage, container);
+		} catch (error) {
+			const code = errorCode(error);
+			if (
+				code === "ENOTEMPTY" ||
+				code === "EEXIST" ||
+				code === "EPERM" ||
+				code === "EACCES"
+			) {
+				const winner = await readManifest(scopeDirectory(binding));
+				if (winner !== undefined && sameOwner(winner.owner, binding.owner)) {
+					return winner;
+				}
+			}
+			throw error;
+		}
 		return complete;
 	} catch (error) {
 		throw new Error(
@@ -503,7 +587,10 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 			await mkdir(claim);
 		} catch (error) {
 			const code = errorCode(error);
-			if (code === "EEXIST" || (process.platform === "win32" && code === "EPERM")) {
+			if (
+				code === "EEXIST" ||
+				(process.platform === "win32" && (code === "EPERM" || code === "EACCES"))
+			) {
 				await discardStaged();
 				return undefined;
 			}
@@ -526,6 +613,27 @@ async function installClaim(claim: string, start: string): Promise<string | unde
 		throw error;
 	}
 }
+async function releaseMutationClaim(claim: string): Promise<void> {
+	const released = publicationTemporaryPath(claim);
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await rename(claim, released);
+			break;
+		} catch (error) {
+			const code = errorCode(error);
+			if (attempt >= 4 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) {
+				// Keep the marker in place if the directory cannot move. Another process
+				// can recover a marked claim after its owner exits, unlike an empty one.
+				return;
+			}
+			await setTimeout(10 * (attempt + 1));
+		}
+	}
+	await rm(released, { recursive: true, force: true }).catch(() => {
+		/* The live claim was already released. */
+	});
+}
+
 /** An optional create-only target lets waiting manifest publishers accept an earlier winner. */
 export async function withPublicationClaim(
 	claim: string,
@@ -542,9 +650,7 @@ export async function withPublicationClaim(
 			await publish();
 			return true;
 		} finally {
-			const released = publicationTemporaryPath(claim);
-			await rename(claim, released);
-			await rm(released, { recursive: true, force: true });
+			await releaseMutationClaim(claim);
 		}
 	}
 	try {
@@ -563,6 +669,21 @@ export async function withPublicationClaim(
 				ignoreMissingPath(error);
 			}
 		});
+	}
+}
+
+export async function withNoteMutationClaim(
+	scope: NoteScope,
+	targetHash: string,
+	target: string,
+	publish: () => Promise<void>,
+): Promise<void> {
+	const directory = scopeDirectory(scope);
+	await mkdir(directory, { recursive: true });
+	const claim = join(directory, APPEND_METADATA_PREFIX + "claim-" + targetHash);
+	const acquired = await withPublicationClaim(claim, publish, undefined, target);
+	if (!acquired) {
+		throw new Error(`Could not acquire note mutation claim for note ${target} (${claim}).`);
 	}
 }
 
@@ -621,11 +742,20 @@ export async function saveAdoption(binding: NoteBinding, seed: NoteSeed): Promis
 	if (binding.kind !== "fork") {
 		return;
 	}
-	const path = join(dirname(scopeDirectory(binding)), "manifest.json");
-	await withFileMutationQueue(path, async () => {
-		await ensureManifest(binding);
-		const previous = (await readManifest(scopeDirectory(binding))) ?? binding;
-		const seeds = [...previous.seeds.filter((item) => item.path !== seed.path), seed];
-		await publishFile(path, JSON.stringify({ ...previous, seeds }));
-	});
+	await ensureManifest(binding);
+	const directory = scopeDirectory(binding);
+	const path = join(dirname(directory), "manifest.json");
+	const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
+	const keyOf = (item: NoteSeed) => noteOwnershipKey(item.path, caseInsensitive);
+	await withFileMutationQueue(path, () =>
+		withPublicationClaim(`${path}.update-claim`, async () => {
+			const previous = await readManifest(directory);
+			if (previous === undefined || !sameOwner(previous.owner, binding.owner)) {
+				throw new Error(`Preserving unexpected notes manifest at ${path}.`);
+			}
+			const seeds = new Map(previous.seeds.map((item) => [keyOf(item), item]));
+			seeds.set(keyOf(seed), seed);
+			await publishFile(path, JSON.stringify({ ...previous, seeds: [...seeds.values()] }));
+		}),
+	);
 }

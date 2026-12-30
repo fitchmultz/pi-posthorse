@@ -776,3 +776,29 @@ await test("apply_patch relative update after a move in the same batch stays cla
 		[["task.md", "partial-write"]],
 	);
 });
+
+await test("apply_patch treats the intermediate destination of chained moves as a deletion", () => {
+	const a = join(scope.root, "a.md");
+	const b = join(scope.root, "b.md");
+	const c = join(scope.root, "c.md");
+	const input = {
+		input: `*** Begin Patch\n*** Update File: ${a}\n*** Move to: ${b}\n*** Update File: ${b}\n*** Move to: ${c}\n*** End Patch`,
+	};
+	assert.deepEqual(
+		verifiedNoteOperations("apply_patch", input, {
+			isError: false,
+			details: {
+				modifiedFiles: [a, b, c],
+				files: [
+					{ path: a, moveTo: b, operation: "move", status: "applied", bytesAfter: 10 },
+					{ path: b, moveTo: c, operation: "move", status: "applied", bytesAfter: 10 },
+				],
+			},
+		}),
+		[
+			{ path: a, action: "delete" },
+			{ path: b, action: "delete" },
+			{ path: c, action: "create" },
+		],
+	);
+});

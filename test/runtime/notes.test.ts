@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { execFile, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, {
 	appendFileSync,
@@ -23,13 +23,43 @@ import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import pathModule, { join, relative, sep } from "node:path";
-import { test, mock } from "node:test";
+import { test, mock, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createEditTool, SessionManager } from "@earendil-works/pi-coding-agent";
-import { isCallable, requireValue, record, stringValue } from "../harness.ts";
-import { forkScope, NOTES_BINDING } from "../../src/note-scopes.ts";
-import { ensureManifest } from "../../src/note-snapshots.ts";
+import {
+	executeFixtureTool,
+	fixturePolicy,
+	isCallable,
+	loadFixture,
+	requireValue,
+	record,
+	stringValue,
+} from "../harness.ts";
+import { createPosthorse } from "../../index.ts";
+import { notesDir as resolveNotesDir } from "../../src/files.ts";
+import {
+	forkScope,
+	bindingsOf,
+	isCaseInsensitiveNotesRoot,
+	NOTES_BINDING,
+	NOTES_TOUCH,
+	touchRecords,
+	type ForkBinding,
+	type NoteScope,
+	type NoteTouchRecord,
+} from "../../src/note-scopes.ts";
+import {
+	adoptNote,
+	ensureManifest,
+	readManifest,
+	saveAdoption,
+	snapshot,
+	withPublicationClaim,
+} from "../../src/note-snapshots.ts";
+import { SessionNotes } from "../../src/note-store.ts";
+import { NoteInventory } from "../../src/note-inventory.ts";
+import { loadNotesBinding } from "../../src/note-provenance.ts";
 import { setup, toolText, run, notesIn } from "../posthorse-helpers.ts";
 
 await test("append reads only the final byte, including queued appends to an unterminated note", async (t) => {
@@ -594,7 +624,7 @@ await test("without hard links an unmarked legacy claim fails closed and a dead 
 	}
 });
 
-for (const contention of ["claimed", "win32 EPERM"]) {
+for (const contention of ["claimed", "win32 EPERM", "win32 EACCES"]) {
 	await test(`a fallback publisher rechecks for a winner after a claim race (${contention})`, async (t) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-exclusive-")));
 		t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -623,9 +653,11 @@ for (const contention of ["claimed", "win32 EPERM"]) {
 			async (...args: Parameters<typeof mkdir>) => {
 				if (args[0] === `${path}.claim`) {
 					writeFileSync(path, winner, { flag: "wx" });
-					if (contention === "win32 EPERM") {
+					if (contention.startsWith("win32 ")) {
 						Object.defineProperty(process, "platform", { value: "win32" });
-						throw Object.assign(new Error("destination exists"), { code: "EPERM" });
+						throw Object.assign(new Error("destination exists"), {
+							code: contention.slice(6),
+						});
 					}
 				}
 				await mkdir(...args);
@@ -2364,18 +2396,27 @@ await test("notes search stops reading at the requested page, skips notes over 1
 			);
 		};
 
-		// Root reads mode-000 files, so only an unprivileged run shows that a full scan fails here.
-		if (process.getuid?.() !== 0) {
-			chmodSync(oldest, 0o000);
-			await assert.rejects(
-				search("oldest", 0),
-				/EACCES/,
-				"a full scan reaches the oldest note",
-			);
-		}
-		const single = await search("needle 1", 0, 1);
-		assert.ok(toolText(single).includes("note-001.md"));
-		const first = await search("needle", 0);
+		const first = await (async () => {
+			const denyRead = process.getuid?.() !== 0 && process.platform !== "win32";
+			try {
+				// Root reads mode-000 files, so only an unprivileged run exercises denial.
+				if (denyRead) {
+					chmodSync(oldest, 0o000);
+					await assert.rejects(
+						search("oldest", 0),
+						/EACCES/,
+						"a full scan reaches the oldest note",
+					);
+				}
+				const single = await search("needle 1", 0, 1);
+				assert.ok(toolText(single).includes("note-001.md"));
+				return await search("needle", 0);
+			} finally {
+				if (denyRead) {
+					chmodSync(oldest, 0o644);
+				}
+			}
+		})();
 		const display = first.details;
 		assert.ok(display?.kind === "notes-search" && display.page);
 		assert.equal(display.more, true);
@@ -2385,7 +2426,6 @@ await test("notes search stops reading at the requested page, skips notes over 1
 			`${header}${expected.slice(0, end)}\n[chars 0-${end}; more matches follow; continue with offset ${end}]`,
 		);
 		await assert.rejects(search("needle", 1_000_000), /search for something more specific/);
-		chmodSync(oldest, 0o644);
 
 		let offset = 0;
 		let recovered = "";
@@ -2501,15 +2541,35 @@ await test("long notes page fully, empty writes clear, appends stay separated, a
 			"Offset 85000 is past the end of big.md (85000 chars). Restart with offset 0.",
 		);
 		const controller = new AbortController();
-		const pending = run(
-			tools,
-			"notes",
-			{ op: "read", path: "big.md" },
-			context,
-			controller.signal,
-		);
-		setImmediate(() => controller.abort());
-		await assert.rejects(pending, { name: "AbortError" });
+		const opened = Promise.withResolvers<undefined>();
+		const resume = Promise.withResolvers<undefined>();
+		const { open } = fsPromises;
+		const opens = mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+			const handle = await open(...args);
+			if (args[0] === join(dir, ".pi", "notes", "big.md") && args[1] === "r") {
+				opened.resolve(undefined);
+				await resume.promise;
+			}
+			return handle;
+		});
+		syncBuiltinESMExports();
+		try {
+			const pending = run(
+				tools,
+				"notes",
+				{ op: "read", path: "big.md" },
+				context,
+				controller.signal,
+			);
+			await Promise.race([opened.promise, pending]);
+			controller.abort();
+			resume.resolve(undefined);
+			await assert.rejects(pending, { name: "AbortError" });
+		} finally {
+			resume.resolve(undefined);
+			opens.mock.restore();
+			syncBuiltinESMExports();
+		}
 
 		await notes({ op: "write", path: "big.md", content: "" });
 		assert.equal(readFileSync(join(dir, ".pi", "notes", "big.md"), "utf8"), "");
@@ -2571,7 +2631,11 @@ await test("appends from concurrent Pi processes never merge records", async () 
 		const execFileAsync = promisify(execFile);
 		await Promise.all(
 			["A", "B"].map((letter) =>
-				execFileAsync(process.execPath, ["--input-type=module", "-e", script, dir, letter]),
+				execFileAsync(
+					process.execPath,
+					["--input-type=module", "-e", script, dir, letter],
+					{ timeout: 15_000 },
+				),
 			),
 		);
 		const lines = readFileSync(join(dir, ".pi", "notes", "shared.md"), "utf8").split("\n");
@@ -2629,5 +2693,1029 @@ await test("keyed clear receipts replay without wiping later writes or directory
 		);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+function temporaryNotes(t: TestContext): { readonly cwd: string; readonly root: string } {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-note-reliability-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const root = join(cwd, ".pi", "notes");
+	mkdirSync(root, { recursive: true });
+	return { cwd, root };
+}
+
+function forkBindingOf(
+	manager: SessionManager,
+	root: string,
+	source: NoteScope | null = { root, scope: "" },
+): ForkBinding {
+	const { id, timestamp } = requireValue(manager.getHeader());
+	const owner = { id, timestamp };
+	return {
+		version: 1,
+		kind: "fork",
+		owner,
+		scope: forkScope(owner),
+		root,
+		source,
+		seeds: [],
+		absent: [],
+	};
+}
+
+function recordNotesReceipt(
+	manager: SessionManager,
+	scope: NoteScope,
+	files: NoteTouchRecord["files"],
+): string {
+	const call = fauxToolCall("write_files", { files: [] });
+	manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendCustomEntry(NOTES_TOUCH, {
+		version: 1,
+		owner: requireValue(manager.getHeader()),
+		scope,
+		rootToolCallId: call.id,
+		toolCallId: call.id,
+		files,
+	} satisfies NoteTouchRecord);
+	return manager.appendMessage({
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: "write_files",
+		content: [{ type: "text", text: "Completed note operations" }],
+		isError: false,
+		timestamp: 0,
+	});
+}
+
+await test("malformed and non-local file URLs do not throw from core tool hooks", async (t) => {
+	const { cwd } = temporaryNotes(t);
+	const { handlers, context: base } = await setup();
+	const context = { ...base, cwd, sessionManager: SessionManager.inMemory(cwd) };
+	const call = requireValue(handlers.get("tool_call"));
+	const result = requireValue(handlers.get("tool_result"));
+	for (const path of ["file:///%ZZ", "file://remote/etc/hosts"]) {
+		for (const toolName of ["read", "write", "edit"]) {
+			const input = { path, content: "note", oldText: "old", newText: "new" };
+			const event = { toolName, toolCallId: `${toolName}${path}`, input };
+			assert.equal(await call(event, context), undefined);
+			await result({ ...event, isError: true }, context);
+		}
+	}
+	assert.deepEqual(touchRecords(context.sessionManager.getEntries()), []);
+});
+
+await test("a batch skips orphan scopes and records sibling-fork touches through a symlinked root", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const alias = join(cwd, "notes-alias");
+	symlinkSync(root, alias, "junction");
+	const sessionManager = SessionManager.inMemory(cwd);
+	sessionManager.appendCustomEntry(NOTES_BINDING, {
+		version: 1,
+		kind: "project",
+		owner: requireValue(sessionManager.getHeader()),
+		root: alias,
+		scope: "",
+	});
+	const sibling = forkBindingOf(SessionManager.inMemory(cwd), alias);
+	await ensureManifest(sibling);
+	const siblingFile = join(root, sibling.scope, "sibling.md");
+	const orphan = join(root, ".forks", "orphan", "notes", "missing.md");
+	const own = join(root, "own.md");
+	const { extension, runtime } = await loadFixture(createPosthorse(fixturePolicy));
+	runtime.getActiveTools = () => [];
+	runtime.getAllTools = () => [];
+	runtime.appendEntry = (type, data) => {
+		sessionManager.appendCustomEntry(type, data);
+	};
+	const context = {
+		cwd,
+		sessionManager,
+		getContextUsage: () => undefined,
+		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+	};
+	const list = async () => {
+		const { content } = await executeFixtureTool(
+			extension,
+			"notes",
+			{ op: "list", scope: join(root, sibling.scope) },
+			context,
+		);
+		return content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n");
+	};
+	assert.match(await list(), /no notes yet/u);
+	for (const path of [orphan, siblingFile, own]) {
+		mkdirSync(pathModule.dirname(path), { recursive: true });
+	}
+	const event = {
+		toolName: "write_files",
+		toolCallId: "mixed-scopes",
+		input: {
+			files: [orphan, siblingFile, own].map((path) => ({
+				path,
+				content: "new",
+				mode: "create",
+			})),
+		},
+	};
+	for (const handler of requireValue(extension.handlers.get("tool_call"))) {
+		await handler(event, context);
+	}
+	for (const path of [orphan, siblingFile, own]) {
+		writeFileSync(path, "new");
+	}
+	for (const handler of requireValue(extension.handlers.get("tool_result"))) {
+		await handler(
+			{
+				...event,
+				isError: false,
+				details: {
+					modifiedFiles: [orphan, siblingFile, own],
+					files: [orphan, siblingFile, own].map((path) => ({
+						path,
+						operation: "create",
+						status: "applied",
+						bytesAfter: 3,
+					})),
+				},
+			},
+			context,
+		);
+	}
+	assert.deepEqual(
+		touchRecords(sessionManager.getEntries()).flatMap(({ files }) =>
+			files.map(({ scope, path }) => [scope, path]),
+		),
+		[
+			[sibling.scope, "sibling.md"],
+			["", "own.md"],
+		],
+	);
+	assert.match(await list(), /sibling\.md/u);
+});
+
+await test("concurrent inherited edits claim one physical target before copying through aliases", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const sessionManager = SessionManager.inMemory(cwd);
+	const binding = forkBindingOf(sessionManager, root);
+	sessionManager.appendCustomEntry(NOTES_BINDING, binding);
+	writeFileSync(join(root, "Task.md"), "borrowed");
+	const alias = join(cwd, "alias");
+	symlinkSync(root, alias, "junction");
+	const { handlers, context: base } = await setup();
+	const context = { ...base, cwd, sessionManager };
+	const call = requireValue(handlers.get("tool_call"));
+	const directory = join(root, binding.scope);
+	const inside = Promise.withResolvers<undefined>();
+	const release = Promise.withResolvers<undefined>();
+	const { copyFile } = fsPromises;
+	const copies = t.mock.method(
+		fsPromises,
+		"copyFile",
+		async (...args: Parameters<typeof copyFile>) => {
+			inside.resolve(undefined);
+			await release.promise;
+			await copyFile(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	const edit = async (path: string) =>
+		call(
+			{
+				toolName: "edit",
+				toolCallId: path,
+				input: { path, oldText: "borrowed", newText: "edited" },
+			},
+			context,
+		);
+	const first = edit(join(directory, "Task.md"));
+	let second: Promise<unknown> | undefined;
+	try {
+		await Promise.race([inside.promise, first]);
+		const hasClaim = readdirSync(directory).some((name) =>
+			name.startsWith(".posthorse-append-claim-"),
+		);
+		const spelling = isCaseInsensitiveNotesRoot(root) ? "task.md" : "Task.md";
+		second = edit(join(alias, binding.scope, spelling));
+		release.resolve(undefined);
+		await Promise.all([first, second]);
+		assert.ok(hasClaim, "the adoption is inside the physical mutation claim");
+		assert.equal(copies.mock.callCount(), 1);
+		assert.equal(readFileSync(join(directory, "Task.md"), "utf8"), "borrowed");
+	} finally {
+		release.resolve(undefined);
+		await Promise.allSettled([first, second]);
+		copies.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("concurrent processes merge adoption seeds and replace case aliases on insensitive roots", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
+	const script = `
+		import { saveAdoption } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		const binding = JSON.parse(process.argv[1]);
+		for (let i = 0; i < 4; i++) {
+			const path = process.argv[2] + i + ".md";
+			const address = { root: binding.root, scope: "", path };
+			await saveAdoption(binding, { path, source: address, lineage: address, digest: "", identity: { size: 0, mtimeMs: 0, ctimeMs: 0, ino: 0, dev: 0 }, anchors: [] });
+		}
+	`;
+	const prefixes = ["a", "b", "c", "d"];
+	const results = await Promise.allSettled(
+		prefixes.map((prefix) =>
+			promisify(execFile)(
+				process.execPath,
+				["--input-type=module", "-e", script, JSON.stringify(binding), prefix],
+				{ timeout: 15_000 },
+			),
+		),
+	);
+	for (const result of results) {
+		assert.equal(
+			result.status,
+			"fulfilled",
+			result.status === "rejected" ? String(result.reason) : undefined,
+		);
+	}
+	const directory = join(root, binding.scope);
+	const manifest = requireValue(await readManifest(directory));
+	const expected = prefixes.flatMap((prefix) =>
+		Array.from({ length: 4 }, (_, i) => `${prefix}${i}.md`),
+	);
+	assert.deepEqual(manifest.seeds.map(({ path }) => path).sort(), expected);
+	if (isCaseInsensitiveNotesRoot(root)) {
+		const first = requireValue(manifest.seeds[0]);
+		const renamed = first.path.toUpperCase();
+		await saveAdoption(binding, { ...first, path: renamed });
+		const seeds = requireValue(await readManifest(directory)).seeds.map(({ path }) => path);
+		assert.equal(seeds.length, expected.length);
+		assert.ok(seeds.includes(renamed));
+	}
+});
+
+for (const failure of ["rename", "rm"] as const) {
+	await test(`claim cleanup ${failure} preserves successful and failed publication outcomes`, async (t) => {
+		const { cwd } = temporaryNotes(t);
+		const claim = join(cwd, "publication.update-claim");
+		const { rename, rm } = fsPromises;
+		const denied = Object.assign(new Error("transient cleanup failure"), { code: "EACCES" });
+		let deniedRenames = 0;
+		const cleanup =
+			failure === "rename"
+				? t.mock.method(
+						fsPromises,
+						"rename",
+						async (...args: Parameters<typeof rename>) => {
+							if (args[0] === claim && deniedRenames++ < 2) {
+								throw denied;
+							}
+							await rename(...args);
+						},
+					)
+				: t.mock.method(fsPromises, "rm", async (...args: Parameters<typeof rm>) => {
+						if (pathModule.dirname(String(args[0])) === cwd) {
+							throw denied;
+						}
+						await rm(...args);
+					});
+		syncBuiltinESMExports();
+		try {
+			assert.equal(await withPublicationClaim(claim, async () => {}), true);
+			assert.equal(existsSync(claim), false);
+			if (failure === "rename") {
+				assert.equal(deniedRenames, 3);
+			}
+			deniedRenames = 0;
+			const failed = new Error("original publication failure");
+			await assert.rejects(
+				withPublicationClaim(claim, async () => {
+					throw failed;
+				}),
+				failed,
+			);
+		} finally {
+			cleanup.mock.restore();
+			syncBuiltinESMExports();
+		}
+	});
+}
+
+await test("invalid manifest files warn and a cold selected manifest is statted only once", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
+	const scope = join(root, binding.scope);
+	const manifest = join(scope, "..", "manifest.json");
+	mkdirSync(scope, { recursive: true });
+	writeFileSync(join(scope, "private.md"), "checkpoint");
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	await ensureManifest(binding);
+	let stats = 0;
+	await withObservedStats(
+		(path) => {
+			stats += Number(path === manifest);
+		},
+		async () => {
+			assert.match(toolText(await notes(cwd, { op: "list", scope })), /private\.md/u);
+		},
+	);
+	assert.equal(stats, 1);
+	unlinkSync(manifest);
+	mkdirSync(manifest);
+	assert.match(toolText(await notes(cwd, { op: "list" })), /unmanaged or incomplete notes data/u);
+	rmSync(manifest, { recursive: true });
+	if (process.platform !== "win32") {
+		symlinkSync("manifest.json", manifest);
+		assert.match(
+			toolText(await notes(cwd, { op: "search", query: "checkpoint" })),
+			/unmanaged or incomplete notes data/u,
+		);
+	}
+});
+
+await test("snapshot publication accepts a same-owner winner after a denied rename", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
+	const scope = join(root, binding.scope);
+	const container = pathModule.dirname(scope);
+	const address = { root, scope: "", path: "task.md" };
+	writeFileSync(join(root, address.path), "parent");
+	const winner = { ...binding, absent: ["already-deleted.md"] };
+	const { rename } = fsPromises;
+	const renames = t.mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			if (args[1] === container) {
+				mkdirSync(scope, { recursive: true });
+				writeFileSync(join(container, "manifest.json"), JSON.stringify(winner));
+				throw Object.assign(new Error("winner published first"), { code: "EACCES" });
+			}
+			await rename(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		assert.deepEqual(
+			await snapshot(binding, [
+				{ path: address.path, source: address, lineage: address, anchors: [] },
+			]),
+			winner,
+		);
+		assert.deepEqual(readdirSync(pathModule.dirname(container)), [
+			pathModule.basename(container),
+		]);
+	} finally {
+		renames.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("failed exclusive copies leave neither truncated private notes nor checkout shadows", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
+	const address = { root, scope: "", path: "task.md" };
+	const target = join(root, binding.scope, address.path);
+	writeFileSync(join(root, address.path), "parent");
+	const failure = Object.assign(new Error("injected short copy"), { code: "EIO" });
+	const copies = t.mock.method(
+		fsPromises,
+		"copyFile",
+		async (_source: string, destination: string) => {
+			writeFileSync(destination, "partial");
+			throw failure;
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(
+			adoptNote(binding, {
+				path: address.path,
+				source: address,
+				lineage: address,
+				anchors: [],
+			}),
+			failure,
+		);
+		assert.equal(existsSync(target), false);
+	} finally {
+		copies.mock.restore();
+		syncBuiltinESMExports();
+	}
+
+	const checkout = join(cwd, ".pi", "git", "example", "tool");
+	const local = join(checkout, ".pi", "notes", "task.md");
+	const moved = join(
+		cwd,
+		".pi",
+		"package-notes",
+		hash("sha256", "example/tool", "hex"),
+		"notes",
+		"task.md",
+	);
+	mkdirSync(join(checkout, ".git"), { recursive: true });
+	mkdirSync(pathModule.dirname(local), { recursive: true });
+	mkdirSync(pathModule.dirname(moved), { recursive: true });
+	writeFileSync(local, "original");
+	const links = t.mock.method(fs, "linkSync", () => {
+		throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" });
+	});
+	const write = fs.writeFileSync;
+	const migrations = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+		if (typeof args[0] === "number") {
+			write(args[0], "partial");
+			throw failure;
+		}
+		write(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.throws(() => resolveNotesDir(checkout, join(cwd, "agent")), failure);
+		assert.equal(existsSync(moved), false);
+		assert.equal(readFileSync(local, "utf8"), "original");
+	} finally {
+		migrations.mock.restore();
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("a foreign note with the same relative path cannot undo the parent project's tombstone", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const foreign = join(cwd, "foreign-notes");
+	mkdirSync(foreign);
+	writeFileSync(join(foreign, "task.md"), "foreign task");
+	const sessionManager = SessionManager.inMemory(cwd);
+	const owner = { id: "parent", timestamp: requireValue(sessionManager.getHeader()).timestamp };
+	for (const directory of [root, foreign]) {
+		sessionManager.appendCustomEntry(NOTES_BINDING, {
+			version: 1,
+			kind: "project",
+			owner,
+			root: directory,
+			scope: "",
+		});
+	}
+	const scope = { root, scope: "" };
+	recordNotesReceipt(sessionManager, scope, [{ ...scope, path: "task.md", kind: "delete" }]);
+	recordNotesReceipt(sessionManager, { root: foreign, scope: "" }, [
+		{ root: foreign, scope: "", path: "task.md", kind: "write" },
+	]);
+	const entries = sessionManager.getEntries();
+	const { binding } = await loadNotesBinding(sessionManager, root, {
+		entries,
+		bindings: bindingsOf(entries),
+	});
+	assert.ok(binding.kind === "fork");
+	assert.deepEqual(binding.absent, ["task.md"]);
+});
+
+await test(
+	"a looping or escaping parent alias blocks the older note without hiding healthy references",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const { cwd, root } = temporaryNotes(t);
+		const parentRoot = join(cwd, "parent-notes");
+		const grandRoot = join(cwd, "grand-notes");
+		mkdirSync(grandRoot);
+		const grand = { root: grandRoot, scope: "" };
+		for (const file of ["escape.md", "loop.md", "healthy.md"]) {
+			writeFileSync(join(grandRoot, file), `grandparent ${file}`);
+		}
+		const parentBinding = forkBindingOf(SessionManager.inMemory(cwd), parentRoot, grand);
+		await ensureManifest(parentBinding);
+		const parentDirectory = join(parentRoot, parentBinding.scope);
+		mkdirSync(parentDirectory, { recursive: true });
+		symlinkSync(join(grandRoot, "escape.md"), join(parentDirectory, "escape.md"));
+		symlinkSync("loop.md", join(parentDirectory, "loop.md"));
+		const sessionManager = SessionManager.inMemory(cwd);
+		sessionManager.appendCustomEntry(NOTES_BINDING, parentBinding);
+		recordNotesReceipt(
+			sessionManager,
+			grand,
+			["escape.md", "loop.md", "healthy.md"].map((path) => ({
+				root: grandRoot,
+				scope: "",
+				path,
+				kind: "read",
+			})),
+		);
+		const { tools, context } = await setup();
+		const notes = (params: Readonly<Record<string, unknown>>) =>
+			run(tools, "notes", params, { ...context, cwd, sessionManager });
+		const listed = toolText(await notes({ op: "list" }));
+		assert.match(listed, /healthy\.md/u);
+		assert.match(listed, /1 unavailable ancestor note reference/u);
+		assert.doesNotMatch(listed, /(?:escape|loop)\.md/u);
+		const searched = toolText(await notes({ op: "search", query: "grandparent" }));
+		assert.match(searched, /grandparent healthy\.md/u);
+		assert.doesNotMatch(searched, /(?:escape|loop)\.md/u);
+		const scope = forkScope(requireValue(sessionManager.getHeader()));
+		const binding = requireValue(await readManifest(join(root, scope)));
+		assert.deepEqual(
+			binding.seeds.map(({ path }) => path),
+			["healthy.md"],
+		);
+	},
+);
+
+await test(
+	"FIFO notes never enter a listing or text read",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const { cwd, root } = temporaryNotes(t);
+		execFileSync("mkfifo", [join(root, "pipe.md")], { timeout: 5_000 });
+		writeFileSync(join(root, "regular.md"), "checkpoint");
+		const { tools, context } = await setup();
+		const notes = notesIn(tools, context);
+		assert.doesNotMatch(toolText(await notes(cwd, { op: "list" })), /pipe\.md/u);
+		assert.match(toolText(await notes(cwd, { op: "list", path: "pipe.md" })), /no notes/u);
+		assert.equal(
+			toolText(await notes(cwd, { op: "search", query: "checkpoint" })),
+			"regular.md:1: checkpoint",
+		);
+		await assert.rejects(notes(cwd, { op: "read", path: "pipe.md" }), /not a regular file/u);
+	},
+);
+
+await test("records change fork ownership and file revisions only after a successful journal append", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const manager = SessionManager.inMemory(cwd);
+	const binding = forkBindingOf(manager, root);
+	const path = "task.md";
+	writeFileSync(join(root, path), "parent");
+	const failure = new Error("journal unavailable");
+	let reject = true;
+	const session = new SessionNotes(
+		{
+			appendEntry(type, data) {
+				if (reject) {
+					throw failure;
+				}
+				manager.appendCustomEntry(type, data);
+			},
+		},
+		binding,
+		manager,
+		{ entries: [], bindings: [], file: undefined, missing: [] },
+		{ entries: [], bindings: [] },
+	);
+	const files = [{ root, scope: binding.scope, path, kind: "delete" }] as const;
+	const call = { id: "touch", rootId: "touch" };
+	assert.throws(() => session.record(files, call), failure);
+	assert.equal((await session.access(path)).kind, "inherited");
+	assert.equal(session.revision(join(root, binding.scope, path)), 0);
+	reject = false;
+	session.record(files, call);
+	assert.equal((await session.access(path)).kind, "own");
+	assert.equal(session.revision(join(root, binding.scope, path)), 1);
+
+	if (process.platform !== "win32") {
+		const alias = join(root, binding.scope, "escape.md");
+		mkdirSync(pathModule.dirname(alias), { recursive: true });
+		symlinkSync(join(root, path), alias);
+		session.record([{ ...files[0], path: "escape.md" }], call);
+		assert.equal(touchRecords(manager.getEntries()).at(-1)?.files[0]?.path, "escape.md");
+		assert.equal(session.revision(join(root, path)), 0);
+	}
+});
+
+await test("adopting a parent's private copy preserves the original lineage across generations", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const path = "shared.md";
+	const original = { root, scope: "", path };
+	writeFileSync(join(root, path), "checkpoint");
+	const firstManager = SessionManager.inMemory(cwd);
+	const first = forkBindingOf(firstManager, root);
+	const secondManager = SessionManager.inMemory(cwd);
+	const second = forkBindingOf(secondManager, root, first);
+	const makeSession = (binding: ForkBinding, manager: SessionManager) =>
+		new SessionNotes(
+			{ appendEntry: manager.appendCustomEntry.bind(manager) },
+			binding,
+			manager,
+			{ entries: [], bindings: [], file: undefined, missing: [] },
+			{ entries: [], bindings: [] },
+		);
+	const call = { id: "adopt", rootId: "adopt" };
+	await makeSession(first, firstManager).adopt(path, call);
+	await makeSession(second, secondManager).adopt(path, call);
+	assert.deepEqual(
+		requireValue(await readManifest(join(root, second.scope))).seeds[0]?.lineage,
+		original,
+	);
+	secondManager.appendCustomEntry(NOTES_BINDING, second);
+	const { tools, context } = await setup();
+	const list = toolText(
+		await run(
+			tools,
+			"notes",
+			{ op: "list" },
+			{ ...context, cwd, sessionManager: secondManager },
+		),
+	);
+	assert.equal(list.match(/^shared\.md \[/gmu)?.length, 1);
+	assert.match(list, /identical copies:/u);
+});
+
+await test("listing touched inherited notes reads the session journal once for the whole reference batch", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const parent = join(cwd, "external-notes");
+	const folder = "topic";
+	mkdirSync(join(parent, folder), { recursive: true });
+	const sessionManager = SessionManager.inMemory(cwd);
+	const source = { root: parent, scope: "" };
+	const binding = forkBindingOf(sessionManager, root, source);
+	sessionManager.appendCustomEntry(NOTES_BINDING, binding);
+	const paths = Array.from({ length: 24 }, (_, index) => `${folder}/task-${index}.md`);
+	for (const path of paths) {
+		writeFileSync(join(parent, path), "inherited");
+	}
+	recordNotesReceipt(
+		sessionManager,
+		source,
+		paths.map((path) => ({ ...source, path, kind: "read" })),
+	);
+	const { tools, context } = await setup();
+	const notes = (params: Readonly<Record<string, unknown>>) =>
+		run(tools, "notes", params, { ...context, cwd, sessionManager });
+	// Warm the store without reading the journal for any inherited reference.
+	await notes({ op: "list", scope: root });
+	type ReadOptions = { readonly images: "defer" };
+	const readEntries: (options?: ReadOptions) => ReturnType<SessionManager["getEntries"]> =
+		sessionManager.getEntries.bind(sessionManager);
+	const entries = t.mock.method(sessionManager, "getEntries", (options?: ReadOptions) =>
+		options === undefined ? readEntries() : readEntries(options),
+	);
+	for (const [params, expected] of [
+		[{ op: "list" }, 1],
+		[{ op: "read", path: folder }, 1],
+	] as const) {
+		entries.mock.resetCalls();
+		const result = toolText(await notes(params));
+		assert.equal(result.match(/^topic\/task-\d+\.md /gmu)?.length, paths.length);
+		assert.equal(
+			entries.mock.calls.filter(({ arguments: [options] }) => options !== undefined).length,
+			expected,
+		);
+	}
+});
+
+await test("multiline searches find repeated Unicode matches by their starting lines", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	writeFileSync(
+		join(root, "task.md"),
+		"heading\nİ NEEDLE\nSecond line\nunrelated\nneedle\nSECOND LINE",
+	);
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	for (let repeat = 0; repeat < 2; repeat++) {
+		const results = toolText(await notes(cwd, { op: "search", query: "needle\nsecond line" }));
+		assert.deepEqual(
+			results.split("\n").map((row) => row.match(/^task\.md:\d+:/u)?.[0]),
+			["task.md:2:", "task.md:5:"],
+		);
+		assert.match(results, /NEEDLE\\nSecond line/u);
+	}
+});
+
+await test("recorded cache invalidations work through case aliases and forget deleted names with unchanged directory stats", async (t) => {
+	const { root } = temporaryNotes(t);
+	const gone = join(root, "Task.md");
+	writeFileSync(gone, "original");
+	writeFileSync(join(root, "kept.md"), "retained");
+	const { stat } = fsPromises;
+	const unchanged = await stat(root);
+	let deletedStats = 0;
+	let deleted = false;
+	const stats = t.mock.method(
+		fsPromises,
+		"stat",
+		async (path: string, options?: Readonly<StatOptions>) => {
+			if (path === root) {
+				return unchanged;
+			}
+			if (deleted && path === gone) {
+				deletedStats++;
+			}
+			return stat(path, options);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		const inventory = new NoteInventory();
+		const scope = { root, scope: "" };
+		const list = () =>
+			inventory.under(scope, undefined, {
+				signal: undefined,
+				notice: (message) => assert.fail(message),
+			});
+		const initial = requireValue((await list()).find((file) => file.path === gone));
+		if (isCaseInsensitiveNotesRoot(root)) {
+			inventory.invalidate(scope, "task.md", false);
+			assert.notEqual(
+				(await list()).find((file) => file.path === gone),
+				initial,
+			);
+		}
+		unlinkSync(gone);
+		deleted = true;
+		inventory.invalidate(scope, "Task.md", true);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			assert.deepEqual(
+				(await list()).map((file) => pathModule.basename(file.path)),
+				["kept.md"],
+			);
+		}
+		assert.equal(deletedStats, 0, "a delete refreshes directory names before statting files");
+	} finally {
+		stats.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("case-insensitive scopes reserve all spellings of .forks", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	if (!isCaseInsensitiveNotesRoot(root)) {
+		t.skip("requires a case-insensitive notes filesystem");
+		return;
+	}
+	const { tools, context } = await setup();
+	const notes = notesIn(tools, context);
+	for (const op of ["read", "write", "append", "list"]) {
+		await assert.rejects(
+			notes(cwd, { op, path: ".FoRkS/unmanaged/notes/task.md", content: "blocked" }),
+			/managed \.forks/u,
+		);
+	}
+	assert.deepEqual(readdirSync(root), []);
+});
+
+await test(
+	"writing and appending through dangling aliases creates their physical parent directories",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const { cwd, root } = temporaryNotes(t);
+		const { tools, context } = await setup();
+		const notes = notesIn(tools, context);
+		for (const op of ["write", "append"]) {
+			const path = `${op}.md`;
+			const dest = `${op}-subdir/new.md`;
+			const alias = join(root, path);
+			symlinkSync(dest, alias);
+			await notes(cwd, { op, path, content: op });
+			assert.equal(fs.readlinkSync(alias), dest);
+			assert.equal(readFileSync(join(root, dest), "utf8").trimEnd(), op);
+		}
+	},
+);
+await test("a release that cannot rename or remove its claim leaves its owner marker intact", async (t) => {
+	const { cwd } = temporaryNotes(t);
+	const claim = join(cwd, "publication.update-claim");
+	const { rename, rmdir } = fsPromises;
+	const denied = Object.assign(new Error("claim is in use"), { code: "EACCES" });
+	const renames = t.mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			if (args[0] === claim) {
+				throw denied;
+			}
+			await rename(...args);
+		},
+	);
+	const removals = t.mock.method(
+		fsPromises,
+		"rmdir",
+		async (...args: Parameters<typeof rmdir>) => {
+			if (args[0] === claim) {
+				throw denied;
+			}
+			await rmdir(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		assert.equal(await withPublicationClaim(claim, async () => {}), true);
+		assert.deepEqual(
+			readdirSync(claim).map((name) => name.split("-")[0]),
+			[String(process.pid)],
+		);
+	} finally {
+		renames.mock.restore();
+		removals.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("a vanished copy source cannot unlink an already published private or checkout note", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
+	const address = { root, scope: "", path: "task.md" };
+	const source = join(root, address.path);
+	const target = join(root, binding.scope, address.path);
+	mkdirSync(pathModule.dirname(target), { recursive: true });
+	writeFileSync(source, "parent");
+	writeFileSync(target, "private checkpoint");
+	const { copyFile } = fsPromises;
+	const copies = t.mock.method(
+		fsPromises,
+		"copyFile",
+		async (...args: Parameters<typeof copyFile>) => {
+			if (args[0] === source) {
+				unlinkSync(source);
+			}
+			await copyFile(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(
+			adoptNote(binding, {
+				path: address.path,
+				source: address,
+				lineage: address,
+				anchors: [],
+			}),
+			{ code: "ENOENT" },
+		);
+		assert.equal(readFileSync(target, "utf8"), "private checkpoint");
+	} finally {
+		copies.mock.restore();
+		syncBuiltinESMExports();
+	}
+
+	const checkout = join(cwd, ".pi", "git", "example", "tool");
+	const local = join(checkout, ".pi", "notes", "task.md");
+	const moved = join(
+		cwd,
+		".pi",
+		"package-notes",
+		hash("sha256", "example/tool", "hex"),
+		"notes",
+		"task.md",
+	);
+	mkdirSync(join(checkout, ".git"), { recursive: true });
+	mkdirSync(pathModule.dirname(local), { recursive: true });
+	mkdirSync(pathModule.dirname(moved), { recursive: true });
+	writeFileSync(local, "old checkout note");
+	writeFileSync(moved, "live checkpoint");
+	const links = t.mock.method(fs, "linkSync", (staged: string) => {
+		if (staged !== local) {
+			unlinkSync(staged);
+		}
+		throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" });
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(resolveNotesDir(checkout, join(cwd, "agent")), pathModule.dirname(moved));
+		assert.equal(links.mock.callCount(), 2);
+		assert.equal(readFileSync(moved, "utf8"), "live checkpoint");
+		assert.equal(readFileSync(local, "utf8"), "old checkout note");
+	} finally {
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("folder reads preserve untouched files in external ancestry and all same-root scopes", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const parentRoot = join(cwd, "external-notes");
+	const folder = "topic";
+	mkdirSync(join(parentRoot, folder), { recursive: true });
+	writeFileSync(join(parentRoot, folder, "untouched.md"), "external reference");
+	const externalManager = SessionManager.inMemory(cwd);
+	const external = forkBindingOf(externalManager, root, { root: parentRoot, scope: "" });
+	externalManager.appendCustomEntry(NOTES_BINDING, external);
+	const { tools, context } = await setup();
+	const notes = (manager: SessionManager, params: Readonly<Record<string, unknown>>) =>
+		run(tools, "notes", params, { ...context, cwd, sessionManager: manager });
+	assert.doesNotMatch(toolText(await notes(externalManager, { op: "list" })), /untouched\.md/u);
+	assert.match(
+		toolText(await notes(externalManager, { op: "read", path: folder })),
+		/topic\/untouched\.md/u,
+	);
+
+	const localManager = SessionManager.inMemory(cwd);
+	const local = forkBindingOf(localManager, root);
+	localManager.appendCustomEntry(NOTES_BINDING, local);
+	mkdirSync(join(root, folder));
+	writeFileSync(join(root, folder, "project.md"), "main");
+	await notes(localManager, { op: "write", path: `${folder}/private.md`, content: "private" });
+	const listed = toolText(await notes(localManager, { op: "read", path: folder }));
+	assert.match(listed, /topic\/private\.md/u);
+	assert.match(listed, /topic\/project\.md/u);
+});
+
+await test("a grandchild fork keeps reads and anchored seeds from its external lineage only", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const manager = SessionManager.inMemory(cwd);
+	const grandRoot = join(cwd, "grand-notes");
+	const grand = forkBindingOf(SessionManager.inMemory(cwd), grandRoot);
+	const foreign = { root: join(cwd, "foreign-notes"), scope: "" };
+	const parent = forkBindingOf(SessionManager.inMemory(cwd), root, grand);
+	const readPath = "observed.md";
+	const seedPath = "anchored.md";
+	const unrelated = "unrelated.md";
+	const grandDirectory = join(grandRoot, grand.scope);
+	mkdirSync(grandDirectory, { recursive: true });
+	mkdirSync(foreign.root);
+	for (const file of [readPath, seedPath, unrelated]) {
+		writeFileSync(join(grandDirectory, file), `grandparent ${file}`);
+	}
+	for (const file of [readPath, unrelated]) {
+		writeFileSync(join(foreign.root, file), `unrelated ${file}`);
+	}
+	const anchor = recordNotesReceipt(manager, grand, [
+		{ root: grand.root, scope: grand.scope, path: readPath, kind: "read" },
+	]);
+	recordNotesReceipt(
+		manager,
+		foreign,
+		[readPath, unrelated].map((path) => ({
+			root: foreign.root,
+			scope: "",
+			path,
+			kind: "read",
+		})),
+	);
+	const origin = { root: grandRoot, scope: "", path: seedPath };
+	const { size, mtimeMs, ctimeMs, ino, dev } = fs.statSync(join(grandDirectory, seedPath));
+	manager.appendCustomEntry(NOTES_BINDING, {
+		...grand,
+		seeds: [
+			{
+				path: seedPath,
+				source: origin,
+				lineage: origin,
+				digest: "",
+				identity: { size, mtimeMs, ctimeMs, ino, dev },
+				anchors: [anchor],
+			},
+		],
+	});
+	manager.appendCustomEntry(NOTES_BINDING, parent);
+	manager.appendCustomEntry(NOTES_BINDING, {
+		...foreign,
+		version: 1,
+		kind: "project",
+		owner: { id: "foreign", timestamp: grand.owner.timestamp },
+	});
+	const entries = manager.getEntries();
+	const { binding } = await loadNotesBinding(manager, root, {
+		entries,
+		bindings: bindingsOf(entries),
+	});
+	assert.ok(binding.kind === "fork");
+	assert.deepEqual(
+		new Map(binding.seeds.map(({ path, source }) => [path, source.root])),
+		new Map([
+			[seedPath, grandRoot],
+			[readPath, grandRoot],
+		]),
+	);
+	assert.equal(binding.seeds.find(({ path }) => path === seedPath)?.lineage.scope, "");
+	assert.equal(
+		readFileSync(join(root, binding.scope, readPath), "utf8"),
+		`grandparent ${readPath}`,
+	);
+	assert.equal(existsSync(join(root, binding.scope, unrelated)), false);
+});
+
+await test("identical copies collapse when lineage uses a symlinked root and a filesystem case alias", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const manager = SessionManager.inMemory(cwd);
+	const binding = forkBindingOf(manager, root);
+	const alias = join(cwd, "notes-alias");
+	const path = "task.md";
+	const address = { root, scope: "", path };
+	symlinkSync(root, alias, "junction");
+	writeFileSync(join(root, path), "checkpoint");
+	const adopted = await adoptNote(binding, {
+		path,
+		source: address,
+		lineage: address,
+		anchors: [],
+	});
+	assert.ok(adopted.kind === "verified");
+	const spelling = isCaseInsensitiveNotesRoot(root) ? "TASK.md" : path;
+	await saveAdoption(binding, {
+		...adopted.seed,
+		lineage: { root: alias, scope: "", path: spelling },
+	});
+	const list = async () => {
+		const { tools, context } = await setup();
+		return toolText(await notesIn(tools, context)(cwd, { op: "list" }));
+	};
+	const collapsed = await list();
+	assert.equal(collapsed.match(/^task\.md \[/gmu)?.length, 1);
+	assert.match(collapsed, /identical copies:/u);
+	if (process.platform !== "win32") {
+		unlinkSync(alias);
+		symlinkSync(alias, alias);
+		const separate = await list();
+		assert.equal(separate.match(/^task\.md \[/gmu)?.length, 2);
+		assert.doesNotMatch(separate, /identical copies:/u);
 	}
 });
