@@ -183,6 +183,30 @@ await test("R2-091/R2-092: symlinked manifest root does not duplicate own fork s
 	if (process.platform === "darwin") {
 		assert.equal(await resolver.resolve(aliasBinding, "cafe\u0301.md"), undefined);
 	}
+
+	// APFS Unicode case folding: deleting Straße.md blocks resurrecting STRASSE.md from parent.
+	if (process.platform === "darwin" && isCaseInsensitiveNotesRoot(realRoot)) {
+		writeFileSync(join(realRoot, "Straße.md"), "parent strasse");
+		const foldEntries: EntryLike[] = [
+			{ type: "custom", id: "bf1", customType: NOTES_BINDING, data: realBinding },
+			{
+				type: "custom",
+				id: "tf1",
+				customType: NOTES_TOUCH,
+				data: {
+					version: 1,
+					owner,
+					scope: { root: realRoot, scope },
+					rootToolCallId: "del-strasse",
+					toolCallId: "del-strasse",
+					files: [{ root: realRoot, scope, path: "Straße.md", kind: "delete" }],
+				},
+			},
+		];
+		const foldResolver = createReferenceResolver(foldEntries);
+		assert.equal(await foldResolver.resolve(realBinding, "STRASSE.md"), undefined);
+		assert.equal(await foldResolver.resolve(realBinding, "STRAẞE.md"), undefined);
+	}
 });
 
 await test("R2-093: invalidate clears stale ancestor listings, generation guard blocks stale readdir, and equal-mtime ties are deterministic", async (t) => {
@@ -409,6 +433,89 @@ await test("R2-094: DT_UNKNOWN escaping aliases, symlinks into hidden dirs, and 
 			syncBuiltinESMExports();
 		}
 	}
+
+	// (d) Single-file under() re-runs allowedTarget after async realpath (swapped file -> escaping symlink).
+	const swapFile = join(scopeDir, "swap.md");
+	writeFileSync(swapFile, "initially regular");
+	const swapNotices: string[] = [];
+	const swapRpMock = t.mock.method(fsPromises, "realpath", async (target: fs.PathLike) => {
+		if (String(target) === swapFile) {
+			return outside;
+		}
+		return realpath(target);
+	});
+	syncBuiltinESMExports();
+	try {
+		const swapInv = new NoteInventory();
+		assert.deepEqual(
+			await swapInv.under(scope, "swap.md", {
+				signal: undefined,
+				notice: (msg) => swapNotices.push(msg),
+			}),
+			[],
+		);
+		assert.ok(swapNotices.some((msg) => msg.includes("alias outside private notes scope")));
+	} finally {
+		swapRpMock.mock.restore();
+		syncBuiltinESMExports();
+	}
+
+	// (e) Ancestor directory above notes root named `.posthorse-append-*` does NOT hide valid notes inside root.
+	const parentHiddenRoot = join(dir, ".posthorse-append-workspace", "repo", ".pi", "notes");
+	mkdirSync(parentHiddenRoot, { recursive: true });
+	writeFileSync(join(parentHiddenRoot, "ok.md"), "visible despite ancestor name");
+	const ancestorInv = new NoteInventory();
+	const ancestorFiles = await ancestorInv.under(
+		{ root: parentHiddenRoot, scope: "" },
+		undefined,
+		{ signal: undefined, notice: () => {} },
+	);
+	assert.deepEqual(
+		ancestorFiles.map((file) => basename(file.path)),
+		["ok.md"],
+	);
+	const ancestorSingle = await ancestorInv.under({ root: parentHiddenRoot, scope: "" }, "ok.md", {
+		signal: undefined,
+		notice: () => {},
+	});
+	assert.deepEqual(
+		ancestorSingle.map((file) => basename(file.path)),
+		["ok.md"],
+	);
+
+	// (f) Vanished DT_UNKNOWN entry during withFileTypes falls back to plain readdir + per-entry lstat.
+	const { readdir } = fsPromises;
+	let threwOnce = false;
+	const fallbackRdMock = t.mock.method(
+		fsPromises,
+		"readdir",
+		async (...args: Parameters<typeof readdir>) => {
+			if (String(args[0]) === parentHiddenRoot) {
+				if (!threwOnce) {
+					threwOnce = true;
+					throw Object.assign(new Error("transient vanished dirent"), { code: "ENOENT" });
+				}
+				return ["vanished.md", "ok.md"];
+			}
+			return readdir(...args);
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		const fallbackInv = new NoteInventory();
+		const fallbackFiles = await fallbackInv.under(
+			{ root: parentHiddenRoot, scope: "" },
+			undefined,
+			{ signal: undefined, notice: () => {} },
+		);
+		assert.deepEqual(
+			fallbackFiles.map((file) => basename(file.path)),
+			["ok.md"],
+		);
+	} finally {
+		fallbackRdMock.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
 
 await test("R2-095: projectScopes isolates unreadable/looping .forks, deleted forks, and broken manifest roots", async (t) => {
@@ -423,15 +530,29 @@ await test("R2-095: projectScopes isolates unreadable/looping .forks, deleted fo
 	const session = makeSessionNotes(binding, manager);
 	const discovery = new NoteDiscovery();
 
-	// (a) Self-looping .forks symlink does not abort listing own notes.
+	// (a) Preexisting self-looping .forks symlink does not abort SessionNotes construction, filtered list, or read.
 	const forks = join(root, ".forks");
 	symlinkSync(".forks", forks);
-	const loopList = await discovery.list(session, { signal: undefined });
-	assert.deepEqual(
-		loopList.files.map((item) => item.address.path),
-		["own.md"],
-	);
+	mkdirSync(join(root, "sub"), { recursive: true });
+	writeFileSync(join(root, "sub", "nested.md"), "healthy nested");
+	const sessionWithLoop = makeSessionNotes(binding, manager);
+	const loopList = await discovery.list(sessionWithLoop, { signal: undefined });
+	assert.deepEqual(loopList.files.map((item) => item.address.path).toSorted(), [
+		"own.md",
+		"sub/nested.md",
+	]);
 	assert.ok(loopList.notices.some((msg) => msg.includes("Cross-session notes unavailable")));
+	const filteredLoopList = await discovery.list(sessionWithLoop, {
+		path: "sub",
+		signal: undefined,
+	});
+	assert.deepEqual(
+		filteredLoopList.files.map((item) => item.address.path),
+		["sub/nested.md"],
+	);
+	const accessedOwn = await sessionWithLoop.access("own.md");
+	assert.equal(accessedOwn.kind, "own");
+	rmSync(join(root, "sub"), { recursive: true, force: true });
 	unlinkSync(forks);
 
 	// (b) Fork deleted between readdir and readManifest produces no unmanaged notice.
@@ -611,10 +732,14 @@ await test("R2-097: searchNoteInventory handles concurrent EISDIR/ELOOP and fsta
 	const session = makeSessionNotes(binding, manager);
 
 	const replaced = join(root, "replaced.md");
-	const grown = join(root, "grown.md");
+	const loopFile = join(root, "loop.md");
+	const grownBeforeStat = join(root, "grown.md");
+	const grownAfterStat = join(root, "post-stat-grown.md");
 	const healthy = join(root, "healthy.md");
 	writeFileSync(replaced, "needle");
-	writeFileSync(grown, "small");
+	writeFileSync(loopFile, "needle");
+	writeFileSync(grownBeforeStat, "small");
+	writeFileSync(grownAfterStat, "small");
 	writeFileSync(healthy, "needle in healthy");
 
 	const mkDiscovered = (filePath: string, name: string): DiscoveredNote => {
@@ -630,27 +755,41 @@ await test("R2-097: searchNoteInventory handles concurrent EISDIR/ELOOP and fsta
 	};
 	const files = [
 		mkDiscovered(replaced, "replaced.md"),
-		mkDiscovered(grown, "grown.md"),
+		mkDiscovered(loopFile, "loop.md"),
+		mkDiscovered(grownBeforeStat, "grown.md"),
+		mkDiscovered(grownAfterStat, "post-stat-grown.md"),
 		mkDiscovered(healthy, "healthy.md"),
 	];
 
-	// Mutate disk state AFTER inventory snapshot: replace with directory & grow past MAX_NOTE_BYTES.
+	// Mutate disk state AFTER inventory snapshot: directory replacement, real ELOOP symlink, and pre-fstat growth.
 	unlinkSync(replaced);
 	mkdirSync(replaced);
-	writeFileSync(grown, "x".repeat(MAX_NOTE_BYTES + 16));
+	unlinkSync(loopFile);
+	symlinkSync("loop.md", loopFile);
+	writeFileSync(grownBeforeStat, "x".repeat(MAX_NOTE_BYTES + 16));
 
-	const readCalls: string[] = [];
-	const { readFile } = fsPromises;
-	const rfMock = t.mock.method(
-		fsPromises,
-		"readFile",
-		async (...args: Parameters<typeof readFile>) => {
-			if (typeof args[0] === "string") {
-				readCalls.push(args[0]);
-			}
-			return readFile(...args);
-		},
-	);
+	// Simulate post-fstat growth to 3 MiB and prove handle.read caps bytes at MAX_NOTE_BYTES + 1.
+	let postStatBytesRead = 0;
+	const { open } = fsPromises;
+	const openMock = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (String(args[0]) === grownAfterStat) {
+			const origStat = handle.stat.bind(handle);
+			const origRead = handle.read.bind(handle);
+			t.mock.method(handle, "stat", async (...statArgs: Parameters<typeof origStat>) => {
+				const info = await origStat(...statArgs);
+				// Grow the file past MAX_NOTE_BYTES *after* fstat already returned small size!
+				writeFileSync(grownAfterStat, "z".repeat(MAX_NOTE_BYTES + 2 * 1024 * 1024));
+				return info;
+			});
+			t.mock.method(handle, "read", async (...readArgs: Parameters<typeof origRead>) => {
+				const res = await origRead(...readArgs);
+				postStatBytesRead += res.bytesRead;
+				return res;
+			});
+		}
+		return handle;
+	});
 	syncBuiltinESMExports();
 	try {
 		const hits = await searchNoteInventory(
@@ -661,10 +800,13 @@ await test("R2-097: searchNoteInventory handles concurrent EISDIR/ELOOP and fsta
 			undefined,
 		);
 		assert.deepEqual(hits.rows, ["healthy.md:1: needle in healthy"]);
-		assert.equal(hits.skipped, 1);
-		assert.deepEqual(readCalls, [healthy]);
+		assert.equal(hits.skipped, 2);
+		assert.ok(
+			postStatBytesRead <= MAX_NOTE_BYTES + 1,
+			`expected bounded post-fstat read <= ${MAX_NOTE_BYTES + 1}, got ${postStatBytesRead}`,
+		);
 	} finally {
-		rfMock.mock.restore();
+		openMock.mock.restore();
 		syncBuiltinESMExports();
 	}
 });
@@ -836,8 +978,22 @@ await test("R2-103: outer lexical repo does not shadow inner symlinked repo, git
 			hash("sha256", "github.com/acme/tool", "hex"),
 			"notes",
 		);
-		assert.equal(notesDir(upperCwd), expected);
+		// Pre-populate legacy mixed-case store and open via lowercase alias FIRST!
+		const legacyMixed = join(
+			project,
+			".pi",
+			"package-notes",
+			hash("sha256", "github.com/Acme/Tool", "hex"),
+			"notes",
+		);
+		mkdirSync(legacyMixed, { recursive: true });
+		writeFileSync(join(legacyMixed, "legacy.md"), "preserved from mixed-case store");
 		assert.equal(notesDir(lowerCwd), expected);
+		assert.equal(
+			readFileSync(join(expected, "legacy.md"), "utf8"),
+			"preserved from mixed-case store",
+		);
+		assert.equal(notesDir(upperCwd), expected);
 	}
 });
 
@@ -980,6 +1136,73 @@ await test("R2-104: checkout migration handles Windows EPERM/EACCES, DT_UNKNOWN 
 		} finally {
 			Object.defineProperty(process, "platform", originalPlatform);
 			rnMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
+
+	// (e) No-hard-link fallback publishes atomically via sibling temp + rename (never partial file at moved).
+	{
+		const { checkout, local, moved } = makePkg("atomic-no-link");
+		const bigBody = "a".repeat(128 * 1024);
+		writeFileSync(join(local, "sub", "big.md"), bigBody);
+		mkdirSync(join(moved, "sub"), { recursive: true });
+		const targetFile = join(moved, "sub", "big.md");
+		const linkMock = t.mock.method(fs, "linkSync", () => {
+			throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" });
+		});
+		let observedWrites = 0;
+		const { writeFileSync: origWriteFileSync } = fs;
+		const writeMock = t.mock.method(
+			fs,
+			"writeFileSync",
+			(...args: Parameters<typeof origWriteFileSync>) => {
+				if (typeof args[0] === "number") {
+					observedWrites++;
+					// Destination file must NOT exist while chunks are being written!
+					assert.equal(existsSync(targetFile), false);
+				}
+				origWriteFileSync(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		try {
+			assert.equal(notesDir(checkout), moved);
+			assert.ok(observedWrites >= 2, `expected multi-chunk write, got ${observedWrites}`);
+			assert.equal(readFileSync(targetFile, "utf8"), bigBody);
+		} finally {
+			linkMock.mock.restore();
+			writeMock.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
+
+	// (f) mergeCheckoutNotes recovers healthy siblings when readdirSync(withFileTypes) fails on a vanished entry.
+	{
+		const { checkout, local, moved } = makePkg("vanished-dirent");
+		writeFileSync(join(local, "healthy.md"), "survived");
+		mkdirSync(moved, { recursive: true });
+		const { readdirSync } = fs;
+		let threwSyncOnce = false;
+		const rdMock = t.mock.method(
+			fs,
+			"readdirSync",
+			(...args: Parameters<typeof readdirSync>) => {
+				if (String(args[0]) === local) {
+					if (!threwSyncOnce) {
+						threwSyncOnce = true;
+						throw Object.assign(new Error("vanished entry"), { code: "ENOENT" });
+					}
+					return ["vanished.md", "healthy.md"];
+				}
+				return readdirSync(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		try {
+			assert.equal(notesDir(checkout), moved);
+			assert.equal(readFileSync(join(moved, "healthy.md"), "utf8"), "survived");
+		} finally {
+			rdMock.mock.restore();
 			syncBuiltinESMExports();
 		}
 	}

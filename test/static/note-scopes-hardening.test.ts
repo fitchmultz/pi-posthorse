@@ -125,6 +125,50 @@ await test("R2-087: probeCaseInsensitive stops at mount boundaries and probes in
 			syncBuiltinESMExports();
 		}
 	}
+
+	// Empty mountpoint is inconclusive and must NOT be permanently cached as false.
+	const emptyMount = `/Volumes/PosthorseEmptyMount_${process.pid}`;
+	const emptyProbeRoot = `${emptyMount}/notes`;
+	let populated = false;
+	const emptyStatMock = t.mock.method(
+		fs,
+		"statSync",
+		(target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const text = String(target);
+			if (text === emptyProbeRoot) {
+				return;
+			}
+			if (text === emptyMount) {
+				return fakeStat(statSync, 3, 300, true);
+			}
+			if (text === "/Volumes") {
+				return fakeStat(statSync, 1, 100, true);
+			}
+			if (
+				populated &&
+				(text === `${emptyMount}/Alpha.md` || text === `${emptyMount}/aLPHA.MD`)
+			) {
+				return fakeStat(statSync, 3, 301, false);
+			}
+			return statSync(target, options);
+		},
+	);
+	const emptyReaddirMock = t.mock.method(fs, "readdirSync", (target: fs.PathLike) => {
+		if (String(target) === emptyMount) {
+			return populated ? ["Alpha.md"] : [];
+		}
+		return readdirSync(target);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(isCaseInsensitiveNotesRoot(emptyProbeRoot), false);
+		populated = true;
+		assert.equal(isCaseInsensitiveNotesRoot(emptyProbeRoot), true);
+	} finally {
+		emptyStatMock.mock.restore();
+		emptyReaddirMock.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
 
 await test("R2-088: inside(), notePath, and addressOfResolved block case-variant .FORKS paths on case-insensitive roots", (t) => {
@@ -287,6 +331,37 @@ await test("R2-090: validScope rejects dot/staging fork segments, accepts Window
 		};
 		assert.deepEqual(touchRecords([badTouch]), []);
 	}
+
+	// Archived binding/touch whose old root became a symlink loop (ELOOP) must not abort replay.
+	if (process.platform !== "win32") {
+		const loopRoot = join(dir, "archived-loop-root");
+		symlinkSync("archived-loop-root", loopRoot);
+		const archivedBinding = parseBinding({
+			version: 1,
+			kind: "fork",
+			owner,
+			root: loopRoot,
+			scope: validForkScope,
+			source: { root: loopRoot, scope: "" },
+			seeds: [],
+			absent: ["task.md"],
+		});
+		assert.ok(archivedBinding !== undefined);
+		const archivedTouch: EntryLike = {
+			type: "custom",
+			id: "t-loop",
+			customType: NOTES_TOUCH,
+			data: {
+				version: 1,
+				owner,
+				scope: { root: loopRoot, scope: "" },
+				rootToolCallId: "c-loop",
+				toolCallId: "c-loop",
+				files: [{ root: loopRoot, scope: "", path: "task.md", kind: "write" }],
+			},
+		};
+		assert.equal(touchRecords([archivedTouch]).length, 1);
+	}
 });
 
 await test("R2-091: matchNoteDirectory handles double slashes, normalized lengths, UNC case folding; noteOwnershipKey normalizes NFC on darwin", () => {
@@ -323,6 +398,20 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 	assert.notEqual(
 		noteOwnershipKey("café.md", false, "linux"),
 		noteOwnershipKey("cafe\u0301.md", false, "linux"),
+	);
+
+	// APFS full Unicode case folding: Straße.md <-> STRASSE.md <-> STRAẞE.md.
+	assert.equal(
+		noteOwnershipKey("Straße.md", true, "darwin"),
+		noteOwnershipKey("STRASSE.md", true, "darwin"),
+	);
+	assert.equal(
+		noteOwnershipKey("Straße.md", true, "darwin"),
+		noteOwnershipKey("STRAẞE.md", true, "darwin"),
+	);
+	assert.notEqual(
+		noteOwnershipKey("Straße.md", false, "linux"),
+		noteOwnershipKey("STRASSE.md", false, "linux"),
 	);
 });
 
@@ -439,10 +528,11 @@ await test("R2-100: scanSourceEntries deduplicates symlink cycles, parentBinding
 		}
 	}
 
-	// (d) Indexed per-owner touch replay stays linear across many bindings and records.
-	const manyEntries: EntryLike[] = [];
-	const manyBindings: NoteBinding[] = [];
-	for (let i = 0; i < 25; i++) {
+	// (d) Indexed per-owner touch replay stays linear O(B + R) across all 20 distinct bindings.
+	const manyBindings: ForkBinding[] = [];
+	const instrumentedRecords: NoteTouchRecord[] = [];
+	let ownerReads = 0;
+	for (let i = 0; i < 20; i++) {
 		const own = {
 			id: `o-${i}`,
 			timestamp: `2026-12-29T00:00:${String(i).padStart(2, "0")}.000Z`,
@@ -458,29 +548,34 @@ await test("R2-100: scanSourceEntries deduplicates symlink cycles, parentBinding
 			absent: [],
 		};
 		manyBindings.push(b);
-		manyEntries.push({ type: "custom", id: `bind-${i}`, customType: NOTES_BINDING, data: b });
-		for (let j = 0; j < 40; j++) {
-			manyEntries.push({
-				type: "custom",
-				id: `touch-${i}-${j}`,
-				customType: NOTES_TOUCH,
-				data: {
-					version: 1,
-					owner: own,
-					scope: { root, scope: b.scope },
-					rootToolCallId: `c-${i}-${j}`,
-					toolCallId: `c-${i}-${j}`,
-					files: [{ root, scope: b.scope, path: `n-${j}.md`, kind: "delete" }],
+		for (let j = 0; j < 10; j++) {
+			const rec: NoteTouchRecord = {
+				version: 1,
+				get owner() {
+					ownerReads++;
+					return own;
 				},
-			});
+				scope: { root, scope: b.scope },
+				rootToolCallId: `c-${i}-${j}`,
+				toolCallId: `c-${i}-${j}`,
+				files: [{ root, scope: b.scope, path: `n-${j}.md`, kind: "delete" }],
+			};
+			instrumentedRecords.push(rec);
 		}
 	}
-	const linearResolver = createReferenceResolver(manyEntries, { bindings: manyBindings });
-	const lastBinding = manyBindings.at(-1);
-	assert.ok(lastBinding !== undefined);
-	writeFileSync(join(root, "n-39.md"), "parent copy");
-	// Deleted by lastBinding -> must not resurrect from parent.
-	assert.equal(await linearResolver.resolve(lastBinding, "n-39.md"), undefined);
+	const linearResolver = createReferenceResolver([], {
+		bindings: manyBindings,
+		records: instrumentedRecords,
+	});
+	writeFileSync(join(root, "n-9.md"), "parent copy");
+	for (const binding of manyBindings) {
+		assert.equal(await linearResolver.resolve(binding, "n-9.md"), undefined);
+	}
+	// 200 records indexed once + 200 sameOwner checks = 400 reads; O(B * R) would be >= 4000.
+	assert.ok(
+		ownerReads <= 600,
+		`expected linear owner replay (<=600 owner reads across 20x200), got ${ownerReads}`,
+	);
 });
 
 await test("R2-101: seedCandidates prefers parent's newer seed over grandparent's older seed at equal rank", async (t) => {

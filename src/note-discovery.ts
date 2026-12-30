@@ -1,7 +1,7 @@
 import { isAscii } from "node:buffer";
 import type { Dirent } from "node:fs";
-import { lstat, open, readFile, readdir, realpath, stat } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { basename, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesStat } from "./bounded-cache.ts";
 import {
@@ -22,10 +22,12 @@ import {
 	bindingsOf,
 	canonicalPath,
 	forksDirectory,
+	inside,
 	isCaseInsensitiveNotesRoot,
 	isRootNoteFolder,
 	noteOwnershipKey,
 	noteRelative,
+	safeCanonicalPath,
 	sameCanonicalScope,
 	sameScope,
 	scopeDirectory,
@@ -422,6 +424,7 @@ type SearchRead =
 	| { readonly kind: "ok"; readonly bytes: Buffer }
 	| { readonly kind: "oversized" }
 	| { readonly kind: "skip" };
+const SEARCH_READ_CHUNK = 64 * 1024;
 async function readSearchableNote(
 	path: string,
 	signal: AbortSignal | undefined,
@@ -439,6 +442,30 @@ async function readSearchableNote(
 		if (info.size > MAX_NOTE_BYTES) {
 			return { kind: "oversized" };
 		}
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const bufferSize = Math.min(SEARCH_READ_CHUNK, Math.max(info.size + 1, 1024));
+		while (total <= MAX_NOTE_BYTES) {
+			signal?.throwIfAborted();
+			const remaining = MAX_NOTE_BYTES + 1 - total;
+			const chunk = Buffer.allocUnsafe(Math.min(bufferSize, remaining));
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+			if (bytesRead === 0) {
+				break;
+			}
+			total += bytesRead;
+			if (total > MAX_NOTE_BYTES) {
+				return { kind: "oversized" };
+			}
+			chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+		}
+		return {
+			kind: "ok",
+			bytes:
+				chunks.length === 1 && chunks[0] !== undefined
+					? chunks[0]
+					: Buffer.concat(chunks, total),
+		};
 	} catch (error) {
 		signal?.throwIfAborted();
 		ignoreUnsearchableNote(error);
@@ -448,14 +475,6 @@ async function readSearchableNote(
 			/* Preserve the search read outcome if closing fails. */
 		});
 	}
-	const bytes = await readFile(path, { signal }).catch(ignoreUnsearchableNote);
-	if (bytes === undefined) {
-		return { kind: "skip" };
-	}
-	if (bytes.length > MAX_NOTE_BYTES) {
-		return { kind: "oversized" };
-	}
-	return { kind: "ok", bytes };
 }
 // Keep no note content. Discovery replaces these keys on any file/lineage change.
 const lastMiss = new WeakMap<DiscoveredNote, string>();
@@ -541,7 +560,15 @@ async function readReference(
 		return;
 	}
 	const resolved = await realpath(target.path).catch(ignoreUnsearchableNote);
-	if (resolved === undefined || hasHiddenNoteSegment(resolved)) {
+	if (resolved === undefined || isHiddenNoteName(basename(resolved))) {
+		return;
+	}
+	const targetScopeRoot = safeCanonicalPath(scopeDirectory(target.address));
+	const targetCaseInsensitive = isCaseInsensitiveNotesRoot(target.address.root);
+	if (
+		inside(targetScopeRoot, resolved, targetCaseInsensitive) &&
+		hasHiddenNoteSegment(relative(targetScopeRoot, resolved))
+	) {
 		return;
 	}
 	const info = await stat(target.path).catch(ignoreMissingPath);

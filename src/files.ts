@@ -488,12 +488,20 @@ function packageStore(
 	};
 	if (caseInsensitive) {
 		pushPrevious(directory(path, false));
+		// Also check the on-disk canonical casing so opening a lowercase alias migrates a legacy mixed-case store.
+		const nativeInstalls = existsSync(installs) ? realpathSync.native(installs) : installs;
+		const nativeInstall = existsSync(install) ? realpathSync.native(install) : install;
+		const nativePath = packageRelativePath(nativeInstalls, nativeInstall, true);
+		if (nativePath !== undefined) {
+			pushPrevious(directory(nativePath, false));
+		}
 	}
 	// Older versions keyed notes by the pinned generation, even when cwd uses the live symlink.
 	const logicalRoot = checkout === pinned ? install : packageInstallPath(pinned);
 	if (logicalRoot !== pinned) {
-		const canonicalInstalls = existsSync(installs) ? realpathSync(installs) : installs;
-		const priorPath = packageRelativePath(canonicalInstalls, pinned, caseInsensitive);
+		const canonicalInstalls = existsSync(installs) ? realpathSync.native(installs) : installs;
+		const canonicalPinned = existsSync(pinned) ? realpathSync.native(pinned) : pinned;
+		const priorPath = packageRelativePath(canonicalInstalls, canonicalPinned, caseInsensitive);
 		if (priorPath !== undefined) {
 			pushPrevious(directory(priorPath, false));
 			if (caseInsensitive) {
@@ -610,31 +618,71 @@ export function unsupportedNoteLink(error: unknown): boolean {
 	const code = errorCode(error);
 	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP";
 }
-/** A volume without links still needs exclusive creation and ownership-aware cleanup. */
+function publishStagedCheckoutFile(staged: string, destination: string): void {
+	const claim = join(
+		dirname(destination),
+		`${APPEND_METADATA_PREFIX}claim-${hash("sha256", basename(destination)).slice(0, 16)}`,
+	);
+	try {
+		mkdirSync(claim);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "EEXIST") {
+			throw error;
+		}
+		if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+			throw Object.assign(new Error(`Destination publication claimed: ${destination}`), {
+				code: "EEXIST",
+			});
+		}
+		throw error;
+	}
+	try {
+		if (lstatSync(destination, { throwIfNoEntry: false }) !== undefined) {
+			throw Object.assign(new Error(`Destination already exists: ${destination}`), {
+				code: "EEXIST",
+			});
+		}
+		renameSync(staged, destination);
+	} finally {
+		try {
+			rmdirSync(claim);
+		} catch {
+			/* Preserve the publication outcome if claim cleanup fails. */
+		}
+	}
+}
+/** A volume without links still publishes atomically via sibling temp + exclusive claim + rename. */
 function writeNewCheckoutFile(source: string, destination: string): void {
 	const input = openSync(source, "r");
 	try {
 		const mode = fstatSync(input).mode & 0o777;
-		const output = openSync(destination, "wx", mode);
+		const staged = publicationTemporaryPath(destination);
+		const output = openSync(staged, "wx", mode);
+		let closed = false;
 		try {
 			const buffer = Buffer.alloc(64 * 1024);
 			for (let read = readSync(input, buffer); read > 0; read = readSync(input, buffer)) {
 				writeFileSync(output, buffer.subarray(0, read));
 			}
 			fchmodSync(output, mode);
+			closeSync(output);
+			closed = true;
+			publishStagedCheckoutFile(staged, destination);
 		} catch (error) {
-			try {
-				const owned = fstatSync(output, { bigint: true });
-				const current = lstatSync(destination, { bigint: true, throwIfNoEntry: false });
-				if (current?.dev === owned.dev && current.ino === owned.ino) {
-					unlinkSync(destination);
+			if (!closed) {
+				try {
+					closeSync(output);
+				} catch {
+					/* Preserve the copy error if closing also fails. */
 				}
+			}
+			try {
+				rmSync(staged, { force: true });
 			} catch {
 				/* Preserve the copy error if cleanup also fails. */
 			}
 			throw error;
-		} finally {
-			closeSync(output);
 		}
 	} finally {
 		closeSync(input);
@@ -726,22 +774,62 @@ function moveCheckoutNotes(local: string, moved: string): void {
 		mergeCheckoutNotes(local, moved);
 	}
 }
-function mergeCheckoutNotes(local: string, moved: string): void {
+type CheckoutEntry = {
+	readonly name: string;
+	readonly source: string;
+	readonly isDir: boolean;
+	readonly isFile: boolean;
+};
+function classifyCheckoutEntry(source: string, name: string): CheckoutEntry | undefined {
+	const info = lstatSync(source, { throwIfNoEntry: false });
+	if (info === undefined) {
+		return undefined;
+	}
+	return { name, source, isDir: info.isDirectory(), isFile: info.isFile() };
+}
+function readCheckoutEntries(local: string): readonly CheckoutEntry[] {
 	try {
+		const entries: CheckoutEntry[] = [];
 		for (const entry of readdirSync(local, { withFileTypes: true })) {
 			const source = join(local, entry.name);
-			const target = join(moved, entry.name);
-			let isDir = entry.isDirectory();
-			let isFile = entry.isFile();
-			if (!isDir && !isFile && !entry.isSymbolicLink()) {
-				const info = lstatSync(source, { throwIfNoEntry: false });
-				isDir = info?.isDirectory() === true;
-				isFile = info?.isFile() === true;
+			if (!entry.isDirectory() && !entry.isFile() && !entry.isSymbolicLink()) {
+				const classified = classifyCheckoutEntry(source, entry.name);
+				if (classified !== undefined) {
+					entries.push(classified);
+				}
+				continue;
 			}
-			if (isDir) {
-				moveCheckoutNotes(source, target);
-			} else if (isFile && !isPublicationTemporaryName(entry.name)) {
-				mergeCheckoutFile(source, target);
+			entries.push({
+				name: entry.name,
+				source,
+				isDir: entry.isDirectory(),
+				isFile: entry.isFile(),
+			});
+		}
+		return entries;
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") {
+			throw error;
+		}
+		const entries: CheckoutEntry[] = [];
+		for (const name of readdirSync(local)) {
+			const classified = classifyCheckoutEntry(join(local, name), name);
+			if (classified !== undefined) {
+				entries.push(classified);
+			}
+		}
+		return entries;
+	}
+}
+function mergeCheckoutNotes(local: string, moved: string): void {
+	try {
+		for (const entry of readCheckoutEntries(local)) {
+			const target = join(moved, entry.name);
+			if (entry.isDir) {
+				moveCheckoutNotes(entry.source, target);
+			} else if (entry.isFile && !isPublicationTemporaryName(entry.name)) {
+				mergeCheckoutFile(entry.source, target);
 			}
 		}
 		rmdirSync(local);

@@ -1,16 +1,16 @@
 import type { Stats } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import { BoundedCache, matchesStat } from "./bounded-cache.ts";
 import { errorCode, presentText } from "./contracts.ts";
 import { hasHiddenNoteSegment, isHiddenNoteName } from "./files.ts";
 import {
-	forksDirectory,
 	inside,
 	isCaseInsensitiveNotesRoot,
 	isRootNoteFolder,
 	noteOwnershipKey,
 	notePath,
+	safeCanonicalForksDir,
 	safeCanonicalPath,
 	scopeDirectory,
 	type NoteIdentity,
@@ -152,15 +152,7 @@ class ScopeInventory {
 			return prior.entries;
 		}
 		const generation = this.#generation;
-		const names = await readdir(directory, { withFileTypes: true });
-		const entries = names
-			.filter((entry) => !isHiddenNoteName(entry.name))
-			.map((entry) => ({
-				path: join(directory, entry.name),
-				// DT_UNKNOWN dirents (XFS/NFS/FUSE) have all type predicates false; treat them as aliases.
-				alias: entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory()),
-				folder: entry.isDirectory(),
-			}));
+		const entries = await readDirectoryEntries(directory);
 		if (this.#generation === generation) {
 			if (prior !== undefined) {
 				const current = new Set(entries.map((entry) => this.#key(entry.path)));
@@ -236,18 +228,71 @@ class ScopeInventory {
 	}
 }
 
+async function readDirectoryEntries(directory: string): Promise<readonly Entry[]> {
+	try {
+		const names = await readdir(directory, { withFileTypes: true });
+		return names
+			.filter((entry) => !isHiddenNoteName(entry.name))
+			.map((entry) => ({
+				path: join(directory, entry.name),
+				// DT_UNKNOWN dirents (XFS/NFS/FUSE) have all type predicates false; treat them as aliases.
+				alias: entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory()),
+				folder: entry.isDirectory(),
+			}));
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") {
+			throw error;
+		}
+		// If a single entry vanished during withFileTypes, plain readdir + per-entry lstat preserves healthy siblings.
+		const names = await readdir(directory);
+		const entries: Entry[] = [];
+		for (const name of names) {
+			if (isHiddenNoteName(name)) {
+				continue;
+			}
+			const path = join(directory, name);
+			const info = await lstat(path).catch(ignoreMissingOrLoop);
+			if (info === undefined) {
+				continue;
+			}
+			entries.push({
+				path,
+				alias: info.isSymbolicLink() || (!info.isFile() && !info.isDirectory()),
+				folder: info.isDirectory(),
+			});
+		}
+		return entries;
+	}
+}
+
 type WalkState = {
 	readonly cache: ScopeInventory;
 	readonly files: NoteFile[];
 	readonly directories: NoteFile[];
 	readonly ancestors: Set<string>;
+	readonly scopeRoot: string;
+	readonly caseInsensitive: boolean;
 	readonly allowed: (path: string) => boolean;
 	readonly signal: AbortSignal | undefined;
 };
+function isHiddenResolvedTarget(
+	resolved: string,
+	scopeRoot: string,
+	caseInsensitive: boolean,
+): boolean {
+	if (isHiddenNoteName(basename(resolved))) {
+		return true;
+	}
+	if (inside(scopeRoot, resolved, caseInsensitive)) {
+		return hasHiddenNoteSegment(relative(scopeRoot, resolved));
+	}
+	return false;
+}
 function allowedTarget(scope: NoteScope, notice: (text: string) => void) {
 	const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
 	if (scope.scope === "") {
-		const managed = safeCanonicalPath(forksDirectory(scope.root));
+		const managed = safeCanonicalForksDir(scope.root);
 		return (path: string) => !inside(managed, path, caseInsensitive);
 	}
 	const root = safeCanonicalPath(scopeDirectory(scope));
@@ -269,7 +314,11 @@ async function walk(directory: string, info: NoteIdentity, state: WalkState): Pr
 		state.cache.remove(directory);
 		return;
 	}
-	if (state.ancestors.has(root) || hasHiddenNoteSegment(root) || !state.allowed(root)) {
+	if (
+		state.ancestors.has(root) ||
+		isHiddenResolvedTarget(root, state.scopeRoot, state.caseInsensitive) ||
+		!state.allowed(root)
+	) {
 		return;
 	}
 	const entries = await state.cache.entries(directory, info).catch(ignoreMissingOrLoop);
@@ -313,21 +362,34 @@ async function visit(entries: readonly Entry[], state: WalkState): Promise<void>
 
 async function visibleAlias(path: string, state: WalkState): Promise<boolean> {
 	const target = await realpath(path).catch(ignoreMissingOrLoop);
-	return target !== undefined && !hasHiddenNoteSegment(target) && state.allowed(target);
+	return (
+		target !== undefined &&
+		!isHiddenResolvedTarget(target, state.scopeRoot, state.caseInsensitive) &&
+		state.allowed(target)
+	);
 }
 
 async function resolveSingleFile(
 	target: string,
 	info: Readonly<Stats>,
 	cache: ScopeInventory,
-	signal: AbortSignal | undefined,
+	options: {
+		readonly scopeRoot: string;
+		readonly caseInsensitive: boolean;
+		readonly allowed: (path: string) => boolean;
+		readonly signal: AbortSignal | undefined;
+	},
 ): Promise<readonly NoteFile[]> {
 	if (!info.isFile()) {
 		return [];
 	}
 	const resolved = await realpath(target).catch(ignoreMissingOrLoop);
-	signal?.throwIfAborted();
-	if (resolved === undefined || hasHiddenNoteSegment(resolved)) {
+	options.signal?.throwIfAborted();
+	if (
+		resolved === undefined ||
+		isHiddenResolvedTarget(resolved, options.scopeRoot, options.caseInsensitive) ||
+		!options.allowed(resolved)
+	) {
 		cache.remove(target);
 		return [];
 	}
@@ -376,15 +438,24 @@ export class NoteInventory {
 			cache.remove(target);
 			return [];
 		}
+		const scopeRoot = safeCanonicalPath(directory);
+		const allowed = allowedTarget(scope, options.notice);
 		if (!info.isDirectory()) {
-			return resolveSingleFile(target, info, cache, options.signal);
+			return resolveSingleFile(target, info, cache, {
+				scopeRoot,
+				caseInsensitive,
+				allowed,
+				signal: options.signal,
+			});
 		}
 		const state: WalkState = {
 			cache,
 			files: [],
 			directories: [],
 			ancestors: new Set(),
-			allowed: allowedTarget(scope, options.notice),
+			scopeRoot,
+			caseInsensitive,
+			allowed,
 			signal: options.signal,
 		};
 		await walk(target, info, state);

@@ -109,11 +109,20 @@ export function sameScope(left: NoteScope, right: NoteScope): boolean {
 function isForeignWindowsRoot(path: string): boolean {
 	return process.platform !== "win32" && (hasWindowsDrivePrefix(path) || path.startsWith("\\\\"));
 }
+function foldUnicodeCase(text: string, platform: NodeJS.Platform): string {
+	if (platform === "darwin") {
+		// APFS uses full Unicode case folding (e.g. ß/ẞ <-> ss) and canonical normalization.
+		return text.normalize("NFC").toLowerCase().toUpperCase().toLowerCase().normalize("NFC");
+	}
+	return text.toLowerCase();
+}
 function sameResolvedPath(left: string, right: string, caseInsensitive: boolean): boolean {
 	const normalize = (value: string) => {
 		const key = pathComparisonKey(value);
-		const nfc = process.platform === "darwin" ? key.normalize("NFC") : key;
-		return caseInsensitive ? nfc.toLowerCase() : nfc;
+		if (caseInsensitive) {
+			return foldUnicodeCase(key, process.platform);
+		}
+		return process.platform === "darwin" ? key.normalize("NFC") : key;
 	};
 	return normalize(left) === normalize(right);
 }
@@ -130,6 +139,24 @@ export function safeCanonicalPath(path: string, paths?: Map<string, string>): st
 			code === "EPERM"
 		) {
 			return path;
+		}
+		throw error;
+	}
+}
+export function safeCanonicalForksDir(root: string, paths?: Map<string, string>): string {
+	const directory = forksDirectory(root);
+	try {
+		return canonicalPath(directory, paths);
+	} catch (error) {
+		const code = errorCode(error);
+		if (
+			code === "ENOENT" ||
+			code === "ENOTDIR" ||
+			code === "ELOOP" ||
+			code === "EACCES" ||
+			code === "EPERM"
+		) {
+			return join(safeCanonicalPath(root, paths), FORKS_DIR);
 		}
 		throw error;
 	}
@@ -160,8 +187,10 @@ export function canonicalScopeKey(scope: NoteScope, paths?: Map<string, string>)
 	}
 	const canonical = safeCanonicalPath(scope.root, paths);
 	const key = pathComparisonKey(canonical);
-	const nfc = process.platform === "darwin" ? key.normalize("NFC") : key;
-	const folded = isCaseInsensitiveNotesRoot(canonical) ? nfc.toLowerCase() : nfc;
+	let folded = process.platform === "darwin" ? key.normalize("NFC") : key;
+	if (isCaseInsensitiveNotesRoot(canonical)) {
+		folded = foldUnicodeCase(key, process.platform);
+	}
 	return JSON.stringify([folded, scope.scope]);
 }
 /**
@@ -173,11 +202,13 @@ export function noteOwnershipKey(
 	caseInsensitive: boolean,
 	platform: NodeJS.Platform = process.platform,
 ): string {
-	if (platform === "darwin") {
-		const normalized = relativePath.normalize("NFC");
-		return caseInsensitive ? normalized.toLowerCase().normalize("NFC") : normalized;
+	if (caseInsensitive) {
+		return foldUnicodeCase(relativePath, platform);
 	}
-	return caseInsensitive ? relativePath.toLowerCase() : noteLookupKey(relativePath, platform);
+	if (platform === "darwin") {
+		return relativePath.normalize("NFC");
+	}
+	return noteLookupKey(relativePath, platform);
 }
 const caseSensitivity = new BoundedCache<string, boolean>({ maxEntries: 64 });
 function swapAsciiCase(text: string): string {
@@ -185,6 +216,13 @@ function swapAsciiCase(text: string): string {
 		const code = character.charCodeAt(0);
 		return String.fromCharCode(code >= 65 && code <= 90 ? code + 32 : code - 32);
 	});
+}
+function statAccessible(path: string): ReturnType<typeof statSync> {
+	try {
+		return statSync(path, { throwIfNoEntry: false });
+	} catch {
+		return undefined;
+	}
 }
 function probeDirectoryCaseInsensitive(directory: string): boolean | undefined {
 	let entries: readonly string[];
@@ -201,50 +239,48 @@ function probeDirectoryCaseInsensitive(directory: string): boolean | undefined {
 		if (alternate === name) {
 			continue;
 		}
-		let info: ReturnType<typeof statSync>;
-		let other: ReturnType<typeof statSync>;
-		try {
-			info = statSync(join(directory, name), { throwIfNoEntry: false });
-			if (info === undefined) {
-				continue;
-			}
-			other = statSync(join(directory, alternate), { throwIfNoEntry: false });
-		} catch {
+		const info = statAccessible(join(directory, name));
+		if (info === undefined) {
 			continue;
 		}
+		const other = statAccessible(join(directory, alternate));
 		return other !== undefined && other.dev === info.dev && other.ino === info.ino;
 	}
 	return undefined;
-}
-function probeFallbackDirectory(directory: string | undefined): boolean {
-	return directory === undefined ? false : (probeDirectoryCaseInsensitive(directory) ?? false);
 }
 function probeMountBoundary(
 	current: string,
 	isDirectory: boolean,
 	fallbackDirectory: string | undefined,
-): boolean {
+): boolean | undefined {
 	const insideMount = isDirectory ? probeDirectoryCaseInsensitive(current) : undefined;
-	return insideMount ?? probeFallbackDirectory(fallbackDirectory);
+	if (insideMount !== undefined) {
+		return insideMount;
+	}
+	return fallbackDirectory === undefined
+		? undefined
+		: probeDirectoryCaseInsensitive(fallbackDirectory);
 }
-function probeCaseInsensitive(root: string): boolean {
+function probeCaseInsensitive(root: string): boolean | undefined {
 	let current = resolve(root);
 	let fallbackDirectory: string | undefined;
 	for (;;) {
 		const parent = dirname(current);
 		if (parent === current) {
-			return probeFallbackDirectory(fallbackDirectory);
+			return fallbackDirectory === undefined
+				? undefined
+				: probeDirectoryCaseInsensitive(fallbackDirectory);
 		}
-		const info = statSync(current, { throwIfNoEntry: false });
+		const info = statAccessible(current);
 		if (info !== undefined) {
-			const parentInfo = statSync(parent, { throwIfNoEntry: false });
+			const parentInfo = statAccessible(parent);
 			if (parentInfo === undefined || parentInfo.dev !== info.dev) {
 				return probeMountBoundary(current, info.isDirectory(), fallbackDirectory);
 			}
 			const name = basename(current);
 			const alternate = swapAsciiCase(name);
 			if (alternate !== name) {
-				const other = statSync(join(parent, alternate), { throwIfNoEntry: false });
+				const other = statAccessible(join(parent, alternate));
 				return other !== undefined && other.dev === info.dev && other.ino === info.ino;
 			}
 			if (fallbackDirectory === undefined && info.isDirectory()) {
@@ -264,8 +300,11 @@ export function isCaseInsensitiveNotesRoot(root: string): boolean {
 		return cached;
 	}
 	const probed = probeCaseInsensitive(key);
-	caseSensitivity.set(key, probed);
-	return probed;
+	if (probed !== undefined) {
+		caseSensitivity.set(key, probed);
+		return probed;
+	}
+	return false;
 }
 export function inside(
 	directory: string,
@@ -273,8 +312,10 @@ export function inside(
 	caseInsensitive = process.platform === "win32",
 ): boolean {
 	const normalize = (value: string) => {
-		const nfc = process.platform === "darwin" ? value.normalize("NFC") : value;
-		return caseInsensitive ? nfc.toLowerCase() : nfc;
+		if (caseInsensitive) {
+			return foldUnicodeCase(value, process.platform);
+		}
+		return process.platform === "darwin" ? value.normalize("NFC") : value;
 	};
 	const part = relative(normalize(directory), normalize(path));
 	return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part));
@@ -422,10 +463,11 @@ export function notePath(
 			: join(directory, noteRelative(path, process.platform, caseInsensitive));
 	const canonical = canonicalPath(target, paths);
 	const escapesPrivate =
-		scope.scope !== "" && !inside(canonicalPath(directory, paths), canonical, caseInsensitive);
+		scope.scope !== "" &&
+		!inside(safeCanonicalPath(directory, paths), canonical, caseInsensitive);
 	const entersManaged =
 		scope.scope === "" &&
-		inside(canonicalPath(forksDirectory(scope.root), paths), canonical, caseInsensitive);
+		inside(safeCanonicalForksDir(scope.root, paths), canonical, caseInsensitive);
 	if (escapesPrivate || entersManaged) {
 		throw new NoteAliasEscape(
 			`Note path leaves its scope through a filesystem alias: ${target}`,
@@ -498,10 +540,14 @@ function validNoteName(path: string, root?: string): boolean {
 	const windowsRoot =
 		root !== undefined && (hasWindowsDrivePrefix(root) || root.startsWith("\\\\"));
 	const platform: NodeJS.Platform = windowsRoot ? "win32" : process.platform;
-	const caseInsensitive =
-		windowsRoot ||
-		platform === "win32" ||
-		(root !== undefined && isCaseInsensitiveNotesRoot(root));
+	let caseInsensitive = windowsRoot || platform === "win32";
+	if (!caseInsensitive && root !== undefined) {
+		try {
+			caseInsensitive = isCaseInsensitiveNotesRoot(root);
+		} catch {
+			caseInsensitive = false;
+		}
+	}
 	try {
 		return noteRelative(path, platform, caseInsensitive) === path;
 	} catch {
@@ -690,15 +736,15 @@ export function resolveNoteScopes(scopes: readonly NoteScope[]): readonly Resolv
 	const paths = new Map<string, string>();
 	return scopes.map((scope) => {
 		const directory = scopeDirectory(scope);
-		const canonicalRoot = canonicalPath(scope.root, paths);
+		const canonicalRoot = safeCanonicalPath(scope.root, paths);
 		return {
 			scope,
 			directory,
 			canonicalDirectory:
-				scope.scope === "" ? canonicalRoot : canonicalPath(directory, paths),
+				scope.scope === "" ? canonicalRoot : safeCanonicalPath(directory, paths),
 			canonicalRoot,
 			canonicalForksDir:
-				scope.scope === "" ? canonicalPath(forksDirectory(scope.root), paths) : undefined,
+				scope.scope === "" ? safeCanonicalForksDir(scope.root, paths) : undefined,
 		};
 	});
 }
