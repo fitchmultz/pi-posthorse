@@ -36,6 +36,7 @@ import {
 	negotiatePosthorseComposition,
 	type PosthorsePeerCapabilitiesV1,
 } from "./src/peer-contract.ts";
+import { endsBeforeJournalAssistant, isTruncatedContext } from "./src/reminders.ts";
 import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
 
 type RegisteredToolEntry = ToolInfo & Pick<Tool, "description" | "parameters">;
@@ -178,13 +179,20 @@ function registerCapabilities(
 		current: ReturnType<typeof liveCapabilities>,
 	) => {
 		const result = requestId === undefined ? current : { ...current, requestId };
-		if (typeof reply === "function") {
-			Reflect.apply(reply, undefined, [result]);
-		} else {
-			pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, result);
+		try {
+			if (typeof reply === "function") {
+				Reflect.apply(reply, undefined, [result]);
+			} else {
+				pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, result);
+			}
+		} catch {
+			// A peer's callback must not prevent other replies or abort session startup.
 		}
 	};
 	const announceChange = (ctx: ExtensionContext) => {
+		if (session === undefined) {
+			return;
+		}
 		session = ctx;
 		const current = liveCapabilities(ctx, projection);
 		const key = JSON.stringify(current);
@@ -196,6 +204,14 @@ function registerCapabilities(
 	};
 	pi.on("model_select", (_event, ctx) => {
 		announceChange(ctx);
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		announceChange(ctx);
+	});
+	pi.on("turn_end", (_event, ctx) => {
+		if (ctx.model?.provider === "chatgpt-rotate") {
+			announceChange(ctx);
+		}
 	});
 	pi.events.on(POSTHORSE_CAPABILITIES_REQUEST, (payload) => {
 		const request = isRecord(payload)
@@ -213,11 +229,7 @@ function registerCapabilities(
 		announced = JSON.stringify(current);
 		pi.events.emit(POSTHORSE_CAPABILITIES_REPLY, current);
 		for (const request of pending.splice(0)) {
-			try {
-				respond(request, current);
-			} catch {
-				// A peer's callback must not prevent other replies or abort session startup.
-			}
+			respond(request, current);
 		}
 	};
 }
@@ -237,25 +249,51 @@ export function createPosthorse(
 			});
 		let prepared: PreparedToolCost | undefined;
 		let promptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
+		let settled = false;
 		pi.on("before_agent_start", (event) => {
 			promptOptions = event.systemPromptOptions;
+			settled = false;
 		});
-		onReadOnlyContext(pi, ({ messages }) => {
+		onReadOnlyContext(pi, (event, ctx) => {
+			const { messages } = event;
+			if (
+				settled ||
+				isToolOnlyHost(ctx) ||
+				isTruncatedContext(event) ||
+				messages[0]?.role !== "system"
+			) {
+				return;
+			}
 			// Pi prepares descriptions before this hook, then removes hidden declarations after it.
 			const active = pi.getActiveTools();
 			if (!active.includes("codemode")) {
 				prepared = undefined;
 				return;
 			}
+			const tools = getCurrentTools(messages);
+			const hidden = promptOptions?.hiddenTools ?? [];
+			const sections: unknown =
+				promptOptions === undefined ? undefined : Reflect.get(promptOptions, "sections");
+			const hasCodemodeSection = isRecord(sections) && sections.codemode !== undefined;
+			if (hasCodemodeSection) {
+				const declared = new Set(tools.map((tool) => tool.name));
+				if (active.some((name) => !declared.has(name) && !hidden.includes(name))) {
+					return;
+				}
+			}
+			if (automaticProviderSummary(ctx, () => projection.read(ctx).entries) === "prefix") {
+				const { entries } = projection.read(ctx);
+				const lastAssistant = entries.findLastIndex((entry) =>
+					entry.messages.some((message) => message.role === "assistant"),
+				);
+				if (endsBeforeJournalAssistant(messages, entries, lastAssistant)) {
+					return;
+				}
+			}
 			prepared = {
 				activeTools: activeToolsSignature(active),
 				tokens: declarationTokens(
-					codemodeModelTools(
-						pi,
-						getCurrentTools(messages),
-						promptOptions?.hiddenTools ?? [],
-						promptOptions?.sections.codemode !== undefined,
-					),
+					codemodeModelTools(pi, tools, hidden, hasCodemodeSection),
 				),
 			};
 		});
@@ -273,10 +311,12 @@ export function createPosthorse(
 		});
 		const resetPrompt = () => {
 			promptOptions = undefined;
+			settled = true;
 		};
 		const resetPrepared = () => {
 			prepared = undefined;
 			promptOptions = undefined;
+			settled = false;
 		};
 		pi.on("agent_settled", resetPrompt);
 		pi.on("session_tree", resetPrepared);

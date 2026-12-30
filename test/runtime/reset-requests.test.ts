@@ -149,3 +149,62 @@ await test("settle clears tracked roots, first nested request wins, and late req
 		terminates: false,
 	});
 });
+
+await test("duplicate foreground IDs cannot overwrite a root or produce a reset or termination", async () => {
+	for (const finished of [false, true]) {
+		const h = await createHarness();
+		await h.start({ toolCallId: "root" });
+		h.requests.request("root", "first handoff");
+		if (finished) {
+			await h.end({ toolCallId: "root", isError: false, result: { terminate: true } });
+		}
+		await h.start({ toolCallId: "root" });
+		assert.throws(
+			() => h.requests.request("root", "duplicate handoff"),
+			/foreground (?:tool )?batch/u,
+		);
+		await h.end({ toolCallId: "root", isError: false, result: { terminate: true } });
+		if (!finished) {
+			await h.end({ toolCallId: "root", isError: true, result: {} });
+		}
+		assert.deepEqual(
+			h.requests.settle([h.result("root"), h.result("root")], { aborted: false }),
+			{
+				reset: { kind: "no-reset", reason: "failed" },
+				terminates: false,
+			},
+		);
+	}
+});
+
+await test("nested termination and late nested starts cannot change the foreground receipt", async () => {
+	const h = await createHarness();
+	await h.start({ toolCallId: "root" });
+	await h.start({ toolCallId: "child", parentToolCallId: "root" });
+	await h.start({ toolCallId: "terminating-child", parentToolCallId: "root" });
+	await h.end({ toolCallId: "terminating-child", isError: false, result: { terminate: true } });
+	h.requests.request("child", "valid handoff");
+	await h.end({ toolCallId: "root", isError: false, result: {} });
+	await h.start({ toolCallId: "grandchild", parentToolCallId: "child" });
+	assert.throws(() => h.requests.request("grandchild", "late"), /current foreground tool batch/u);
+	await h.end({ toolCallId: "grandchild", isError: true, result: { terminate: true } });
+	assert.deepEqual(h.requests.settle([h.result("root")], { aborted: false }), {
+		reset: { kind: "reset", handoff: "valid handoff" },
+		terminates: false,
+	});
+});
+
+await test("a request after a nested sibling failed reports that the reset was cancelled", async () => {
+	const h = await createHarness();
+	await h.start({ toolCallId: "root" });
+	await h.start({ toolCallId: "failed", parentToolCallId: "root" });
+	await h.end({ toolCallId: "failed", isError: true, result: {} });
+	await h.start({ toolCallId: "retry", parentToolCallId: "root" });
+	assert.throws(
+		() => h.requests.request("retry", "do not claim success"),
+		/cancelled the new_context request/u,
+	);
+	await h.end({ toolCallId: "retry", isError: true, result: {} });
+	await h.end({ toolCallId: "root", isError: false, result: {} });
+	assert.equal(h.requests.settle([h.result("root")], { aborted: false }).reset.kind, "no-reset");
+});

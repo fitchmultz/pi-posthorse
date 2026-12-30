@@ -13,6 +13,7 @@ type RequestState =
 type ForegroundCall = {
 	readonly id: string;
 	terminate: boolean;
+	ambiguous?: true;
 	state: RequestState;
 };
 /** One turn's batch outcome: the settled request to honor, or why the turn keeps its context. */
@@ -38,11 +39,19 @@ export class ResetRequests {
 	}
 	#start(event: ToolExecutionStartEvent): void {
 		const parent = event.parentToolCallId;
+		const existingRoot = this.#roots.get(event.toolCallId);
+		if (existingRoot !== undefined) {
+			// An end receipt cannot distinguish the duplicate from the original root.
+			existingRoot.ambiguous = true;
+			existingRoot.terminate = false;
+			existingRoot.state = { kind: "failed" };
+			return;
+		}
 		const root: ForegroundCall | undefined =
 			parent === undefined
 				? { id: event.toolCallId, terminate: false, state: { kind: "pending" } }
 				: this.#active.get(parent);
-		if (root === undefined || (parent !== undefined && !this.#active.has(root.id))) {
+		if (root === undefined || (parent !== undefined && this.#active.get(root.id) !== root)) {
 			return;
 		}
 		this.#active.set(event.toolCallId, root);
@@ -54,6 +63,9 @@ export class ResetRequests {
 		const root = this.#active.get(event.toolCallId);
 		this.#active.delete(event.toolCallId);
 		if (root === undefined) {
+			return;
+		}
+		if (root.ambiguous === true) {
 			return;
 		}
 		if (event.toolCallId === root.id) {
@@ -72,8 +84,13 @@ export class ResetRequests {
 	/** The first request within one foreground root owns its handoff. */
 	request(id: string, handoff: string): void {
 		const root = this.#active.get(id);
-		if (root === undefined || !this.#active.has(root.id)) {
+		if (root === undefined || this.#active.get(root.id) !== root) {
 			throw new Error("Request new_context from the current foreground tool batch.");
+		}
+		if (root.state.kind === "failed") {
+			throw new Error(
+				"A tool failure or duplicate call in the current foreground batch cancelled the new_context request. Try again in the next turn.",
+			);
 		}
 		if (root.state.kind === "pending" && root.state.handoff === undefined) {
 			root.state = { kind: "pending", handoff };
