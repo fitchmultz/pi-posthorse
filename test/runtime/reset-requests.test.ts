@@ -194,19 +194,19 @@ await test("nested termination and late nested starts cannot change the foregrou
 	});
 });
 
-await test("a request after a nested sibling failed reports that the reset was cancelled", async () => {
+await test("a composed request after a caught nested failure succeeds without resetting context", async () => {
 	const h = await createHarness();
 	await h.start({ toolCallId: "root" });
 	await h.start({ toolCallId: "failed", parentToolCallId: "root" });
 	await h.end({ toolCallId: "failed", isError: true, result: {} });
 	await h.start({ toolCallId: "retry", parentToolCallId: "root" });
-	assert.throws(
-		() => h.requests.request("retry", "do not claim success"),
-		/cancelled the new_context request/u,
-	);
-	await h.end({ toolCallId: "retry", isError: true, result: {} });
+	assert.doesNotThrow(() => h.requests.request("retry", "conditional handoff"));
+	await h.end({ toolCallId: "retry", isError: false, result: {} });
 	await h.end({ toolCallId: "root", isError: false, result: {} });
-	assert.equal(h.requests.settle([h.result("root")], { aborted: false }).reset.kind, "no-reset");
+	assert.deepEqual(h.requests.settle([h.result("root")], { aborted: false }).reset, {
+		kind: "no-reset",
+		reason: "failed",
+	});
 });
 
 await test("a request after an independent foreground call failed reports that the reset was cancelled", async () => {
