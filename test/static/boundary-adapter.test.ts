@@ -100,3 +100,33 @@ await test("Durable resets start independent windows, with or without a handoff"
 		assert.equal(classifyUniversalBoundary(value), undefined);
 	}
 });
+
+await test("universal boundary normalizes empty firstKeptEntryId, joins multi-part text with newlines, and trims Durable handoffs", () => {
+	const emptyKept = classifyUniversalBoundary({
+		type: "compaction",
+		details: posthorseDetails("explicit"),
+		summary: "Fresh context.",
+		firstKeptEntryId: "",
+	});
+	assert.equal(emptyKept?.firstKeptId, null);
+
+	const multiPart = classifyUniversalBoundary({
+		kind: "pi.compaction",
+		head: 10,
+		data: { reason: "threshold" },
+		model: [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: `  \n${AUTO_HANDOFF_PREFIX}` },
+					{ type: "image", mimeType: "image/png", data: "YQ==" },
+					{ type: "text", text: "Line two." },
+				],
+			},
+		],
+	});
+	assert.equal(multiPart?.kind, "automatic");
+	assert.equal(multiPart.window, true);
+	assert.equal(multiPart.chainsAncestry, true);
+	assert.equal(multiPart.summaryText, `  \n${AUTO_HANDOFF_PREFIX}\nLine two.`);
+});

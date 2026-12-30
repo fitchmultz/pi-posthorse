@@ -23,16 +23,15 @@ export type Boundary = {
 function automaticHandoff(entry: EntryLike): boolean {
 	return entry.summary?.trim().startsWith(AUTO_HANDOFF_PREFIX) === true;
 }
+export function hasProviderSummaryBlock(value: unknown): boolean {
+	return isRecord(value) && isRecord(value.block);
+}
 /**
  * A compaction with a provider summary block carries forward the previous window's leading system
  * message unchanged, so its guidance section must stay locked to that earlier epoch too.
  */
 function providerSummaryBlock(entry: EntryLike): boolean {
-	return (
-		entry.type === "compaction" &&
-		isRecord(entry.providerSummary) &&
-		isRecord(entry.providerSummary.block)
-	);
+	return entry.type === "compaction" && hasProviderSummaryBlock(entry.providerSummary);
 }
 function compactionKind(details: Readonly<Record<string, unknown>>): BoundaryKind {
 	if (details.reason === "threshold" || details.reason === "overflow") {
@@ -120,7 +119,9 @@ export function contextStartBefore(
 		}
 		const firstKeptId = presentText(boundary.firstKeptEntryId);
 		const kept =
-			firstKeptId === undefined ? -1 : keptIndexBefore(entries, end, firstKeptId, indexById);
+			firstKeptId === undefined
+				? -1
+				: keptIndexBefore(entries, index, firstKeptId, indexById);
 		return { start: kept >= 0 ? kept : index + 1, boundaryIndex: index, boundary };
 	}
 	return { start: 0, boundaryIndex: -1 };

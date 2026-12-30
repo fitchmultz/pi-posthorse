@@ -5,6 +5,7 @@ import { budgetFor, type Budget } from "./budget.ts";
 import {
 	isRecord,
 	isReminderType,
+	presentText,
 	type EntryLike,
 	type PolicyContext,
 	type ProjectedEntry,
@@ -137,8 +138,8 @@ function matchReminderEntryIds(
 	}
 	return matched;
 }
-export type RemovableReminderPredicate = (message: ContextMessage, index: number) => boolean;
-export type ReminderFilterResult = {
+type RemovableReminderPredicate = (message: ContextMessage, index: number) => boolean;
+type ReminderFilterResult = {
 	readonly stale: StaleReminderPredicate;
 	readonly staleKey: string;
 	readonly removable: RemovableReminderPredicate;
@@ -276,7 +277,13 @@ function reminderBudget(
 	| Extract<ReminderDecision, { readonly kind: "skip" }>
 	| { readonly kind: "available"; readonly budget: Budget } {
 	const usage = host.getContextUsage();
-	if (usage === undefined || usage.tokens === null || usage.contextWindow <= 0) {
+	if (
+		usage === undefined ||
+		usage.tokens === null ||
+		!Number.isFinite(usage.tokens) ||
+		!Number.isFinite(usage.contextWindow) ||
+		usage.contextWindow <= 0
+	) {
 		return { kind: "skip", reason: "unknown-usage" };
 	}
 	const budget = budgetFor(host, usage.contextWindow);
@@ -362,7 +369,10 @@ function advanceBoundary(entry: EntryLike, progress: ScanProgress): ScanProgress
 	const boundary = progress.boundary ?? (entry.type === "compaction" ? entry : undefined);
 	const window = progress.window ?? (isWindow(entry) ? entry : undefined);
 	const kept =
-		progress.kept || (boundary !== undefined && entry.id === boundary.firstKeptEntryId);
+		progress.kept ||
+		(boundary !== undefined &&
+			(presentText(boundary.firstKeptEntryId) === undefined ||
+				entry.id === boundary.firstKeptEntryId));
 	return { boundary, window, kept };
 }
 function scanAncestry(

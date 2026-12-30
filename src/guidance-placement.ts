@@ -15,7 +15,7 @@ export type GuidancePlan = {
 	readonly current: string;
 	readonly updates: readonly GuidanceUpdate[];
 };
-export type GuidanceInsertion = {
+type GuidanceInsertion = {
 	readonly at: number;
 	readonly text: string;
 };
@@ -215,15 +215,17 @@ function collectUpdateInsertions(
 	plan: GuidancePlan,
 ): GuidanceInsertion[] {
 	const updateById = buildUpdateMap(plan.updates);
+	const held = messagesHeldByProviderSummary(messages);
 	const summaryEntryIndex = projection.findLastIndex(isCompactionSummaryEntry);
 	const carried =
-		messagesHeldByProviderSummary(messages) > 0
+		held > 0
 			? carriedSummarizedGuidance(projection, plan, updateById, summaryEntryIndex)
 			: undefined;
 	const start = projectionWindowStart(messages, projection, plan);
 	const matches = projectedMessageMatcher(() => projection.flatMap((item) => item.messages));
 	const insertions: GuidanceInsertion[] = [];
 	let cursor = start.cursor;
+	let carriedInserted = false;
 	for (let index = start.entryIndex; index < projection.length; index++) {
 		const item = projection[index];
 		if (item === undefined) {
@@ -232,6 +234,7 @@ function collectUpdateInsertions(
 		cursor = advanceCursor(messages, cursor, item.messages, matches);
 		if (carried !== undefined && index === summaryEntryIndex) {
 			insertions.push({ at: cursor, text: carried });
+			carriedInserted = true;
 			continue;
 		}
 		const updateText =
@@ -239,6 +242,11 @@ function collectUpdateInsertions(
 		if (updateText !== undefined) {
 			insertions.push({ at: cursor, text: updateText });
 		}
+	}
+	if (carried !== undefined && !carriedInserted) {
+		const first = insertions[0];
+		const at = first === undefined ? held : Math.min(held, first.at);
+		insertions.unshift({ at, text: carried });
 	}
 	return insertions;
 }

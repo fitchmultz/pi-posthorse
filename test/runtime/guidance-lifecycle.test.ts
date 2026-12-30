@@ -18,11 +18,12 @@ import {
 	WINDOW_GUIDANCE_TYPE,
 	activeGuidanceTools,
 	createWindowGuidance,
+	registerGuidance,
 	type GuidanceRegistry,
 } from "../../src/guidance.ts";
 import { resolveGuidancePlacement, wrapGuidanceSection } from "../../src/guidance-placement.ts";
 import { hostFixture } from "../host-helpers.ts";
-import { requireValue } from "../harness.ts";
+import { loadFixture, requireValue } from "../harness.ts";
 
 type Recorded = { readonly type: string; readonly data: unknown };
 
@@ -561,4 +562,286 @@ await test("fitsActiveWindow and pageCapacity count persisted leading guidance o
 		}),
 	};
 	assert.equal(fitsActiveWindow(unpersistedAtLine, 0, 0, "next"), false);
+});
+
+await test("system-less requests never journal guidance and failed appends retry cleanly", async () => {
+	const journal = session();
+	const recorded: Recorded[] = [];
+	let failAppend = true;
+	const registry: GuidanceRegistry = {
+		...piStub(recorded, journal),
+		appendEntry(type, data) {
+			if (failAppend) {
+				throw new Error("disk full");
+			}
+			recorded.push({ type, data });
+			journal.append({
+				type: "custom",
+				id: `e${journal.entries.length + 1}`,
+				customType: type,
+				data,
+			});
+		},
+	};
+	const guidance = createWindowGuidance(registry);
+	const { extension } = await loadFixture((pi) => {
+		registerGuidance(pi, () => host(100_000), guidance);
+	});
+	const contextHandler = requireValue(extension.handlers.get("context_with_system")?.[0]);
+
+	// A request without a system message must return before plan() runs or appends.
+	assert.equal(
+		await contextHandler(
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			journal.ctx,
+		),
+		undefined,
+	);
+	assert.equal(recorded.length, 0);
+
+	// A throwing append must leave memory unpoisoned so the next request retries and persists.
+	assert.throws(() => guidance.plan(journal.ctx, host(100_000)), /disk full/u);
+	assert.equal(recorded.length, 0);
+	failAppend = false;
+	const retried = guidance.plan(journal.ctx, host(100_000));
+	assert.equal(recorded.length, 1);
+	assert.equal(recorded[0]?.type, WINDOW_GUIDANCE_TYPE);
+	assert.match(retried.current, /Configured context capacity: 100,000 tokens/u);
+});
+
+await test("fresh epochs resolve live tools without stale leakage, extend incrementally on append, and short-circuit locked leading", () => {
+	const journal = session();
+	const recorded: Recorded[] = [];
+	let activeTools = ["new_context", "get_context_remaining"];
+	let toolReads = 0;
+	let entryReads = 0;
+	const ctx = {
+		sessionManager: {
+			...journal.ctx.sessionManager,
+			getEntry(id: string) {
+				entryReads++;
+				return journal.ctx.sessionManager.getEntry(id);
+			},
+		},
+	};
+	const registry: GuidanceRegistry = {
+		...piStub(recorded, journal),
+		getActiveTools() {
+			toolReads++;
+			return activeTools;
+		},
+		getAllTools() {
+			toolReads++;
+			return [
+				{ name: "new_context", exposure: "direct" },
+				{ name: "get_context_remaining", exposure: "direct" },
+			];
+		},
+	};
+	const guidance = createWindowGuidance(registry);
+	for (let index = 0; index < 40; index++) {
+		journal.append({ type: "custom", id: `pad-${index}`, customType: "pad", data: {} });
+	}
+	const epoch1 = guidance.plan(ctx, host(100_000));
+	assert.match(epoch1.current, /new_context is an optional clean reset/u);
+
+	// Switch budget inside the same epoch: plan() must extend incrementally without rescanning all 40 entries.
+	entryReads = 0;
+	const epoch2 = guidance.plan(ctx, host(200_000));
+	assert.ok(
+		entryReads <= 4,
+		`expected O(1) incremental extension, got ${entryReads} getEntry reads`,
+	);
+
+	// Lock leading text with a completed assistant reply, then verify leading() short-circuits.
+	journal.append({
+		type: "message",
+		id: "a1",
+		message: { role: "assistant", content: "done", stopReason: "stop" },
+	});
+	// Warm the cache on the new leaf.
+	guidance.resolve(ctx, host(200_000));
+	toolReads = 0;
+	let budgetReads = 0;
+	const guardedHost: PolicyContext = {
+		getCompactionSettings() {
+			budgetReads++;
+			return { enabled: true, reserveTokens: 16_384 };
+		},
+		getContextUsage() {
+			budgetReads++;
+			return { tokens: 1_000, contextWindow: 500_000, percent: 1 };
+		},
+		getSystemPrompt: () => "Synthetic",
+	};
+	const locked = guidance.leading(ctx, guardedHost);
+	assert.equal(locked, epoch2.leading);
+	assert.equal(budgetReads, 0, "locked leading() must not recompute budget");
+	assert.equal(toolReads, 0, "locked leading() must not probe tool registry");
+
+	// Start a fresh epoch after removing tools: resolve() before plan() must use live tools, not epoch 1's tools.
+	activeTools = [];
+	journal.append({ type: "compaction", id: "c1", summary: "record", firstKeptEntryId: null });
+	const resolved = guidance.resolve(ctx, host(100_000));
+	assert.doesNotMatch(resolved.current, /new_context/u);
+	assert.doesNotMatch(resolved.current, /get_context_remaining/u);
+});
+
+await test("quoted <posthorse> examples in the system prompt do not corrupt guidance token accounting", () => {
+	const tightWindow = 16_384 + 10_500;
+	const base = host(tightWindow);
+	const rendered = buildGuidance(base, ALL_GUIDANCE_TOOLS);
+	const basePrompt =
+		"Project AGENTS.md docs:\n\n<posthorse>\nExample block quoted in documentation.\n</posthorse>\n\nEnd docs.";
+	const embedded = `${basePrompt}\n\n${wrapGuidanceSection(rendered)}`;
+	const guidanceCost = estimateTokens({
+		role: "system",
+		content: wrapGuidanceSection(rendered),
+		timestamp: 0,
+	});
+	const basePromptTokens = estimateTokens({ role: "system", content: basePrompt, timestamp: 0 });
+	const expectedChars = Math.floor((10_501 - 1_000 - (basePromptTokens + guidanceCost)) / 2) * 4;
+
+	const withoutReal: PolicyContext = {
+		...base,
+		getContextUsage: () => ({ tokens: 80_000, contextWindow: tightWindow, percent: 80 }),
+		getSystemPrompt: () => basePrompt,
+		getGuidance: () => rendered,
+		getGuidanceTools: () => ALL_GUIDANCE_TOOLS,
+	};
+	const withReal: PolicyContext = {
+		...withoutReal,
+		getSystemPrompt: () => embedded,
+	};
+	assert.equal(freshPayloadChars(withoutReal, 0), expectedChars);
+	assert.equal(freshPayloadChars(withReal, 0), expectedChars);
+	// Without the real section, pending guidance equals the full guidance cost (the quoted block is not mistaken for persisted guidance).
+	assert.equal(
+		pageCapacity(withoutReal, () => 0),
+		10_501 - 80_000 - guidanceCost,
+	);
+	assert.equal(
+		pageCapacity(withReal, () => 0),
+		10_501 - 80_000,
+	);
+
+	// Even a verbatim rendered Posthorse block quoted inside AGENTS.md (<project_context>) or
+	// <addendum> must not be mistaken for a live top-level <posthorse> section.
+	const fullWindow = 100_000;
+	const fullBase = host(fullWindow);
+	const fullRendered = buildGuidance(fullBase, ALL_GUIDANCE_TOOLS);
+	const fullCost = estimateTokens({
+		role: "system",
+		content: wrapGuidanceSection(fullRendered),
+		timestamp: 0,
+	});
+	const quotedInAgents = [
+		"You are a coding assistant running inside pi.",
+		"<tools>\n- read: Read files\n</tools>",
+		`<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/tmp/project/AGENTS.md">\nExample:\n\n\`\`\`\n${wrapGuidanceSection(fullRendered)}\n\`\`\`\n\nUnfenced:\n\n${wrapGuidanceSection(fullRendered)}\n</project_instructions>\n</project_context>`,
+		"<cwd>\n/tmp/project\n</cwd>",
+	].join("\n\n");
+	const quotedAndLive = `${quotedInAgents}\n\n${wrapGuidanceSection(fullRendered)}`;
+	const quotedInAddendum = [
+		"You are a coding assistant running inside pi.",
+		`<addendum>\nQuoted:\n\n${wrapGuidanceSection(fullRendered)}\n</addendum>`,
+		"<cwd>\n/tmp/project\n</cwd>",
+	].join("\n\n");
+	const quotedInFence = `Custom prompt.\n\n\`\`\`markdown\n${wrapGuidanceSection(fullRendered)}\n\`\`\`\n\nDone.`;
+	const used = 81_000;
+	const line = 100_000 - 16_384 + 1;
+	for (const prompt of [quotedInAgents, quotedInAddendum, quotedInFence]) {
+		const ctxWithoutLive: PolicyContext = {
+			...fullBase,
+			getContextUsage: () => ({ tokens: used, contextWindow: fullWindow, percent: 81 }),
+			getSystemPrompt: () => prompt,
+			getGuidance: () => fullRendered,
+			getGuidanceTools: () => ALL_GUIDANCE_TOOLS,
+		};
+		assert.equal(
+			pageCapacity(ctxWithoutLive, () => 0),
+			line - used - fullCost,
+			"quoted Posthorse blocks in project_context/addendum never suppress pending guidance tokens",
+		);
+	}
+	const ctxWithLive: PolicyContext = {
+		...fullBase,
+		getContextUsage: () => ({ tokens: used, contextWindow: fullWindow, percent: 81 }),
+		getSystemPrompt: () => quotedAndLive,
+		getGuidance: () => fullRendered,
+		getGuidanceTools: () => ALL_GUIDANCE_TOOLS,
+	};
+	assert.equal(
+		pageCapacity(ctxWithLive, () => 0),
+		line - used,
+		"a real top-level <posthorse> section is still recognized alongside a quoted AGENTS.md copy",
+	);
+});
+
+await test("carried summarized guidance is preserved when a provider summary block has no projected compactionSummary entry", () => {
+	const lead = {
+		role: "system" as const,
+		content: "",
+		providerSummary: {
+			provider: "faux",
+			api: "faux",
+			model: "faux-1",
+			block: { text: "one line" },
+		},
+		timestamp: 1,
+	};
+	const nextUser = { role: "user" as const, content: "continue", timestamp: 2 };
+	const messages = [lead, nextUser];
+	const projection = [
+		{ sourceEntry: { type: "compaction", id: "c1" }, messages: [lead] },
+		{ sourceEntry: { type: "message", id: "u1" }, messages: [nextUser] },
+	];
+	const manager = {
+		...session().ctx.sessionManager,
+		buildSessionProjection: () => ({ entries: projection, messages }),
+	};
+	// Even with no assistant reply and no compactionSummary entry, leading stays immutable and carried guidance is inserted.
+	const carriedOnly = resolveGuidancePlacement(
+		messages,
+		{ sessionManager: manager },
+		{
+			anchorId: undefined,
+			firstPostAnchorId: "u1",
+			leading: "guidance A",
+			current: "guidance B",
+			updates: [{ entryId: "summarized-switch", text: "guidance B" }],
+		},
+	);
+	assert.equal(carriedOnly.leading, "guidance A");
+	assert.deepEqual(carriedOnly.insertions, [{ at: 2, text: "guidance B" }]);
+
+	// When a post-compaction guidance update also exists, carried guidance lands ahead of it in non-decreasing order.
+	const projectionWithLater = [
+		...projection,
+		{ sourceEntry: { type: "custom", id: "post-switch" }, messages: [] },
+	];
+	const withLater = resolveGuidancePlacement(
+		messages,
+		{
+			sessionManager: {
+				...manager,
+				buildSessionProjection: () => ({ entries: projectionWithLater, messages }),
+			},
+		},
+		{
+			anchorId: undefined,
+			firstPostAnchorId: "u1",
+			leading: "guidance A",
+			current: "guidance C",
+			updates: [
+				{ entryId: "summarized-switch", text: "guidance B" },
+				{ entryId: "post-switch", text: "guidance C" },
+			],
+		},
+	);
+	assert.equal(withLater.leading, "guidance A");
+	assert.deepEqual(withLater.insertions, [
+		{ at: 2, text: "guidance B" },
+		{ at: 2, text: "guidance C" },
+	]);
 });

@@ -3,7 +3,6 @@ import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import {
-	ALL_GUIDANCE_TOOLS,
 	budgetGuidanceKey,
 	buildGuidance,
 	type GuidanceEstimate,
@@ -30,10 +29,10 @@ import {
 } from "./guidance-placement.ts";
 import {
 	type BorrowedMessage,
+	isToolOnlyHost,
 	onReadOnlyContext,
 	sessionEntry,
 	sessionBranchMetadata,
-	sessionIdentity,
 	sessionMessages,
 	toolFacts,
 	type SessionHost,
@@ -340,7 +339,6 @@ export type GuidanceRegistry = ToolRegistry & Pick<ExtensionAPI, "appendEntry">;
 
 export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 	let memoryByManager = new WeakMap<object, Map<string, MemoryEpoch>>();
-	let cachedTools: GuidanceTools | undefined;
 	const epochs = createEpochCache<GuidanceEpoch>((ctx, identity, previous) =>
 		scanGuidanceEpoch(
 			ctx.sessionManager,
@@ -364,21 +362,23 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 		pruneRetiredEpochs(memoryByManager, ctx.sessionManager, epoch.anchorKey);
 		const key = budgetGuidanceKey(host);
 		const tools = epoch.tools ?? activeGuidanceTools(pi);
-		cachedTools = tools;
 		const desired = epoch.byBudget.get(key) ?? buildGuidance(host, tools);
 		if (epoch.activeText !== desired) {
-			recordMemoryEpoch(memoryByManager, ctx.sessionManager, epoch.anchorKey, {
-				key,
-				text: desired,
-				tools,
-			});
-			epochs.reset();
+			const leafBefore = ctx.sessionManager.getLeafId();
 			pi.appendEntry(WINDOW_GUIDANCE_TYPE, {
 				version: recordVersion(tools),
 				budgetKey: key,
 				text: desired,
 				tools,
 			} satisfies WindowGuidanceRecord);
+			recordMemoryEpoch(memoryByManager, ctx.sessionManager, epoch.anchorKey, {
+				key,
+				text: desired,
+				tools,
+			});
+			if (ctx.sessionManager.getLeafId() === leafBefore) {
+				epochs.reset();
+			}
 			epoch = epochs.read(ctx);
 		}
 		return {
@@ -389,22 +389,13 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			updates: epoch.updates,
 		};
 	};
-	const sideEffectFreeEpoch = (ctx: SessionContext): GuidanceEpoch => {
-		const manager = ctx.sessionManager;
-		return scanGuidanceEpoch(
-			manager,
-			sessionIdentity(manager),
-			undefined,
-			memoryByManager.get(manager),
-		);
-	};
 	return {
 		resolve(ctx, host) {
 			const epoch = epochs.read(ctx);
 			const key = budgetGuidanceKey(host);
 			const current =
 				epoch.byBudget.get(key) ??
-				buildGuidance(host, epoch.tools ?? cachedTools ?? ALL_GUIDANCE_TOOLS);
+				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi));
 			if (epoch.measuredUpdates === undefined || epoch.leadingText === undefined) {
 				return { current };
 			}
@@ -418,18 +409,20 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			};
 		},
 		leading(ctx, host) {
-			const epoch = sideEffectFreeEpoch(ctx);
+			const epoch = epochs.read(ctx);
+			if (epoch.measuredUpdates !== undefined && epoch.leadingText !== undefined) {
+				return epoch.leadingText;
+			}
 			const key = budgetGuidanceKey(host);
-			const desired =
+			return (
 				epoch.byBudget.get(key) ??
-				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi));
-			return epoch.measuredUpdates === undefined ? desired : (epoch.leadingText ?? desired);
+				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi))
+			);
 		},
 		plan,
 		reset() {
 			epochs.reset();
 			memoryByManager = new WeakMap();
-			cachedTools = undefined;
 		},
 	};
 }
@@ -614,12 +607,15 @@ export function registerGuidance(
 		seededWrapped = undefined;
 	});
 	onReadOnlyContext(pi, (event, ctx) => {
-		const plan = windowGuidance.plan(ctx, policy(ctx));
+		if (isToolOnlyHost(ctx)) {
+			return;
+		}
 		const head = event.messages.findIndex((message) => message.role === "system");
 		const system = event.messages[head];
 		if (system?.role !== "system") {
 			return;
 		}
+		const plan = windowGuidance.plan(ctx, policy(ctx));
 		if (promptOptions?.forceSystemPrompt !== undefined) {
 			if (
 				seededWrapped !== undefined &&

@@ -26,6 +26,7 @@ async function commandFixture(
 		readonly tokens?: number;
 		readonly keepRecentTokens?: number;
 		readonly enabled?: boolean;
+		readonly systemPrompt?: string;
 	} = {},
 ) {
 	const manager = SessionManager.inMemory();
@@ -48,7 +49,7 @@ async function commandFixture(
 		sessionManager: manager,
 		model,
 		isIdle: () => true,
-		getSystemPrompt: () => "",
+		getSystemPrompt: () => options.systemPrompt ?? "",
 		getContextUsage: () => ({
 			tokens: options.tokens ?? null,
 			contextWindow: options.contextWindow ?? model.contextWindow,
@@ -375,9 +376,146 @@ await test("/rollover reports how to recover when the prepared window no longer 
 		const notice = requireValue(f.notices[0]);
 		assert.equal(notice.level, "error");
 		assert.match(notice.message, /\/rollover/);
-		assert.match(notice.message, /Shorten|larger-context model/);
+		assert.match(notice.message, /Shorten the message/);
 		assert.deepEqual(f.sent, []);
 	}
+	// Without a follow-up, an unsupported prepared reserve reports reserveTokens/larger-context model.
+	const noFollowUp = await commandFixture();
+	noFollowUp.seed();
+	const running = noFollowUp.run("rollover");
+	const request = requireValue(noFollowUp.compactions[0]);
+	assert.deepEqual(
+		await noFollowUp.prepare(request.customInstructions, { reserveTokens: 95_000 }),
+		{
+			cancel: true,
+		},
+	);
+	requireValue(request.onError)(new Error("Compaction cancelled"));
+	await running;
+	assert.match(requireValue(noFollowUp.notices[0]).message, /larger-context model/);
+});
+
+await test("/new-context re-validates capacity against shrunk compaction settings before committing", async () => {
+	// With follow-up: shrinking reserveTokens to 89,500 leaves 10,500 usable, which fits the empty
+	// handoff alone but cannot fit a large follow-up.
+	const withFollowUp = await commandFixture();
+	withFollowUp.seed();
+	const runningWith = withFollowUp.run("new-context", "x".repeat(42_000));
+	const reqWith = requireValue(withFollowUp.compactions[0]);
+	assert.deepEqual(
+		await withFollowUp.prepare(reqWith.customInstructions, { reserveTokens: 89_500 }),
+		{ cancel: true },
+	);
+	requireValue(reqWith.onError)(new Error("Compaction cancelled"));
+	await runningWith;
+	assert.equal(withFollowUp.notices.length, 1);
+	assert.equal(withFollowUp.notices[0]?.level, "error");
+	assert.match(requireValue(withFollowUp.notices[0]).message, /\/new-context/);
+	assert.match(requireValue(withFollowUp.notices[0]).message, /Shorten the message/);
+	assert.deepEqual(withFollowUp.sent, []);
+
+	// Without follow-up: a large system prompt plus shrunk reserveTokens leaves zero room for handoff.
+	const noFollowUp = await commandFixture({ systemPrompt: "s".repeat(38_000) });
+	noFollowUp.seed();
+	const runningWithout = noFollowUp.run("new-context");
+	const reqWithout = requireValue(noFollowUp.compactions[0]);
+	assert.deepEqual(
+		await noFollowUp.prepare(reqWithout.customInstructions, { reserveTokens: 89_500 }),
+		{ cancel: true },
+	);
+	requireValue(reqWithout.onError)(new Error("Compaction cancelled"));
+	await runningWithout;
+	assert.equal(noFollowUp.notices.length, 1);
+	assert.equal(noFollowUp.notices[0]?.level, "error");
+	assert.match(requireValue(noFollowUp.notices[0]).message, /\/new-context/);
+	assert.match(requireValue(noFollowUp.notices[0]).message, /Lower compaction\.reserveTokens/);
+	assert.deepEqual(noFollowUp.sent, []);
+});
+
+await test("/rollover reports unknown or zero context capacity before compacting", async () => {
+	for (const usage of [undefined, { tokens: 1_000, contextWindow: 0, percent: 0 }]) {
+		const f = await commandFixture();
+		f.seed();
+		await f.run("rollover", "do not send", { getContextUsage: () => usage });
+		assert.deepEqual(f.compactions, []);
+		assert.deepEqual(f.sent, []);
+		assert.deepEqual(f.notices, [
+			{ message: "Cannot determine context capacity for /rollover.", level: "error" },
+		]);
+	}
+});
+
+await test("unchanged command follow-ups count projected system updates and non-image media and reuse projection cache", async (t) => {
+	// A real leading system checkpoint with a large project section and tools must not be
+	// double-counted against getSystemPrompt() + toolTokens after appendCompaction().
+	const projectSection = "p".repeat(28_000);
+	const compactedHead = await commandFixture({
+		contextWindow: 30_000,
+		systemPrompt: `Base prompt\n\n${projectSection}`,
+	});
+	compactedHead.manager.appendMessage({
+		role: "system",
+		content: "Base prompt",
+		sections: { project: projectSection },
+		toolsAdded: [
+			{
+				name: "read",
+				description: "d".repeat(1_000),
+				parameters: { type: "object" },
+			},
+		],
+		timestamp: 1,
+	});
+	compactedHead.manager.appendMessage({ role: "user", content: "earlier", timestamp: 2 });
+	compactedHead.manager.appendCompaction(EMPTY_HANDOFF, null, 100, posthorseDetails("explicit"));
+	await compactedHead.run("new-context", "continue");
+	assert.deepEqual(compactedHead.sent, [
+		{ message: "continue", options: { deliverAs: "followUp" } },
+	]);
+
+	// A genuine mid-window system update after the leading checkpoint still counts toward active usage.
+	const midWindowSystem = await commandFixture({ contextWindow: 30_000, systemPrompt: "Base" });
+	midWindowSystem.manager.appendMessage({ role: "system", content: "Base", timestamp: 1 });
+	midWindowSystem.manager.appendCompaction(
+		EMPTY_HANDOFF,
+		null,
+		100,
+		posthorseDetails("explicit"),
+	);
+	midWindowSystem.manager.appendMessage({
+		role: "system",
+		content: "s".repeat(52_000),
+		timestamp: 2,
+	});
+	await midWindowSystem.run("new-context", "follow up");
+	assert.deepEqual(midWindowSystem.sent, []);
+	assert.equal(midWindowSystem.notices.at(-1)?.level, "error");
+
+	// Non-image media in an unchanged window counts toward active window usage.
+	const mediaHeavy = await commandFixture({ contextWindow: 30_000, keepRecentTokens: 20_000 });
+	const append: unknown = Reflect.get(mediaHeavy.manager, "appendMessage");
+	assert.ok(typeof append === "function");
+	Reflect.apply(append, mediaHeavy.manager, [
+		{
+			role: "user",
+			content: Array.from({ length: 10 }, () => ({
+				type: "audio",
+				data: "QUJD",
+				mimeType: "audio/wav",
+			})),
+			timestamp: 1,
+		},
+	]);
+	await mediaHeavy.run("rollover", "x".repeat(4_000));
+	assert.deepEqual(mediaHeavy.sent, []);
+	assert.equal(mediaHeavy.notices.at(-1)?.level, "error");
+
+	// Repeated command preflight on the same leaf reuses the leaf-certified projection cache.
+	const cached = await commandFixture();
+	const build = t.mock.method(cached.manager, "buildSessionProjection");
+	await cached.run("new-context");
+	await cached.run("rollover");
+	assert.equal(build.mock.callCount(), 1);
 });
 
 await test("/new-context leaves short-window and compaction-leaf refusals to Pi without sending", async () => {
