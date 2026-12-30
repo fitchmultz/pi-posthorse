@@ -486,12 +486,11 @@ function touchesFromAssistantCall(
 	call: ToolCallLike,
 	results: ReadonlyMap<string, ToolResultInfo>,
 	context: TouchContext,
-): { readonly consumedCallId?: string | undefined; readonly touches: readonly NoteTouch[] } {
+): NoteTouch[] {
 	const callId = optionalString(call.id);
 	const res = callId === undefined ? undefined : results.get(callId);
-	const consumedCallId = callId !== undefined && res !== undefined ? callId : undefined;
 	if (res === undefined || call.namespace !== undefined || res.namespace !== undefined) {
-		return { consumedCallId, touches: [] };
+		return [];
 	}
 	const tool = bareToolName(call.name);
 	const input = call.executionArguments ?? call.arguments;
@@ -510,24 +509,21 @@ function touchesFromAssistantCall(
 			context,
 		);
 	}
-	return {
-		consumedCallId,
-		touches: touches.map((touch) =>
-			Object.assign({}, touch, { receiptId: res.sourceId, toolCallId: callId }),
-		),
-	};
+	return touches.map((touch) =>
+		Object.assign({}, touch, { receiptId: res.sourceId, toolCallId: callId }),
+	);
 }
 
 function touchesFromToolResult(
 	msg: MessageLike,
-	handledCalls: ReadonlyMap<string, ToolCallLike>,
+	callers: ReadonlyMap<string, ToolCallLike>,
 	context: TouchContext,
 ): NoteTouch[] {
 	if (msg.role !== "toolResult" || msg.isError === true || msg.namespace !== undefined) {
 		return [];
 	}
 	const callId = optionalString(msg.toolCallId) ?? "";
-	const call = handledCalls.get(callId);
+	const call = callers.get(callId);
 	if (call?.namespace !== undefined) {
 		return [];
 	}
@@ -572,28 +568,31 @@ export function collectTouches(
 } {
 	const results = collectResultMap(entries);
 	const knownDirs = mergeKnownDirectories(directories, learnNotesDirs(entries, results));
-	const handledCalls = new Map<string, ToolCallLike>();
+	const callers = new Map<string, ToolCallLike>();
 	const touches: NoteTouch[] = [];
 	for (const item of entries) {
-		const msg = item.entry.message;
+		const { entry } = item;
+		const msg = entry.message;
 		const context: TouchContext = {
 			entryId: item.entryId,
-			sourceId: item.entry.id ?? item.entryId,
+			sourceId: entry.id ?? item.entryId,
 			inRetained: item.inRetained,
 			knownDirs,
 			targets,
 		};
-		for (const call of assistantCallsOf(item.entry)) {
-			const out = touchesFromAssistantCall(call, results, context);
-			if (out.consumedCallId !== undefined) {
-				handledCalls.set(out.consumedCallId, call);
+		for (const call of assistantCallsOf(entry)) {
+			if (call.id !== undefined && call.id !== "") {
+				callers.set(call.id, call);
 			}
-			touches.push(...out.touches);
+			touches.push(...touchesFromAssistantCall(call, results, context));
 		}
-		if (item.entry.type === "message" && msg !== undefined) {
-			touches.push(...touchesFromToolResult(msg, handledCalls, context));
-		} else if (item.entry.type === "custom_message") {
-			touches.push(...touchesFromNested(backgroundCodemodeCalls(item.entry), context));
+		if (entry.type === "message" && msg !== undefined) {
+			touches.push(...touchesFromToolResult(msg, callers, context));
+		} else if (entry.type === "custom_message" && isRecord(entry.details)) {
+			const runId = optionalString(entry.details.runId) ?? "";
+			if (callers.get(runId)?.namespace === undefined) {
+				touches.push(...touchesFromNested(backgroundCodemodeCalls(entry), context));
+			}
 		}
 	}
 	const defaultDir = knownDirs.size === 1 ? [...knownDirs][0] : undefined;

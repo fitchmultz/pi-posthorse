@@ -152,6 +152,43 @@ await test("foreign calls and receipts cannot claim local note writes or nested 
 	}
 });
 
+await test("background note touches require an unnamespaced launch when its caller is known", () => {
+	const completion = {
+		type: "custom_message",
+		id: "background",
+		customType: "codemode-background",
+		display: true,
+		content: "Script completed.",
+		details: {
+			runId: "script",
+			nestedCalls: {
+				calls: [
+					{ name: "notes", status: "ok", arguments: { op: "write", path: "task.md" } },
+				],
+			},
+		},
+	};
+	for (const namespace of ["mcp", undefined]) {
+		const { touches } = touchesOf([
+			{
+				type: "message",
+				id: "launch",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "script", name: "codemode", namespace }],
+				},
+			},
+			completion,
+		]);
+		assert.deepEqual(
+			touches.map(({ kind, notePath, receiptId }) => ({ kind, notePath, receiptId })),
+			namespace === undefined
+				? [{ kind: "observed-write", notePath: "task.md", receiptId: "background" }]
+				: [],
+		);
+	}
+});
+
 await test("note evidence rejects parent segments and infers directories from normalized relative paths", () => {
 	const root = "/workspace/project-notes";
 	for (const path of ["sub/./task.md", "sub//task.md", "sub/.."]) {
