@@ -109,10 +109,18 @@ export function sameScope(left: NoteScope, right: NoteScope): boolean {
 function isForeignWindowsRoot(path: string): boolean {
 	return process.platform !== "win32" && (hasWindowsDrivePrefix(path) || path.startsWith("\\\\"));
 }
-function foldUnicodeCase(text: string, platform: NodeJS.Platform): string {
+export function foldUnicodeCase(
+	text: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
 	if (platform === "darwin") {
-		// APFS uses full Unicode case folding (e.g. ß/ẞ <-> ss) and canonical normalization.
-		return text.normalize("NFC").toLowerCase().toUpperCase().toLowerCase().normalize("NFC");
+		// APFS uses Unicode case folding (ß/ẞ <-> ss) and canonical normalization,
+		// while keeping dotless ı (\u0131) distinct from ASCII i.
+		return text
+			.normalize("NFC")
+			.replace(/[\u00DF\u1E9E]/gu, "ss")
+			.toLowerCase()
+			.normalize("NFC");
 	}
 	return text.toLowerCase();
 }

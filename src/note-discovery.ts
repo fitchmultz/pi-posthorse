@@ -1,7 +1,7 @@
 import { isAscii } from "node:buffer";
 import type { Dirent } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesStat } from "./bounded-cache.ts";
 import {
@@ -16,13 +16,12 @@ import { excerptAround } from "./message-text.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
 import { noteLookupKey, pathComparisonKey } from "./paths.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
-import type { NoteFile } from "./note-inventory.ts";
+import { isHiddenResolvedTarget, type NoteFile } from "./note-inventory.ts";
 import { fileDigest, fileIdentity, mapBatch, readManifest } from "./note-snapshots.ts";
 import {
 	bindingsOf,
 	canonicalPath,
 	forksDirectory,
-	inside,
 	isCaseInsensitiveNotesRoot,
 	isRootNoteFolder,
 	noteOwnershipKey,
@@ -108,6 +107,38 @@ function manifestMatchesProjectRoot(
 		return false;
 	}
 }
+type ForkCandidate = {
+	readonly name: string;
+	readonly isDirectory: boolean | undefined;
+	readonly isFile: boolean;
+};
+function direntIsDirectory(entry: Dirent): boolean | undefined {
+	if (entry.isDirectory()) {
+		return true;
+	}
+	return entry.isFile() || entry.isSymbolicLink() ? false : undefined;
+}
+async function readForkCandidates(directory: string): Promise<readonly ForkCandidate[]> {
+	try {
+		const entries = await readdir(directory, { withFileTypes: true });
+		return entries.map((entry) => ({
+			name: entry.name,
+			isDirectory: direntIsDirectory(entry),
+			isFile: entry.isFile(),
+		}));
+	} catch (error) {
+		const code = errorCode(error);
+		if (code !== "ENOENT" && code !== "ENOTDIR") {
+			throw error;
+		}
+		// If only one entry vanished during withFileTypes, plain readdir preserves healthy sibling forks.
+		const names = await readdir(directory).catch(ignoreMissingPath);
+		if (names === undefined) {
+			return [];
+		}
+		return names.map((name) => ({ name, isDirectory: undefined, isFile: false }));
+	}
+}
 async function projectScopes(
 	session: SessionNotes,
 	notice: (message: string) => void,
@@ -126,10 +157,9 @@ async function projectScopes(
 		}
 	};
 	const directory = forksDirectory(session.binding.root);
-	let entries: readonly Dirent[];
+	let entries: readonly ForkCandidate[];
 	try {
-		entries =
-			(await readdir(directory, { withFileTypes: true }).catch(ignoreMissingPath)) ?? [];
+		entries = await readForkCandidates(directory);
 	} catch (error) {
 		signal?.throwIfAborted();
 		notice(
@@ -142,14 +172,17 @@ async function projectScopes(
 		(entry) =>
 			!entry.name.startsWith(".staging-") &&
 			!isHiddenNoteName(entry.name) &&
-			!(entry.isFile() && entry.name === ".DS_Store"),
+			!(entry.isFile && entry.name === ".DS_Store"),
 	);
 	const manifests = await mapBatch(candidates, async (entry) => {
 		const entryPath = join(directory, entry.name);
-		let isDirectory = entry.isDirectory();
-		if (!isDirectory && !entry.isFile() && !entry.isSymbolicLink()) {
+		let isDirectory = entry.isDirectory;
+		if (isDirectory === undefined) {
 			const info = await lstat(entryPath).catch(ignoreMissingPath);
 			if (info === undefined) {
+				return { entryPath, manifest: undefined, vanished: true };
+			}
+			if (info.isFile() && entry.name === ".DS_Store") {
 				return { entryPath, manifest: undefined, vanished: true };
 			}
 			isDirectory = info.isDirectory();
@@ -560,14 +593,11 @@ async function readReference(
 		return;
 	}
 	const resolved = await realpath(target.path).catch(ignoreUnsearchableNote);
-	if (resolved === undefined || isHiddenNoteName(basename(resolved))) {
-		return;
-	}
 	const targetScopeRoot = safeCanonicalPath(scopeDirectory(target.address));
 	const targetCaseInsensitive = isCaseInsensitiveNotesRoot(target.address.root);
 	if (
-		inside(targetScopeRoot, resolved, targetCaseInsensitive) &&
-		hasHiddenNoteSegment(relative(targetScopeRoot, resolved))
+		resolved === undefined ||
+		isHiddenResolvedTarget(resolved, targetScopeRoot, targetCaseInsensitive)
 	) {
 		return;
 	}

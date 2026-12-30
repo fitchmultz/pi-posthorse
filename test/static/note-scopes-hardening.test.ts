@@ -400,7 +400,8 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 		noteOwnershipKey("cafe\u0301.md", false, "linux"),
 	);
 
-	// APFS full Unicode case folding: Straße.md <-> STRASSE.md <-> STRAẞE.md.
+	// APFS Unicode case folding: Straße.md <-> STRASSE.md <-> STRAẞE.md,
+	// while keeping Turkish dotless ı.md (\u0131) distinct from ASCII i.md.
 	assert.equal(
 		noteOwnershipKey("Straße.md", true, "darwin"),
 		noteOwnershipKey("STRASSE.md", true, "darwin"),
@@ -408,6 +409,10 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 	assert.equal(
 		noteOwnershipKey("Straße.md", true, "darwin"),
 		noteOwnershipKey("STRAẞE.md", true, "darwin"),
+	);
+	assert.notEqual(
+		noteOwnershipKey("i.md", true, "darwin"),
+		noteOwnershipKey("\u0131.md", true, "darwin"),
 	);
 	assert.notEqual(
 		noteOwnershipKey("Straße.md", false, "linux"),

@@ -276,7 +276,21 @@ type WalkState = {
 	readonly allowed: (path: string) => boolean;
 	readonly signal: AbortSignal | undefined;
 };
-function isHiddenResolvedTarget(
+function suffixAfterCommonPrefix(base: string, target: string, caseInsensitive: boolean): string {
+	const baseParts = base.split(/[/\\]/u);
+	const targetParts = target.split(/[/\\]/u);
+	let shared = 0;
+	while (
+		shared < baseParts.length &&
+		shared < targetParts.length &&
+		noteOwnershipKey(baseParts[shared] ?? "", caseInsensitive) ===
+			noteOwnershipKey(targetParts[shared] ?? "", caseInsensitive)
+	) {
+		shared++;
+	}
+	return targetParts.slice(shared).join("/");
+}
+export function isHiddenResolvedTarget(
 	resolved: string,
 	scopeRoot: string,
 	caseInsensitive: boolean,
@@ -284,10 +298,10 @@ function isHiddenResolvedTarget(
 	if (isHiddenNoteName(basename(resolved))) {
 		return true;
 	}
-	if (inside(scopeRoot, resolved, caseInsensitive)) {
-		return hasHiddenNoteSegment(relative(scopeRoot, resolved));
-	}
-	return false;
+	const suffix = inside(scopeRoot, resolved, caseInsensitive)
+		? relative(scopeRoot, resolved)
+		: suffixAfterCommonPrefix(scopeRoot, resolved, caseInsensitive);
+	return hasHiddenNoteSegment(suffix);
 }
 function allowedTarget(scope: NoteScope, notice: (text: string) => void) {
 	const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);

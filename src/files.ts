@@ -7,6 +7,7 @@ import {
 	existsSync,
 	fchmodSync,
 	fstatSync,
+	fsyncSync,
 	linkSync,
 	lstatSync,
 	mkdirSync,
@@ -42,7 +43,7 @@ import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cach
 import { codePointBoundary } from "./message-text.ts";
 import { errorCode } from "./contracts.ts";
 import { availableAgentDir, requireAgentDir } from "./host.ts";
-import { CONFIG_DIR_NAME, isCaseInsensitiveNotesRoot } from "./note-scopes.ts";
+import { CONFIG_DIR_NAME, foldUnicodeCase, isCaseInsensitiveNotesRoot } from "./note-scopes.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";
 
 const resolveGitPackagePath: unknown = Reflect.get(sdk, "resolveGitPackagePath");
@@ -455,7 +456,7 @@ function packageRelativePath(
 	}
 	const resolvedInstalls = resolve(installs);
 	const resolvedRoot = resolve(root);
-	const path = relative(resolvedInstalls.toLowerCase(), resolvedRoot.toLowerCase());
+	const path = relative(foldUnicodeCase(resolvedInstalls), foldUnicodeCase(resolvedRoot));
 	if (path === "" || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
 		return undefined;
 	}
@@ -546,7 +547,7 @@ function projectPackageNotes(root: string, cwd: string): PackageStore | undefine
 					const normalized = path.replaceAll(sep, "/");
 					const key = hash(
 						"sha256",
-						foldCase ? normalized.toLowerCase() : normalized,
+						foldCase ? foldUnicodeCase(normalized) : normalized,
 						"hex",
 					);
 					return join(realpathSync.native(parentDir), "package-notes", key, "notes");
@@ -618,71 +619,32 @@ export function unsupportedNoteLink(error: unknown): boolean {
 	const code = errorCode(error);
 	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP";
 }
-function publishStagedCheckoutFile(staged: string, destination: string): void {
-	const claim = join(
-		dirname(destination),
-		`${APPEND_METADATA_PREFIX}claim-${hash("sha256", basename(destination)).slice(0, 16)}`,
-	);
-	try {
-		mkdirSync(claim);
-	} catch (error) {
-		const code = errorCode(error);
-		if (code === "EEXIST") {
-			throw error;
-		}
-		if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
-			throw Object.assign(new Error(`Destination publication claimed: ${destination}`), {
-				code: "EEXIST",
-			});
-		}
-		throw error;
-	}
-	try {
-		if (lstatSync(destination, { throwIfNoEntry: false }) !== undefined) {
-			throw Object.assign(new Error(`Destination already exists: ${destination}`), {
-				code: "EEXIST",
-			});
-		}
-		renameSync(staged, destination);
-	} finally {
-		try {
-			rmdirSync(claim);
-		} catch {
-			/* Preserve the publication outcome if claim cleanup fails. */
-		}
-	}
-}
-/** A volume without links still publishes atomically via sibling temp + exclusive claim + rename. */
+/** A volume without links still needs exclusive creation, fsync, and ownership-aware cleanup. */
 function writeNewCheckoutFile(source: string, destination: string): void {
 	const input = openSync(source, "r");
 	try {
 		const mode = fstatSync(input).mode & 0o777;
-		const staged = publicationTemporaryPath(destination);
-		const output = openSync(staged, "wx", mode);
-		let closed = false;
+		const output = openSync(destination, "wx", mode);
 		try {
 			const buffer = Buffer.alloc(64 * 1024);
 			for (let read = readSync(input, buffer); read > 0; read = readSync(input, buffer)) {
 				writeFileSync(output, buffer.subarray(0, read));
 			}
 			fchmodSync(output, mode);
-			closeSync(output);
-			closed = true;
-			publishStagedCheckoutFile(staged, destination);
+			fsyncSync(output);
 		} catch (error) {
-			if (!closed) {
-				try {
-					closeSync(output);
-				} catch {
-					/* Preserve the copy error if closing also fails. */
-				}
-			}
 			try {
-				rmSync(staged, { force: true });
+				const owned = fstatSync(output, { bigint: true });
+				const current = lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+				if (current?.dev === owned.dev && current.ino === owned.ino) {
+					unlinkSync(destination);
+				}
 			} catch {
 				/* Preserve the copy error if cleanup also fails. */
 			}
 			throw error;
+		} finally {
+			closeSync(output);
 		}
 	} finally {
 		closeSync(input);
