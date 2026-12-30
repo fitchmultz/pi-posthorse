@@ -2,6 +2,7 @@ import {
 	admin,
 	bool,
 	editor,
+	evolve,
 	int,
 	lit,
 	method,
@@ -76,16 +77,23 @@ export const FallbackCompaction = union([
 ]);
 export type FallbackCompactionValue = Static<typeof FallbackCompaction>;
 
-export const PosthorseFileSettings = posthorse.remote("file-settings", {
+const PosthorseFileSettingsV1 = posthorse.remote("file-settings", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: {
-		compaction: FileFallback,
-		fallback: FallbackCompaction,
+		compaction: Compaction,
+		fallback: union([
+			obj({ kind: lit("hold") }),
+			obj({ kind: lit("apply"), compaction: Compaction }),
+		]),
 	},
 });
+
+export const PosthorseFileSettings = evolve(PosthorseFileSettingsV1, (edit) =>
+	edit.state("compaction", FileFallback).state("fallback", FallbackCompaction),
+);
 
 export const NewContextOutcome = oneOf("reset", "already-fresh");
 export type NewContextOutcomeValue = Static<typeof NewContextOutcome>;
@@ -107,9 +115,8 @@ export const PosthorseContextControl = posthorse.remote("context-control", {
 	},
 });
 
-export const settingsFields = {
+const settingsFieldsV1 = {
 	enabled: union([bool(), nul()]),
-	proactiveNewContext: union([bool(), nul()]),
 	reserveTokens: union([tokens, nul()]),
 	keepRecentTokens: union([tokens, nul()]),
 	backgroundTokens: union([tokens, nul()]),
@@ -117,6 +124,12 @@ export const settingsFields = {
 	softReminderThreshold: union([threshold, nul()]),
 	softReminderBandMaxTokens: union([positiveTokens, nul()]),
 	softReminderBandFraction: union([bandFraction, nul()]),
+};
+export const PosthorseSettingsStateSchemaV1 = obj(settingsFieldsV1);
+
+export const settingsFields = {
+	...settingsFieldsV1,
+	proactiveNewContext: union([bool(), nul()]),
 };
 export const PosthorseSettingsStateSchema = obj(settingsFields);
 export type PosthorseSettingsState = Static<typeof PosthorseSettingsStateSchema>;
@@ -140,22 +153,25 @@ export const DEFAULT_POSTHORSE_SETTINGS: PosthorseSettingsState = {
 	softReminderBandFraction: null,
 };
 
+const settingsChangesV1Fields = {
+	enabled: opt(settingsFieldsV1.enabled),
+	reserveTokens: opt(settingsFieldsV1.reserveTokens),
+	keepRecentTokens: opt(settingsFieldsV1.keepRecentTokens),
+	backgroundTokens: opt(settingsFieldsV1.backgroundTokens),
+	providerSummary: opt(settingsFieldsV1.providerSummary),
+	softReminderThreshold: opt(settingsFieldsV1.softReminderThreshold),
+	softReminderBandMaxTokens: opt(settingsFieldsV1.softReminderBandMaxTokens),
+	softReminderBandFraction: opt(settingsFieldsV1.softReminderBandFraction),
+};
+export const settingsChangesV1 = obj(settingsChangesV1Fields);
 export const settingsChanges = obj({
-	enabled: opt(settingsFields.enabled),
+	...settingsChangesV1Fields,
 	proactiveNewContext: opt(settingsFields.proactiveNewContext),
-	reserveTokens: opt(settingsFields.reserveTokens),
-	keepRecentTokens: opt(settingsFields.keepRecentTokens),
-	backgroundTokens: opt(settingsFields.backgroundTokens),
-	providerSummary: opt(settingsFields.providerSummary),
-	softReminderThreshold: opt(settingsFields.softReminderThreshold),
-	softReminderBandMaxTokens: opt(settingsFields.softReminderBandMaxTokens),
-	softReminderBandFraction: opt(settingsFields.softReminderBandFraction),
 });
 export type PosthorseSettingsPatch = Static<typeof settingsChanges>;
 
-export const SETTINGS_FIELDS = [
+const SETTINGS_FIELDS_V1 = [
 	"enabled",
-	"proactiveNewContext",
 	"reserveTokens",
 	"keepRecentTokens",
 	"backgroundTokens",
@@ -165,23 +181,24 @@ export const SETTINGS_FIELDS = [
 	"softReminderBandFraction",
 ] as const;
 
+export const SETTINGS_FIELDS = [...SETTINGS_FIELDS_V1, "proactiveNewContext"] as const;
 export const SETTINGS_READ = [...SETTINGS_FIELDS, "fileFallback", "hostDefaults"] as const;
 
-export const PosthorseSettingsKind = posthorse.thing("settings", {
+const PosthorseSettingsKindV1 = posthorse.thing("settings", {
 	version: 1,
 	make: { atLeast: { people: editor, agents: admin } },
 	placeAtLeast: { people: editor, agents: admin },
 	override: true,
 	state: {
-		...settingsFields,
-		fileFallback: FileFallback,
+		...settingsFieldsV1,
+		fileFallback: Compaction,
 		hostDefaults: HostDefaults,
 	},
-	methods: { configure: method(settingsChanges) },
+	methods: { configure: method(settingsChangesV1) },
 	ticks: {
 		read: {
 			label: messages.message("tickRead"),
-			gives: SETTINGS_READ,
+			gives: [...SETTINGS_FIELDS_V1, "fileFallback", "hostDefaults"],
 			atLeast: viewer,
 		},
 		edit: {
@@ -191,9 +208,19 @@ export const PosthorseSettingsKind = posthorse.thing("settings", {
 			atLeast: editor,
 		},
 	},
-	input: settingsChanges,
+	input: settingsChangesV1,
 	seed: { name: "Posthorse settings", input: {} },
 });
+
+export const PosthorseSettingsKind = PosthorseSettingsKindV1.evolve(
+	(edit) =>
+		edit
+			.addState("proactiveNewContext", settingsFields.proactiveNewContext)
+			.state("fileFallback", FileFallback)
+			.args("configure", settingsChanges)
+			.changeTick("read", { gives: SETTINGS_READ }),
+	{ input: settingsChanges },
+);
 
 export function normalizeSettingsState(
 	stored: StoredPosthorseSettingsState,

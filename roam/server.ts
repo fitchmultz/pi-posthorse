@@ -5,6 +5,7 @@ import {
 	constant,
 	defineFacet,
 	deny,
+	evolve,
 	type IdOf,
 	keyed,
 	method,
@@ -31,6 +32,7 @@ import { DEFAULT_SOFT_REMINDER_THRESHOLD } from "../src/durable/reminder.ts";
 import {
 	applySettingsPatch,
 	Compaction,
+	type CompactionValue,
 	DEFAULT_POSTHORSE_SETTINGS,
 	type FileFallbackValue,
 	type HostDefaultsValue,
@@ -38,8 +40,10 @@ import {
 	normalizeSettingsState,
 	PosthorseFileSettings,
 	PosthorseSettingsKind,
+	PosthorseSettingsStateSchemaV1,
 	SETTINGS_FIELDS,
 	settingsChanges,
+	settingsChangesV1,
 	settingsFields,
 	StoredPosthorseSettingsStateSchema,
 } from "./own.ts";
@@ -84,26 +88,46 @@ function mergeFileLayers(layers: {
 	};
 }
 
+const StoredV1 = obj({ value: PosthorseSettingsStateSchemaV1 });
 const Stored = obj({ value: StoredPosthorseSettingsStateSchema });
 const Configurations = posthorse.document("configuration", {
-	version: 1,
+	version: 2,
 	schema: Stored,
 	keyed: true,
 	persist: true,
 	initial: () => ({ value: DEFAULT_POSTHORSE_SETTINGS }),
+	migrate: (old) => {
+		// Both documents written as v1 fit the current schema: the new field is optional.
+		if (!matchesSchema(Stored, old)) {
+			throw new Error("Invalid stored Posthorse configuration");
+		}
+		return old;
+	},
 	checkpointWhen: () => true,
 });
 const thingId = str<IdOf<typeof PosthorseSettingsKind>>();
-const SettingsStore = posthorse.local("configuration", {
+const SettingsStoreV1 = posthorse.local("configuration", {
 	version: 1,
 	params: {},
 	members: {
-		configurations: keyed(Stored),
-		set: method(obj({ thing: thingId, patch: settingsChanges })),
+		configurations: keyed(StoredV1),
+		set: method(obj({ thing: thingId, patch: settingsChangesV1 })),
 		clear: method(obj({ thing: thingId })),
 	},
 });
+const SettingsStore = evolve(SettingsStoreV1, (edit) =>
+	edit
+		.keyed("configurations", Stored)
+		.args("set", obj({ thing: thingId, patch: settingsChanges })),
+);
 const WRITTEN: Applied = { kind: "written" };
+
+function compactionV1({
+	proactiveNewContext: _proactiveNewContext,
+	...compaction
+}: FileFallbackValue): CompactionValue {
+	return compaction;
+}
 
 function matchesSchema<S extends Schema>(schema: S, value: unknown): value is Static<S> {
 	return checkValue(schema, value) === undefined;
@@ -197,38 +221,72 @@ export default defineFacet((host, self) => {
 						? allow({})
 						: deny("Posthorse file settings are for session workers only."),
 				),
+			accepts: {
+				1: {
+					state: {
+						compaction: compactionV1,
+						fallback: (fallback) =>
+							fallback.kind === "hold"
+								? fallback
+								: { kind: "apply", compaction: compactionV1(fallback.compaction) },
+					},
+				},
+			},
 		},
 	);
 
-	host.serve(SettingsStore, (_params, storeSelf) => {
-		const configurations = storeSelf.document(Configurations);
-		const policy = policySnapshot(storeSelf);
-		return {
-			configurations,
-			set: ({ thing, patch }, ctx) =>
-				storeSelf.tx(async (tx) => {
-					const draft = await tx.draft(configurations, thing);
-					const current = normalizeSettingsState(draft.value);
-					const next = applySettingsPatch(current, patch);
-					const edits = SETTINGS_FIELDS.map((field) => ({
-						field,
-						from: current[field],
-						to: next[field],
-					}));
-					tx.check(() =>
-						checkLocks(policy, PosthorseSettingsKind.name, thing, edits, ctx),
-					);
-					draft.value = next;
+	host.serve(
+		SettingsStore,
+		(_params, storeSelf) => {
+			const configurations = storeSelf.document(Configurations);
+			const policy = policySnapshot(storeSelf);
+			return {
+				configurations,
+				set: ({ thing, patch }, ctx) =>
+					storeSelf.tx(async (tx) => {
+						const draft = await tx.draft(configurations, thing);
+						const current = normalizeSettingsState(draft.value);
+						const next = applySettingsPatch(current, patch);
+						const edits = SETTINGS_FIELDS.map((field) => ({
+							field,
+							from: current[field],
+							to: next[field],
+						}));
+						tx.check(() =>
+							checkLocks(policy, PosthorseSettingsKind.name, thing, edits, ctx),
+						);
+						draft.value = next;
+						return null;
+					}, ctx),
+				clear: async ({ thing }, ctx) => {
+					await configurations.retire(thing, ctx);
 					return null;
-				}, ctx),
-			clear: async ({ thing }, ctx) => {
-				await configurations.retire(thing, ctx);
-				return null;
+				},
+			};
+		},
+		{
+			accepts: {
+				1: {
+					keyed: {
+						configurations: ({
+							value: { proactiveNewContext: _proactiveNewContext, ...value },
+						}) => ({
+							value,
+						}),
+					},
+					methods: { set: { args: (old) => old } },
+				},
 			},
-		};
-	});
+		},
+	);
 
 	thingServer(host, PosthorseSettingsKind, {
+		accepts: {
+			1: {
+				state: { fileFallback: compactionV1 },
+				methods: { configure: { args: (old) => old } },
+			},
+		},
 		implement: ({ thing, self: thingSelf }) => {
 			const store = thingSelf.get(SettingsStore, {});
 			const stored = store.configurations.at(thing);
