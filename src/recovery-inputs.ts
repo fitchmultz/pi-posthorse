@@ -450,6 +450,7 @@ type CarryState = {
 	readonly seenIndices: Set<number>;
 	readonly seenRecords: Set<RecoveryRecord>;
 	readonly carriedBySource: Map<RecoveryRecord, RecoveryRecord>;
+	readonly carriedByIndex: Map<number, RecoveryRecord>;
 	readonly carriedById: Map<string, RecoveryRecord>;
 	hasCarried: boolean;
 };
@@ -504,6 +505,9 @@ function newestThatFit(
 		markSeenDirective(directive, state);
 		state.hasCarried = true;
 		state.carriedBySource.set(directive, record);
+		if (directive.branchIndex !== undefined) {
+			state.carriedByIndex.set(directive.branchIndex, record);
+		}
 		if (directive.missingId !== true) {
 			state.carriedById.set(directive.id, record);
 		}
@@ -529,6 +533,9 @@ function findRootMission(
 		}
 		const carriedRoot =
 			state.carriedBySource.get(root) ??
+			(root.branchIndex === undefined
+				? undefined
+				: state.carriedByIndex.get(root.branchIndex)) ??
 			(root.missingId === true ? undefined : state.carriedById.get(root.id));
 		if (carriedRoot !== undefined) {
 			return { rootMission: undefined, carriedRoot };
@@ -594,6 +601,7 @@ function recoveryAncestry(
 		seenIndices,
 		seenRecords: new Set<RecoveryRecord>(),
 		carriedBySource: new Map<RecoveryRecord, RecoveryRecord>(),
+		carriedByIndex: new Map<number, RecoveryRecord>(),
 		carriedById: new Map<string, RecoveryRecord>(),
 		hasCarried: false,
 	};

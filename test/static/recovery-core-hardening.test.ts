@@ -13,6 +13,7 @@ import {
 } from "../../src/contracts.ts";
 import { contextEdits } from "../../src/history-entries.ts";
 import { nestedAnswer, ownerAnswers } from "../../src/owner-answers.ts";
+import { recoveryInputs } from "../../src/recovery-inputs.ts";
 import { withChildReports, type ChildReport } from "../../src/recovery-reports.ts";
 import { formatRecord, recordHeader, recoveryRecord } from "../../src/recovery-records.ts";
 import {
@@ -176,6 +177,34 @@ await test("R2-235 (L3-HE-03): carried root mission and priority corrections are
 	];
 	const tightHandoff = recover(tightRoot, { maxChars: 1_111, registered: false }).handoff;
 	assert.ok(tightHandoff.includes("Build billing."), tightHandoff);
+
+	// ID-less root mission carried across overlapping automatic windows must stay pinned ahead of routine carried inputs.
+	const idLessOverlapRoot: EntryLike[] = [
+		{
+			type: "message",
+			id: "anchor",
+			message: { role: "assistant", stopReason: "stop", content: "Ready." },
+		},
+		owner(undefined, "Build billing."),
+		autoRollover("a1", "anchor"),
+		owner("r0", "Routine check 0."),
+		autoRollover("a2", null),
+		owner("now", "Continue."),
+	];
+	const overlapSelected = recoveryInputs(
+		idLessOverlapRoot,
+		projectFromCurrent(idLessOverlapRoot),
+		{
+			ownerQuestionRegistered: false,
+			retained: new Set(),
+			maxChars: 20_000,
+			edits: contextEdits(idLessOverlapRoot),
+		},
+	).select(270);
+	assert.deepEqual(
+		overlapSelected.selected.map((record) => record.text),
+		["Build billing.", "Continue."],
+	);
 });
 
 await test("R2-235 (L3-DS-04): newestThatFit does not admit a second record exceeding remaining carry allowance", () => {
@@ -1047,6 +1076,31 @@ await test("R2-247..R2-250 (L3-HE-16..18, L3-DS-02, L3-DS-09, L3-DS-10): tool re
 	assert.ok(dualHugeHandoff.includes("Call ID: c2"), dualHugeHandoff);
 	assert.equal(dualHugeHandoff.split("Tool: write").length - 1, 2, dualHugeHandoff);
 
+	// 7 orphaned bash failures with no arguments at maxChars=1200 must keep all 7 ERROR_n: prefixes.
+	const orphanBashHandoff = recover(
+		[
+			owner("u-7", "Run scripts."),
+			...Array.from({ length: 7 }, (_, i): EntryLike => ({
+				type: "message",
+				id: `e${i}`,
+				message: {
+					role: "toolResult",
+					toolCallId: `c${i}`,
+					toolName: "bash",
+					isError: true,
+					content: `ERROR_${i}: permission denied`,
+				},
+			})),
+		],
+		{ maxChars: 1_200, registered: false },
+	).handoff;
+	for (let i = 0; i < 7; i++) {
+		assert.ok(
+			orphanBashHandoff.includes(`ERROR_${i}:`),
+			`missing ERROR_${i}: in ${orphanBashHandoff}`,
+		);
+	}
+
 	// L3-HE-18 & L3-DS-02: orphan trailing toolResult after incomplete assistant does not hide earlier result.
 	for (const stopReason of ["length", "error", "aborted"] as const) {
 		const orphanHandoff = recover(
@@ -1175,6 +1229,42 @@ await test("R2-247..R2-250 (L3-HE-16..18, L3-DS-02, L3-DS-09, L3-DS-10): tool re
 	).handoff;
 	assert.ok(giantCallHandoff.includes("SHORT_ERROR_OUTPUT"), giantCallHandoff);
 	assert.ok(giantCallHandoff.includes("[error entry r-giant]"), giantCallHandoff);
+
+	// 8 linked errors (119-char result IDs) + 900-char assistant call ID at maxChars=2200 must keep >= 4 result headers.
+	const eightCalls = Array.from({ length: 8 }, (_, i) => ({
+		type: "toolCall",
+		id: `ec-${i}`,
+		name: "bash",
+		arguments: { command: `cmd-${i}` },
+	}));
+	const eightResults: EntryLike[] = eightCalls.map((call, i) => ({
+		type: "message",
+		id: `err-${i}-${"x".repeat(113)}`,
+		message: {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: "bash",
+			isError: true,
+			content: `fail-${i}`,
+		},
+	}));
+	const eightGiantHandoff = recover(
+		[
+			owner("u-8", "Run batch."),
+			{
+				type: "message",
+				id: giantCallId,
+				message: { role: "assistant", stopReason: "toolUse", content: eightCalls },
+			},
+			...eightResults,
+		],
+		{ maxChars: 2_200, registered: false },
+	).handoff;
+	const keptErrorHeaders = (eightGiantHandoff.match(/\[error entry err-\d+-/gu) ?? []).length;
+	assert.ok(
+		keptErrorHeaders >= 4,
+		`expected >= 4 error headers, got ${keptErrorHeaders}:\n${eightGiantHandoff}`,
+	);
 });
 
 await test("R2-251..R2-253 (L3-DS-03, L3-HE-19..22): owner question dismissals, id-less cancellation, malformed edits, pending replies, empty IDs", () => {

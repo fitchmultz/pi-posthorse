@@ -200,11 +200,12 @@ function batchOmission(batch: RecoveryBatch, count: number, includeCallId = true
 			: `Use history read with tool-call entry ${batch.callId}, then `;
 	return `Omitted ${count} earlier tool result(s) whose headers could not fit. ${recovery}history search/read to recover them.`;
 }
-function planBatch(batch: RecoveryBatch | undefined, available: number): BatchPlan | undefined {
-	if (batch === undefined) {
-		return undefined;
-	}
-	const header = batchHeader(batch);
+function fitBatchBlocks(
+	batch: RecoveryBatch,
+	header: string,
+	available: number,
+	includeCallId: boolean,
+): BatchPlan | undefined {
 	let used = cost(header) + batch.blocks.reduce((sum, block) => sum + cost(block.header), 0);
 	let first = 0;
 	let omission: string | undefined;
@@ -213,15 +214,37 @@ function planBatch(batch: RecoveryBatch | undefined, available: number): BatchPl
 			break;
 		}
 		used -= cost(block.header);
-		omission = batchOmission(batch, ++first);
-	}
-	if (omission !== undefined && used + cost(omission) > available && batch.callId !== undefined) {
-		omission = batchOmission(batch, first, false);
+		omission = batchOmission(batch, ++first, includeCallId);
 	}
 	used += cost(omission);
 	return used > available
 		? undefined
 		: { header, omission, blocks: batch.blocks.slice(first), used };
+}
+function planBatch(batch: RecoveryBatch | undefined, available: number): BatchPlan | undefined {
+	if (batch === undefined) {
+		return undefined;
+	}
+	const header = batchHeader(batch);
+	const withCallId = fitBatchBlocks(batch, header, available, true);
+	if (batch.callId === undefined || batch.callId === "") {
+		return withCallId;
+	}
+	const fallbackNeeded =
+		withCallId === undefined ||
+		withCallId.blocks.length === 0 ||
+		(withCallId.omission !== undefined && batch.callId.length > 120);
+	if (!fallbackNeeded) {
+		return withCallId;
+	}
+	const compact = fitBatchBlocks(batch, header, available, false);
+	if (compact === undefined) {
+		return withCallId;
+	}
+	if (withCallId === undefined || compact.blocks.length > withCallId.blocks.length) {
+		return compact;
+	}
+	return withCallId;
 }
 function renderBatch(plan: BatchPlan | undefined, room: number) {
 	const covered = new Set<RecoveryEntry>();
