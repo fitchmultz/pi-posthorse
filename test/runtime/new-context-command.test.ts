@@ -252,7 +252,12 @@ await test("unchanged requests count the provider block but not duplicate tool o
 		role: "system" as const,
 		content: "",
 		timestamp: 1,
-		providerSummary: { block: { text: "b".repeat(48_000) } },
+		providerSummary: {
+			provider: "openai",
+			api: "openai-responses",
+			model: "gpt-5.4",
+			block: { text: "b".repeat(48_000) },
+		} as const,
 	};
 	const messageId = summarized.manager.appendMessage(leading);
 	const actual = summarized.manager.buildSessionProjection();
