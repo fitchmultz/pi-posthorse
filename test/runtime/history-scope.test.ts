@@ -8,22 +8,24 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { test, mock } from "node:test";
+import { dirname, join, resolve, sep } from "node:path";
+import { test, mock, type TestContext as NodeTestContext } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { shortKey } from "../../src/message-text.ts";
-import { scopedSessionFiles } from "../../src/session-files.ts";
+import { scopedSessionFiles, type ScopedSessionFile } from "../../src/session-files.ts";
 import { membership } from "../../src/session-membership.ts";
 import {
 	encodedCwd,
 	headerReader,
+	historyProjectCwd,
 	isSubagentFile,
 	newestFirst,
 	resolveProjectLayout,
@@ -2202,4 +2204,288 @@ await test("ordinary sessions under an ancestor folder named agent-runs are not 
 		found.push({ file: item.file, subagent: item.subagent });
 	}
 	assert.deepEqual(found, [{ file: resolve(mainFile), subagent: false }]);
+});
+
+function discoveryFixture(t: NodeTestContext) {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-discovery-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessions = join(root, "sessions");
+	const cwd = join(root, "app");
+	const dir = join(sessions, encodedCwd(cwd));
+	const runs = join(sessions, "agent-runs");
+	const write = (
+		file: string,
+		id: string,
+		options: { cwd?: string; parentSession?: string; bom?: boolean } = {},
+	) => {
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			`${options.bom === true ? "\uFEFF" : ""}${JSON.stringify({
+				type: "session",
+				version: 3,
+				id,
+				cwd: options.cwd ?? cwd,
+				parentSession: options.parentSession,
+			})}\n`,
+		);
+		return file;
+	};
+	return { root, sessions, cwd, dir, runs, write };
+}
+
+async function listScope(
+	...args: Parameters<typeof scopedSessionFiles>
+): Promise<ScopedSessionFile[]> {
+	const files: ScopedSessionFile[] = [];
+	for await (const file of scopedSessionFiles(...args)) {
+		files.push(file);
+	}
+	return files;
+}
+
+await test("a detached current journal does not make its agent runs visible in the destination project", async (t) => {
+	const { root, sessions, dir, cwd, runs, write } = discoveryFixture(t);
+	const main = write(join(dir, "main.jsonl"), "other");
+	const original = write(join(sessions, "original", "old.jsonl"), "old", { cwd: root });
+	const child = write(join(runs, "old", "run", "child.jsonl"), "child");
+	const launch = {
+		dir: dirname(original),
+		cwd: root,
+		currentFile: original,
+		currentSessionId: "old",
+	};
+	assert.ok((await listScope(launch)).some(({ file }) => file === child));
+	const detached = { dir, cwd, currentSessionId: "old", detachedCurrentFile: original };
+	assert.deepEqual(
+		new Set((await listScope(detached)).map(({ file }) => file)),
+		new Set([main, original]),
+	);
+	assert.deepEqual(
+		await listScope({ ...detached, fileKey: shortKey("agent-runs/old/run/child.jsonl") }),
+		[],
+	);
+});
+
+await test("nested owner cycles cannot permanently hide journals queried while the cycle is active", async () => {
+	const cwd = resolve("project");
+	const other = resolve("other-project");
+	const r2 = resolve("r2");
+	const r3 = resolve("r3");
+	const r5 = resolve("r5");
+	const m0 = resolve("m0");
+	const m1 = resolve("m1");
+	const files = [r2, r3, r5, m0, m1];
+	const headers = new Map([
+		[r2, { id: "r2", cwd, parentSession: r3 }],
+		[r3, { id: "r3", cwd: other }],
+		[r5, { id: "r5", cwd: other }],
+		[m0, { id: "m0", cwd: other, parentSession: r5 }],
+		[m1, { id: "m1", cwd: other, parentSession: r5 }],
+	]);
+	const owners = new Map([
+		[r2, m1],
+		[r3, m0],
+		[r5, r2],
+	]);
+	for (const first of files) {
+		const belongs = membership({
+			cwd,
+			readHeader: async (file) => headers.get(file),
+			ownerOf: (file) => {
+				const owner = owners.get(file);
+				return owner === undefined ? undefined : { kind: "file", file: owner };
+			},
+		});
+		assert.equal(await belongs(first), true);
+		for (const file of files) {
+			assert.equal(await belongs(file), true, `${file} after ${first}`);
+		}
+	}
+});
+
+await test("sibling discovery ignores the shared blob tree, including when a run resolves its owner", async (t) => {
+	const { sessions, runs, cwd, write } = discoveryFixture(t);
+	const owner = write(join(sessions, "custom-project", "owner.jsonl"), "owner");
+	write(join(sessions, "blobs", "capture.jsonl"), "not-a-journal");
+	const child = write(join(runs, "owner", "run", "child.jsonl"), "child");
+	const readdir = t.mock.method(fsPromises, "readdir");
+	syncBuiltinESMExports();
+	try {
+		assert.equal(
+			(await resolveProjectLayout({ dir: dirname(child), cwd }, headerReader())).projectDir,
+			dirname(owner),
+		);
+		assert.ok(
+			(await listScope({ dir: dirname(owner), cwd })).some(({ file }) => file === child),
+		);
+		assert.ok(
+			readdir.mock.calls.every(({ arguments: [dir] }) => dir !== join(sessions, "blobs")),
+		);
+	} finally {
+		readdir.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("agent-run layout notices a late owner and a restored parent in existing sibling directories", async (t) => {
+	const { sessions, runs, cwd, write } = discoveryFixture(t);
+	const child = write(join(runs, "owner", "run", "child.jsonl"), "child");
+	const fallbackDir = join(sessions, "fallback");
+	const ownerDir = join(sessions, "owning");
+	const parent = join(sessions, "original", "parent.jsonl");
+	mkdirSync(ownerDir);
+	mkdirSync(dirname(parent));
+	write(join(fallbackDir, "fallback.jsonl"), "fallback");
+	const lookup = () => resolveProjectLayout({ dir: dirname(child), cwd }, headerReader());
+	assert.equal((await lookup()).projectDir, fallbackDir);
+	write(join(ownerDir, "owner.jsonl"), "owner", { parentSession: parent });
+	assert.equal((await lookup()).projectDir, ownerDir);
+	write(parent, "parent");
+	assert.equal((await lookup()).projectDir, dirname(parent));
+});
+
+await test("run tagging handles direct owner children and nested main layouts without treating custom ancestors as runs", async (t) => {
+	const { root, dir, runs, sessions, cwd, write } = discoveryFixture(t);
+	const main = write(join(dir, "main.jsonl"), "owner");
+	const current = write(join(runs, "owner", "direct.jsonl"), "direct");
+	const layout = await resolveProjectLayout(
+		{ dir: dirname(current), cwd, currentFile: current },
+		headerReader(),
+	);
+	assert.equal(layout.sessionsRoot, sessions);
+	assert.equal(layout.currentRunOwnerId, "owner");
+	assert.equal(isSubagentFile(current, layout), true);
+	const custom = write(
+		join(root, "unrelated", "agent-runs", "repo", "journals", "main.jsonl"),
+		"custom",
+	);
+	const customLayout = await resolveProjectLayout(
+		{ dir: dirname(custom), cwd, currentFile: custom },
+		headerReader(),
+	);
+	assert.equal(customLayout.currentRunOwnerId, undefined);
+	assert.equal(isSubagentFile(custom, customLayout), false);
+	const nested = write(join(dir, "nested-main", "fork.jsonl"), "fork", {
+		parentSession: main,
+		bom: true,
+	});
+	const readHeader = headerReader();
+	assert.equal((await readHeader(nested))?.id, "fork");
+	const forkLayout = await resolveProjectLayout(
+		{ dir: dirname(nested), cwd, currentFile: nested },
+		readHeader,
+	);
+	assert.equal(forkLayout.projectDir, dir);
+	assert.equal(forkLayout.localDir, dirname(nested));
+	assert.equal(isSubagentFile(nested, forkLayout), false);
+	assert.equal(isSubagentFile(join(dirname(nested), "sub", "child.jsonl"), forkLayout), true);
+});
+
+await test("newestFirst skips inaccessible journals without suppressing aborts", async (t) => {
+	const { dir, write } = discoveryFixture(t);
+	const good = write(join(dir, "good.jsonl"), "good");
+	const bad = write(join(dir, "bad.jsonl"), "bad");
+	const { stat } = fsPromises;
+	let failure: Error = Object.assign(new Error("denied"), { code: "EPERM" });
+	const spy = t.mock.method(fsPromises, "stat", async (...args: Parameters<typeof stat>) => {
+		if (args[0] === bad) {
+			throw failure;
+		}
+		return stat(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.deepEqual(
+			(await newestFirst([bad, good])).map(({ file }) => file),
+			[good],
+		);
+		failure = new DOMException("aborted", "AbortError");
+		await assert.rejects(newestFirst([bad, good]), failure);
+	} finally {
+		spy.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("a keyed agent run tests every matching owner before opening any sibling project", async (t) => {
+	const { dir, sessions, runs, cwd, root, write } = discoveryFixture(t);
+	write(join(dir, "00-owner-copy.jsonl"), "owner", { cwd: root });
+	write(join(dir, "99-owner-main.jsonl"), "owner");
+	const sibling = dirname(
+		write(join(sessions, "irrelevant", "unrelated.jsonl"), "other", { cwd: root }),
+	);
+	const child = write(join(runs, "owner", "run", "child.jsonl"), "child");
+	const scope = { dir, cwd };
+	assert.ok((await listScope(scope)).some(({ file }) => file === child));
+	const stats = t.mock.method(fsPromises, "stat");
+	syncBuiltinESMExports();
+	try {
+		const layout = await resolveProjectLayout(scope, headerReader());
+		const alias = process.platform === "win32" ? sessions.toUpperCase() : sessions + sep;
+		for (const sessionsRoot of [sessions, alias]) {
+			const [found] = await listScope(
+				{ ...scope, fileKey: shortKey("agent-runs/owner/run/child.jsonl") },
+				undefined,
+				{ ...layout, sessionsRoot },
+			);
+			assert.equal(found?.file, child);
+		}
+		assert.ok(stats.mock.calls.every(({ arguments: [path] }) => path !== sibling));
+	} finally {
+		stats.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("cold keyed fork membership reads its owner candidates in a batch", async (t) => {
+	const { dir, runs, cwd, write } = discoveryFixture(t);
+	const child = write(join(runs, "owner", "run", "child.jsonl"), "child");
+	for (let i = 0; i < 8; i++) {
+		write(join(dir, `candidate-${i}.jsonl`), `candidate-${i}`);
+	}
+	write(join(dir, "owner.jsonl"), "owner");
+	const fork = write(join(dir, "fork.jsonl"), "fork", { parentSession: child });
+	const headers = headerReader();
+	let active = 0;
+	let max = 0;
+	const readHeader = async (file: string) => {
+		active++;
+		max = Math.max(max, active);
+		try {
+			return await headers(file);
+		} finally {
+			active--;
+		}
+	};
+	const [found] = await listScope(
+		{ dir, cwd, fileKey: shortKey("fork.jsonl") },
+		{ known: new Map(), readHeader },
+	);
+	assert.equal(found?.file, fork);
+	assert.ok(max > 1, `only ${max} header read in flight`);
+});
+
+await test("project membership and launch resolution recognize symlinked cwd aliases", async (t) => {
+	const { root, dir, cwd, write } = discoveryFixture(t);
+	mkdirSync(join(cwd, "sub"), { recursive: true });
+	const alias = join(root, "link");
+	symlinkSync(cwd, alias, "junction");
+	assert.equal(historyProjectCwd(cwd, alias), cwd);
+	assert.equal(historyProjectCwd(cwd, join(alias, "sub")), cwd);
+	assert.equal(historyProjectCwd(alias, cwd), alias);
+	const main = write(join(dir, "main.jsonl"), "main");
+	const belongs = membership({
+		cwd: alias,
+		readHeader: headerReader(),
+		ownerOf: () => undefined,
+	});
+	assert.equal(await belongs(main), true);
+	const localBelongs = membership({
+		cwd: root,
+		localCwd: alias,
+		readHeader: headerReader(),
+		ownerOf: () => undefined,
+	});
+	assert.equal(await localBelongs(main), true);
 });

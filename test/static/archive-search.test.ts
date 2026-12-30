@@ -8,10 +8,11 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
 import { commandGroups, MAX_INDEX_ROWS, ripgrepFilter } from "../../src/archive-filter.ts";
 import { searchIndexed } from "../../src/archive-index.ts";
@@ -363,6 +364,153 @@ await test("searchIndexed rejects a journal replaced between stat and open so st
 	assert.deepEqual(seenStale, []);
 });
 
+await test("indexed history retries a transient EOF and evicts a warm index on mid-read truncation", async (t) => {
+	const { dir, file, write } = fixture(t);
+	write([user("hit", null, `beacon ${"x".repeat(1_100_000)}`)]);
+	const alias =
+		process.platform === "win32" ? file.toUpperCase() : `${dir}${sep}.${sep}archive.jsonl`;
+	const info = await fs.stat(file);
+	const start = (await fs.readFile(file, "utf8")).indexOf("\r\n") + 2;
+	let mode: "short-build" | "normal" | "truncate" = "short-build";
+	let reads = 0;
+	let matches = 0;
+	const { open } = fs;
+	const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (args[0] === file || args[0] === alias) {
+			const read = handle.read.bind(handle);
+			const stat = handle.stat.bind(handle);
+			t.mock.method(handle, "read", async (...params: Parameters<typeof read>) => {
+				reads++;
+				const value = await read(...params);
+				return mode === "short-build" && reads === 2 ? { ...value, bytesRead: 0 } : value;
+			});
+			t.mock.method(handle, "stat", async () => {
+				const value = await stat();
+				if (mode === "truncate") {
+					await fs.truncate(file, start);
+				}
+				return value;
+			});
+		}
+		return handle;
+	});
+	syncBuiltinESMExports();
+	const visit = {
+		needed: () => "all" as const,
+		match: () => matches++,
+	};
+	try {
+		assert.equal(await searchIndexed(file, { info, starts: [start] }, undefined, visit), false);
+		assert.equal(matches, 0);
+		mode = "normal";
+		assert.equal(await searchIndexed(file, { info, starts: [start] }, undefined, visit), true);
+		assert.equal(matches, 1);
+		reads = 0;
+		assert.equal(
+			await searchIndexed(alias, { info, starts: [start] }, undefined, {
+				...visit,
+				needed: () => "skip",
+			}),
+			true,
+		);
+		assert.equal(reads, 0);
+		mode = "truncate";
+		assert.equal(await searchIndexed(file, { info, starts: [start] }, undefined, visit), false);
+		assert.equal(matches, 1);
+	} finally {
+		spy.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("a truncated indexed scan does not replay matches its visitor has already consumed", async (t) => {
+	const { file, write } = fixture(t);
+	write([user("older", null, `beacon ${"x".repeat(150_000)}`), user("newer", "older", "beacon")]);
+	const journal = await fs.readFile(file);
+	const starts = [journal.indexOf(10) + 1, journal.lastIndexOf(10) + 1];
+	const candidates = { info: await fs.stat(file), starts };
+	const needed = () => "all" as const;
+	assert.equal(
+		await searchIndexed(file, candidates, undefined, {
+			needed,
+			match: () => undefined,
+		}),
+		true,
+	);
+	const emitted: Array<string | undefined> = [];
+	assert.equal(
+		await searchIndexed(file, candidates, undefined, {
+			needed,
+			match: ({ entry }) => {
+				emitted.push(entry.id);
+				// The earlier row spans buffers, so it will be read after this callback.
+				writeFileSync(file, "");
+			},
+		}),
+		true,
+	);
+	assert.deepEqual(emitted, ["newer"]);
+});
+
+await test("streaming and indexed history skip permission errors, but propagate aborts and I/O failures", async (t) => {
+	const { file, write } = fixture(t);
+	write([user("hit", null, "beacon")]);
+	const info = await fs.stat(file);
+	const { open } = fs;
+	let error: Error = Object.assign(new Error("permission revoked"), { code: "EACCES" });
+	const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === file) {
+			throw error;
+		}
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	const indexed = () =>
+		searchIndexed(file, { info, starts: [0] }, undefined, {
+			needed: () => "all",
+			match: () => assert.fail("unreadable journal produced a match"),
+		});
+	try {
+		assert.deepEqual(await fullScan(file, "beacon"), []);
+		assert.equal(await indexed(), true);
+		for (const failure of [
+			Object.assign(new Error("I/O failed"), { code: "EIO" }),
+			new DOMException("aborted", "AbortError"),
+		]) {
+			error = failure;
+			await assert.rejects(fullScan(file, "beacon"), failure);
+			await assert.rejects(indexed(), failure);
+		}
+	} finally {
+		spy.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("streaming and indexed history decode a UTF-8 BOM only at byte zero", async (t) => {
+	const { file } = fixture(t);
+	const first = `\uFEFF${JSON.stringify(user("first", null, "beacon"))}\n`;
+	writeFileSync(file, `${first}\uFEFF${JSON.stringify(user("invalid", "first", "beacon"))}\n`);
+	assert.equal((await fullScan(file, "beacon")).length, 1);
+	const seen: Array<string | undefined> = [];
+	assert.equal(
+		await searchIndexed(
+			file,
+			{ info: await fs.stat(file), starts: [0, Buffer.byteLength(first)] },
+			undefined,
+			{
+				needed: () => "all",
+				match: (item) => {
+					seen.push(item.entry.id);
+				},
+			},
+		),
+		true,
+	);
+	assert.deepEqual(seen, ["first"]);
+});
+
 await test(
 	"repeating a search across many small journals reuses their indexes",
 	{ skip: !hasRipgrep },
@@ -544,7 +692,7 @@ await test("streaming and indexed search agree on ancestry across a malformed ma
 });
 
 await test(
-	"ripgrepFilter caches 65,536 rows and falls back uncached on 65,537 rows; commandGroups accounts for quoting headroom",
+	"ripgrepFilter caches both 65,536 offsets and the decision to stream 65,537 offsets",
 	{ skip: !hasRipgrep },
 	async (t) => {
 		const dir = mkdtempSync(join(tmpdir(), "posthorse-max-rows-"));
@@ -565,13 +713,22 @@ await test(
 		assert.equal(first.has(overFile), true);
 		assert.equal(first.get(overFile), undefined);
 
-		// Calling again with exactFile only hits cache without spawning rg; overFile stays uncached (returns undefined).
+		let spawns = 0;
+		const onSpawn = () => spawns++;
+		subscribe("child_process", onSpawn);
+		t.after(() => unsubscribe("child_process", onSpawn));
+		const alias =
+			process.platform === "win32"
+				? exactFile.toUpperCase()
+				: `${dir}${sep}.${sep}exact.jsonl`;
 		const second = await filter([
-			{ file: exactFile, info: exactInfo },
+			{ file: alias, info: exactInfo },
 			{ file: overFile, info: overInfo },
 		]);
-		assert.equal(second.get(exactFile)?.starts.length, MAX_INDEX_ROWS);
+		assert.equal(second.get(alias)?.starts.length, MAX_INDEX_ROWS);
+		assert.equal(second.has(overFile), true);
 		assert.equal(second.get(overFile), undefined);
+		assert.equal(spawns, 0);
 
 		// commandGroups accounts for per-path quoting headroom (+2) + separator (+1).
 		const groups = commandGroups(["aaaa", "bbbb"], 10);
@@ -589,7 +746,7 @@ await test("history read finds space-formatted JSONL ids and JSON-escaped qualif
 		[
 			JSON.stringify({ type: "session", version: 3, id: "s1", cwd: dir }),
 			'{ "type": "message", "id": "spaced-id-42", "parentId": null, "message": { "role": "user", "content": "pretty formatted entry" } }',
-			'{"type":"message","id":"esca\\u0070ed","parentId":"spaced-id-42","message":{"role":"user","content":"escaped id entry"}}',
+			'{"type":"message","id":"esca\\u0070ed","parentId":"spaced-id-42","message":{"role":"user","content":"neutral id entry"}}',
 		].join("\n") + "\n",
 	);
 	const { tools, context: base } = await setup();
@@ -624,7 +781,172 @@ await test("history read finds space-formatted JSONL ids and JSON-escaped qualif
 	const escaped = toolText(
 		await run(tools, "history", { op: "read", id: `escaped@${fileKey}` }, context),
 	);
-	assert.match(escaped, /escaped id entry/u);
+	assert.match(escaped, /neutral id entry/u);
+	const unqualified = toolText(
+		await run(tools, "history", { op: "read", id: "escaped" }, context),
+	);
+	assert.match(unqualified, /neutral id entry/u);
+});
+
+await test(
+	"ripgrep recovers healthy hits and misses after a file vanishes",
+	{ skip: !hasRipgrep },
+	async (t) => {
+		const { dir, file, write } = fixture(t);
+		write([user("hit", null, "beacon")]);
+		const miss = join(dir, "miss.jsonl");
+		const vanished = join(dir, "vanished.jsonl");
+		writeFileSync(miss, "quartz\n");
+		writeFileSync(vanished, "beacon\n");
+		const files = await Promise.all(
+			[file, vanished, miss].map(async (path) => ({ file: path, info: await fs.stat(path) })),
+		);
+		await fs.unlink(vanished);
+		const selected = await ripgrepFilter(dir, ["beacon"], undefined, dir)(files);
+		assert.equal(selected.get(file)?.starts.length, 1);
+		assert.equal(selected.has(miss), false);
+		assert.equal(selected.has(vanished), true);
+		assert.equal(selected.get(vanished), undefined);
+	},
+);
+
+await test(
+	"ripgrep retries a dense batch after its process hits maxBuffer",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const { dir, file, write } = fixture(t);
+		write([user("hit", null, "beacon")]);
+		const miss = join(dir, "miss.jsonl");
+		writeFileSync(miss, "quartz\n");
+		await fs.mkdir(join(dir, "bin"));
+		writeFileSync(
+			join(dir, "bin", "rg"),
+			`#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+if [ "$#" -gt 1 ]; then
+	head -c 68157440 /dev/zero
+elif [ "$1" = archive.jsonl ]; then
+	printf '%s\\0000:hit\\n' "$1"
+else
+	exit 1
+fi
+`,
+			{ mode: 0o700 },
+		);
+		const files = await Promise.all(
+			[file, miss].map(async (path) => ({ file: path, info: await fs.stat(path) })),
+		);
+		const selected = await ripgrepFilter(dir, ["beacon"], undefined, dir)(files);
+		assert.deepEqual(selected.get(file)?.starts, [0]);
+		assert.equal(selected.has(miss), false);
+	},
+);
+
+await test("ripgrep measures POSIX arguments in bytes and never launches when flags exhaust its budget", async (t) => {
+	const { dir, file, write } = fixture(t);
+	write([user("hit", null, "beacon")]);
+	const paths = ["雪雪", "宙宙"];
+	assert.deepEqual(
+		commandGroups(paths, 14),
+		process.platform === "win32" ? [paths] : paths.map((path) => [path]),
+	);
+	let spawns = 0;
+	const onSpawn = () => spawns++;
+	subscribe("child_process", onSpawn);
+	t.after(() => unsubscribe("child_process", onSpawn));
+	const info = await fs.stat(file);
+	const sizes =
+		process.platform === "linux" || process.platform === "android"
+			? [90_000, 44_000]
+			: [90_000];
+	for (const size of sizes) {
+		const selected = await ripgrepFilter(
+			dir,
+			["雪".repeat(size)],
+			undefined,
+			dir,
+		)([{ file, info }]);
+		assert.deepEqual([...selected], [[file, undefined]]);
+	}
+	assert.equal(spawns, 0);
+});
+
+await test("archive prefilters preserve escaped text and whitespace-formatted label matches", async (t) => {
+	const { file, search } = fixture(t);
+	const first = { type: "session", version: 3, id: "archive", cwd: file };
+	const entries = [
+		user("slash", null, "https://example.com/path"),
+		user("mime", "slash", "image/png"),
+		user("media", "mime", [{ type: "image", data: "abcd", mimeType: "image/png" }]),
+		{
+			type: "message",
+			id: "bash",
+			parentId: "media",
+			message: {
+				role: "bashExecution",
+				command: "ls",
+				output: "result",
+				excludeFromContext: true,
+			},
+		},
+		{
+			type: "message",
+			id: "call",
+			parentId: "bash",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "shell", id: "lookup", arguments: {} }],
+			},
+		},
+		{
+			type: "custom_message",
+			id: "custom",
+			parentId: "call",
+			content: "mystery",
+			display: true,
+		},
+		user("escaped", "custom", "header"),
+	];
+	const lines = [first, ...entries].map((entry) =>
+		JSON.stringify(entry)
+			.replaceAll('":', '": ')
+			.replaceAll("/", "\\/")
+			.replace('"header"', '"\\u0068eader"'),
+	);
+	writeFileSync(file, lines.join("\n"));
+	for (const query of [
+		"https://example.com/path",
+		"image/png",
+		"1 image",
+		"excluded from model context by pi",
+		"call id",
+		"unknown",
+		"header",
+	]) {
+		const expected = await fullScan(file, query);
+		assert.ok(expected.length > 0, query);
+		assert.deepEqual((await search(query, undefined, [], 20)).hits, expected, query);
+		const needles = prefilterNeedles(query);
+		assert.ok(needles !== undefined, query);
+		const filtered: HistoryHit[] = [];
+		for await (const entry of sessionWindowEntries(
+			file,
+			undefined,
+			undefined,
+			needleLines(needles),
+		)) {
+			const hit = historyHit(entry, query, { source: "archive.jsonl" });
+			if (hit !== undefined) {
+				filtered.unshift(hit);
+			}
+		}
+		assert.deepEqual(
+			filtered.sort((a, b) => a.priority - b.priority),
+			expected,
+			query,
+		);
+	}
 });
 
 await test("sessionWindowEntries reuses UTF-8 StringDecoder cleanly across split multi-byte chunk boundaries", async (t) => {

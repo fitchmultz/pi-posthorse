@@ -1,22 +1,28 @@
 import { hash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { closeSync, mkdirSync, openSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import type { SessionHeaderInfo, SessionListing } from "./archive-types.ts";
 import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
-import { optionalString } from "./contracts.ts";
+import { isRecord, optionalString } from "./contracts.ts";
 import { shortKey } from "./message-text.ts";
 import { pathComparisonKey } from "./paths.ts";
 
 const SCHEMA_VERSION = 2;
 // Absorb short startup/write races without blocking the JS thread on a long writer.
 const BUSY_TIMEOUT_MS = 25;
+// BINARY collation orders every string starting with the separator below its successor.
+const PREFIX_END = String.fromCharCode(sep.charCodeAt(0) + 1);
 
 function statements(db: DatabaseSync) {
 	return {
-		saveHeader: db.prepare(`INSERT OR REPLACE INTO headers VALUES (?,?,?,?,?,?,?,?,?,?,?)`),
-		saveListing: db.prepare(`INSERT OR REPLACE INTO listings VALUES (?,?,?,?,?,?,?,?)`),
+		saveHeader: db.prepare(
+			`INSERT OR REPLACE INTO headers (name,dev,ino,size,mtime_ms,ctime_ms,dir,header_id,header_cwd,parent_session,run_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		),
+		saveListing: db.prepare(
+			`INSERT OR REPLACE INTO listings (path,dev,ino,size,mtime_ms,ctime_ms,dirs,files) VALUES (?,?,?,?,?,?,?,?)`,
+		),
 		getHeader: db.prepare(
 			`SELECT dir,name,dev,ino,size,mtime_ms,ctime_ms,header_id,header_cwd,parent_session FROM headers WHERE dir=? AND name=?`,
 		),
@@ -24,8 +30,8 @@ function statements(db: DatabaseSync) {
 		prune: db.prepare(
 			`DELETE FROM headers WHERE dir=? AND name NOT IN (SELECT value FROM json_each(?))`,
 		),
-		pruneHeaders: db.prepare("DELETE FROM headers WHERE dir=? OR instr(dir,?)=1"),
-		pruneListings: db.prepare("DELETE FROM listings WHERE path=? OR instr(path,?)=1"),
+		pruneHeaders: db.prepare("DELETE FROM headers WHERE dir=? OR (dir>=? AND dir<?)"),
+		pruneListings: db.prepare("DELETE FROM listings WHERE path=? OR (path>=? AND path<?)"),
 	};
 }
 
@@ -36,6 +42,7 @@ export type CachedHeader = {
 type ArchiveIdentity = {
 	readonly token: string;
 	readonly headers: WeakSet<CachedHeader>;
+	readonly listings: WeakSet<SessionListing>;
 	stamp?: string | undefined;
 };
 // Invert the membership map: each of the last 16 archives remembers live cache
@@ -76,7 +83,11 @@ function schemaIdentity(db: DatabaseSync, file: string): ArchiveIdentity {
 	if (known?.token === token) {
 		return known;
 	}
-	const identity = { token, headers: new WeakSet<CachedHeader>() };
+	const identity = {
+		token,
+		headers: new WeakSet<CachedHeader>(),
+		listings: new WeakSet<SessionListing>(),
+	};
 	identities.set(file, identity);
 	return identity;
 }
@@ -90,14 +101,18 @@ function valid(row: Row | undefined, info: FileStatFingerprint): row is Row {
 		row.ctime_ms === info.ctimeMs
 	);
 }
-function names(json: unknown): string[] {
+function names(json: unknown): string[] | undefined {
 	if (typeof json === "string") {
-		const value: unknown = JSON.parse(json);
-		if (Array.isArray(value) && value.every((name: unknown) => typeof name === "string")) {
-			return value;
+		try {
+			const value: unknown = JSON.parse(json);
+			if (Array.isArray(value) && value.every((name: unknown) => typeof name === "string")) {
+				return value;
+			}
+		} catch {
+			// A malformed row is a cache miss, not a database failure.
 		}
 	}
-	throw new Error("Invalid archive listing");
+	return undefined;
 }
 
 /** Point lookups stay indexed; stat validation stays in the asynchronous discovery walk. */
@@ -108,6 +123,7 @@ export class ArchiveCache {
 	private readonly root: string;
 	private readonly writes: ((sql: ReturnType<typeof statements>) => void)[] = [];
 	private readonly pendingHeaders = new Set<CachedHeader>();
+	private readonly pendingListings = new Set<SessionListing>();
 	private headers?: Map<string, Row | undefined>;
 	private listings?: Map<string, Row | undefined>;
 	constructor(agentDir: string, root: string) {
@@ -134,10 +150,11 @@ export class ArchiveCache {
 	}
 	private listingRow(path: string): Row | undefined {
 		this.listings ??= new Map();
-		if (!this.listings.has(path)) {
-			this.listings.set(path, this.database()?.sql.getListing.get(path));
+		const key = pathComparisonKey(path);
+		if (!this.listings.has(key)) {
+			this.listings.set(key, this.database()?.sql.getListing.get(path));
 		}
-		return this.listings.get(path);
+		return this.listings.get(key);
 	}
 	private disable(): void {
 		const db = this.connection?.db;
@@ -146,6 +163,7 @@ export class ArchiveCache {
 		this.listings?.clear();
 		this.writes.length = 0;
 		this.pendingHeaders.clear();
+		this.pendingListings.clear();
 		try {
 			db?.close();
 		} catch {
@@ -156,8 +174,8 @@ export class ArchiveCache {
 		if (!this.connection || this.writes.length === 0) {
 			return;
 		}
+		const { db, sql, identity } = this.connection;
 		try {
-			const { db, sql, identity } = this.connection;
 			db.exec("BEGIN IMMEDIATE");
 			for (const write of this.writes) {
 				write(sql);
@@ -166,11 +184,22 @@ export class ArchiveCache {
 			for (const header of this.pendingHeaders) {
 				identity.headers.add(header);
 			}
+			for (const listing of this.pendingListings) {
+				identity.listings.add(listing);
+			}
 			this.pendingHeaders.clear();
+			this.pendingListings.clear();
 			this.writes.length = 0;
 			this.headers?.clear();
 			this.listings?.clear();
 		} catch {
+			try {
+				if (db.isTransaction) {
+					db.exec("ROLLBACK");
+				}
+			} catch {
+				// Closing the failed connection also releases its transaction.
+			}
 			this.disable();
 		}
 	}
@@ -184,23 +213,29 @@ export class ArchiveCache {
 	close(): void {
 		this.commit();
 		const connection = this.connection;
+		if (!connection) {
+			this.disable();
+			return;
+		}
+		const { db, identity } = connection;
+		identity.stamp = undefined;
+		let verified: string | undefined;
 		try {
-			if (!connection) {
-				return;
-			}
-			const { db, identity } = connection;
-			identity.stamp = undefined;
-			// WAL readers don't block DDL. Reserve the writer only while checking
-			// the schema and sampling both files, without waiting on another writer.
-			db.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+			// Checkpoint before certifying the schema so the last close can remove
+			// the empty WAL without invalidating the verified stamp.
+			db.exec("PRAGMA busy_timeout=0; PRAGMA wal_checkpoint(TRUNCATE); BEGIN IMMEDIATE");
 			if (schemaToken(db, this.file) === identity.token) {
-				identity.stamp = archiveStamp(this.file);
+				verified = archiveStamp(this.file);
 			}
 			db.exec("ROLLBACK");
 		} catch {
 			// A busy archive or a checkpoint on close just requires revalidation.
 		} finally {
 			this.disable();
+		}
+		const closed = archiveStamp(this.file);
+		if (verified !== undefined && closed === verified) {
+			identity.stamp = closed;
 		}
 	}
 	header(
@@ -278,33 +313,56 @@ export class ArchiveCache {
 		});
 	}
 	listing(path: string, info: FileStatFingerprint): SessionListing | undefined {
+		const dir = resolve(path);
 		try {
-			const row = this.listingRow(path);
+			const row = this.listingRow(dir);
 			if (!valid(row, info)) {
 				return;
 			}
-			return {
-				dirs: names(row.dirs),
-				files: names(row.files).map((name) => join(path, name)),
-			};
+			const dirs = names(row.dirs);
+			const files = names(row.files);
+			if (dirs === undefined || files === undefined) {
+				return;
+			}
+			const listing = { dirs, files: files.map((name) => join(dir, name)) };
+			this.identity?.listings.add(listing);
+			return listing;
 		} catch {
 			this.disable();
 			return;
+		}
+	}
+	rememberListing(path: string, info: FileStatFingerprint, listing: SessionListing): void {
+		if (this.connection === null || this.pendingListings.has(listing)) {
+			return;
+		}
+		this.identity ??= warmIdentity(this.file);
+		if (this.identity?.listings.has(listing) === true) {
+			return;
+		}
+		if (this.listing(path, info) !== undefined && this.connection) {
+			this.connection.identity.listings.add(listing);
+			return;
+		}
+		this.saveListing(path, info, listing);
+		if (this.connection) {
+			this.pendingListings.add(listing);
 		}
 	}
 	saveListing(path: string, info: FileStatFingerprint, listing: SessionListing): void {
 		if (!this.database()) {
 			return;
 		}
+		const dir = resolve(path);
 		this.writes.push((sql) => {
 			const files = JSON.stringify(listing.files.map((file) => basename(file)));
-			const previous = sql.getListing.get(path);
+			const previous = names(sql.getListing.get(dir)?.dirs);
 			if (previous !== undefined) {
-				this.prune(sql, path, names(previous.dirs), listing.dirs);
+				this.prune(sql, dir, previous, listing.dirs);
 			}
-			sql.prune.run(path, files);
+			sql.prune.run(dir, files);
 			sql.saveListing.run(
-				path,
+				dir,
 				info.dev,
 				info.ino,
 				info.size,
@@ -313,7 +371,6 @@ export class ArchiveCache {
 				JSON.stringify(listing.dirs),
 				files,
 			);
-			this.listings?.delete(path);
 		});
 	}
 	private prune(
@@ -327,8 +384,8 @@ export class ArchiveCache {
 			if (!present.has(name)) {
 				// Missing subtrees won't be visited. Keep similarly named siblings.
 				const child = join(path, name);
-				sql.pruneHeaders.run(child, child + sep);
-				sql.pruneListings.run(child, child + sep);
+				sql.pruneHeaders.run(child, child + sep, child + PREFIX_END);
+				sql.pruneListings.run(child, child + sep, child + PREFIX_END);
 			}
 		}
 	}
@@ -369,19 +426,48 @@ export function archivedRun(agentDir: string, root: string, key: string): string
 	return undefined;
 }
 
-function connect(file: string) {
-	let db: DatabaseSync | undefined;
+function sqlitePrimaryCode(error: unknown): number | undefined {
+	// SQLite stores the primary code in the low byte of an extended result code.
+	return isRecord(error) && error.code === "ERR_SQLITE_ERROR" && typeof error.errcode === "number"
+		? error.errcode % 256
+		: undefined;
+}
+
+function existingStatements(db: DatabaseSync): ReturnType<typeof statements> | undefined {
 	try {
-		const sqlite = process.getBuiltinModule("node:sqlite");
-		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-		closeSync(openSync(file, "a", 0o600));
-		db = new sqlite.DatabaseSync(file, { timeout: BUSY_TIMEOUT_MS });
-		db.exec("PRAGMA synchronous=NORMAL;");
+		return statements(db);
+	} catch (error) {
+		if (sqlitePrimaryCode(error) !== 1) {
+			throw error;
+		}
+		// SQLITE_ERROR from preparing fixed SQL means required schema is missing.
+		return undefined;
+	}
+}
+
+function connectDatabase(file: string) {
+	const sqlite = process.getBuiltinModule("node:sqlite");
+	const db = new sqlite.DatabaseSync(file, { timeout: BUSY_TIMEOUT_MS });
+	try {
 		const version = db.prepare("PRAGMA user_version");
-		if (version.get()?.user_version !== SCHEMA_VERSION) {
+		const current = version.get()?.user_version;
+		if (typeof current === "number" && current > SCHEMA_VERSION) {
+			db.close();
+			return null;
+		}
+		db.exec("PRAGMA synchronous=NORMAL;");
+		let sql = current === SCHEMA_VERSION ? existingStatements(db) : undefined;
+		if (sql === undefined) {
 			// WAL persists across connections. Recheck the version after winning the writer lock.
 			db.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;");
-			if (version.get()?.user_version !== SCHEMA_VERSION) {
+			const locked = version.get()?.user_version;
+			if (typeof locked === "number" && locked > SCHEMA_VERSION) {
+				db.exec("ROLLBACK");
+				db.close();
+				return null;
+			}
+			sql = locked === SCHEMA_VERSION ? existingStatements(db) : undefined;
+			if (sql === undefined) {
 				db.exec(`
 				DROP TABLE IF EXISTS headers;
 				DROP TABLE IF EXISTS listings;
@@ -389,16 +475,41 @@ function connect(file: string) {
 				CREATE INDEX runs ON headers(run_key) WHERE run_key IS NOT NULL;
 				CREATE TABLE listings(path TEXT PRIMARY KEY,dev,ino,size,mtime_ms,ctime_ms,dirs,files) WITHOUT ROWID;
 				PRAGMA user_version=${SCHEMA_VERSION};`);
+				sql = statements(db);
 			}
 			db.exec("COMMIT");
 		}
-		return { db, sql: statements(db), identity: schemaIdentity(db, file) };
-	} catch {
+		return { db, sql, identity: schemaIdentity(db, file) };
+	} catch (error) {
 		try {
-			db?.close();
+			db.close();
 		} catch {
 			/* Opening failed. */
 		}
+		throw error;
+	}
+}
+
+function connect(file: string) {
+	try {
+		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+		closeSync(openSync(file, "a", 0o600));
+		const original = fileStamp(file);
+		try {
+			return connectDatabase(file);
+		} catch (error) {
+			const code = sqlitePrimaryCode(error);
+			// Only replace the disposable archive on SQLITE_CORRUPT or SQLITE_NOTADB.
+			if ((code !== 11 && code !== 26) || original !== fileStamp(file)) {
+				return null;
+			}
+			rmSync(`${file}-wal`, { force: true });
+			rmSync(`${file}-shm`, { force: true });
+			rmSync(file, { force: true });
+			closeSync(openSync(file, "a", 0o600));
+			return connectDatabase(file);
+		}
+	} catch {
 		return null;
 	}
 }
