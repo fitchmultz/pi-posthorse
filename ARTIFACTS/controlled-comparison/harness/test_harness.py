@@ -698,7 +698,7 @@ class HarnessTests(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 f'{json.dumps(real_mv)} "$@"\n'
                 "rc=$?\n"
-                'if [[ "$*" == *"/.report-backup-model-x" ]]; then kill -TERM "$PPID"; fi\n'
+                'if [[ "$*" == *"/.report-backups/model-x" ]]; then kill -TERM "$PPID"; fi\n'
                 "exit $rc\n",
             )
             term_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
@@ -737,7 +737,7 @@ class HarnessTests(unittest.TestCase):
                 (root / "results" / "model-x" / "end-condition.txt").is_file()
             )
 
-            # SIGKILL right after mv results -> backup leaves .report-backup-model-x;
+            # SIGKILL right after mv results -> backup leaves .report-backups/model-x;
             # the next report.sh recovers it automatically and preserves stop-labels.tsv!
             shutil.rmtree(root / "labels")
             stop_labels = root / "results" / "model-x" / "stop-labels.tsv"
@@ -748,7 +748,7 @@ class HarnessTests(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 f'{json.dumps(real_mv)} "$@"\n'
                 "rc=$?\n"
-                'if [[ "$*" == *"/.report-backup-model-x" ]]; then kill -KILL "$PPID"; fi\n'
+                'if [[ "$*" == *"/.report-backups/model-x" ]]; then kill -KILL "$PPID"; fi\n'
                 "exit $rc\n",
             )
             res_kill = subprocess.run(
@@ -764,7 +764,7 @@ class HarnessTests(unittest.TestCase):
             )
             self.assertNotEqual(res_kill.returncode, 0)
             self.assertFalse((root / "results" / "model-x").exists())
-            self.assertTrue((root / "results" / ".report-backup-model-x").is_dir())
+            self.assertTrue((root / "results" / ".report-backups" / "model-x").is_dir())
             res_recover = subprocess.run(
                 ["bash", str(report), "model-x", "A"],
                 cwd=root,
@@ -773,7 +773,9 @@ class HarnessTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res_recover.returncode, 0, res_recover.stderr)
-            self.assertFalse((root / "results" / ".report-backup-model-x").exists())
+            self.assertFalse(
+                (root / "results" / ".report-backups" / "model-x").exists()
+            )
             self.assertEqual(
                 stop_labels.read_text(), "run\tstop\tlabel\nlib-A-r0\t0\tdone\n"
             )
@@ -782,8 +784,8 @@ class HarnessTests(unittest.TestCase):
             # must NOT roll back live results to the stale backup because rollback_armed is still 0.
             live_marker = root / "results" / "model-x" / "live-good.txt"
             live_marker.write_text("good-current-gen")
-            stale_backup = root / "results" / ".report-backup-model-x"
-            stale_backup.mkdir()
+            stale_backup = root / "results" / ".report-backups" / "model-x"
+            stale_backup.mkdir(parents=True)
             (stale_backup / "stale-bad.txt").write_text("old-corrupt-backup")
             real_rm = subprocess.run(
                 ["which", "rm"], capture_output=True, text=True, check=True
@@ -792,7 +794,7 @@ class HarnessTests(unittest.TestCase):
             _make_executable(
                 fake_bin_term_rm / "rm",
                 "#!/usr/bin/env bash\n"
-                'if [[ "$*" == *"/.report-backup-model-x"* ]]; then kill -TERM "$PPID"; exit 143; fi\n'
+                'if [[ "$*" == *"/.report-backups/model-x"* ]]; then kill -TERM "$PPID"; exit 143; fi\n'
                 f'exec {json.dumps(real_rm)} "$@"\n',
             )
             res_term_recovery = subprocess.run(
@@ -811,6 +813,50 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(live_marker.read_text(), "good-current-gen")
             self.assertFalse((root / "results" / "model-x" / "stale-bad.txt").exists())
             shutil.rmtree(stale_backup, ignore_errors=True)
+
+            # Non-hidden tags backup-x and x.lock use disjoint lock/backup directories and never collide.
+            for tag_name in ("backup-x", "x.lock"):
+                (root / "c0runs" / tag_name).mkdir(parents=True)
+            res_bx = subprocess.run(
+                ["bash", str(report), "backup-x", "A"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_bx.returncode, 0, res_bx.stderr)
+            self.assertTrue(
+                (root / "results" / ".report-locks" / "backup-x.lock").is_file()
+            )
+            res_xl1 = subprocess.run(
+                ["bash", str(report), "x.lock", "A"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_xl1.returncode, 0, res_xl1.stderr)
+            res_xl2 = subprocess.run(
+                ["bash", str(report), "x.lock", "A"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_xl2.returncode, 0, res_xl2.stderr)
+            self.assertTrue(
+                (root / "results" / ".report-locks" / "backup-x.lock").is_file()
+            )
+            self.assertTrue(
+                (root / "results" / ".report-locks" / "x.lock.lock").is_file()
+            )
+            self.assertFalse((root / "results" / ".report-backups" / "x.lock").exists())
+            self.assertTrue(
+                (root / "results" / "backup-x" / "end-condition.txt").is_file()
+            )
+            self.assertTrue(
+                (root / "results" / "x.lock" / "end-condition.txt").is_file()
+            )
 
             # SIGKILL of report.sh while its background generator subshell is still running must NOT pin the flock!
             orig_c0table = (hdir / "c0table.py").read_text()
@@ -855,7 +901,7 @@ class HarnessTests(unittest.TestCase):
                         os.kill(orphan_pid, signal.SIGKILL)
 
             # SIGKILL of a process holding the kernel flock immediately releases the lock for the next publisher.
-            lock_file = root / "results" / ".report-model-x.lock"
+            lock_file = root / "results" / ".report-locks" / "model-x.lock"
             with subprocess.Popen(
                 [
                     sys.executable,

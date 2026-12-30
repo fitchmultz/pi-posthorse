@@ -17,11 +17,11 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/.." || exit 1
 results="results/$tag"
-mkdir -p results
-staging=$(mktemp -d "results/.report-$tag.XXXXXXXX")
+mkdir -p results/.report-locks results/.report-backups results/.report-staging
+staging=$(mktemp -d "results/.report-staging/$tag.XXXXXXXX")
 out="$staging/report"
-backup="results/.report-backup-$tag"
-lockfile="results/.report-$tag.lock"
+backup="results/.report-backups/$tag"
+lockfile="results/.report-locks/$tag.lock"
 mkdir "$out"
 child=
 lock_held=0
