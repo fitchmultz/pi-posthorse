@@ -44,8 +44,11 @@ for the stock algorithm.
 ## Provider summary blocks
 
 At an automatic threshold rollover, Fitch Pi can ask eligible Anthropic Messages and OpenAI
-Responses models (including Codex and Azure) for a block. This is an extra paid call. Official Pi,
-personal ChatGPT sign-in on OpenAI Responses and overflow recovery skip it. The host and provider
+Responses models (including Codex and Azure) for a block. This is an extra paid call. Official Pi
+and overflow recovery skip it. Posthorse also skips it for OAuth `openai` on `openai-responses`
+when `baseUrl` is unset or `https://api.openai.com/v1`, and OAuth `chatgpt-secondary` on
+`openai-responses`. For `chatgpt-rotate`, it skips the call when the last completed reply from that
+provider used `openai-responses`, even if the model is not marked OAuth. The host and provider
 determine what the block covers. Keep using notes for exact task state.
 
 ### GPT-6.3 Astra on OpenAI Responses
@@ -59,6 +62,11 @@ request the block when no messages fit or `compaction.keepRecentTokens` is zero.
 The block can carry conclusions from recent reasoning but is lossy. Pi keeps the original
 reasoning items in the journal rather than replaying them under a changed prefix, where OpenAI
 can reject them. Older Fitch Pi builds use the prefix behavior described below.
+
+When no messages are held by a provider summary block (`held === 0`), Posthorse strips
+`thinkingSignature` from retained assistant thinking blocks for `openai-responses`,
+`openai-codex-responses`, and `azure-openai-responses`. It drops a signed block if its thinking text
+is empty and leaves the journal unchanged.
 
 ### Claude reasoning in the retained tail
 
@@ -131,6 +139,10 @@ clipped, an ellipsis marks the gap. Use its entry ID to read the original in his
 Later rollovers can trace the original task,
 carried instructions and task notes through `/rollover`. Both `/new-context` and `new_context`
 end that chain and deliberately keep no recent tail.
+
+If the most recent compaction was an automatic rollover fewer than 20 assistant turns ago, the
+next automatic handoff includes [advice on narrowing tool output and saving findings](reference.md#how-it-works)
+when there is room.
 
 When Pi recognizes an expanded skill, the recovery record shows `/skill:name` and the caller's
 arguments. The expanded skill text remains available through `history read` using the same entry ID.

@@ -46,7 +46,7 @@ Registered `history` avoids re-converting unrelated active entries: on a generat
 
 ## Notes listing responsiveness, 2026-10-29
 
-Notes `list`, folder reads, and `search` switched from synchronous filesystem walks and single-step row formatting to async Node `fs` batches (up to 64 `stat`s per subfolder segment) and event-loop-yielded row formatting so cancellation stops mid-walk and large trees stop freezing Pi. Measured on a generated 212,751-note tree (~100 short notes/folder) on Apple M5 Pro (18 cores, macOS 27.0.1 APFS, Node 24.22.1, official Pi 1.3.0, shared host load 27–30; 3 alternating runs each):
+Notes `list`, folder reads, and `search` switched from synchronous filesystem walks and single-step row formatting to async Node `fs` batches and event-loop-yielded row formatting so cancellation stops mid-walk and large trees stop freezing Pi. The measurements below used up to 64 concurrent `stat` calls per batch; the current [walk batch size](../src/note-inventory.ts) is 256. Measured on a generated 212,751-note tree (~100 short notes/folder) on Apple M5 Pro (18 cores, macOS 27.0.1 APFS, Node 24.22.1, official Pi 1.3.0, shared host load 27–30; 3 alternating runs each):
 
 | Call                      | Before total, ms     | Before CPU, ms       | Before longest pause | After total, ms      | After CPU, ms        | After longest pause |
 | ------------------------- | -------------------- | -------------------- | -------------------- | -------------------- | -------------------- | ------------------- |
