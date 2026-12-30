@@ -223,6 +223,29 @@ await test("R2-235 (L3-HE-03): carried root mission and priority corrections are
 	assert.ok(priorityRootHandoff.includes(fullConstraint), priorityRootHandoff);
 	assert.equal(priorityRootHandoff.split("entry root-constraint]").length - 1, 1);
 	assert.ok(priorityRootHandoff.includes("Check 9."), priorityRootHandoff);
+
+	// When a newer priority input consumes nearly all of recordAllowance, a tiny promoted root
+	// fragment must not replace the dedicated 1,000-char rootMission slot.
+	const headTag = "ROOT_HEAD keep staging DB";
+	const tailTag = "ROOT_TAIL_KEEP_DB";
+	const longRoot = `${headTag} ${"r".repeat(1_800)} ${tailTag}`;
+	const hugeNewerCorrection = `Never deploy. ${"p".repeat(3_590)}`;
+	const crowdedPriorityEntries: EntryLike[] = [
+		owner("root-slot", longRoot, "2026-12-29T18:00:00.000Z"),
+		owner("newer-corr", hugeNewerCorrection, "2026-12-29T18:00:00.500Z"),
+		...Array.from({ length: 10 }, (_, i) =>
+			owner(`c-${i}`, `Check ${i}.`, "2026-12-29T18:00:01.000Z"),
+		),
+		autoRollover("auto-crowded"),
+	];
+	const crowdedHandoff = recover(crowdedPriorityEntries, {
+		maxChars: 20_000,
+		registered: false,
+	}).handoff;
+	assert.ok(crowdedHandoff.includes(headTag), crowdedHandoff);
+	assert.ok(crowdedHandoff.includes(tailTag), crowdedHandoff);
+	assert.equal(crowdedHandoff.split("entry root-slot]").length - 1, 1);
+	assert.ok(crowdedHandoff.includes("Never deploy."), crowdedHandoff);
 });
 
 await test("R2-235 (L3-DS-04): newestThatFit does not admit a second record exceeding remaining carry allowance", () => {
