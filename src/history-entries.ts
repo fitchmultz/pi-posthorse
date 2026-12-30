@@ -6,6 +6,7 @@ import {
 	type EntryLike,
 	type HistoryHit,
 	type MessageLike,
+	type ProjectedEntry,
 	type WindowedEntry,
 } from "./contracts.ts";
 import { isWindow } from "./boundary.ts";
@@ -79,7 +80,20 @@ function messageBodyParts(message: MessageLike): readonly string[] {
 		assistantFailure(message),
 		mediaSummary(journalMedia(message.content)),
 		identity,
+		message.role === "toolResult" && message.isError === true ? "[error]" : "",
 	].filter((part) => part !== "");
+}
+function providerSummaryParts(value: unknown): readonly string[] {
+	if (!isRecord(value) || !isRecord(value.block) || value.block.type !== "compaction") {
+		return [];
+	}
+	const { content, encrypted_content: encrypted } = value.block;
+	if (typeof encrypted === "string" && encrypted !== "") {
+		return ["Provider summary: window (encrypted content)"];
+	}
+	return typeof content === "string" && content.trim() !== ""
+		? ["Provider summary: prefix", content.trim()]
+		: [];
 }
 function contentBodyParts(content: unknown): readonly string[] {
 	return [...contentTextParts(content), mediaSummary(journalMedia(content))].filter(
@@ -92,17 +106,15 @@ function entryBodyParts(entry: EntryLike): readonly string[] | undefined {
 			return messageBodyParts(entry.message ?? {});
 		case "compaction":
 		case "branch_summary": {
-			const summary = entry.summary ?? "";
-			return summary === "" ? [] : [summary];
+			return [entry.summary ?? "", ...providerSummaryParts(entry.providerSummary)].filter(
+				(part) => part !== "",
+			);
 		}
 		case "custom_message":
 			return contentBodyParts(entry.content);
 		case "custom": {
 			const answer = nestedAnswer(entry);
-			if (answer === undefined) {
-				return undefined;
-			}
-			return answer === "" ? [] : [answer];
+			return answer === undefined ? undefined : [answer];
 		}
 		case "context_edit":
 			return entry.replacement === undefined || entry.replacement === null
@@ -150,6 +162,17 @@ function echoPriority(entry: EntryLike): 0 | 1 {
 		? 1
 		: 0;
 }
+function hasRecoveryCall(message: MessageLike): boolean {
+	return (unknownArray(message.content) ?? []).some(isRecoveryCall);
+}
+export function mayProduceEcho(entry: EntryLike): boolean {
+	return (
+		echoPriority(entry) === 1 ||
+		(entry.type === "message" &&
+			entry.message?.role === "assistant" &&
+			hasRecoveryCall(entry.message))
+	);
+}
 function originalMatch(
 	item: WindowedEntry,
 	query: string,
@@ -158,7 +181,7 @@ function originalMatch(
 	if (item.entry.type !== "message" || message?.role !== "assistant") {
 		return { mixed: false };
 	}
-	if (!(unknownArray(message.content) ?? []).some(isRecoveryCall)) {
+	if (!hasRecoveryCall(message)) {
 		return { mixed: false };
 	}
 	const originals = ownAssistantText(message);
@@ -281,7 +304,7 @@ function windowedEntry(
 ): WindowedEntry | undefined {
 	const id = entry.id;
 	const text = `${label} ${parts.join("\n")}`;
-	if (id === undefined || id === "" || text === "") {
+	if (id === undefined || id === "") {
 		return undefined;
 	}
 	return {
@@ -331,12 +354,17 @@ export function windowProjection(): (entry: EntryLike) => HistoryState {
 export function* reverseWindowEntries(
 	entries: readonly EntryLike[],
 	include?: EntrySearch,
+	signal?: AbortSignal,
 ): Generator<WindowedEntry> {
 	// Preserve parent-relative window labels without normalizing the whole branch.
 	// ponytail: ancestry still scans metadata; a native window-aware iterator could remove that cost.
 	const project = windowProjection();
-	const windows = entries.map((entry) => ({ entry, state: project(entry) }));
+	const windows = entries.map((entry) => {
+		signal?.throwIfAborted();
+		return { entry, state: project(entry) };
+	});
 	for (let index = windows.length - 1; index >= 0; index--) {
+		signal?.throwIfAborted();
 		const item = windows[index];
 		if (item === undefined) {
 			continue;
@@ -355,16 +383,85 @@ export function* reverseWindowEntries(
 		}
 	}
 }
-export function seenText(message: MessageLike): string {
-	return [
-		textOf(message),
-		assistantFailure(message),
-		mediaSummary(journalMedia(message.content)),
-		message.summary,
-		message.command,
-		message.output,
-	]
-		.filter((part) => part !== undefined && part !== "")
-		.join("\n")
-		.toLowerCase();
+function normalizeVisibleMessage(message: MessageLike) {
+	const text = textOf(message);
+	const media = journalMedia(message.content);
+	return {
+		message,
+		text,
+		content: message.role === "system" ? contentText(message.content) : text,
+		failure: assistantFailure(message),
+		media: mediaSummary(media),
+	};
+}
+
+export type VisibilityTarget = {
+	readonly projected: ProjectedEntry;
+	readonly mediaId: string;
+	normalized?: ReturnType<typeof normalizeVisibleMessage>[];
+};
+
+function matchesVisibleMessage(
+	candidate: MessageLike | undefined,
+	normalized: ReturnType<typeof normalizeVisibleMessage>,
+): boolean {
+	const visible = normalized.message;
+	if (candidate === undefined || candidate.role !== visible.role) {
+		return false;
+	}
+	if (
+		candidate.role === "toolResult" &&
+		(toolIdentity(candidate.toolName) !== toolIdentity(visible.toolName) ||
+			candidate.namespace !== visible.namespace ||
+			candidate.toolCallId !== visible.toolCallId ||
+			(candidate.isError === true) !== (visible.isError === true))
+	) {
+		return false;
+	}
+	if (candidate.role === "bashExecution") {
+		return candidate.command === visible.command && candidate.output === visible.output;
+	}
+	return (
+		textOf(candidate) === normalized.text && assistantFailure(candidate) === normalized.failure
+	);
+}
+
+export function matchesVisibleContent(entry: EntryLike, target: VisibilityTarget): boolean {
+	const { sourceEntry, messages } = target.projected;
+	if (entry.type !== "context_edit" && entry.type !== sourceEntry.type) {
+		return false;
+	}
+	const content = entryContent(entry);
+	const media = mediaSummary(journalMedia(content));
+	target.normalized ??= messages.map(normalizeVisibleMessage);
+	return target.normalized.some((visible) => {
+		// MIME summaries don't identify bytes. Only the projected version owns the visible media.
+		if (media !== visible.media || (entry.id !== target.mediaId && media !== "")) {
+			return false;
+		}
+		switch (entry.type) {
+			case "context_edit":
+				return contentText(content) === visible.content;
+			case "message":
+				return matchesVisibleMessage(entry.message, visible);
+			case "custom_message":
+				return (
+					visible.message.role === "custom" &&
+					entry.customType === sourceEntry.customType &&
+					(visible.message.customType ?? entry.customType) === entry.customType &&
+					contentText(content) === visible.content
+				);
+			case "compaction":
+			case "branch_summary":
+				return (
+					visible.message.role ===
+						(entry.type === "compaction" ? "compactionSummary" : "branchSummary") &&
+					(entry.summary ?? "") === (visible.message.summary ?? "") &&
+					providerSummaryParts(entry.providerSummary).length === 0
+				);
+			case undefined:
+			default:
+				return false;
+		}
+	});
 }
