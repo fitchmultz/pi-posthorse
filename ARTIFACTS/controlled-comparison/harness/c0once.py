@@ -88,7 +88,9 @@ def cmd_grade(model_tag: str, run_names: list[str]) -> None:
                     and patch_file.read_text(errors=PATCH_ERRORS) == patch
                 ):
                     continue
-                stop.pop("once", None)
+                if "once" in stop:
+                    stop.pop("once")
+                    write_json_atomic(run_dir / "meta.json", meta)
                 result = c0.grade(once(task), patch, once_dir)
                 stop["once"] = {
                     key: result[key]

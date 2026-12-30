@@ -67,6 +67,13 @@ def enrich(row: Record, once_requested: bool) -> Record:
         once_requested and bool(once) and len(once) == len(kinds) and None not in once
     )
     effective_kinds = list(kinds)
+    official_finished_at = next(
+        (i for i, kind in enumerate(kinds) if kind == "finished"), None
+    )
+    own_at = next(
+        (i for i, kind in enumerate(effective_kinds) if kind != "provider-error"),
+        None,
+    )
     if row["graded_once"]:
         reference = number(row.get("reference_passed") or 0)
         official_stops = as_list(row.get("passed_at_stops") or [])
@@ -91,9 +98,61 @@ def enrich(row: Record, once_requested: bool) -> Record:
             passed_at_first_own_stop=None if own_at is None else once[own_at],
         )
     finished_first = row["first_own_stop_kind"] == "finished"
-    finished = "finished" in effective_kinds
+    effective_finished_at = next(
+        (i for i, kind in enumerate(effective_kinds) if kind == "finished"), None
+    )
+    finished = effective_finished_at is not None
+    minutes_to_finish = row.get("minutes_to_finish")
     spent_raw = row.get("spent_to_finish")
+    if row["graded_once"] and effective_finished_at != official_finished_at:
+        if effective_finished_at is None:
+            minutes_to_finish = None
+            spent_raw = None
+        else:
+            working_stops = as_list(row.get("working_minutes_at_stops") or [])
+            wall_stops = as_list(row.get("minutes_at_stops") or [])
+            spent_stops = as_list(row.get("spent_at_stops") or [])
+            if (
+                effective_finished_at < len(working_stops)
+                and working_stops[effective_finished_at] is not None
+            ):
+                minutes_to_finish = working_stops[effective_finished_at]
+            elif (
+                effective_finished_at == own_at
+                and row.get("minutes_to_first_own_stop") is not None
+            ):
+                minutes_to_finish = row["minutes_to_first_own_stop"]
+            elif (
+                effective_finished_at < len(wall_stops)
+                and wall_stops[effective_finished_at] is not None
+            ):
+                minutes_to_finish = wall_stops[effective_finished_at]
+            elif effective_finished_at == len(effective_kinds) - 1:
+                minutes_to_finish = row["working_minutes"]
+            else:
+                minutes_to_finish = None
+
+            if (
+                effective_finished_at < len(spent_stops)
+                and spent_stops[effective_finished_at] is not None
+            ):
+                spent_raw = spent_stops[effective_finished_at]
+            elif effective_finished_at == len(effective_kinds) - 1:
+                spent_raw = {
+                    "cost": row["cost"],
+                    "output_tokens": row["output_tokens"],
+                    "uncached_input_tokens": row["uncached_input_tokens"],
+                    "cache_read_tokens": row["cache_read_tokens"],
+                }
+            else:
+                spent_raw = None
+        row["minutes_to_finish"] = minutes_to_finish
+        row["spent_to_finish"] = spent_raw
     spent = as_record(spent_raw) if spent_raw is not None else {}
+    finished_at_end = (
+        effective_finished_at is not None
+        and effective_finished_at == len(effective_kinds) - 1
+    )
     return {
         **row,
         "finished": finished,
@@ -105,18 +164,34 @@ def enrich(row: Record, once_requested: bool) -> Record:
         "output_to_finish": spent.get("output_tokens"),
         # What the run used until it finished, or until it ended unfinished. The harness sends "Continue." to a
         # finished run when one expected failure keeps it below the reference count; that work is not counted.
-        "minutes_used": row["minutes_to_finish"]
-        if finished and row.get("minutes_to_finish") is not None
-        else row["working_minutes"],
-        "cost_used": spent["cost"] if finished and "cost" in spent else row["cost"],
-        "output_used": spent["output_tokens"]
-        if finished and "output_tokens" in spent
+        "minutes_used": minutes_to_finish if finished else row["working_minutes"],
+        "cost_used": (
+            spent["cost"]
+            if "cost" in spent
+            else (row["cost"] if finished_at_end else None)
+        )
+        if finished
+        else row["cost"],
+        "output_used": (
+            spent["output_tokens"]
+            if "output_tokens" in spent
+            else (row["output_tokens"] if finished_at_end else None)
+        )
+        if finished
         else row["output_tokens"],
-        "fresh_input_used": spent["uncached_input_tokens"]
-        if finished and "uncached_input_tokens" in spent
+        "fresh_input_used": (
+            spent["uncached_input_tokens"]
+            if "uncached_input_tokens" in spent
+            else (row["uncached_input_tokens"] if finished_at_end else None)
+        )
+        if finished
         else row["uncached_input_tokens"],
-        "cached_input_used": spent["cache_read_tokens"]
-        if finished and "cache_read_tokens" in spent
+        "cached_input_used": (
+            spent["cache_read_tokens"]
+            if "cache_read_tokens" in spent
+            else (row["cache_read_tokens"] if finished_at_end else None)
+        )
+        if finished
         else row["cache_read_tokens"],
     }
 

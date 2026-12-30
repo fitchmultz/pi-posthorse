@@ -399,6 +399,35 @@ class HarnessTests(unittest.TestCase):
             ):
                 stoplabels.join([out1, out2])
 
+            # Failure during key.jsonl publish rolls back items.jsonl so retry succeeds cleanly.
+            out3 = root / "round-3"
+            real_replace = os.replace
+
+            def fail_on_key(
+                src: str | os.PathLike[str], dst: str | os.PathLike[str]
+            ) -> None:
+                if Path(dst).name == "key.jsonl":
+                    raise OSError("injected key replace failure")
+                real_replace(src, dst)
+
+            with (
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(stop_row))),
+                mock.patch.object(os, "replace", side_effect=fail_on_key),
+                self.assertRaises(OSError),
+            ):
+                stoplabels.blind(out3, "z", [])
+            self.assertFalse((out3 / "items.jsonl").exists())
+            self.assertFalse((out3 / "key.jsonl").exists())
+            self.assertEqual(list(out3.glob(".*.tmp")), [])
+
+            with (
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(stop_row))),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                stoplabels.blind(out3, "z", [])
+            self.assertTrue((out3 / "items.jsonl").is_file())
+            self.assertTrue((out3 / "key.jsonl").is_file())
+
     def test_r2_027_and_r2_028_c0batch_sh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -426,7 +455,7 @@ class HarnessTests(unittest.TestCase):
             )
             self.assertEqual(bad_argc.returncode, 2)
 
-            # Relative LIST_FILE from another cwd, trailing whitespace, quotes, and apostrophes.
+            # Relative LIST_FILE from another cwd, trailing whitespace, quotes, and apostrophes (incl. O'Brien's).
             sub = root / "elsewhere"
             sub.mkdir()
             list_file = sub / "jobs.txt"
@@ -434,6 +463,9 @@ class HarnessTests(unittest.TestCase):
                 "# comment\n"
                 'lib1 A 0 --label "hello world"   \n'
                 "lib2 B 1 --label it's   \n"
+                "lib3 A 2 --label O'Brien's   \n"
+                "lib4 B 3 --label \"O'Brien's test\"   \n"
+                "lib5 A 4 --label 'quoted space'   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -449,6 +481,9 @@ class HarnessTests(unittest.TestCase):
                 [
                     "lib1|A|0|--label|hello world|",
                     "lib2|B|1|--label|it's|",
+                    "lib3|A|2|--label|O'Brien's|",
+                    "lib4|B|3|--label|O'Brien's test|",
+                    "lib5|A|4|--label|quoted space|",
                 ],
             )
             log_text = (root / "logs" / "c0batch.log").read_text()
@@ -527,19 +562,56 @@ class HarnessTests(unittest.TestCase):
                 (root / "results" / "model-x" / "end-condition.txt").is_file()
             )
 
-            # Verify R2-028 wait status propagation pattern in all five shell scripts.
-            for sh_name in (
-                "c0batch.sh",
-                "report.sh",
-                "setup_arms.sh",
-                "memguard.sh",
-                "memlimit.sh",
-            ):
-                content = (HARNESS_DIR / sh_name).read_text()
-                self.assertIn('wait "$child" || status=$?', content, sh_name)
-                self.assertIn(
-                    'if (( status != 0 )); then exit "$status"; fi', content, sh_name
-                )
+            # Label dirs x-1, x-2, x-10 are passed to stoplabels.py in numeric/version order.
+            for n in (1, 2, 10):
+                ldir = root / "labels" / f"x-{n}"
+                ldir.mkdir(parents=True)
+                _write_jsonl(ldir / "items.jsonl", [])
+                (ldir / "labels.tsv").write_text("")
+            order_log = root / "join-order.txt"
+            (hdir / "stoplabels.py").write_text(
+                "import sys\n"
+                f"open({str(order_log)!r}, 'w').write('\\n'.join(sys.argv[2:]) + '\\n')\n"
+            )
+            res_sorted = subprocess.run(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_sorted.returncode, 0, res_sorted.stderr)
+            self.assertEqual(
+                order_log.read_text().splitlines(),
+                ["labels/x-1/", "labels/x-2/", "labels/x-10/"],
+            )
+
+            # Rollback on SIGTERM right after mv results -> backup restores previous generation.
+            keep_marker = root / "results" / "model-x" / "keep.txt"
+            keep_marker.write_text("previous-gen")
+            fake_bin = root / "fake_bin"
+            real_mv = subprocess.run(
+                ["which", "mv"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            _make_executable(
+                fake_bin / "mv",
+                "#!/usr/bin/env bash\n"
+                f'{json.dumps(real_mv)} "$@"\n'
+                "rc=$?\n"
+                'if [[ "$*" == *"/backup" ]]; then kill -TERM "$PPID"; fi\n'
+                "exit $rc\n",
+            )
+            term_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+            res_term = subprocess.run(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                env=term_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_term.returncode, 0)
+            self.assertEqual(keep_marker.read_text(), "previous-gen")
 
     def test_r2_030_setup_arms_sh_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -568,8 +640,86 @@ class HarnessTests(unittest.TestCase):
                 (root / "agents" / "B" / "marker.txt").read_text(), "old-B"
             )
 
-            # Succeeding pi replaces both arms cleanly.
+            # Succeeding pi, but mv fails swapping B after A was already replaced -> both A and B rolled back.
             _make_executable(pi, "#!/usr/bin/env bash\nexit 0\n")
+            real_mv = subprocess.run(
+                ["which", "mv"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            fake_bin_fail_b = root / "fake_bin_fail_b"
+            _make_executable(
+                fake_bin_fail_b / "mv",
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"/B"*"/agents/B" && "$*" != *"backup-B"* ]]; then exit 1; fi\n'
+                f'exec {json.dumps(real_mv)} "$@"\n',
+            )
+            res_fail_b = subprocess.run(
+                ["bash", str(setup), "0.1.0"],
+                env={**os.environ, "PATH": f"{fake_bin_fail_b}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_fail_b.returncode, 0)
+            self.assertEqual(
+                (root / "agents" / "A" / "marker.txt").read_text(), "old-A"
+            )
+            self.assertEqual(
+                (root / "agents" / "B" / "marker.txt").read_text(), "old-B"
+            )
+
+            # SIGTERM arriving right after backing up A restores A cleanly from backup on disk.
+            fake_bin_term = root / "fake_bin_term"
+            _make_executable(
+                fake_bin_term / "mv",
+                "#!/usr/bin/env bash\n"
+                f'{json.dumps(real_mv)} "$@"\n'
+                "rc=$?\n"
+                'if [[ "$*" == *"/backup-A" ]]; then kill -TERM "$PPID"; fi\n'
+                "exit $rc\n",
+            )
+            res_term = subprocess.run(
+                ["bash", str(setup), "0.1.0"],
+                env={**os.environ, "PATH": f"{fake_bin_term}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_term.returncode, 0)
+            self.assertEqual(
+                (root / "agents" / "A" / "marker.txt").read_text(), "old-A"
+            )
+            self.assertEqual(
+                (root / "agents" / "B" / "marker.txt").read_text(), "old-B"
+            )
+
+            # If restore itself fails, backup directory is preserved (never rm -rf'd).
+            fake_bin_restore_fail = root / "fake_bin_restore_fail"
+            _make_executable(
+                fake_bin_restore_fail / "mv",
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"/B"*"/agents/B" && "$*" != *"backup-B"* ]]; then exit 1; fi\n'
+                'if [[ "$*" == *"backup-A"*"/agents/A" ]]; then exit 1; fi\n'
+                f'exec {json.dumps(real_mv)} "$@"\n',
+            )
+            res_rfail = subprocess.run(
+                ["bash", str(setup), "0.1.0"],
+                env={
+                    **os.environ,
+                    "PATH": f"{fake_bin_restore_fail}:{os.environ['PATH']}",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_rfail.returncode, 0)
+            preserved = list((root / "agents").glob(".setup.*/backup-A/marker.txt"))
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].read_text(), "old-A")
+            # Restore A manually for the clean-success check below.
+            (root / "agents" / "A").mkdir(exist_ok=True)
+            (root / "agents" / "A" / "marker.txt").write_text("old-A")
+
+            # Succeeding pi replaces both arms cleanly.
             ok = subprocess.run(
                 ["bash", str(setup), "0.1.0"], capture_output=True, check=False
             )
@@ -627,54 +777,161 @@ class HarnessTests(unittest.TestCase):
             self.assertIn("lib-A-r0-trial", text)
             self.assertNotIn("fake-B-r1-trial", text)
 
-    def test_r2_032_memlimit_sh_parsing_and_squeeze_logic(self) -> None:
-        # Exercise parse_memory_limit, normalize_docker_limit, leading-zero MEMLOW_MB,
-        # and verify memlimit.sh guards MEMLIMIT <= 2g and restores squeezed_id after one round.
-        script_text = (HARNESS_DIR / "memlimit.sh").read_text()
-        self.assertIn("10#$low", script_text)
-        self.assertIn("10#$bytes > squeeze_bytes", script_text)
-        self.assertIn('prev_squeezed_id="$squeezed_id"', script_text)
-        helper_test = subprocess.run(
-            [
-                "bash",
-                "-c",
-                """
-set -euo pipefail
-parse_memory_limit() {
-  local raw="$1" norm num unit mult
-  norm=$(printf '%s' "$raw" | tr '[:lower:]' '[:upper:]')
-  if [[ "$norm" =~ ^([0-9]+([.][0-9]+)?)(B|K|KB|KIB|M|MB|MIB|G|GB|GIB|T|TB|TIB)?$ ]]; then
-    num="${BASH_REMATCH[1]}"
-    unit="${BASH_REMATCH[3]:-B}"
-    case "$unit" in
-      B) mult=1 ;;
-      K|KB|KIB) mult=1024 ;;
-      M|MB|MIB) mult=$((1024 * 1024)) ;;
-      G|GB|GIB) mult=$((1024 * 1024 * 1024)) ;;
-      T|TB|TIB) mult=$((1024 * 1024 * 1024 * 1024)) ;;
-    esac
-    awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f\\n", n * m }'
-  else
-    return 2
-  fi
-}
-echo "$(parse_memory_limit 4GB)"
-echo "$(parse_memory_limit 4096B)"
-echo "$(parse_memory_limit 2g)"
-low="0800"
-available="0500"
-(( 10#$available < 10#$low )) && echo "base10-ok"
-""",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(helper_test.returncode, 0, helper_test.stderr)
-        self.assertEqual(
-            helper_test.stdout.splitlines(),
-            ["4294967296", "4096", "2147483648", "base10-ok"],
-        )
+    def test_r2_032_memlimit_and_memguard_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hdir = root / "harness"
+            hdir.mkdir()
+            memlimit = hdir / "memlimit.sh"
+            memlimit.write_text((HARNESS_DIR / "memlimit.sh").read_text())
+            memlimit.chmod(0o755)
+            memguard = hdir / "memguard.sh"
+            memguard.write_text((HARNESS_DIR / "memguard.sh").read_text())
+            memguard.chmod(0o755)
+
+            fake_bin = root / "bin"
+            _make_executable(fake_bin / "flock", "#!/usr/bin/env bash\nexit 0\n")
+            meminfo = root / "meminfo"
+            # 500 MB available (< 0800 MB leading-zero threshold).
+            meminfo.write_text("MemAvailable: 512000 kB\n")
+            cgroup_root = root / "cgroup"
+            c1_usage = cgroup_root / "docker-cid1.scope" / "memory.current"
+            c1_usage.parent.mkdir(parents=True)
+            # Container cid1 uses 3 GiB (> 2 GiB squeeze threshold) in every round.
+            c1_usage.write_text(str(3 * 1024 * 1024 * 1024) + "\n")
+
+            docker_log = root / "docker-updates.log"
+            state_file = root / "cid1-mem.txt"
+            state_file.write_text(str(4 * 1024 * 1024 * 1024) + "\n")
+            _make_executable(
+                fake_bin / "docker",
+                "#!/usr/bin/env bash\n"
+                'cmd="$1"; shift\n'
+                'if [[ "$cmd" == "ps" ]]; then\n'
+                '  echo "cid1"\n'
+                "  exit 0\n"
+                'elif [[ "$cmd" == "inspect" ]]; then\n'
+                '  if [[ "$*" == *"HostConfig.Memory"* ]]; then\n'
+                f'    echo "/c0-one $(cat {json.dumps(str(state_file))})"\n'
+                "  else\n"
+                '    echo "/c0-one"\n'
+                "  fi\n"
+                "  exit 0\n"
+                'elif [[ "$cmd" == "update" ]]; then\n'
+                f'  echo "$*" >> {json.dumps(str(docker_log))}\n'
+                '  if [[ "$*" == *"2g"* ]]; then\n'
+                f'    echo "{2 * 1024 * 1024 * 1024}" > {json.dumps(str(state_file))}\n'
+                '  elif [[ "$*" == *"4g"* ]]; then\n'
+                f'    echo "{4 * 1024 * 1024 * 1024}" > {json.dumps(str(state_file))}\n'
+                '  elif [[ "$*" == *"4096b"* ]]; then\n'
+                f'    echo "4096" > {json.dumps(str(state_file))}\n'
+                '  elif [[ "$*" == *"1g"* ]]; then\n'
+                f'    echo "{1024 * 1024 * 1024}" > {json.dumps(str(state_file))}\n'
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n",
+            )
+            rounds_file = root / "rounds.txt"
+            _make_executable(
+                fake_bin / "sleep",
+                "#!/usr/bin/env bash\n"
+                f"n=0; [[ -f {json.dumps(str(rounds_file))} ]] && read -r n < {json.dumps(str(rounds_file))}\n"
+                "n=$((n + 1))\n"
+                f'echo "$n" > {json.dumps(str(rounds_file))}\n'
+                'if (( n >= ${FAKE_SLEEP_MAX:-2} )); then exit "${FAKE_SLEEP_EXIT:-42}"; fi\n'
+                "exit 0\n",
+            )
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "MEMLIMIT_MEMINFO": str(meminfo),
+                "MEMLIMIT_CGROUP_ROOT": str(cgroup_root),
+                "MEMLIMIT_INTERVAL": "0",
+            }
+
+            # Case 1: MEMLIMIT=4GB + leading-zero MEMLOW_MB=0800 -> squeezes cid1 to 2g in round 1,
+            # then restores cid1 to 4g in round 2 even though cid1 remains the peak container!
+            res = subprocess.run(
+                ["bash", str(memlimit)],
+                env={
+                    **base_env,
+                    "MEMLIMIT": "4GB",
+                    "MEMLOW_MB": "0800",
+                    "FAKE_SLEEP_MAX": "2",
+                    "FAKE_SLEEP_EXIT": "23",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 23, res.stderr)
+            updates = docker_log.read_text().splitlines()
+            self.assertEqual(
+                updates,
+                [
+                    "--memory 2g --memory-swap 2g cid1",
+                    "--memory 4g --memory-swap 4g cid1",
+                ],
+            )
+
+            # Case 2: MEMLIMIT=4096B normalizes cleanly without numfmt suffix error.
+            docker_log.unlink()
+            rounds_file.unlink()
+            state_file.write_text("0\n")
+            res_b = subprocess.run(
+                ["bash", str(memlimit)],
+                env={
+                    **base_env,
+                    "MEMLIMIT": "4096B",
+                    "MEMLOW_MB": "0800",
+                    "FAKE_SLEEP_MAX": "1",
+                    "FAKE_SLEEP_EXIT": "42",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_b.returncode, 42, res_b.stderr)
+            self.assertEqual(
+                docker_log.read_text().splitlines(),
+                ["--memory 4096b --memory-swap 4096b cid1"],
+            )
+
+            # Case 3: MEMLIMIT=1g (<= 2g) never squeezes/raises container memory limit to 2g.
+            docker_log.unlink()
+            rounds_file.unlink()
+            state_file.write_text(str(1024 * 1024 * 1024) + "\n")
+            res_low = subprocess.run(
+                ["bash", str(memlimit)],
+                env={
+                    **base_env,
+                    "MEMLIMIT": "1g",
+                    "MEMLOW_MB": "0800",
+                    "FAKE_SLEEP_MAX": "2",
+                    "FAKE_SLEEP_EXIT": "42",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_low.returncode, 42, res_low.stderr)
+            self.assertFalse(docker_log.exists())
+
+            # Case 4: memguard.sh propagates nonzero child exit code cleanly (R2-028).
+            rounds_file.unlink()
+            res_guard = subprocess.run(
+                ["bash", str(memguard)],
+                env={
+                    **base_env,
+                    "FAKE_SLEEP_MAX": "1",
+                    "FAKE_SLEEP_EXIT": "19",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_guard.returncode, 19, res_guard.stderr)
 
     def test_r2_033_c0run_sh_fd3_and_warning_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -910,6 +1167,15 @@ available="0500"
                 "pytest -W ignore::DeprecationWarning -rx tests", "tests"
             )
         )
+        self.assertTrue(
+            c0rules.whole_suite("pytest tests;\npytest tests/foo.py", "tests")
+        )
+        self.assertTrue(
+            c0rules.whole_suite("pytest tests/foo.py;\npytest tests", "tests")
+        )
+        self.assertTrue(c0rules.whole_suite("cd . && pytest", "tests"))
+        self.assertFalse(c0rules.whole_suite("cd tests && cd . && pytest", "tests"))
+        self.assertFalse(c0rules.whole_suite("cd tests && cd repo && pytest", "tests"))
         self.assertFalse(c0rules.whole_suite("pytest 2>&1 -k foo", "tests"))
         self.assertFalse(c0rules.whole_suite("pytest > out.txt tests/a.py", "tests"))
         self.assertFalse(c0rules.whole_suite("pytest -kfoo", "tests"))
@@ -1146,6 +1412,72 @@ available="0500"
         self.assertFalse(enriched["quit"])
         self.assertEqual(enriched["cost_used"], 3.5)
         self.assertEqual(enriched["minutes_used"], 12.0)
+
+        # --once moving completion from stop 2 (15 min / $4.50) to stop 0 (5 min / $1.20) uses stop 0 elapsed/spend.
+        earlier_finish_row: table.Record = {
+            **base_row,
+            "stop_kinds": ["agent", "agent", "finished"],
+            "agent_stops": 2,
+            "first_own_stop_kind": "agent",
+            "passed": 100,
+            "passed_at_stops": [50, 75, 100],
+            "passed_once_at_stops": [100, 100, 100],
+            "minutes_to_first_own_stop": 5.0,
+            "minutes_to_finish": 15.0,
+            "working_minutes": 15.0,
+            "working_minutes_at_stops": [5.0, 10.0, 15.0],
+            "spent_to_finish": {
+                "cost": 4.5,
+                "output_tokens": 900,
+                "uncached_input_tokens": 300,
+                "cache_read_tokens": 2000,
+            },
+            "spent_at_stops": [
+                {
+                    "cost": 1.2,
+                    "output_tokens": 200,
+                    "uncached_input_tokens": 80,
+                    "cache_read_tokens": 400,
+                },
+                {
+                    "cost": 2.8,
+                    "output_tokens": 500,
+                    "uncached_input_tokens": 180,
+                    "cache_read_tokens": 1100,
+                },
+                {
+                    "cost": 4.5,
+                    "output_tokens": 900,
+                    "uncached_input_tokens": 300,
+                    "cache_read_tokens": 2000,
+                },
+            ],
+            "cost": 4.5,
+            "output_tokens": 900,
+            "uncached_input_tokens": 300,
+            "cache_read_tokens": 2000,
+        }
+        once_early = c0summary.enrich(earlier_finish_row, once_requested=True)
+        self.assertTrue(once_early["finished"])
+        self.assertTrue(once_early["finished_first"])
+        self.assertFalse(once_early["quit"])
+        self.assertEqual(once_early["minutes_to_finish"], 5.0)
+        self.assertEqual(once_early["minutes_used"], 5.0)
+        self.assertEqual(once_early["cost_to_finish"], 1.2)
+        self.assertEqual(once_early["cost_used"], 1.2)
+        self.assertEqual(once_early["output_used"], 200)
+
+        # Legacy runs.jsonl without spent_at_stops still uses stop 0 elapsed time and never reports stop 2 spend.
+        legacy_early = {
+            k: v
+            for k, v in earlier_finish_row.items()
+            if k not in ("working_minutes_at_stops", "spent_at_stops")
+        }
+        once_legacy = c0summary.enrich(legacy_early, once_requested=True)
+        self.assertEqual(once_legacy["minutes_to_finish"], 5.0)
+        self.assertEqual(once_legacy["minutes_used"], 5.0)
+        self.assertIsNone(once_legacy["cost_to_finish"])
+        self.assertIsNone(once_legacy["cost_used"])
 
         # Length mismatch disables graded_once.
         mismatch = {**base_row, "passed_once_at_stops": [100, 100]}
@@ -1496,7 +1828,8 @@ available="0500"
             ):
                 c0once.cmd_check("networkx")
 
-            # cmd_grade invalidates stale stop["once"] when patch.diff differs.
+            # cmd_grade persists removal of stale stop["once"] BEFORE patch.diff write,
+            # so interruption after patch.diff write still re-grades on retry.
             run_dir = runs / "m1" / "networkx-A-r0"
             _write_json(
                 run_dir / "meta.json",
@@ -1517,6 +1850,27 @@ available="0500"
             once_dir = run_dir / "grade" / "stop-0.once"
             once_dir.mkdir(parents=True)
             (once_dir / "patch.diff").write_text("old-patch")
+
+            def interrupt_after_patch_write(
+                _task: c0.Task, patch: str, out_dir: Path
+            ) -> dict[str, object]:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "patch.diff").write_text(patch)
+                raise KeyboardInterrupt
+
+            with (
+                mock.patch.object(c0, "RUNS", runs),
+                mock.patch.object(c0, "CACHE", cache),
+                mock.patch.object(c0, "run_patch", return_value=("new-patch", [])),
+                mock.patch.object(c0, "grade", side_effect=interrupt_after_patch_write),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                c0once.cmd_grade("m1", ["networkx-A-r0"])
+            self.assertEqual((once_dir / "patch.diff").read_text(), "new-patch")
+            interrupted_meta = json.loads((run_dir / "meta.json").read_text())
+            self.assertNotIn("once", interrupted_meta["stops"][0])
+
+            # Retry re-grades instead of skipping even though patch.diff already matches.
             with (
                 mock.patch.object(c0, "RUNS", runs),
                 mock.patch.object(c0, "CACHE", cache),
@@ -1568,16 +1922,32 @@ available="0500"
                 )
             )
 
-        # rpc_lines checks exited.is_set() at loop top even when pipe stays readable.
+        # rpc_lines drains already-buffered final events even after exited is set (never drops agent_settled).
         r_fd, w_fd = os.pipe()
         try:
-            os.write(w_fd, b"line1\nline2\n")
+            settled = b'{"type":"agent_settled"}\n'
+            os.write(w_fd, settled)
+            os.close(w_fd)
+            w_fd = -1
             exited = threading.Event()
             exited.set()
-            self.assertEqual(list(c0open.rpc_lines(r_fd, exited)), [])
+            self.assertEqual(
+                list(c0open.rpc_lines(r_fd, exited)), [b'{"type":"agent_settled"}']
+            )
         finally:
             os.close(r_fd)
-            os.close(w_fd)
+            if w_fd != -1:
+                os.close(w_fd)
+
+        # rpc_lines exits promptly without hanging when a silent worker keeps stdout open after exited is set.
+        r_fd2, w_fd2 = os.pipe()
+        try:
+            exited2 = threading.Event()
+            exited2.set()
+            self.assertEqual(list(c0open.rpc_lines(r_fd2, exited2)), [])
+        finally:
+            os.close(r_fd2)
+            os.close(w_fd2)
 
         # invocation marks stopReason == "length" and unexpected nonzero pi_exit as failed.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1634,9 +2004,14 @@ available="0500"
             self.assertEqual(res2["exit"], 1)
 
     def test_r2_045_and_r2_046_c0_hardening(self) -> None:
-        self.assertEqual(
-            c0.sanitize_container_name("c0-foo/bar:baz@1"), "c0-foo-bar-baz-1"
-        )
+        # Distinct labels that collapse under character substitution get distinct container names.
+        name_plus = c0.sanitize_container_name("c0-m-lib-A-r0-a+b")
+        name_dash = c0.sanitize_container_name("c0-m-lib-A-r0-a-b")
+        self.assertNotEqual(name_plus, name_dash)
+        self.assertTrue(name_plus.startswith("c0-"))
+        self.assertTrue(name_dash.startswith("c0-"))
+        self.assertRegex(name_plus, r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runs = root / "c0runs"
@@ -1659,30 +2034,127 @@ available="0500"
             }
             _write_json(cache / "lib" / "task.json", task)
 
-            # R2-046: grade checks explicit patch_apply_exit_code.txt even when stdout says "error:".
-            grade_out = root / "grade_out"
+            # R2-046: execute generated eval.sh in a real git repo for both valid and broken patches.
+            eval_repo = root / "eval_repo"
+            eval_repo.mkdir()
+            subprocess.run(["git", "-C", str(eval_repo), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(eval_repo), "config", "user.name", "t"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(eval_repo), "config", "user.email", "t@t"], check=True
+            )
+            (eval_repo / "x.py").write_text("x = 1\n")
+            subprocess.run(["git", "-C", str(eval_repo), "add", "x.py"], check=True)
+            subprocess.run(
+                ["git", "-C", str(eval_repo), "commit", "-q", "-m", "base"], check=True
+            )
+            (eval_repo / "x.py").write_text("x = 2\n")
+            good_patch = subprocess.run(
+                ["git", "-C", str(eval_repo), "diff"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            subprocess.run(
+                ["git", "-C", str(eval_repo), "checkout", "--", "x.py"], check=True
+            )
+            fake_venv_bin = eval_repo / ".venv" / "bin"
+            fake_venv_bin.mkdir(parents=True)
+            (fake_venv_bin / "activate").write_text(
+                f'export PATH="{fake_venv_bin}:$PATH"\n'
+            )
+            _make_executable(fake_venv_bin / "uv", "#!/usr/bin/env bash\nexit 0\n")
+            _make_executable(
+                fake_venv_bin / "pytest",
+                "#!/usr/bin/env bash\n"
+                'echo "pytest error: harmless message"\n'
+                'printf \'{"tests":[{"nodeid":"t1","call":{"outcome":"passed"}}]}\\n\' > report.json\n',
+            )
 
-            def fake_docker_run(
+            real_run = subprocess.run
+
+            def exec_generated_eval(
                 cmd: list[str], **_kwargs: object
             ) -> subprocess.CompletedProcess[str]:
-                (grade_out / "patch_apply_exit_code.txt").write_text("0\n")
-                _write_json(
-                    grade_out / "report.json",
-                    {"tests": [{"nodeid": "t1", "call": {"outcome": "passed"}}]},
+                out_dir = Path(
+                    next(a.split(":/out")[0] for a in cmd if a.endswith(":/out"))
                 )
-                return subprocess.CompletedProcess(
-                    cmd, 0, stdout="pytest error: harmless message\n"
+                real_run(
+                    ["git", "-C", str(eval_repo), "checkout", "--", "x.py"], check=True
+                )
+                script_text = (
+                    (out_dir / "eval.sh")
+                    .read_text()
+                    .replace("/patch.diff", str(out_dir / "patch.diff"))
+                    .replace("/out/", f"{out_dir}/")
+                    .replace("chmod -R a+rwX /out", f"chmod -R a+rwX {out_dir}")
+                )
+                local_eval = out_dir / "local_eval.sh"
+                local_eval.write_text(script_text)
+                return real_run(
+                    ["bash", str(local_eval)],
+                    cwd=eval_repo,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    check=False,
                 )
 
             with (
-                mock.patch.object(subprocess, "run", side_effect=fake_docker_run),
+                mock.patch.object(subprocess, "run", side_effect=exec_generated_eval),
                 mock.patch.object(c0, "official_test_ids", return_value=["t1"]),
             ):
-                graded = c0.grade(task, "diff --git a/x b/x\n", grade_out)
-            self.assertTrue(graded["patch_applied"])
-            self.assertIn(
-                "patch_apply_exit_code.txt", (grade_out / "eval.sh").read_text()
-            )
+                graded_ok = c0.grade(task, good_patch, root / "grade_ok")
+                graded_bad = c0.grade(
+                    task,
+                    "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-nope\n+y\n",
+                    root / "grade_bad",
+                )
+            self.assertTrue(graded_ok["patch_applied"])
+            self.assertFalse(graded_bad["patch_applied"])
+
+            # R2-046: build_workspace failure before container creation must NOT docker rm another job's container.
+            (cache / "lib" / "repo").mkdir(parents=True)
+            (cache / "lib" / "repo" / "a.py").write_text("x = 1\n")
+            (cache / "lib" / "venv").mkdir(parents=True)
+            (cache / "lib" / "tracked").write_text("a.py\0")
+            bw_run = runs / "m1" / "bw-test"
+            rm_calls: list[tuple[object, ...]] = []
+
+            def fake_sh(
+                *a: str | Path | int,
+                capture: bool = False,
+                check: bool = True,
+                cwd: Path | None = None,
+                stdin: str | None = None,
+                errors: str | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                if len(a) >= 2 and a[0] == "docker" and a[1] == "run":
+                    raise subprocess.CalledProcessError(125, ["docker", "run"])
+                if len(a) >= 2 and a[0] == "docker" and a[1] == "rm":
+                    rm_calls.append(a)
+                    return subprocess.CompletedProcess([], 0, stdout="")
+                if len(a) >= 1 and a[0] == "cp":
+                    src_p, dst_p = Path(str(a[-2])), Path(str(a[-1]))
+                    c0.shutil.copytree(src_p, dst_p)
+                    return subprocess.CompletedProcess([], 0, stdout="")
+                return cc.sh(
+                    *a,
+                    capture=capture,
+                    check=check,
+                    cwd=cwd,
+                    stdin=stdin,
+                    errors=errors,
+                )
+
+            with (
+                mock.patch.object(c0, "CACHE", cache),
+                mock.patch.object(c0, "sh", side_effect=fake_sh),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                c0.build_workspace(bw_run, "lib", "c0-other-live")
+            self.assertEqual(rm_calls, [])
 
             # R2-046: library_copies invokes docker exec find without bash -c.
             run_dir = runs / "m1" / "lib-A-r0"
@@ -1754,7 +2226,7 @@ available="0500"
             score_data = json.loads((run_dir / "score.json").read_text())
             self.assertEqual(score_data["final"]["passed"], 0)
 
-            # R2-045: cmd_regrade pops stop["once"], handles missing patch.diff & existing .during-run.
+            # R2-045: cmd_regrade invalidates score.json BEFORE publishing stop 0, so mid-run interrupt never leaves stale score.json.
             _write_json(
                 run_dir / "meta.json",
                 {
@@ -1769,12 +2241,47 @@ available="0500"
                             "tests": 1,
                             "share": 0.0,
                             "once": {"passed": 1},
-                        }
+                        },
+                        {
+                            "index": 1,
+                            "commit": "c1",
+                            "passed": 0,
+                            "tests": 1,
+                            "share": 0.0,
+                        },
                     ],
                 },
             )
+            _write_json(run_dir / "score.json", {"final": {"passed": 999}})
             (run_dir / "grade" / "stop-0").mkdir(parents=True)
             (run_dir / "grade" / "stop-0.during-run").mkdir(parents=True)
+            (run_dir / "grade" / "stop-1").mkdir(parents=True)
+
+            def fail_on_stop1(
+                _task: c0.Task, _patch: str, out: Path, _timeout: int = 900
+            ) -> dict[str, object]:
+                if out.name == "stop-1":
+                    raise KeyboardInterrupt
+                return fake_score_grade(_task, _patch, out, _timeout)
+
+            with (
+                mock.patch.object(c0, "RUNS", runs),
+                mock.patch.object(c0, "CACHE", cache),
+                mock.patch.object(c0, "run_patch", return_value=("diff", [])),
+                mock.patch.object(c0, "grade", side_effect=fail_on_stop1),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                c0.cmd_regrade(
+                    c0.argparse.Namespace(
+                        model_tag="m1", runs=["lib-A-r0"], why="fix patch"
+                    )
+                )
+            self.assertFalse((run_dir / "score.json").exists())
+            partial_meta = json.loads((run_dir / "meta.json").read_text())
+            self.assertNotIn("once", partial_meta["stops"][0])
+            self.assertIn("graded_during_run", partial_meta["stops"][0])
+
+            # Retry completes stop 1 cleanly with stale score.json still gone.
             with (
                 mock.patch.object(c0, "RUNS", runs),
                 mock.patch.object(c0, "CACHE", cache),
@@ -1788,8 +2295,8 @@ available="0500"
                     )
                 )
             regraded_meta = json.loads((run_dir / "meta.json").read_text())
-            self.assertNotIn("once", regraded_meta["stops"][0])
-            self.assertIn("graded_during_run", regraded_meta["stops"][0])
+            self.assertIn("graded_during_run", regraded_meta["stops"][1])
+            self.assertFalse((run_dir / "score.json").exists())
 
             # R2-045: cmd_recover_stop passes -n 1 and rejects stat -c %W == "0" / "-".
             _write_json(
@@ -1897,19 +2404,64 @@ available="0500"
                 with self.assertRaises(SystemExit):
                     cc.cmd_predictions(cc.argparse.Namespace(model_tag="m1"))
 
-                # saved_count ignores unlogged empty diff, counts non-empty diff and logged empty diff.
+                # Execute generated bin/save script in a real git repo and verify atomic temp+mv & saved_count.
                 ws = root / "ws"
-                (ws / "patches").mkdir(parents=True)
-                (ws / ".harness").mkdir(parents=True)
-                (ws / "patches" / "1.diff").write_text("")  # unlogged empty -> 0
-                (ws / "patches" / "2.diff").write_text("diff\n")  # non-empty -> 1
-                (ws / "patches" / "3.diff").write_text("")  # logged empty -> 1
-                (ws / ".harness" / "saves.tsv").write_text(
-                    "\n2026-01-01T00:00:00Z\t3\t0\n"
+                repo1 = ws / "repos" / "1"
+                repo1.mkdir(parents=True)
+                subprocess.run(["git", "-C", str(repo1), "init", "-q"], check=True)
+                subprocess.run(
+                    ["git", "-C", str(repo1), "config", "user.name", "t"], check=True
                 )
-                self.assertEqual(cc.saved_count(ws, 3), 2)
-                self.assertIn("mktemp", cc.SAVE)
-                self.assertIn("mv -f", cc.SAVE)
+                subprocess.run(
+                    ["git", "-C", str(repo1), "config", "user.email", "t@t"], check=True
+                )
+                (repo1 / "a.py").write_text("v = 1\n")
+                subprocess.run(["git", "-C", str(repo1), "add", "a.py"], check=True)
+                subprocess.run(
+                    ["git", "-C", str(repo1), "commit", "-q", "-m", "base"], check=True
+                )
+                base_sha = subprocess.run(
+                    ["git", "-C", str(repo1), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                save_bin = ws / "bin" / "save"
+                _make_executable(
+                    save_bin,
+                    cc.SAVE.format(
+                        cases=f"  1) baseline={base_sha} ;;\n  2) baseline=0000000000000000000000000000000000000000 ;;",
+                        count=2,
+                    ),
+                )
+                (repo1 / "a.py").write_text("v = 2\n")
+                ok_save = subprocess.run(
+                    [str(save_bin), "1"], capture_output=True, text=True, check=False
+                )
+                self.assertEqual(ok_save.returncode, 0, ok_save.stderr)
+                self.assertIn("v = 2", (ws / "patches" / "1.diff").read_text())
+                self.assertEqual(list((ws / "patches").glob(".*.diff.*")), [])
+
+                # Failing bin/save (bad baseline) cleans up temp file and preserves existing patch.
+                repo2 = ws / "repos" / "2"
+                repo2.mkdir(parents=True)
+                subprocess.run(["git", "-C", str(repo2), "init", "-q"], check=True)
+                (ws / "patches" / "2.diff").write_text("existing-patch\n")
+                bad_save = subprocess.run(
+                    [str(save_bin), "2"], capture_output=True, text=True, check=False
+                )
+                self.assertNotEqual(bad_save.returncode, 0)
+                self.assertEqual(
+                    (ws / "patches" / "2.diff").read_text(), "existing-patch\n"
+                )
+                self.assertEqual(list((ws / "patches").glob(".*.diff.*")), [])
+
+                # saved_count ignores unlogged empty diff, counts non-empty diff and logged empty diff.
+                (ws / "patches" / "3.diff").write_text("")  # unlogged empty -> 0
+                (ws / "patches" / "4.diff").write_text("")  # logged empty -> 1
+                with (ws / ".harness" / "saves.tsv").open("a") as handle:
+                    handle.write("\n2026-01-01T00:00:00Z\t4\t0\n")
+                self.assertEqual(cc.saved_count(ws, 4), 3)
 
     def test_r2_048_table_fixes(self) -> None:
         # patch_paths captures both a/ and b/ on renames.

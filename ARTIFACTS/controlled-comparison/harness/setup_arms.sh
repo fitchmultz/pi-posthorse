@@ -10,20 +10,32 @@ pi="$root/pi-official/node_modules/.bin/pi"
 mkdir -p "$root/agents"
 staging=$(mktemp -d "$root/agents/.setup.XXXXXXXX")
 child=
-moved_arms=()
+committed=0
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  if (( ${#moved_arms[@]} > 0 )); then
-    for arm in "${moved_arms[@]}"; do
-      rm -rf -- "$root/agents/$arm"
+  local restore_failed=0
+  if (( ! committed )); then
+    for arm in A B; do
       if [[ -e "$staging/backup-$arm" ]]; then
-        mv -- "$staging/backup-$arm" "$root/agents/$arm" 2>/dev/null || true
+        if [[ -e "$root/agents/$arm" ]] && ! rm -rf -- "$root/agents/$arm"; then
+          restore_failed=1
+          continue
+        fi
+        if ! mv -- "$staging/backup-$arm" "$root/agents/$arm"; then
+          restore_failed=1
+        fi
+      elif [[ ! -e "$staging/$arm" && -e "$root/agents/$arm" ]]; then
+        mv -- "$root/agents/$arm" "$staging/$arm" 2>/dev/null || true
       fi
     done
+  fi
+  if (( restore_failed )); then
+    echo "setup_arms.sh: rollback failed; backup preserved in $staging" >&2
+    return
   fi
   rm -rf -- "$staging"
 }
@@ -51,7 +63,6 @@ for arm in A B; do
   if [[ -e "$root/agents/$arm" ]]; then
     mv -- "$root/agents/$arm" "$staging/backup-$arm"
   fi
-  moved_arms+=("$arm")
   mv -- "$staging/$arm" "$root/agents/$arm"
 done
-moved_arms=()
+committed=1

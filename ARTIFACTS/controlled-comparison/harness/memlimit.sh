@@ -77,9 +77,12 @@ set -m
   log "memlimit started, $limit per container, squeeze below $low MB available"
   squeezed_id=""
   squeeze_bytes=$((2 * 1024 * 1024 * 1024))
+  meminfo="${MEMLIMIT_MEMINFO:-/proc/meminfo}"
+  cgroup_root="${MEMLIMIT_CGROUP_ROOT:-/sys/fs/cgroup/system.slice}"
+  interval="${MEMLIMIT_INTERVAL:-10}"
   while true; do
     if ! ids=$(docker ps -q --no-trunc --filter name=^c0-); then
-      sleep 10
+      sleep "$interval"
       continue
     fi
     prev_squeezed_id=""
@@ -93,12 +96,12 @@ set -m
       fi
     fi
     peak_id=""
-    available=$(awk '$1=="MemAvailable:"{print int($2/1024)}' /proc/meminfo)
+    available=$(awk '$1=="MemAvailable:"{print int($2/1024)}' "$meminfo")
     if (( 10#$bytes > squeeze_bytes )) && [[ "$available" =~ ^[0-9]+$ ]] && (( 10#$available < 10#$low )); then
       peak=$squeeze_bytes
       while IFS= read -r id; do
         [[ -n "$id" && "$id" != "$prev_squeezed_id" ]] || continue
-        usage="/sys/fs/cgroup/system.slice/docker-$id.scope/memory.current"
+        usage="$cgroup_root/docker-$id.scope/memory.current"
         [[ -r "$usage" ]] || continue
         read -r current < "$usage" || continue
         [[ "$current" =~ ^[0-9]+$ ]] || continue
@@ -128,7 +131,7 @@ set -m
         log "could not set 2g on $peak_id"
       fi
     fi
-    sleep 10
+    sleep "$interval"
   done
 ) &
 child=$!

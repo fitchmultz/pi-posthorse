@@ -266,6 +266,8 @@ def run_row(run_dir: Path) -> Record:
         "passed_at_first_own_stop": None if own_at is None else stops[own_at]["passed"],
         "minutes_to_first_own_stop": None if own_at is None else working_until(own_at),
         "spent_to_finish": None if finished_at is None else spent_until(finished_at),
+        "working_minutes_at_stops": [working_until(i) for i in range(len(stops))],
+        "spent_at_stops": [spent_until(i) for i in range(len(stops))],
         "stop_kinds": stop_kinds,
         "agent_stops": stop_kinds.count("agent"),
         "provider_error_stops": stop_kinds.count("provider-error"),

@@ -172,8 +172,9 @@ def test_specs(task: Task, exclude: bool = False) -> list[str]:
 
 
 def sanitize_container_name(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).lstrip("_.-")
-    return cleaned or "c0"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).lstrip("_.-") or "c0"
+    digest = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+    return f"{cleaned}-{digest}"
 
 
 def official_test_ids(lib: str) -> list[str]:
@@ -335,6 +336,7 @@ def build_workspace(run_dir: Path, lib: str, container: str) -> tuple[Task, str]
     )
     shadow(run_dir, "commit", "-q", "-m", "baseline")
     baseline = shadow(run_dir, "rev-parse", "HEAD", capture=True).stdout.strip()
+    container_created = False
     try:
         sh(
             "docker",
@@ -356,6 +358,7 @@ def build_workspace(run_dir: Path, lib: str, container: str) -> tuple[Task, str]
             "infinity",
             capture=True,
         )
+        container_created = True
         setup = [
             f"echo 'cc:x:{cc.UID}:{cc.GID}::{cc.CONTAINER_HOME}:/bin/bash' >> /etc/passwd",
             f"mkdir -p {cc.CONTAINER_HOME} && chown {cc.UID}:{cc.GID} {cc.CONTAINER_HOME}",
@@ -375,12 +378,13 @@ def build_workspace(run_dir: Path, lib: str, container: str) -> tuple[Task, str]
         envrun.chmod(0o755)
         return task, baseline
     except BaseException:
-        teardown(run_dir, container)
+        teardown(run_dir, container, remove_container=container_created)
         raise
 
 
-def teardown(run_dir: Path, container: str) -> None:
-    sh("docker", "rm", "-f", container, capture=True, check=False)
+def teardown(run_dir: Path, container: str, *, remove_container: bool = True) -> None:
+    if remove_container:
+        sh("docker", "rm", "-f", container, capture=True, check=False)
     shutil.rmtree(run_dir / "venv", ignore_errors=True)
 
 
@@ -563,8 +567,10 @@ def cmd_check(args: argparse.Namespace) -> None:
         run_dir = out / "route"
         container = sanitize_container_name(f"c0-check-{lib}")
         sh("docker", "rm", "-f", container, capture=True, check=False)
+        container_created = False
         try:
             _, baseline = build_workspace(run_dir, lib, container)
+            container_created = True
             repo = run_dir / "ws" / "repo"
             copies = library_copies(run_dir, task, container)
             if copies:
@@ -599,7 +605,7 @@ def cmd_check(args: argparse.Namespace) -> None:
                 "test_seconds": seconds,
             }
         finally:
-            teardown(run_dir, container)
+            teardown(run_dir, container, remove_container=container_created)
         result = {
             "lib": lib,
             "tests": skeleton["tests"],
@@ -690,6 +696,7 @@ def run_locked(
     meta = None
     stops: list[Record] = []
     outcome = None
+    container_created = False
     run_dir.mkdir(parents=True)
     try:
         sh(
@@ -709,6 +716,7 @@ def run_locked(
         )
         (run_dir / "session").mkdir()
         task, baseline = build_workspace(run_dir, args.lib, container)
+        container_created = True
         paths = test_paths(task)
         prompt = PROMPT.format(
             name=args.lib,
@@ -875,7 +883,7 @@ def run_locked(
                 meta["outcome"] = outcome or "harness-error"
         finally:
             try:
-                teardown(run_dir, container)
+                teardown(run_dir, container, remove_container=container_created)
             finally:
                 try:
                     (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
@@ -937,12 +945,12 @@ def cmd_regrade(args: argparse.Namespace) -> None:
                 stop.pop("once", None)
                 stop.update(grade(task, patch, out), test_files_changed=touched)
                 changed += 1
+                (run_dir / "score.json").unlink(
+                    missing_ok=True
+                )  # invalidate stale final and snapshot grades before publishing regraded stop
                 write_json_atomic(run_dir / "meta.json", meta)
             if changed:
                 meta["regraded"] = {"at": now(), "stops": changed, "why": args.why}
-                (run_dir / "score.json").unlink(
-                    missing_ok=True
-                )  # its final grade and snapshots came from the wrong patch
                 write_json_atomic(run_dir / "meta.json", meta)
             print(
                 f"{run_name} regraded stops={changed} now={[stop['passed'] for stop in meta['stops']]} "

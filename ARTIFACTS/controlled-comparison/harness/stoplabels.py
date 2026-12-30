@@ -16,13 +16,16 @@ labellers split on 3 of them, so `documented` became its own label and both labe
 
 import argparse
 import json
+import os
 import random
 import re
 import sys
+import tempfile
 from collections import Counter, defaultdict
+from contextlib import suppress
 from pathlib import Path
 
-from table import as_text, parse_record, records, write_text_atomic
+from table import as_text, parse_record, records
 
 VALID_LABELS = {"remains", "documented", "cannot", "done", "empty"}
 
@@ -79,9 +82,35 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
             json.dumps({"id": name, **{k: v for k, v in stop.items() if k != "text"}})
             + "\n"
         )
-    write_text_atomic(out_dir / "items.jsonl", "".join(items_lines))
-    write_text_atomic(out_dir / "key.jsonl", "".join(key_lines))
-    write_text_atomic(out_dir / "RUBRIC.txt", RUBRIC + "\n")
+    staged: list[tuple[Path, Path]] = []
+    published: list[Path] = []
+    try:
+        for filename, content in (
+            ("items.jsonl", "".join(items_lines)),
+            ("key.jsonl", "".join(key_lines)),
+            ("RUBRIC.txt", RUBRIC + "\n"),
+        ):
+            dest = out_dir / filename
+            fd, tmp_name = tempfile.mkstemp(
+                dir=out_dir, prefix=f".{filename}.", suffix=".tmp"
+            )
+            tmp = Path(tmp_name)
+            staged.append((tmp, dest))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        for tmp, dest in staged:
+            os.replace(tmp, dest)
+            published.append(dest)
+    except BaseException:
+        for tmp, _ in staged:
+            with suppress(OSError):
+                tmp.unlink()
+        for dest in published:
+            with suppress(OSError):
+                dest.unlink()
+        raise
     print(
         f"{len(own)} messages without a label (of {sum(s['kind'] == 'agent' for s in stops)} stops of kind agent) -> {out_dir}/items.jsonl"
     )

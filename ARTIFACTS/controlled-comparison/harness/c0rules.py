@@ -80,7 +80,7 @@ VALUE_OPTIONS = {
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 PYTHON_BIN = re.compile(r"(^|/)python3?(\.\d+)?$")
 REDIR_OP = re.compile(r"^(?:[<>]+|>&|&>>?|<>)$")
-SEG_SEP = re.compile(r"^(?:[;|&]+|\n+)$")
+SEG_SEP = re.compile(r"^[;&|\n]+$")
 
 
 def _tokenize_shell(command: str) -> list[str]:
@@ -123,16 +123,21 @@ def _split_segments(tokens: list[str]) -> list[list[str]]:
 
 
 def _cd_target(cwd: str, target: str) -> str:
-    cleaned = target.strip("/")
-    if not cleaned or cleaned in (".", "repo", "testbed"):
+    if not target:
+        return ""
+    if target in ("/testbed", "/testbed/"):
         return ""
     if target.startswith("/testbed/"):
-        cleaned = target.removeprefix("/testbed/").strip("/")
-        cwd = ""
-    elif cleaned.startswith("repo/"):
-        cleaned = cleaned.removeprefix("repo/").strip("/")
-        cwd = ""
-    combined = posixpath.normpath(posixpath.join(cwd, cleaned))
+        rel = posixpath.normpath(target.removeprefix("/testbed/").strip("/"))
+        return "" if rel == "." else rel
+    if target.startswith("/"):
+        return posixpath.normpath(target)
+    if not cwd and target.rstrip("/") == "repo":
+        return ""
+    if not cwd and target.startswith("repo/"):
+        rel = posixpath.normpath(target.removeprefix("repo/").strip("/"))
+        return "" if rel == "." else rel
+    combined = posixpath.normpath(posixpath.join(cwd, target))
     return "" if combined == "." else combined
 
 

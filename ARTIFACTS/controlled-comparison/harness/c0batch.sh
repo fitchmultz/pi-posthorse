@@ -53,13 +53,66 @@ status=0
   echo "batch $list_arg started $(date -u +%FT%TZ) with $parallel side by side"
   if [[ -s "$jobs_file" ]]; then
     xargs -0 -P "$parallel" -n 1 python3 -c '
-import os, shlex, sys
+import os, sys
+
+def split_manifest_line(line: str) -> list[str]:
+    args: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch.isspace():
+            if in_token:
+                args.append("".join(buf))
+                buf = []
+                in_token = False
+            i += 1
+        elif ch == "\"":
+            end = i + 1
+            parts: list[str] = []
+            closed = False
+            while end < n:
+                c = line[end]
+                if c == "\\" and end + 1 < n and line[end + 1] in ("\"", "\\"):
+                    parts.append(line[end + 1])
+                    end += 2
+                elif c == "\"":
+                    closed = True
+                    end += 1
+                    break
+                else:
+                    parts.append(c)
+                    end += 1
+            if closed:
+                buf.extend(parts)
+                in_token = True
+                i = end
+            else:
+                buf.append(ch)
+                in_token = True
+                i += 1
+        elif ch == "\x27" and (not in_token or (buf and buf[-1] == "=")):
+            end = line.find("\x27", i + 1)
+            if end != -1 and (end + 1 == n or line[end + 1].isspace()):
+                buf.append(line[i + 1 : end])
+                in_token = True
+                i = end + 1
+            else:
+                buf.append(ch)
+                in_token = True
+                i += 1
+        else:
+            buf.append(ch)
+            in_token = True
+            i += 1
+    if in_token:
+        args.append("".join(buf))
+    return args
+
 c0run, line = sys.argv[1], sys.argv[2]
-try:
-    args = shlex.split(line)
-except ValueError:
-    args = line.split()
-os.execvp("bash", ["bash", c0run, *args])
+os.execvp("bash", ["bash", c0run, *split_manifest_line(line)])
 ' "$here/c0run.sh" < "$jobs_file" 2>&1 &
     child=$!
     wait "$child" || status=$?

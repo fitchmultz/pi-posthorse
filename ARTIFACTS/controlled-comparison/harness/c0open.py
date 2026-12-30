@@ -27,6 +27,7 @@ from table import Record, is_record, parse_record
 
 QUIET_SECONDS = 5  # a finished job or child reaches the session within about a second; this is the margin
 SHUTDOWN_SECONDS = 60
+DRAIN_SECONDS = 0.5
 DIALOGS = {"select", "confirm", "input", "editor"}
 UNFINISHED_JOB = ("starting", "running")
 
@@ -53,9 +54,15 @@ def alive(pattern: str) -> bool:
 def rpc_lines(fd: int, exited: threading.Event) -> Iterator[bytes]:
     """Drain Pi's final events without waiting for a worker that inherited stdout."""
     pending = bytearray()
-    while not exited.is_set():
-        if not select.select([fd], [], [], 0.25)[0]:
-            if exited.is_set():
+    drain_deadline: float | None = None
+    while True:
+        if exited.is_set() and drain_deadline is None:
+            drain_deadline = time.monotonic() + DRAIN_SECONDS
+        timeout = 0.0 if drain_deadline is not None else 0.25
+        if not select.select([fd], [], [], timeout)[0]:
+            if drain_deadline is not None:
+                if pending:
+                    yield bytes(pending)
                 return
             continue
         chunk = os.read(fd, 65536)
@@ -67,6 +74,10 @@ def rpc_lines(fd: int, exited: threading.Event) -> Iterator[bytes]:
         *lines, pending = pending.split(b"\n")
         for line in lines:
             yield bytes(line)
+        if drain_deadline is not None and time.monotonic() >= drain_deadline:
+            if pending:
+                yield bytes(pending)
+            return
 
 
 def read_json(path: Path) -> Record | None:

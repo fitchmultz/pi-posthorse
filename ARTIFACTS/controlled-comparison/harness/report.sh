@@ -23,15 +23,25 @@ out="$staging/report"
 backup="$staging/backup"
 mkdir "$out"
 child=
-moved_old=0
+committed=0
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  if (( moved_old )) && [[ -e "$backup" && ! -e "$results" ]]; then
-    mv -- "$backup" "$results" 2>/dev/null || true
+  local restore_failed=0
+  if (( ! committed )) && [[ -e "$backup" ]]; then
+    if [[ -e "$results" ]] && ! rm -rf -- "$results"; then
+      restore_failed=1
+    fi
+    if (( ! restore_failed )) && ! mv -- "$backup" "$results"; then
+      restore_failed=1
+    fi
+  fi
+  if (( restore_failed )); then
+    echo "report.sh: rollback failed; backup preserved in $staging" >&2
+    return
   fi
   rm -rf -- "$staging"
 }
@@ -111,15 +121,9 @@ if (( status != 0 )); then exit "$status"; fi
 
 if [[ -e "$results" ]]; then
   mv -- "$results" "$backup"
-  moved_old=1
 fi
-if ! mv -- "$out" "$results"; then
-  if (( moved_old )) && [[ -e "$backup" && ! -e "$results" ]]; then
-    mv -- "$backup" "$results" || true
-  fi
-  exit 1
-fi
-moved_old=0
+mv -- "$out" "$results"
+committed=1
 for file in "$results"/*; do
   [[ -f "$file" ]] || continue
   size=$(wc -c < "$file")
