@@ -21,6 +21,7 @@ import {
 	type PosthorseHostKind,
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
+import { codePointBoundary } from "../text-boundaries.ts";
 import {
 	durableBudget,
 	durableToolStatus,
@@ -28,6 +29,7 @@ import {
 	isProviderSummaryRequest,
 	resolveAgentCompaction,
 	resolveAgentModel,
+	resolveContextWindow,
 	resolveDurableModels,
 	withDefaultCompactionReserve,
 	type DurableBudget,
@@ -36,7 +38,7 @@ import {
 	type ProviderSummaryRequest,
 } from "./host.ts";
 import { analyzeDurableRichContext } from "./recovery-context.ts";
-import { compareNoteIndexEntries, formatBytes } from "./tool-support.ts";
+import { compareNoteIndexEntries, formatBytes, messageText } from "./tool-support.ts";
 import type {
 	DurableMessage,
 	NoteIndexEntry,
@@ -81,25 +83,31 @@ export type RecoveryComposition = {
 	readonly historyAvailable: boolean;
 };
 
-function messageText(content: string | readonly unknown[]): string {
-	if (typeof content === "string") {
-		return content;
+const RECOVERY_DIRECTIVE =
+	"This record preserves inputs and touched state, not current progress. Restore relevant notes and verify live state before continuing stateful or external work.";
+
+const GENERATED_RECOVERY_PREFIXES = [
+	`${AUTO_HANDOFF_PREFIX}\n${RECOVERY_DIRECTIVE}`,
+	`${AUTO_HANDOFF_PREFIX}\n\nRecovery tools:\n`,
+	`${AUTO_HANDOFF_PREFIX}\nThe previous window may already have finished its work.`,
+	`${AUTO_HANDOFF_PREFIX}\nContext rolled over after entry `,
+] as const;
+
+function sliceWithinBudget(text: string, maxChars: number): string {
+	if (text.length <= maxChars) {
+		return text;
 	}
-	return content
-		.flatMap((part) =>
-			isRecord(part) && part.type === "text" && typeof part.text === "string"
-				? [part.text]
-				: [],
-		)
-		.join("\n");
+	if (maxChars <= 0) {
+		return "";
+	}
+	return text.slice(0, codePointBoundary(text, maxChars));
 }
 
 function isSyntheticWrapperText(text: string): boolean {
 	const trimmed = text.trimStart();
 	return (
-		trimmed === AUTO_HANDOFF_PREFIX ||
-		trimmed.startsWith(`${AUTO_HANDOFF_PREFIX}\n`) ||
-		stripDurableSummaryEnvelope(trimmed).wrapped
+		stripDurableSummaryEnvelope(trimmed).wrapped ||
+		GENERATED_RECOVERY_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
 	);
 }
 
@@ -207,7 +215,12 @@ function clipInputPreview(text: string): string {
 	const budget = Math.max(0, MAX_RECOVERY_RECORD_CHARS - marker.length);
 	const headLen = Math.ceil(budget / 2);
 	const tailLen = budget - headLen;
-	return `${normalized.slice(0, headLen)}${marker}${normalized.slice(normalized.length - tailLen)}`;
+	const headEnd = codePointBoundary(normalized, headLen);
+	let tailStart = normalized.length - tailLen;
+	if (tailStart < normalized.length && codePointBoundary(normalized, tailStart) < tailStart) {
+		tailStart += 1;
+	}
+	return `${normalized.slice(0, headEnd)}${marker}${normalized.slice(tailStart)}`;
 }
 
 function extractOwnerInputs(
@@ -284,12 +297,13 @@ function formatNoteLines(notesIndex: Readonly<NotesIndexState> | undefined): rea
 			continue;
 		}
 		const line = `- ${entry.path} (v${entry.version}, ${formatBytes(entry.bytes)})`;
-		const remainingCount = sorted.length - index;
-		const moreLine = `- (+${pluralCount(remainingCount, "more note")})`;
+		const remainingAfter = sorted.length - lines.length - 1;
+		const moreLine =
+			remainingAfter > 0 ? `- (+${pluralCount(remainingAfter, "more note")})` : "";
 		const separator = lines.length > 0 ? 1 : 0;
-		const reserveMore = index + 1 < sorted.length ? 1 + moreLine.length : 0;
+		const reserveMore = remainingAfter > 0 ? 1 + moreLine.length : 0;
 		if (usedChars + separator + line.length + reserveMore > MAX_RECOVERY_RECORD_CHARS) {
-			break;
+			continue;
 		}
 		lines.push(line);
 		usedChars += separator + line.length;
@@ -326,9 +340,12 @@ function fitInputsWithinBudget(
 	historyAvailable: boolean,
 ): string {
 	if (inputs.length === 0) {
-		return header.length <= maxChars ? header : header.slice(0, maxChars);
+		return sliceWithinBudget(header, maxChars);
 	}
-	const kept: string[] = [];
+	const sectionPrefix = `${header}\n\nRecent owner inputs (oldest first):\n`;
+	const prefixLen = sectionPrefix.length;
+	const keptReversed: string[] = [];
+	let keptChars = 0;
 	let omitted = 0;
 	for (let index = inputs.length - 1; index >= 0; index--) {
 		const item = inputs[index];
@@ -336,22 +353,23 @@ function fitInputsWithinBudget(
 			continue;
 		}
 		const line = `${index + 1}. ${item}`;
-		const candidate = [line, ...kept];
-		const omissionLine = index > 0 ? [omissionLineFor(index, historyAvailable)] : [];
-		const assembled = `${header}\n\nRecent owner inputs (oldest first):\n${[...omissionLine, ...candidate].join("\n")}`;
-		if (assembled.length > maxChars) {
+		const nextKeptChars = keptReversed.length === 0 ? line.length : line.length + 1 + keptChars;
+		const omissionChars = index > 0 ? omissionLineFor(index, historyAvailable).length + 1 : 0;
+		if (prefixLen + omissionChars + nextKeptChars > maxChars) {
 			omitted = index + 1;
 			break;
 		}
-		kept.unshift(line);
+		keptReversed.push(line);
+		keptChars = nextKeptChars;
 	}
-	if (kept.length === 0) {
+	if (keptReversed.length === 0) {
 		const fallback = `${header}\n\n${omissionLineFor(inputs.length, historyAvailable)}`;
-		return fallback.length <= maxChars ? fallback : fallback.slice(0, maxChars);
+		return sliceWithinBudget(fallback, maxChars);
 	}
+	keptReversed.reverse();
 	const prefix = omitted > 0 ? [omissionLineFor(omitted, historyAvailable)] : [];
-	const body = `${header}\n\nRecent owner inputs (oldest first):\n${[...prefix, ...kept].join("\n")}`;
-	return body.length <= maxChars ? body : body.slice(0, maxChars);
+	const body = `${sectionPrefix}${[...prefix, ...keptReversed].join("\n")}`;
+	return sliceWithinBudget(body, maxChars);
 }
 
 function notesPointer(name: string, status: DurableToolStatus | undefined): string {
@@ -361,8 +379,6 @@ function notesPointer(name: string, status: DurableToolStatus | undefined): stri
 const MAX_WORKING_SET_CHARS = 1_200;
 const MAX_TOOL_OUTCOMES_CHARS = 1_500;
 const MAX_RICH_CONTEXT_RESERVE = 2_800;
-const RECOVERY_DIRECTIVE =
-	"This record preserves inputs and touched state, not current progress. Restore relevant notes and verify live state before continuing stateful or external work.";
 
 function appendSection(base: string, section: string | undefined, maxChars: number): string {
 	if (section === undefined || section === "" || base.length + 2 + section.length > maxChars) {
@@ -400,6 +416,7 @@ function packWithErrorFloor(
 function packWorkingSetAndOutcomes(
 	rich: ReturnType<typeof analyzeDurableRichContext>,
 	remaining: number,
+	errorFloor: number,
 ): readonly string[] {
 	if (remaining <= 2 || (!rich.hasFiles && !rich.hasOutcomes)) {
 		return [];
@@ -415,11 +432,6 @@ function packWorkingSetAndOutcomes(
 	if (wsCost + outCost <= remaining) {
 		return [fullWs, fullOut].filter((value): value is string => value !== undefined);
 	}
-	const fullErrors =
-		rich.toolErrors > 0
-			? rich.packErrorOutcomes(Math.min(MAX_TOOL_OUTCOMES_CHARS, remaining - 2))
-			: undefined;
-	const errorFloor = sectionCost(fullErrors);
 	const half = Math.floor(remaining / 2);
 	if (outCost <= half) {
 		const wsBudget = Math.min(MAX_WORKING_SET_CHARS, Math.max(0, remaining - outCost - 2));
@@ -452,7 +464,11 @@ function packRichSections(
 		sections.push(rich.scopeLine);
 		used += sectionCost(rich.scopeLine);
 	}
-	for (const section of packWorkingSetAndOutcomes(rich, Math.max(0, budgetChars - used))) {
+	for (const section of packWorkingSetAndOutcomes(
+		rich,
+		Math.max(0, budgetChars - used),
+		errorFloor,
+	)) {
 		const cost = sectionCost(section);
 		if (used + cost <= budgetChars) {
 			sections.push(section);
@@ -466,13 +482,18 @@ function appendRichContext(
 	base: string,
 	rich: ReturnType<typeof analyzeDurableRichContext>,
 	maxChars: number,
+	precomputed?: { readonly budgetChars: number; readonly sections: readonly string[] },
 ): string {
 	let output = base;
-	const { sections } = packRichSections(rich, Math.max(0, maxChars - output.length));
+	const available = Math.max(0, maxChars - output.length);
+	const sections =
+		precomputed !== undefined && precomputed.budgetChars === available
+			? precomputed.sections
+			: packRichSections(rich, available).sections;
 	for (const section of sections) {
 		output = appendSection(output, section, maxChars);
 	}
-	return output.length <= maxChars ? output : output.slice(0, maxChars);
+	return sliceWithinBudget(output, maxChars);
 }
 
 /**
@@ -508,14 +529,17 @@ export function buildDurableRecoveryRecord(input: DurableRecoveryBuildInput): st
 	const rich = analyzeDurableRichContext(input.messages, input.entries, inputs.length);
 	const remainingAfterHeader = Math.max(0, maxChars - header.length);
 	const maxReserve = Math.min(MAX_RICH_CONTEXT_RESERVE, Math.floor(remainingAfterHeader / 3));
-	const contextReserve = packRichSections(rich, maxReserve).totalChars;
+	const reservedRich = packRichSections(rich, maxReserve);
 	const withInputs = fitInputsWithinBudget(
 		header,
 		inputs,
-		Math.max(header.length, maxChars - contextReserve),
+		Math.max(header.length, maxChars - reservedRich.totalChars),
 		input.historyAvailable ?? true,
 	);
-	return appendRichContext(withInputs, rich, maxChars);
+	return appendRichContext(withInputs, rich, maxChars, {
+		budgetChars: maxReserve,
+		sections: reservedRich.sections,
+	});
 }
 
 function historyPointerFor(
@@ -609,7 +633,7 @@ export async function loadNotesIndexSnapshot(
 	}
 }
 
-export async function loadPostCutEditEntries(
+async function loadPostCutEditEntries(
 	api: HookApi,
 	firstKept: Parameters<CompactionHooks["beforeCompact"]>[0]["firstKept"],
 	context: PosthorseContext,
@@ -666,7 +690,7 @@ export async function resolveRecoveryComposition(
 		),
 		primitives.DEFAULT_COMPACTION_POLICY?.reserveTokens,
 	);
-	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const contextWindow = resolveContextWindow(peer, model);
 	const budget = durableBudget(compaction, contextWindow);
 	const notesToolStatus = durableToolStatus(agent, negotiated.notesToolName);
 	const history = historyPointerFor(negotiated, agent);

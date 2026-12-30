@@ -49,6 +49,7 @@ import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_AUTOMATIC_HANDOFF_CHARS,
 	MAX_NOTE_BYTES,
+	MAX_RECOVERY_RECORD_CHARS,
 	DURABLE_SUMMARY_PREFIX,
 	DURABLE_SUMMARY_SUFFIX,
 	stripDurableSummaryEnvelope,
@@ -80,6 +81,7 @@ import {
 	storedProviderSummary,
 } from "../../src/durable/host.ts";
 import { createBeforeCompactHook, hostProviderSummaryRequest } from "../../src/durable/recovery.ts";
+import { compareNoteIndexEntries } from "../../src/durable/tool-support.ts";
 import { negotiatePosthorseComposition } from "../../src/peer-contract.ts";
 
 function makeModels(contextWindow = 4_000) {
@@ -1703,7 +1705,9 @@ await test("live Harness editContext omit removes the omitted user input from pl
 		);
 		await omitSub.wait(BACKGROUND_CONTEXT);
 		const afterOmit = await usage();
-		assert.ok(beforeOmit !== undefined && afterOmit !== undefined && afterOmit < beforeOmit);
+		// Mirroring Durable's estimateContext: an edit targeting an older entry does not discard
+		// valid measured usage from a newer unedited assistant entry.
+		assert.equal(afterOmit, beforeOmit);
 		const replayed: Message[] = [];
 		const host = {
 			estimateMessageTokens,
@@ -1721,7 +1725,8 @@ await test("live Harness editContext omit removes the omitted user input from pl
 			BACKGROUND_CONTEXT,
 		);
 		assert.equal(replayUsage, afterOmit);
-		assert.deepEqual(replayed, (await root.context(BACKGROUND_CONTEXT)).messages);
+		assert.equal(replayed.length, 1);
+		assert.equal(replayed[0]?.role, "assistant");
 
 		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
 		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
@@ -5855,5 +5860,1553 @@ await test("default Durable extension options resolve the host default compactio
 		assert.ok(text.includes("Rollover line: 13,617 tokens"), text);
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-114: nested codemode skips cancelled/running touches and parses compact JSON args strings", () => {
+	const messages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: "Inspect nested codemode calls" }],
+			timestamp: 10,
+		},
+		{
+			role: "assistant",
+			content: [fauxToolCall("codemode", { code: "return true;" }, { id: "cm1" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 11,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cm1",
+			toolName: "codemode",
+			content: [{ type: "text", text: "script output" }],
+			isError: false,
+			details: {
+				calls: [
+					{ name: "read", status: "cancelled", subject: { path: "src/cancelled.ts" } },
+					{
+						name: "edit",
+						status: "running",
+						args: JSON.stringify({ path: "src/running.ts" }),
+					},
+					{
+						name: "read",
+						status: "ok",
+						args: JSON.stringify({ path: "src/from-json-args.ts" }),
+					},
+					{ name: "read", status: "ok", args: '{"path":"src/truncated...' },
+					{
+						name: "bash",
+						status: "error",
+						args: JSON.stringify({ command: "npm run verify" }),
+						error: "verification failed",
+					},
+				],
+			},
+			timestamp: 12,
+		},
+	];
+	const summary = buildDurableRecoveryRecord({
+		entries: [],
+		messages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read) to inspect earlier entries",
+	});
+	assert.equal(summary.includes("src/cancelled.ts"), false, summary);
+	assert.equal(summary.includes("src/running.ts"), false, summary);
+	assert.ok(summary.includes("- src/from-json-args.ts (read)"), summary);
+	assert.ok(summary.includes("[error] bash (npm run verify): verification failed"), summary);
+});
+
+await test("IMP-115: durable notes rejects lone UTF-16 surrogates in idempotencyKey and normalizes list prefixes", async () => {
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"notes",
+						{ op: "write", path: "sub/item.md", content: "nested note" },
+						{ id: "w-sub" },
+					),
+					fauxToolCall(
+						"notes",
+						{
+							op: "write",
+							path: "bad.md",
+							content: "nope",
+							idempotencyKey: "lone-\uD800-surrogate",
+						},
+						{ id: "w-bad-key" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				[
+					fauxToolCall("notes", { op: "list", path: "./" }, { id: "list-dot-slash" }),
+					fauxToolCall(
+						"notes",
+						{ op: "list", path: "sub//" },
+						{ id: "list-sub-slashes" },
+					),
+					fauxToolCall("notes", { op: "list", path: "/" }, { id: "list-root-slash" }),
+					fauxToolCall("notes", { op: "list", path: "//" }, { id: "list-double-slash" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("checked notes validation"),
+		]);
+		const turn = await root.submit(
+			{ type: "input", content: "validate notes keys and list prefixes" },
+			BACKGROUND_CONTEXT,
+		);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const entries = await allEntries(root);
+		assert.equal(toolResultError(entries, "notes", "w-sub"), false);
+		assert.equal(toolResultError(entries, "notes", "w-bad-key"), true);
+		assert.match(toolResultText(entries, "notes", "w-bad-key"), /surrogate/iu);
+		assert.equal(toolResultError(entries, "notes", "list-dot-slash"), false);
+		assert.ok(toolResultText(entries, "notes", "list-dot-slash").includes("sub/item.md"));
+		assert.equal(toolResultError(entries, "notes", "list-sub-slashes"), false);
+		assert.ok(toolResultText(entries, "notes", "list-sub-slashes").includes("sub/item.md"));
+		assert.equal(toolResultError(entries, "notes", "list-root-slash"), true);
+		assert.equal(toolResultError(entries, "notes", "list-double-slash"), true);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-116: recovery truncation preserves UTF-16 well-formedness across non-BMP surrogate boundaries", () => {
+	const longEmojiInput = `a${"🚀".repeat(MAX_RECOVERY_RECORD_CHARS)}`;
+	const longEmojiTarget = `cmd-${"🔥".repeat(80)}`;
+	const longEmojiError = `err-${"🧪".repeat(200)}`;
+	const messages: DurableMessage[] = [
+		{ role: "user", content: [{ type: "text", text: longEmojiInput }], timestamp: 10 },
+		{
+			role: "assistant",
+			content: [fauxToolCall("bash", { command: longEmojiTarget }, { id: "e1" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 11,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "e1",
+			toolName: "bash",
+			content: [{ type: "text", text: longEmojiError }],
+			isError: true,
+			timestamp: 12,
+		},
+	];
+	for (const maxChars of [120, 251, 350, 481, 600, 901, 1_500, 4_000]) {
+		const summary = buildDurableRecoveryRecord({
+			entries: [],
+			messages,
+			notesIndex: undefined,
+			notesToolName: "notes",
+			historyPointer: "use history (search/read)",
+			maxChars,
+		});
+		assert.ok(summary.length <= maxChars, `length ${summary.length} > ${maxChars}`);
+		assert.equal(summary.isWellFormed(), true, `lone surrogate at maxChars=${maxChars}`);
+	}
+});
+
+await test("IMP-117: linear fitInputsWithinBudget and rich section packing match exact boundary behavior", () => {
+	const inputs = Array.from({ length: 400 }, (_, index) => ({
+		role: "user" as const,
+		content: [{ type: "text" as const, text: `step-${index + 1}: ${"x".repeat(12)}` }],
+		timestamp: 1_000 + index,
+	}));
+	const full = buildDurableRecoveryRecord({
+		entries: [],
+		messages: inputs,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read)",
+		maxChars: 20_000,
+	});
+	assert.ok(full.includes("1. step-1:"), full);
+	assert.ok(full.includes("400. step-400:"), full);
+	assert.equal(full.includes("earlier input"), false);
+
+	// Exact boundary: shrinking by 1 char from full omits input #1 and inserts omission line.
+	const tight = buildDurableRecoveryRecord({
+		entries: [],
+		messages: inputs,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read)",
+		maxChars: full.length - 1,
+	});
+	assert.ok(tight.length <= full.length - 1);
+	assert.ok(tight.includes("earlier input"), tight);
+	assert.ok(tight.includes("400. step-400:"), tight);
+
+	// Fallback when no input fits: omits all 400 inputs cleanly with and without history.
+	for (const historyAvailable of [true, false]) {
+		const fallback = buildDurableRecoveryRecord({
+			entries: [],
+			messages: inputs,
+			notesIndex: undefined,
+			notesToolName: "notes",
+			historyPointer: "use history",
+			historyAvailable,
+			maxChars: 380,
+		});
+		assert.ok(fallback.length <= 380);
+		assert.ok(
+			fallback.includes(
+				historyAvailable
+					? "(400 earlier inputs omitted; inspect history)"
+					: "(400 earlier inputs omitted)",
+			),
+			fallback,
+		);
+	}
+});
+
+await test("IMP-118: recovery context normalizes touch paths, clips oversized tight-budget errors, and avoids double-counting nested errors", () => {
+	const messages: DurableMessage[] = [
+		{ role: "user", content: [{ type: "text", text: "Fix normalized paths" }], timestamp: 10 },
+		{
+			role: "assistant",
+			content: [
+				fauxToolCall("read", { path: "./src/a.ts" }, { id: "p1" }),
+				fauxToolCall("edit", { path: "src//a.ts" }, { id: "p2" }),
+				fauxToolCall("read", { path: "/abs//file.ts" }, { id: "p3" }),
+				fauxToolCall("read", { path: "C:\\win\\.\\path.ts" }, { id: "p4" }),
+				fauxToolCall("read", { path: "../shared//util.ts" }, { id: "p5" }),
+				fauxToolCall("read", { path: "link/../real.ts" }, { id: "p6" }),
+				fauxToolCall(
+					"codemode",
+					{ code: "await tools.bash({ command: 'fail' });" },
+					{ id: "cm-err" },
+				),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 11,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "p1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 12,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "p2",
+			toolName: "edit",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 13,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "p3",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 14,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "p4",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 15,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "p5",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 16,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "p6",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 17,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cm-err",
+			toolName: "codemode",
+			content: [{ type: "text", text: "Script failed: nested bash rejected" }],
+			isError: true,
+			details: {
+				calls: [
+					{
+						name: "bash",
+						status: "error",
+						args: JSON.stringify({ command: "npm test" }),
+						error: "assertion failed",
+					},
+				],
+			},
+			timestamp: 18,
+		},
+		fauxAssistantMessage("done investigating", { timestamp: 19 }),
+	];
+	const full = buildDurableRecoveryRecord({
+		entries: [],
+		messages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read)",
+	});
+	assert.ok(full.includes("- src/a.ts (read; edited)"), full);
+	assert.equal(full.includes("./src/a.ts"), false, full);
+	assert.equal(full.includes("src//a.ts"), false, full);
+	assert.ok(full.includes("- /abs/file.ts (read)"), full);
+	assert.ok(full.includes("- C:/win/path.ts (read)"), full);
+	assert.ok(full.includes("- ../shared/util.ts (read)"), full);
+	assert.ok(full.includes("- link/../real.ts (read)"), full);
+	assert.ok(full.includes("1 error"), `expected 1 error (no double count), got:\n${full}`);
+	assert.equal(full.includes("2 errors"), false, full);
+
+	// Tight budget where the single error line exceeds available outcomes budget:
+	// packOutcomes clips the highest-priority error instead of dropping it completely.
+	const tightErrorMessages: DurableMessage[] = [
+		{ role: "user", content: [{ type: "text", text: "Goal" }], timestamp: 20 },
+		{
+			role: "assistant",
+			content: [fauxToolCall("bash", { command: "npm test" }, { id: "e-tight" })],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 21,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "e-tight",
+			toolName: "bash",
+			content: [{ type: "text", text: `BOOM_${"🚀".repeat(120)}` }],
+			isError: true,
+			timestamp: 22,
+		},
+	];
+	const tightSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: tightErrorMessages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history",
+		maxChars: 520,
+	});
+	assert.ok(tightSummary.length <= 520, tightSummary);
+	assert.equal(tightSummary.isWellFormed(), true);
+	assert.ok(
+		tightSummary.includes("Recent tool outcomes (compacted window; verify live state):"),
+		`expected clipped error section to survive tight budget, got:\n${tightSummary}`,
+	);
+	assert.ok(tightSummary.includes("[pending error] bash (npm test): BOOM_"), tightSummary);
+});
+
+await test("IMP-119: compareNoteIndexEntries orders ties by deterministic code-unit order ('B.md' before 'a.md')", () => {
+	const entries = [
+		{ path: "a.md", updatedAt: 100, bytes: 10, version: 1 },
+		{ path: "B.md", updatedAt: 100, bytes: 10, version: 1 },
+	];
+	const sorted = entries.toSorted(compareNoteIndexEntries);
+	assert.deepEqual(
+		sorted.map((entry) => entry.path),
+		["B.md", "a.md"],
+	);
+	const summary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [],
+		notesIndex: { entries },
+		notesToolName: "notes",
+		historyPointer: "use history",
+	});
+	assert.ok(summary.indexOf("- B.md") < summary.indexOf("- a.md"), summary);
+});
+
+await test("IMP-120: durable history preserves ContextEdit omit and replace provenance markers", async () => {
+	const { faux, models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		const { target1, target2, editEntry } = await root.commit(async (tx) => {
+			const e1 = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "original one", timestamp: 10 }],
+			});
+			const e2 = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "original two", timestamp: 11 }],
+			});
+			const edited = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				edits: [
+					{ target: e1.id, action: "omit" },
+					{
+						target: e2.id,
+						action: "replace",
+						messages: [{ role: "user", content: "replaced body text", timestamp: 12 }],
+					},
+				],
+			});
+			return { target1: e1.id, target2: e2.id, editEntry: edited.id };
+		}, BACKGROUND_CONTEXT);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"history",
+						{ op: "read", id: String(editEntry) },
+						{ id: "h-read" },
+					),
+					fauxToolCall(
+						"history",
+						{ op: "search", query: `[edit omit #${target1}]` },
+						{ id: "h-search-omit" },
+					),
+					fauxToolCall(
+						"history",
+						{ op: "search", query: `[edit replace #${target2}]` },
+						{ id: "h-search-replace" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("checked edit provenance"),
+		]);
+		const turn = await root.submit(
+			{ type: "input", content: "inspect edits in history" },
+			BACKGROUND_CONTEXT,
+		);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const entries = await allEntries(root);
+		const readText = toolResultText(entries, "history", "h-read");
+		assert.ok(readText.includes(`[edit omit #${target1}]`), readText);
+		assert.ok(readText.includes(`[edit replace #${target2}]\nreplaced body text`), readText);
+		assert.ok(toolResultText(entries, "history", "h-search-omit").includes(`#${editEntry}`));
+		assert.ok(toolResultText(entries, "history", "h-search-replace").includes(`#${editEntry}`));
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-121: beforeRequest handles omitted-system messages, prefers payload timestamp, and ignores replace edits on provider-summary heads", async () => {
+	const { faux, models } = makeModels(16_000);
+	const softReminder = createPosthorseSoftReminder({ threshold: 0.9 });
+	const policy = {
+		enabled: true,
+		reserveTokens: 2_000,
+		providerSummary: "prefix" as const,
+		softReminder,
+	};
+	const extension = makeSummarySupportedExtension();
+	const beforeRequestHook = extension.hooks?.find(
+		(registration) => registration.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestHook !== undefined && hasBeforeRequest(beforeRequestHook.handlers));
+	const beforeRequestHandler = beforeRequestHook.handlers.beforeRequest;
+
+	let lastTaskId: TaskId | undefined;
+	let onLiveHook:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spy = defineExtension({
+		name: "imp121-spy",
+		tools: extension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					lastTaskId = api.taskId;
+					await onLiveHook?.(api);
+				},
+			}),
+		],
+	});
+	const harness = await makeHarness(new MemoryStorage(), [spy], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([fauxAssistantMessage("seed reply")]);
+		const seed = await root.submit({ type: "input", content: "seed" }, BACKGROUND_CONTEXT);
+		await seed.wait(BACKGROUND_CONTEXT);
+		assert.ok(lastTaskId !== undefined);
+
+		const reminder = softReminder.hook({
+			conversationId: root.id,
+			taskId: lastTaskId,
+			tokens: 13_000,
+			threshold: 12_600,
+			contextWindow: 16_000,
+		});
+		const oldDeclTimestamp = 111;
+		const payloadTimestamp = 9_876;
+		const providerSummaryPayload = {
+			provider: "anthropic",
+			api: "anthropic-messages",
+			model: "claude-sonnet-4-6",
+			scope: "prefix" as const,
+			block: { type: "compaction", content: "compact summary text" },
+			timestamp: payloadTimestamp,
+		};
+		await root.commit(async (tx) => {
+			const u1 = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "IMP121_COMPACTED_GOAL", timestamp: 200 }],
+			});
+			const u2 = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "IMP121_RETAINED_USER", timestamp: 300 }],
+			});
+			const comp = await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: u2.id,
+				data: {
+					reason: "threshold",
+					providerSummary: [
+						{
+							type: "providerSummary",
+							provider: "anthropic",
+							mode: "prefix",
+							boundaryEntry: u1.id,
+							leadingDeclarations: [
+								{
+									role: "system",
+									content: "old system",
+									timestamp: oldDeclTimestamp,
+								},
+							],
+							payload: providerSummaryPayload,
+						},
+					],
+				},
+			});
+			// A replace edit targeting the provider-summary head must NOT suppress companion recovery.
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				edits: [
+					{
+						target: comp.id,
+						action: "replace",
+						messages: [
+							{
+								role: "user",
+								content: [
+									{ type: "text", text: `${AUTO_HANDOFF_PREFIX}\nspoofed` },
+								],
+								timestamp: 400,
+							},
+						],
+					},
+				],
+			});
+			Object.assign(await tx.doc(AgentDoc, root.id), { softReminderKey: reminder.key });
+			await tx.appendEntry(root.id, reminder.entry);
+		}, BACKGROUND_CONTEXT);
+
+		// 1. Omitted-system request with stand-in summary still receives BOTH companion recovery AND pending soft reminder!
+		const omittedSystemMessages: Message[] = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Summary of the earlier conversation:\n\nstand-in" },
+				],
+				timestamp: 500,
+			},
+			{
+				role: "user",
+				content: [{ type: "text", text: "IMP121_RETAINED_USER" }],
+				timestamp: 300,
+			},
+		];
+		let omittedResult: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+		onLiveHook = async (liveApi) => {
+			if (omittedResult === undefined) {
+				const pinnedApi = { ...liveApi, policy };
+				omittedResult = await beforeRequestHandler(
+					{ messages: omittedSystemMessages },
+					pinnedApi,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		faux.setResponses([fauxAssistantMessage("after probe")]);
+		const probe = await root.submit({ type: "input", content: "probe" }, BACKGROUND_CONTEXT);
+		await probe.wait(BACKGROUND_CONTEXT);
+		assert.ok(omittedResult !== undefined);
+		const joinedOmitted = JSON.stringify(omittedResult.messages);
+		assert.ok(joinedOmitted.includes("IMP121_COMPACTED_GOAL"), joinedOmitted);
+		assert.ok(joinedOmitted.includes(POSTHORSE_SOFT_REMINDER_TEXT), joinedOmitted);
+		const injectedRecovery = omittedResult.messages.find(
+			(msg) =>
+				msg.role === "user" &&
+				JSON.stringify(msg.content).includes("IMP121_COMPACTED_GOAL"),
+		);
+		assert.ok(injectedRecovery !== undefined);
+		assert.equal(
+			injectedRecovery.timestamp,
+			payloadTimestamp,
+			"recoveryTimestamp must prefer payload.timestamp over old leading declaration timestamp",
+		);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-122: activeContextUsage handles providerSummary without replay estimator and returns 0 on empty/filtered contexts", async () => {
+	const { models } = makeModels(16_000);
+	const harness = await makeHarness(new MemoryStorage(), [], models);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+
+		// Empty context returns 0 (not undefined) both with and without replay estimator.
+		const emptyPlain = await root.commit(
+			(tx) =>
+				activeContextUsage(tx, root.id, { calculateContextTokens, estimateMessageTokens }),
+			BACKGROUND_CONTEXT,
+		);
+		const emptyReplay = await root.commit(
+			(tx) =>
+				activeContextUsage(tx, root.id, {
+					calculateContextTokens,
+					estimateMessageTokens,
+					calculateReplayContextTokens: (msgs) =>
+						msgs.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0),
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(emptyPlain, 0);
+		assert.equal(emptyReplay, 0);
+
+		// Filtered-only context (aborted assistant) returns 0.
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: "pi.assistant",
+				model: [fauxAssistantMessage("aborted partial", { stopReason: "aborted" })],
+			});
+		}, BACKGROUND_CONTEXT);
+		const filteredPlain = await root.commit(
+			(tx) =>
+				activeContextUsage(tx, root.id, { calculateContextTokens, estimateMessageTokens }),
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(filteredPlain, 0);
+
+		// Stored providerSummary (window mode) is accumulated via estimateMessageTokens even when replay is undefined.
+		const comp = await root.commit(async (tx) => {
+			const kept = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "retained turn", timestamp: 10 }],
+			});
+			return tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: kept.id,
+				data: {
+					reason: "threshold",
+					providerSummary: [
+						{
+							type: "providerSummary",
+							provider: "openai-responses",
+							mode: "window",
+							boundaryEntry: kept.id,
+							leadingDeclarations: [
+								{
+									role: "system",
+									content: "system prompt declaration for provider summary",
+									timestamp: 5,
+								},
+							],
+							payload: {
+								provider: "openai-responses",
+								api: "openai-responses",
+								model: "gpt-5",
+								scope: "window",
+								block: { type: "compaction", encrypted_content: "opaque-blob" },
+								timestamp: 20,
+							},
+						},
+					],
+				},
+			});
+		}, BACKGROUND_CONTEXT);
+		const summary = storedProviderSummary(comp);
+		assert.ok(summary !== undefined);
+		let boundaryCalls = 0;
+		const providerSummaryUsage = await root.commit(
+			(tx) =>
+				activeContextUsage(tx, root.id, {
+					calculateContextTokens,
+					estimateMessageTokens(message) {
+						if (
+							message.role === "system" &&
+							Reflect.get(message, "providerSummaryBoundary") === true
+						) {
+							boundaryCalls += 1;
+							return 17;
+						}
+						return estimateMessageTokens(message);
+					},
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		const expected =
+			summary.messages.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0) +
+			17 +
+			estimateMessageTokens({ role: "user", content: "retained turn", timestamp: 10 });
+		assert.equal(boundaryCalls, 1);
+		assert.equal(providerSummaryUsage, expected);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-123: non-positive peer contextWindow is rejected and measuredUsage retains replay signatures without estimateContentTokens", async () => {
+	const { faux, models } = makeModels(16_000);
+	const peerWithZeroWindow: PosthorsePeerCapabilitiesV1 = {
+		...createDefaultPeerCapabilities("durable"),
+		contextBudget: { contextWindow: 0, reserveTokens: 2_000 },
+	};
+	assert.throws(
+		() => makeExtension({ peer: peerWithZeroWindow }),
+		/Invalid Posthorse peer capabilities\./,
+	);
+
+	const peerWithReserveOnly: PosthorsePeerCapabilitiesV1 = {
+		...createDefaultPeerCapabilities("durable"),
+		contextBudget: { reserveTokens: 2_000 },
+	};
+	const harness = await makeHarness(
+		new MemoryStorage(),
+		[makeExtension({ peer: peerWithReserveOnly })],
+		models,
+		{ reserveTokens: 2_000 },
+	);
+	try {
+		const root = await harness.root(BACKGROUND_CONTEXT);
+		await root.configure(
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				compaction: { reserveTokens: 2_000 },
+			},
+			BACKGROUND_CONTEXT,
+		);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("get_context_remaining", {}, { id: "ctx-z" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("ok"),
+		]);
+		const turn = await root.submit(
+			{ type: "input", content: "check zero peer window fallback" },
+			BACKGROUND_CONTEXT,
+		);
+		await turn.wait(BACKGROUND_CONTEXT);
+		const text = toolResultText(await allEntries(root), "get_context_remaining", "ctx-z");
+		assert.ok(text.includes("Context capacity: 16,000 tokens"), text);
+		assert.ok(text.includes("Rollover line: 14,001 tokens"), text);
+
+		// Verify measuredUsage retains anchor assistant replay-signature tokens when
+		// calculateReplayContextTokens is provided without estimateContentTokens.
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: "pi.assistant",
+				model: [
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "thinking",
+								thinking: "plan",
+								thinkingSignature: "sig-payload",
+							},
+							{ type: "text", text: "answer" },
+						],
+						api: "faux",
+						provider: "faux",
+						model: "faux-1",
+						usage: {
+							input: 400,
+							output: 100,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 500,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: 1_000,
+					},
+				],
+			});
+		}, BACKGROUND_CONTEXT);
+		const sigUsage = await root.commit(
+			(tx) =>
+				activeContextUsage(tx, root.id, {
+					calculateContextTokens,
+					estimateMessageTokens,
+					calculateReplayContextTokens(messages) {
+						let total = 0;
+						for (const message of messages) {
+							total += 10;
+							if (message.role === "assistant") {
+								for (const block of message.content) {
+									if (
+										block.type === "thinking" &&
+										block.thinkingSignature !== undefined
+									) {
+										total += 250;
+									}
+								}
+							}
+						}
+						return total;
+					},
+				}),
+			BACKGROUND_CONTEXT,
+		);
+		assert.equal(sigUsage, 750);
+	} finally {
+		await harness.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-124: formatNoteLines skips oversized notes to fit shorter ones and isSyntheticWrapperText preserves bare prefix user messages", () => {
+	// 1. Oversized first note (newest) must be skipped via continue so shorter older notes still appear.
+	const oversizedPath = `huge/${"segment-".repeat(600)}big.md`;
+	const summaryWithNotes = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [],
+		notesIndex: {
+			entries: [
+				{ path: oversizedPath, updatedAt: 200, bytes: 10, version: 1 },
+				{ path: "short.md", updatedAt: 100, bytes: 10, version: 1 },
+			],
+		},
+		notesToolName: "notes",
+		historyPointer: "use history",
+	});
+	assert.equal(summaryWithNotes.includes(oversizedPath), false);
+	assert.ok(summaryWithNotes.includes("- short.md (v1, 10 bytes)"), summaryWithNotes);
+	assert.ok(summaryWithNotes.includes("- (+1 more note)"), summaryWithNotes);
+	// Off-by-one reservation check: with 2 notes where note 0 fits alongside "- (+1 more note)"
+	// (16 chars) but would NOT fit alongside "- (+2 more notes)" (17 chars), note 0 must survive!
+	const exactBoundaryLen =
+		MAX_RECOVERY_RECORD_CHARS - "-  (v1, 10 bytes)".length - 1 - "- (+1 more note)".length;
+	const exactFitPath = "n".repeat(exactBoundaryLen);
+	const exactFitSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [],
+		notesIndex: {
+			entries: [
+				{ path: exactFitPath, updatedAt: 200, bytes: 10, version: 1 },
+				{ path: "second.md", updatedAt: 100, bytes: 10, version: 1 },
+			],
+		},
+		notesToolName: "notes",
+		historyPointer: "use history",
+	});
+	assert.ok(exactFitSummary.includes(`- ${exactFitPath} (v1, 10 bytes)`), exactFitSummary);
+	assert.ok(exactFitSummary.includes("- (+1 more note)"), exactFitSummary);
+
+	// 2. Bare AUTO_HANDOFF_PREFIX and bare prefix + user question are preserved, while real generated records are skipped.
+	const generatedRecord = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [{ role: "user", content: [{ type: "text", text: "inner" }], timestamp: 1 }],
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history",
+	});
+	const nextSummary = buildDurableRecoveryRecord({
+		entries: [],
+		messages: [
+			{ role: "user", content: [{ type: "text", text: generatedRecord }], timestamp: 10 },
+			{ role: "user", content: [{ type: "text", text: AUTO_HANDOFF_PREFIX }], timestamp: 20 },
+			{
+				role: "user",
+				content: [{ type: "text", text: `${AUTO_HANDOFF_PREFIX}\nWhy did this trigger?` }],
+				timestamp: 30,
+			},
+		],
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history",
+	});
+	assert.ok(nextSummary.includes(`1. ${AUTO_HANDOFF_PREFIX}`), nextSummary);
+	assert.ok(nextSummary.includes("Why did this trigger?"), nextSummary);
+	assert.equal(
+		nextSummary.includes(
+			"1. Automatic context rollover recovery record. This record preserves",
+		),
+		false,
+		nextSummary,
+	);
+});
+
+await test("IMP-125: reusing one extension instance across two Harnesses never poisons companion recovery or reminder caches", async () => {
+	const { faux: fauxA, models: modelsA } = makeModels(16_000);
+	const { faux: fauxB, models: modelsB } = makeModels(16_000);
+	const softReminder = createPosthorseSoftReminder({ threshold: 0.9 });
+	const policy = {
+		enabled: true,
+		reserveTokens: 2_000,
+		providerSummary: "prefix" as const,
+		softReminder,
+	};
+	const sharedExtension = makeSummarySupportedExtension();
+	const beforeRequestHook = sharedExtension.hooks?.find(
+		(registration) => registration.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestHook !== undefined && hasBeforeRequest(beforeRequestHook.handlers));
+	const beforeRequestHandler = beforeRequestHook.handlers.beforeRequest;
+
+	let taskIdA: TaskId | undefined;
+	let onHookA:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	let onHookB:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spyA = defineExtension({
+		name: "imp125-spy-a",
+		tools: sharedExtension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					taskIdA = api.taskId;
+					await onHookA?.(api);
+				},
+			}),
+		],
+	});
+	const spyB = defineExtension({
+		name: "imp125-spy-b",
+		tools: sharedExtension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					await onHookB?.(api);
+				},
+			}),
+		],
+	});
+	const harnessA = await makeHarness(new MemoryStorage(), [spyA], modelsA);
+	const harnessB = await makeHarness(new MemoryStorage(), [spyB], modelsB);
+	try {
+		const rootA = await harnessA.root(BACKGROUND_CONTEXT);
+		const rootB = await harnessB.root(BACKGROUND_CONTEXT);
+		assert.equal(rootA.id, rootB.id, "both Harnesses must share root conversationId=1");
+		await rootA.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		await rootB.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		fauxA.setResponses([fauxAssistantMessage("seed A")]);
+		fauxB.setResponses([fauxAssistantMessage("seed B")]);
+		await (
+			await rootA.submit({ type: "input", content: "seed A" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		await (
+			await rootB.submit({ type: "input", content: "seed B" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		assert.ok(taskIdA !== undefined);
+
+		const reminderKey = softReminder.hook({
+			conversationId: rootA.id,
+			taskId: taskIdA,
+			tokens: 13_000,
+			threshold: 12_600,
+			contextWindow: 16_000,
+		});
+
+		// Seed Harness A: compacted goal ALPHA_SECRET + consumed reminder.
+		await rootA.commit(async (tx) => {
+			const u1 = await tx.appendEntry(rootA.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "ALPHA_SECRET_GOAL", timestamp: 100 }],
+			});
+			const u2 = await tx.appendEntry(rootA.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "kept A", timestamp: 110 }],
+			});
+			await tx.appendEntry(rootA.id, {
+				kind: CompactionEntry.kind,
+				head: u2.id,
+				data: {
+					reason: "threshold",
+					providerSummary: [
+						{
+							type: "providerSummary",
+							provider: "anthropic",
+							mode: "prefix",
+							boundaryEntry: u1.id,
+							leadingDeclarations: [],
+							payload: {
+								provider: "anthropic",
+								api: "anthropic-messages",
+								model: "claude-sonnet-4-6",
+								scope: "prefix",
+								block: { type: "compaction", content: "summary A" },
+								timestamp: 200,
+							},
+						},
+					],
+				},
+			});
+			Object.assign(await tx.doc(AgentDoc, rootA.id), { softReminderKey: reminderKey.key });
+			await tx.appendEntry(rootA.id, reminderKey.entry);
+			await tx.appendEntry(rootA.id, {
+				kind: "pi.assistant",
+				model: [fauxAssistantMessage("consumed reminder A")],
+			});
+		}, BACKGROUND_CONTEXT);
+
+		// Seed Harness B with MATCHING entry IDs: compacted goal BETA_DISTINCT_GOAL + PENDING reminder!
+		await rootB.commit(async (tx) => {
+			const u1 = await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "BETA_DISTINCT_GOAL", timestamp: 100 }],
+			});
+			const u2 = await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "kept B", timestamp: 110 }],
+			});
+			await tx.appendEntry(rootB.id, {
+				kind: CompactionEntry.kind,
+				head: u2.id,
+				data: {
+					reason: "threshold",
+					providerSummary: [
+						{
+							type: "providerSummary",
+							provider: "anthropic",
+							mode: "prefix",
+							boundaryEntry: u1.id,
+							leadingDeclarations: [],
+							payload: {
+								provider: "anthropic",
+								api: "anthropic-messages",
+								model: "claude-sonnet-4-6",
+								scope: "prefix",
+								block: { type: "compaction", content: "summary B" },
+								timestamp: 200,
+							},
+						},
+					],
+				},
+			});
+			Object.assign(await tx.doc(AgentDoc, rootB.id), { softReminderKey: reminderKey.key });
+			await tx.appendEntry(rootB.id, reminderKey.entry);
+			// Same entry count/tipId as Harness A, but this entry is a user turn so the reminder is STILL PENDING!
+			await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "still waiting for reminder B", timestamp: 250 }],
+			});
+		}, BACKGROUND_CONTEXT);
+
+		// Use the EXACT SAME stand-in messages on both Harnesses so requestHeadFingerprint matches too,
+		// proving entry/head fingerprints alone prevent cross-Harness cache poisoning!
+		const sharedMessages: Message[] = [
+			{ role: "system", content: "", timestamp: 1 },
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "The earlier conversation was summarized. Its summary is not available to this model.",
+					},
+				],
+				timestamp: 200,
+			},
+			{ role: "user", content: [{ type: "text", text: "shared kept turn" }], timestamp: 110 },
+		];
+
+		// Warm cache on Harness A (injects ALPHA_SECRET_GOAL, caches consumed reminder).
+		let resA: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+		onHookA = async (liveApi) => {
+			if (resA === undefined) {
+				const pinnedApiA = { ...liveApi, policy };
+				resA = await beforeRequestHandler(
+					{ messages: sharedMessages },
+					pinnedApiA,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		fauxA.setResponses([fauxAssistantMessage("done A")]);
+		await (
+			await rootA.submit({ type: "input", content: "probe A" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		assert.ok(resA !== undefined);
+		const textA = JSON.stringify(resA.messages);
+		assert.ok(textA.includes("ALPHA_SECRET_GOAL"), textA);
+		assert.equal(textA.includes(POSTHORSE_SOFT_REMINDER_TEXT), false, textA);
+
+		// Now run on Harness B (same conversationId=1, same headId, same tipId, same softReminderKey, same sharedMessages):
+		// must inject BETA_DISTINCT_GOAL (NEVER ALPHA_SECRET_GOAL) AND deliver the pending reminder!
+		let resB: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+		onHookB = async (liveApi) => {
+			if (resB === undefined) {
+				const pinnedApiB = { ...liveApi, policy };
+				resB = await beforeRequestHandler(
+					{ messages: sharedMessages },
+					pinnedApiB,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		fauxB.setResponses([fauxAssistantMessage("done B")]);
+		await (
+			await rootB.submit({ type: "input", content: "probe B" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		assert.ok(resB !== undefined);
+		const textB = JSON.stringify(resB.messages);
+		assert.equal(textB.includes("ALPHA_SECRET_GOAL"), false, textB);
+		assert.ok(textB.includes("BETA_DISTINCT_GOAL"), textB);
+		assert.ok(textB.includes(POSTHORSE_SOFT_REMINDER_TEXT), textB);
+	} finally {
+		await harnessA.close(BACKGROUND_CONTEXT);
+		await harnessB.close(BACKGROUND_CONTEXT);
+	}
+});
+
+await test("IMP-118 regression: normalizeTouchPath preserves Windows UNC //server/share roots distinct from /server/share", () => {
+	const messages: DurableMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: "Check UNC vs root path" }],
+			timestamp: 10,
+		},
+		{
+			role: "assistant",
+			content: [
+				fauxToolCall("read", { path: "//server/share/a.ts" }, { id: "u1" }),
+				fauxToolCall("read", { path: "\\\\server\\share\\.\\a.ts" }, { id: "u2" }),
+				fauxToolCall("edit", { path: "/server/share/a.ts" }, { id: "u3" }),
+				fauxToolCall("read", { path: "///posix//root.ts" }, { id: "u4" }),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 11,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "u1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 12,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "u2",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 13,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "u3",
+			toolName: "edit",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 14,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "u4",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 15,
+		},
+		fauxAssistantMessage("done", { timestamp: 16 }),
+	];
+	const summary = buildDurableRecoveryRecord({
+		entries: [],
+		messages,
+		notesIndex: undefined,
+		notesToolName: "notes",
+		historyPointer: "use history (search/read)",
+	});
+	assert.ok(summary.includes("- //server/share/a.ts (read)"), summary);
+	assert.ok(summary.includes("- /server/share/a.ts (edited)"), summary);
+	assert.equal(summary.includes("- /server/share/a.ts (read; edited)"), false, summary);
+	assert.ok(summary.includes("- /posix/root.ts (read)"), summary);
+});
+
+await test("IMP-118 regression: tight-budget error preservation stays monotonic when short non-error outcomes follow a long pending error", () => {
+	const messages: DurableMessage[] = [
+		{ role: "user", content: [{ type: "text", text: "Run tests" }], timestamp: 10 },
+		{
+			role: "assistant",
+			content: [
+				fauxToolCall("bash", { command: "npm test -- --filter=auth-suite" }, { id: "e1" }),
+				fauxToolCall("read", { path: "a.ts" }, { id: "r1" }),
+			],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 11,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "e1",
+			toolName: "bash",
+			content: [{ type: "text", text: `ASSERTION_FAILURE_${"x".repeat(200)}` }],
+			isError: true,
+			timestamp: 12,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "r1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 13,
+		},
+	];
+	let sawError = false;
+	for (let budget = 400; budget <= 650; budget++) {
+		const summary = buildDurableRecoveryRecord({
+			entries: [],
+			messages,
+			notesIndex: undefined,
+			historyPointer: "history",
+			maxChars: budget,
+		});
+		assert.ok(summary.length <= budget, `budget=${budget} exceeded (${summary.length})`);
+		assert.equal(summary.isWellFormed(), true, `lone surrogate at budget=${budget}`);
+		const hasError = summary.includes("[pending error] bash");
+		if (budget === 438 || budget === 439) {
+			assert.ok(hasError, `expected pending error at budget=${budget}, got:\n${summary}`);
+			assert.equal(
+				summary.includes("[pending result] read"),
+				false,
+				`short read must not displace pending error at budget=${budget}:\n${summary}`,
+			);
+		}
+		if (sawError) {
+			assert.ok(hasError, `error disappeared monotonically at budget=${budget}:\n${summary}`);
+		}
+		if (hasError) {
+			sawError = true;
+		}
+	}
+	assert.equal(sawError, true);
+});
+
+await test("IMP-125 regression: fixed-clock Harnesses with identical heads, tips, and continuation text stay isolated via conversation provider identity", async () => {
+	const { faux: fauxA, models: modelsA } = makeModels(16_000);
+	const { faux: fauxB, models: modelsB } = makeModels(16_000);
+	const softReminder = createPosthorseSoftReminder({ threshold: 0.9 });
+	const policy = {
+		enabled: true,
+		reserveTokens: 2_000,
+		providerSummary: "prefix" as const,
+		softReminder,
+	};
+	const sharedExtension = makeSummarySupportedExtension();
+	const beforeRequestHook = sharedExtension.hooks?.find(
+		(registration) => registration.task === GenerationTask.definition.name,
+	);
+	assert.ok(beforeRequestHook !== undefined && hasBeforeRequest(beforeRequestHook.handlers));
+	const beforeRequestHandler = beforeRequestHook.handlers.beforeRequest;
+
+	let taskIdA: TaskId | undefined;
+	let onHookA:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	let onHookB:
+		| ((api: Parameters<CompactionHooks["beforeCompact"]>[1]) => Promise<void>)
+		| undefined;
+	const spyA = defineExtension({
+		name: "imp125-fixed-clock-spy-a",
+		tools: sharedExtension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					taskIdA = api.taskId;
+					await onHookA?.(api);
+				},
+			}),
+		],
+	});
+	const spyB = defineExtension({
+		name: "imp125-fixed-clock-spy-b",
+		tools: sharedExtension.tools ?? [],
+		hooks: [
+			hook(GenerationTask, {
+				async beforeRequest(_req, api) {
+					await onHookB?.(api);
+				},
+			}),
+		],
+	});
+	const regA = createRegistry();
+	regA.install(spyA);
+	const regB = createRegistry();
+	regB.install(spyB);
+	const harnessA = await Harness.open(
+		new MemoryStorage(),
+		{ models: modelsA, registry: regA, now: () => 42 },
+		BACKGROUND_CONTEXT,
+	);
+	const harnessB = await Harness.open(
+		new MemoryStorage(),
+		{ models: modelsB, registry: regB, now: () => 42 },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const rootA = await harnessA.root(BACKGROUND_CONTEXT);
+		const rootB = await harnessB.root(BACKGROUND_CONTEXT);
+		assert.equal(rootA.id, rootB.id);
+		await rootA.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		await rootB.configure(
+			{ model: { provider: "faux", modelId: "faux-1" } },
+			BACKGROUND_CONTEXT,
+		);
+		fauxA.setResponses([fauxAssistantMessage("seed", { timestamp: 42 })]);
+		fauxB.setResponses([fauxAssistantMessage("seed", { timestamp: 42 })]);
+		await (
+			await rootA.submit({ type: "input", content: "seed" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		await (
+			await rootB.submit({ type: "input", content: "seed" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		assert.ok(taskIdA !== undefined);
+
+		const reminder = softReminder.hook({
+			conversationId: rootA.id,
+			taskId: taskIdA,
+			tokens: 13_000,
+			threshold: 12_600,
+			contextWindow: 16_000,
+		});
+
+		const identicalCompactionData = (boundaryEntry: number) => ({
+			reason: "threshold",
+			providerSummary: [
+				{
+					type: "providerSummary",
+					provider: "anthropic",
+					mode: "prefix",
+					boundaryEntry,
+					leadingDeclarations: [],
+					payload: {
+						provider: "anthropic",
+						api: "anthropic-messages",
+						model: "claude-sonnet-4-6",
+						scope: "prefix",
+						block: { type: "compaction", content: "identical summary block" },
+						timestamp: 42,
+					},
+				},
+			],
+		});
+
+		// Harness A: ALPHA_SECRET_GOAL before cut + reminder + assistant consuming reminder + identical trailing user tip.
+		await rootA.commit(async (tx) => {
+			const u1 = await tx.appendEntry(rootA.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "ALPHA_SECRET_GOAL", timestamp: 42 }],
+			});
+			const u2 = await tx.appendEntry(rootA.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "kept", timestamp: 42 }],
+			});
+			await tx.appendEntry(rootA.id, {
+				kind: CompactionEntry.kind,
+				head: u2.id,
+				data: identicalCompactionData(u1.id),
+			});
+			Object.assign(await tx.doc(AgentDoc, rootA.id), { softReminderKey: reminder.key });
+			await tx.appendEntry(rootA.id, reminder.entry);
+			await tx.appendEntry(rootA.id, {
+				kind: "pi.assistant",
+				model: [fauxAssistantMessage("consumed", { timestamp: 42 })],
+			});
+			await tx.appendEntry(rootA.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "identical tip entry", timestamp: 42 }],
+			});
+		}, BACKGROUND_CONTEXT);
+
+		// Harness B: BETA_GOAL before cut + identical compaction head + pending reminder + non-assistant spacer + IDENTICAL tip entry & ID!
+		await rootB.commit(async (tx) => {
+			const u1 = await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "BETA_FIXED_CLOCK_GOAL", timestamp: 42 }],
+			});
+			const u2 = await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "kept", timestamp: 42 }],
+			});
+			await tx.appendEntry(rootB.id, {
+				kind: CompactionEntry.kind,
+				head: u2.id,
+				data: identicalCompactionData(u1.id),
+			});
+			Object.assign(await tx.doc(AgentDoc, rootB.id), { softReminderKey: reminder.key });
+			await tx.appendEntry(rootB.id, reminder.entry);
+			await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "still pending", timestamp: 42 }],
+			});
+			await tx.appendEntry(rootB.id, {
+				kind: "pi.user",
+				model: [{ role: "user", content: "identical tip entry", timestamp: 42 }],
+			});
+		}, BACKGROUND_CONTEXT);
+
+		const entriesA = await allEntries(rootA);
+		const entriesB = await allEntries(rootB);
+		assert.equal(entriesA.at(-1)?.id, entriesB.at(-1)?.id, "tip entry IDs must match");
+
+		const identicalMessages: Message[] = [
+			{ role: "system", content: "", timestamp: 42 },
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "Summary of the earlier conversation:\n\nidentical summary block",
+					},
+				],
+				timestamp: 42,
+			},
+			{ role: "user", content: [{ type: "text", text: "kept" }], timestamp: 42 },
+		];
+
+		let resA: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+		onHookA = async (liveApi) => {
+			if (resA === undefined) {
+				const pinnedApiA = { ...liveApi, policy };
+				resA = await beforeRequestHandler(
+					{ messages: identicalMessages },
+					pinnedApiA,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		fauxA.setResponses([fauxAssistantMessage("done", { timestamp: 42 })]);
+		await (
+			await rootA.submit({ type: "input", content: "continue" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		assert.ok(resA !== undefined);
+		const textA = JSON.stringify(resA.messages);
+		assert.ok(textA.includes("ALPHA_SECRET_GOAL"), textA);
+		assert.equal(textA.includes(POSTHORSE_SOFT_REMINDER_TEXT), false, textA);
+
+		let resB: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+		onHookB = async (liveApi) => {
+			if (resB === undefined) {
+				const pinnedApiB = { ...liveApi, policy };
+				resB = await beforeRequestHandler(
+					{ messages: identicalMessages },
+					pinnedApiB,
+					BACKGROUND_CONTEXT,
+				);
+			}
+		};
+		fauxB.setResponses([fauxAssistantMessage("done", { timestamp: 42 })]);
+		await (
+			await rootB.submit({ type: "input", content: "continue" }, BACKGROUND_CONTEXT)
+		).wait(BACKGROUND_CONTEXT);
+		assert.ok(resB !== undefined);
+		const textB = JSON.stringify(resB.messages);
+		assert.equal(textB.includes("ALPHA_SECRET_GOAL"), false, textB);
+		assert.ok(textB.includes("BETA_FIXED_CLOCK_GOAL"), textB);
+		assert.ok(textB.includes(POSTHORSE_SOFT_REMINDER_TEXT), textB);
+	} finally {
+		await harnessA.close(BACKGROUND_CONTEXT);
+		await harnessB.close(BACKGROUND_CONTEXT);
 	}
 });

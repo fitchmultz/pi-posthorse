@@ -104,8 +104,15 @@ function parseNotesArgs(raw: unknown): ParsedNotesArgs {
 	const content = optionalString(raw.content);
 	const query = optionalString(raw.query);
 	const idempotencyKey = presentText(raw.idempotencyKey);
-	if (idempotencyKey !== undefined && idempotencyKey.includes("\0")) {
-		throw new ToolValidationError('"idempotencyKey" cannot contain NUL characters.');
+	if (idempotencyKey !== undefined) {
+		if (idempotencyKey.includes("\0")) {
+			throw new ToolValidationError('"idempotencyKey" cannot contain NUL characters.');
+		}
+		if (!idempotencyKey.isWellFormed()) {
+			throw new ToolValidationError(
+				'"idempotencyKey" cannot contain lone UTF-16 surrogates.',
+			);
+		}
 	}
 	return {
 		op,
@@ -132,10 +139,16 @@ function requireValidPath(rawPath: string | undefined, op: NotesOp): string {
 }
 
 function parseListPrefix(rawPath: string | undefined): string | undefined {
-	if (rawPath === undefined || rawPath === "" || rawPath === ".") {
+	if (rawPath === undefined || rawPath === "") {
 		return undefined;
 	}
-	const trimmed = rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
+	if (rawPath.startsWith("/")) {
+		return requireValidPath(rawPath, "list");
+	}
+	const trimmed = rawPath.replace(/\/+$/u, "");
+	if (trimmed === "" || trimmed === ".") {
+		return undefined;
+	}
 	return requireValidPath(trimmed, "list");
 }
 

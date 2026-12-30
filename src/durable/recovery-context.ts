@@ -1,6 +1,7 @@
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { formatCount, isRecord, optionalString, unknownArray } from "../core-contracts.ts";
 import { bareToolName, verifiedNoteOperations } from "../note-tool-effects.ts";
+import { codePointBoundary } from "../text-boundaries.ts";
 import type { DurableMessage } from "./types.ts";
 
 const WORKING_SET_HEADER = "Working set (compacted window; verify live state if modified):";
@@ -31,7 +32,7 @@ type OutcomeCandidate = {
 	readonly line: string;
 };
 
-export type DurableRichContext = {
+type DurableRichContext = {
 	readonly scopeLine: string | undefined;
 	readonly hasFiles: boolean;
 	readonly hasOutcomes: boolean;
@@ -49,11 +50,37 @@ function clipInline(text: string, maxChars: number): string {
 	if (normalized.length <= maxChars) {
 		return normalized;
 	}
+	if (maxChars <= 0) {
+		return "";
+	}
 	const marker = " … ";
-	const budget = Math.max(0, maxChars - marker.length);
+	if (maxChars <= marker.length) {
+		return normalized.slice(0, codePointBoundary(normalized, maxChars));
+	}
+	const budget = maxChars - marker.length;
 	const head = Math.ceil(budget / 2);
 	const tail = budget - head;
-	return `${normalized.slice(0, head)}${marker}${normalized.slice(normalized.length - tail)}`;
+	const headEnd = codePointBoundary(normalized, head);
+	let tailStart = normalized.length - tail;
+	if (tailStart < normalized.length && codePointBoundary(normalized, tailStart) < tailStart) {
+		tailStart += 1;
+	}
+	return `${normalized.slice(0, headEnd)}${marker}${normalized.slice(tailStart)}`;
+}
+
+function clipOutcomeLine(line: string, maxChars: number): string {
+	if (maxChars <= 0) {
+		return "";
+	}
+	if (line.length <= maxChars) {
+		return line;
+	}
+	const ellipsis = "…";
+	if (maxChars <= ellipsis.length) {
+		return line.slice(0, codePointBoundary(line, maxChars));
+	}
+	const cut = codePointBoundary(line, maxChars - ellipsis.length);
+	return cut <= 0 ? "" : `${line.slice(0, cut)}${ellipsis}`;
 }
 
 function resultText(content: readonly unknown[]): string {
@@ -82,24 +109,71 @@ function extractAssistantToolCalls(
 	return calls;
 }
 
+function normalizeTouchPath(rawPath: string): string {
+	const trimmed = rawPath.trim();
+	if (trimmed === "") {
+		return "";
+	}
+	const driveMatch = /^[A-Za-z]:/u.exec(trimmed);
+	const drive = driveMatch?.[0] ?? "";
+	const isUnc = drive === "" && (/^\/\/[^/]/u.test(trimmed) || /^\\\\[^\\]/u.test(trimmed));
+	const normalizedSeparators = drive !== "" || isUnc ? trimmed.replaceAll("\\", "/") : trimmed;
+	let afterPrefix = normalizedSeparators;
+	if (drive !== "") {
+		afterPrefix = normalizedSeparators.slice(drive.length);
+	} else if (isUnc) {
+		afterPrefix = normalizedSeparators.slice(2);
+	}
+	const leadingSlash = !isUnc && afterPrefix.startsWith("/");
+	const segments = afterPrefix.split("/").filter((part) => part !== "" && part !== ".");
+	const joined = segments.join("/");
+	if (isUnc) {
+		return `//${joined}`;
+	}
+	if (leadingSlash) {
+		return `${drive}/${joined}`;
+	}
+	if (joined !== "") {
+		return `${drive}${joined}`;
+	}
+	return drive === "" ? "." : `${drive}.`;
+}
+
 function recordTouch(
 	files: Map<string, FileTouch>,
 	rawPath: string,
 	edited: boolean,
 	order: number,
 ): void {
-	const trimmed = rawPath.trim();
-	if (trimmed === "") {
+	const key = normalizeTouchPath(rawPath);
+	if (key === "") {
 		return;
 	}
-	const existing = files.get(trimmed);
+	const existing = files.get(key);
 	if (existing === undefined) {
-		files.set(trimmed, { displayPath: trimmed, read: !edited, edited, order });
+		files.set(key, { displayPath: key, read: !edited, edited, order });
 		return;
 	}
 	existing.read ||= !edited;
 	existing.edited ||= edited;
 	existing.order = order;
+}
+
+function parseNestedCallArgs(entry: Readonly<Record<string, unknown>>): unknown {
+	if (entry.arguments !== undefined) {
+		return entry.arguments;
+	}
+	if (typeof entry.args === "string") {
+		if (entry.args.trim() === "") {
+			return undefined;
+		}
+		try {
+			return JSON.parse(entry.args);
+		} catch {
+			return undefined;
+		}
+	}
+	return isRecord(entry.args) ? entry.args : undefined;
 }
 
 function recordNestedFileTouches(
@@ -115,7 +189,12 @@ function recordNestedFileTouches(
 		if (!isRecord(entry)) {
 			continue;
 		}
-		if (entry.status === "error" || typeof entry.error === "string") {
+		if (
+			entry.status === "error" ||
+			entry.status === "cancelled" ||
+			entry.status === "running" ||
+			typeof entry.error === "string"
+		) {
 			continue;
 		}
 		const tool = bareToolName(optionalString(entry.name));
@@ -129,7 +208,7 @@ function recordNestedFileTouches(
 			recordTouch(files, subjectPath, tool !== "read", clock.next++);
 			continue;
 		}
-		for (const op of verifiedNoteOperations(tool, entry.arguments, {
+		for (const op of verifiedNoteOperations(tool, parseNestedCallArgs(entry), {
 			isError: false,
 			details: entry.details,
 		})) {
@@ -244,7 +323,7 @@ function collectNestedErrors(
 		}
 		errors += 1;
 		const name = optionalString(entry.name) ?? "tool";
-		const target = callTargetHint(entry.arguments, entry.subject);
+		const target = callTargetHint(parseNestedCallArgs(entry), entry.subject);
 		const summary =
 			errorText !== undefined && errorText.trim() !== ""
 				? clipInline(errorText, MAX_EXCERPT_CHARS)
@@ -256,6 +335,37 @@ function collectNestedErrors(
 		});
 	}
 	return errors;
+}
+
+function packErrorTier(
+	tier: readonly OutcomeCandidate[],
+	kept: OutcomeCandidate[],
+	used: number,
+	maxChars: number,
+): number {
+	if (tier.length === 0) {
+		return used;
+	}
+	let nextUsed = used;
+	const beforeCount = kept.length;
+	for (const item of tier) {
+		if (nextUsed + item.line.length + 1 <= maxChars) {
+			kept.push(item);
+			nextUsed += item.line.length + 1;
+		}
+	}
+	if (kept.length === beforeCount && beforeCount === 0) {
+		const first = tier[0];
+		const availableLineChars = maxChars - nextUsed - 1;
+		if (first !== undefined && availableLineChars > 0) {
+			const clipped = clipOutcomeLine(first.line, availableLineChars);
+			if (clipped !== "") {
+				kept.push({ ...first, line: clipped });
+				nextUsed += clipped.length + 1;
+			}
+		}
+	}
+	return nextUsed;
 }
 
 function packOutcomes(
@@ -273,11 +383,12 @@ function packOutcomes(
 	const notable = candidates
 		.filter((item) => item.priority === 3)
 		.toSorted((left, right) => right.order - left.order);
-	const prioritized = [...pendingErrors, ...completedErrors, ...pendingNonErrors, ...notable];
 	const kept: OutcomeCandidate[] = [];
 	let used = OUTCOMES_HEADER.length;
+	used = packErrorTier(pendingErrors, kept, used, maxChars);
+	used = packErrorTier(completedErrors, kept, used, maxChars);
 	let keptNotable = 0;
-	for (const item of prioritized) {
+	for (const item of [...pendingNonErrors, ...notable]) {
 		if (item.priority === 3 && keptNotable >= MAX_NOTABLE_OUTCOMES) {
 			continue;
 		}
@@ -349,30 +460,16 @@ type ResultScanState = {
 	toolErrors: number;
 };
 
-function processToolResult(
-	message: Extract<DurableMessage, { role: "toolResult" }>,
-	index: number,
+function recordResultOutcome(
+	name: string,
+	bare: string,
+	target: string | undefined,
+	text: string,
+	pending: boolean,
+	isError: boolean,
 	state: ResultScanState,
 ): void {
-	const call = state.calls.get(message.toolCallId);
-	const name = call?.name ?? message.toolName;
-	const bare = bareToolName(name);
-	if (FILE_TOOLS.has(bare)) {
-		for (const op of verifiedNoteOperations(bare, call?.arguments, {
-			isError: message.isError,
-			details: message.details,
-		})) {
-			recordTouch(state.files, op.path, op.action !== "read", state.touchClock.next++);
-		}
-	}
-	recordNestedFileTouches(message.details, state.files, state.touchClock);
-	state.toolErrors += collectNestedErrors(message.details, state.outcomes, state.outcomeClock);
-
-	const text = resultText(message.content);
-	const target = callTargetHint(call?.arguments);
-	const pending = index > state.trailingStart;
-	if (message.isError) {
-		state.toolErrors += 1;
+	if (isError) {
 		state.outcomes.push({
 			priority: pending ? 0 : 1,
 			order: state.outcomeClock.next++,
@@ -405,6 +502,43 @@ function processToolResult(
 			line: formatOutcomeLine("outcome", name, target, clipInline(text, MAX_EXCERPT_CHARS)),
 		});
 	}
+}
+
+function processToolResult(
+	message: Extract<DurableMessage, { role: "toolResult" }>,
+	index: number,
+	state: ResultScanState,
+): void {
+	const call = state.calls.get(message.toolCallId);
+	const name = call?.name ?? message.toolName;
+	const bare = bareToolName(name);
+	if (FILE_TOOLS.has(bare)) {
+		for (const op of verifiedNoteOperations(bare, call?.arguments, {
+			isError: message.isError,
+			details: message.details,
+		})) {
+			recordTouch(state.files, op.path, op.action !== "read", state.touchClock.next++);
+		}
+	}
+	recordNestedFileTouches(message.details, state.files, state.touchClock);
+	const nestedErrorCount = collectNestedErrors(
+		message.details,
+		state.outcomes,
+		state.outcomeClock,
+	);
+	state.toolErrors += nestedErrorCount;
+	if (message.isError && nestedErrorCount === 0) {
+		state.toolErrors += 1;
+	}
+	recordResultOutcome(
+		name,
+		bare,
+		callTargetHint(call?.arguments),
+		resultText(message.content),
+		index > state.trailingStart,
+		message.isError,
+		state,
+	);
 }
 
 export function analyzeDurableRichContext(

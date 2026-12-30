@@ -229,7 +229,7 @@ export function withDefaultCompactionReserve(
 	return { ...compaction, reserveTokens: defaultReserveTokens };
 }
 
-export type DurableBudgetState = "disabled" | "unsupported" | "unknown" | "enabled";
+type DurableBudgetState = "disabled" | "unsupported" | "unknown" | "enabled";
 export type DurableBudget = {
 	readonly contextWindow: number | undefined;
 	readonly reserveTokens: number | undefined;
@@ -240,6 +240,13 @@ export type DurableBudget = {
 
 function validContextWindow(value: number | undefined): number | undefined {
 	return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+export function resolveContextWindow(
+	peer: PosthorsePeerCapabilitiesV1,
+	model: Pick<Model<Api>, "contextWindow"> | undefined,
+): number | undefined {
+	return peer.contextBudget?.contextWindow ?? validContextWindow(model?.contextWindow);
 }
 
 function validReserveTokens(value: number | undefined): number | undefined {
