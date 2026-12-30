@@ -633,7 +633,7 @@ function recoveryAncestry(
 		room -= fit.used;
 	}
 	const { rootMission, carriedRoot } = findRootMission(windows, directivesAt, state);
-	if (rootMission !== undefined) {
+	if (rootMission !== undefined && !isPriority(rootMission, lookup)) {
 		markSeenDirective(rootMission, state);
 	}
 	const terminal = windows.at(-1)?.openedBy ?? options.currentBoundary;
@@ -852,10 +852,20 @@ export function recoveryInputs(
 		used += promoted.used;
 		if (optionalLimit >= directiveCost) {
 			const coordination = fixed.filter((record) => record.kind === "coordination");
+			const rootPromoted =
+				rootMission !== undefined &&
+				promoted.records.some(
+					(record) =>
+						(rootMission.branchIndex !== undefined &&
+							record.branchIndex === rootMission.branchIndex) ||
+						(rootMission.missingId !== true &&
+							record.missingId !== true &&
+							record.id === rootMission.id),
+				);
 			const optional = orderedOptionalRecords(
 				coordination,
 				carried,
-				rootMission,
+				rootPromoted ? undefined : rootMission,
 				carriedRoot,
 				lookup,
 			);
