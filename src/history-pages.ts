@@ -37,19 +37,26 @@ function hitFragment(
 			readonly headerLength: number;
 	  }
 	| undefined {
-	const offset = codePointBoundary(hit.text, cursor?.[0] === hit.id ? cursor[2] : 0);
-	if (!first && hit.text.length - offset > available) {
+	const offset = codePointBoundary(
+		hit.text,
+		cursor?.[0] === hit.id && cursor[1] === hit.priority ? cursor[2] : 0,
+	);
+	const base =
+		offset > 0 || hit.text.length > available ? `[entry ${hit.id}; from char ${offset}] ` : "";
+	const width = (hit.text.codePointAt(offset) ?? 0) > 0xffff ? 2 : 1;
+	const minimum = first ? width : hit.text.length - offset;
+	if (base.length + minimum > available) {
 		return undefined;
 	}
 	const label = offset > hit.headerLength ? hit.continuationLabel : "";
 	const prefix =
-		offset > 0 || hit.text.length > available
-			? `[entry ${hit.id}; from char ${offset}]${label} `
-			: "";
-	if (prefix.length >= available) {
-		return undefined;
-	}
-	const end = pageEnd(hit.text, offset, offset + available - prefix.length);
+		label.length > 0 && base.length + label.length + minimum <= available
+			? `${base.slice(0, -1)}${label} `
+			: base;
+	const end = codePointBoundary(
+		hit.text,
+		Math.min(hit.text.length, offset + available - prefix.length),
+	);
 	return {
 		part: prefix + hit.text.slice(offset, end),
 		end,
@@ -62,19 +69,43 @@ function searchParts(matches: HistoryMatches, chars: number): SearchPage {
 	const spans: Array<{ headerLength: number; length: number }> = [];
 	let available = chars;
 	let continuation: Continuation<string> = { kind: "complete" };
-	for (const hit of matches.hits) {
-		const fragment = hitFragment(hit, matches.cursor, available, parts.length === 0);
+	for (const [index, hit] of matches.hits.entries()) {
+		const last = index + 1 === matches.hits.length;
+		const first = index === 0;
+		const whole = last ? hitFragment(hit, matches.cursor, available, false) : undefined;
+		if (whole !== undefined) {
+			parts.push(whole.part);
+			spans.push({ headerLength: whole.headerLength, length: whole.part.length });
+			continuation = { kind: "complete" };
+			break;
+		}
+		const anchor = cursorAt(matches.key, hit, hit.text.length);
+		if (anchor.length > MAX_HISTORY_CURSOR_LENGTH) {
+			break;
+		}
+		const room = available - searchFooter(anchor).length;
+		const fragment = hitFragment(hit, matches.cursor, room, first);
 		if (fragment === undefined) {
+			break;
+		}
+		if (
+			fragment.end < hit.text.length &&
+			`[entry ${hit.id}; from char ${hit.text.length}] `.length + 2 >
+				chars - searchFooter(anchor).length
+		) {
 			break;
 		}
 		parts.push(fragment.part);
 		spans.push({ headerLength: fragment.headerLength, length: fragment.part.length });
 		available -= fragment.part.length + 1;
-		continuation =
-			fragment.end < hit.text.length || parts.length < matches.hits.length
-				? { kind: "more", next: cursorAt(matches.key, hit, fragment.end) }
-				: { kind: "complete" };
-		if (available <= 0 || parts.length >= matches.limit) {
+		continuation = {
+			kind: "more",
+			next:
+				fragment.end === hit.text.length
+					? anchor
+					: cursorAt(matches.key, hit, fragment.end),
+		};
+		if (fragment.end < hit.text.length || available <= 0 || parts.length >= matches.limit) {
 			break;
 		}
 	}
@@ -87,28 +118,14 @@ export function searchPage(
 	pages: PageAccess,
 ): TextResult {
 	return pages.deliver(host, {}, (chars) => {
-		const reserve = Math.max(
-			0,
-			...matches.hits.map(
-				(hit) => searchFooter(cursorAt(matches.key, hit, hit.text.length)).length,
-			),
-		);
 		const skippedNote =
 			matches.skipped > 0 && matches.cursor === undefined
 				? `\n[Skipped ${matches.skipped} match${matches.skipped === 1 ? "" : "es"} already in your active context.]`
 				: "";
 		const offsetNote = (params.offset ?? 0) > 0 ? "\n[Search uses cursor, not offset.]" : "";
 		const notes = skippedNote + offsetNote;
-		const available = chars - reserve - notes.length;
-		if (available <= 0) {
-			pages.error(host, "History entry id is too large for pagination.");
-		}
-		const page = searchParts(matches, available);
-		if (
-			(page.parts.length === 0 && matches.hits.length > 0) ||
-			(page.continuation.kind === "more" &&
-				page.continuation.next.length > MAX_HISTORY_CURSOR_LENGTH)
-		) {
+		const page = searchParts(matches, chars - notes.length);
+		if (page.parts.length === 0 && matches.hits.length > 0) {
 			pages.error(host, "History entry id is too large for pagination.");
 		}
 		const body =
@@ -163,11 +180,11 @@ function pageAttachments(
 	const images: ImageLike[] = [];
 	let unavailable = "";
 	for (const [index, image] of page.entries()) {
-		if ("data" in image) {
-			images.push(image);
+		if ("data" in image && typeof image.data === "string") {
+			images.push({ type: "image", mimeType: image.mimeType, data: image.data });
 			continue;
 		}
-		const data = readBlob?.(image.blobRef);
+		const data = "blobRef" in image ? readBlob?.(image.blobRef) : undefined;
 		if (data === undefined) {
 			unavailable += `\n[Attachment ${imageOffset + index + 1} unavailable: this host could not read the archived image.]`;
 		} else {
@@ -181,6 +198,7 @@ function readSlice(item: WindowedEntry, offset: number, limit: number) {
 	const prefix = item.label.length + 1;
 	let end = pageEnd(item.text, offset, limit);
 	let tag = "";
+	let first = "";
 	for (const skill of entrySkills(item)) {
 		const start = prefix + skill.start;
 		if (start >= end) {
@@ -194,12 +212,18 @@ function readSlice(item: WindowedEntry, offset: number, limit: number) {
 		const args = skill.argsStart === skill.end ? "" : `; arguments from char ${argsStart}`;
 		const label = offset >= argsStart ? " [skill arguments]" : ` [skill source${from}${args}]`;
 		// Don't split a source from its label when adding that label would push it off the page.
-		const available = limit - tag.length - label.length;
-		if (available <= start) {
-			end = start;
+		// The first and last crossed skills give navigation anchors without repeating every
+		// intermediate label on pages that contain many queued invocations.
+		const next = first === "" || first === label ? label : first + label;
+		const available = codePointBoundary(item.text, limit - next.length);
+		if (available <= Math.max(start, offset)) {
+			if (start > offset) {
+				end = start;
+			}
 			break;
 		}
-		tag += label;
+		first ||= label;
+		tag = next;
 		end = pageEnd(item.text, offset, available);
 	}
 	return { end, tag };
@@ -221,47 +245,51 @@ export function historyReadPage(
 		return access.pages.deliver(access.host, {}, () => textResult(offsets));
 	}
 	const { offset, imageOffset } = offsets;
-	const firstImage = imageOffset < item.images.length ? 1 : 0;
-	return access.pages.deliver(access.host, { imageCount: firstImage }, (chars) => {
+	const first = item.images.slice(imageOffset, imageOffset + 1);
+	const initial = pageAttachments(first, imageOffset, origin.readBlob);
+	return access.pages.deliver(access.host, { imageCount: initial.images.length }, (chars) => {
 		const imageEnd = Math.min(
 			item.images.length,
-			imageOffset + firstImage + Math.floor((chars - MIN_PAGE_CHARS) / ESTIMATED_IMAGE_CHARS),
+			imageOffset +
+				first.length +
+				Math.floor((chars - MIN_PAGE_CHARS) / ESTIMATED_IMAGE_CHARS),
 		);
-		const page = item.images.slice(imageOffset, imageEnd);
-		const { images, unavailable } = pageAttachments(page, imageOffset, origin.readBlob);
+		const nextImage = imageOffset + first.length;
+		const extra = pageAttachments(
+			item.images.slice(nextImage, imageEnd),
+			nextImage,
+			origin.readBlob,
+		);
+		const unavailable = initial.unavailable + extra.unavailable;
+		// History's read offsets use the body budget; the page reservation measures
+		// the full result, including headers, notices, and continuation instructions.
 		const { end, tag } = readSlice(
 			item,
 			offset,
-			offset + chars - (page.length - firstImage) * ESTIMATED_IMAGE_CHARS,
+			offset + chars - extra.images.length * ESTIMATED_IMAGE_CHARS,
 		);
-		const continuation: Continuation<{
-			readonly offset: number;
-			readonly imageOffset: number;
-		}> =
-			end < item.text.length || imageEnd < item.images.length
-				? { kind: "more", next: { offset: end, imageOffset: imageEnd } }
-				: { kind: "complete" };
 		const more =
-			continuation.kind === "more"
-				? `\nMore remains; call history read with id "${shownId}" and offset ${continuation.next.offset}${item.images.length > 0 ? ` and imageOffset ${continuation.next.imageOffset}` : ""}.`
+			end < item.text.length || imageEnd < item.images.length
+				? `\nMore remains; call history read with id "${shownId}" and offset ${end}${item.images.length > 0 ? ` and imageOffset ${imageEnd}` : ""}.`
 				: "";
 		const limitHint =
 			params.limit !== undefined
 				? "\n[Omit limit for history read. It sets the search result count, not the read page size.]"
 				: "";
 		const speaker = offset > 0 ? `${item.label} ` : "";
-		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)}${tag} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${item.text.length}] `;
+		const total = item.text.length;
+		const header = `${item.entry.timestamp ?? ""}${sourceTag(origin.subagent === true)}${tag} [window ${item.windowId}] [${shownId}] ${speaker}[chars ${offset}-${end} of ${total}] `;
 		const footerLength = more.length + limitHint.length;
 		return textResult(
 			`${header}${item.text.slice(offset, end)}${unavailable}${more}${limitHint}`,
-			images,
+			[...initial.images, ...extra.images],
 			{
 				kind: "history-read",
 				headerLength: header.length,
 				...(footerLength > 0 ? { footerLength } : {}),
 				offset,
 				end,
-				total: item.text.length,
+				total,
 				imageOffset,
 				imageEnd,
 				imageTotal: item.images.length,

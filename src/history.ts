@@ -12,6 +12,7 @@ import {
 	HISTORY_SEARCH_DEFAULT_LIMIT,
 	HISTORY_SEARCH_MAX_LIMIT,
 	prepareHistoryArguments,
+	requireValue,
 	type Immutable,
 	type PolicyContext,
 	type ProjectedEntry,
@@ -72,13 +73,23 @@ export type HistorySnapshot = {
 	readonly projection: () => readonly ProjectedEntry[];
 };
 
+export function historySearchInput(
+	params: HistoryParams,
+	fail: (message: string) => never,
+): { readonly query: string; readonly limit: number } {
+	const limit = params.limit ?? HISTORY_SEARCH_DEFAULT_LIMIT;
+	if (limit > HISTORY_SEARCH_MAX_LIMIT) {
+		fail(
+			`History search limit must be between 1 and ${HISTORY_SEARCH_MAX_LIMIT} results per page.`,
+		);
+	}
+	return { query: requireValue(params.query, "query", params.op), limit };
+}
+
 function captureHistory(
 	params: HistoryParams,
 	manager: ExtensionContext["sessionManager"],
 ): HistorySnapshot {
-	if (params.op === "read" && params.id?.includes("@") === true) {
-		return { branch: [], projection: () => [] };
-	}
 	const branch = manager.getLeafId() === null ? [] : sessionBranchMetadata<SessionEntry>(manager);
 	if (params.op === "read") {
 		return { branch, projection: () => [] };
@@ -115,8 +126,14 @@ export function registerHistory(
 		parameters: historyParameters,
 		prepareArguments: prepareHistoryArguments,
 		async execute(...[, rawParams, signal, , ctx]) {
+			signal?.throwIfAborted();
 			if (!Check(historyParameters, rawParams)) {
 				throw new Error("Invalid history arguments.");
+			}
+			if (rawParams.op === "search") {
+				historySearchInput(rawParams, (message) => pages.error(policy(ctx), message));
+			} else {
+				requireValue(rawParams.id, "id", rawParams.op);
 			}
 			// An edit can change the visible context even while a cached import yields.
 			const snapshot = captureHistory(rawParams, ctx.sessionManager);

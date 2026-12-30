@@ -1357,7 +1357,7 @@ await test("project search skips visible fork copies and edits once, retaining o
 		timestamp: 1,
 	});
 	manager.appendMessage(fauxAssistantMessage("lineage answer"));
-	manager.appendContextEdit(original, { content: "lineage edited" });
+	const earlierEdit = manager.appendContextEdit(original, { content: "lineage edited" });
 	manager.appendContextEdit(original, { content: "lineage edited and extended" });
 	const file = requireValue(manager.getSessionFile());
 	const fork = SessionManager.forkFrom(file, dir, dir);
@@ -1394,8 +1394,11 @@ await test("project search skips visible fork copies and edits once, retaining o
 		),
 		text,
 	);
-	assert.doesNotMatch(text, /lineage answer|\[context_edit\] lineage edited/);
-	assert.equal(result.details?.kind === "history-search" && result.details.skipped, 3);
+	assert.ok(
+		text.includes(`[${archivedId(earlierEdit, basename(file))}] [context_edit] lineage edited`),
+	);
+	assert.doesNotMatch(text, /lineage answer|\[context_edit\] lineage edited and extended/);
+	assert.equal(result.details?.kind === "history-search" && result.details.skipped, 2);
 });
 
 await test("all-session search returns fork copies with their source-qualified references", async () => {
@@ -2047,8 +2050,7 @@ await test("history normalizes operation to op without exposing operation or rel
 });
 
 await test("searchPage errors when an oversized entry id cannot fit even one hit and decodeCursor rejects invalid or mismatched cursors", async () => {
-	// With MIN_PAGE_CHARS = 1000, a 500-char id leaves available > 0 (~240 chars) after footer
-	// reservation yet prefix.length (~524) >= available, so searchParts returns 0 parts despite 1 hit.
+	// A 500-char ID can fit alone but cannot fit together with its continuation cursor.
 	const oversizedId = "x".repeat(500);
 	const key = "scope-key";
 	const hit = {
@@ -2066,7 +2068,13 @@ await test("searchPage errors when an oversized entry id cannot fit even one hit
 	assert.throws(
 		() =>
 			searchPage(
-				{ hits: [hit], skipped: 0, cursor: undefined, key, limit: 10 },
+				{
+					hits: [hit, { ...hit, id: "older" }],
+					skipped: 0,
+					cursor: undefined,
+					key,
+					limit: 10,
+				},
 				{ op: "search", query: "needle" },
 				host,
 				new PageReservations(() => 0),
