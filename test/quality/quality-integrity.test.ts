@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkPolicy } from "../../scripts/quality-policy.ts";
+import { expandSimpleBraces } from "../../scripts/quality-settings.ts";
 import { sourcePolicies } from "../../scripts/quality-source.ts";
 import { changeConfiguration, fixture, repository } from "../quality-support.ts";
 
@@ -60,7 +61,14 @@ await test("the real policy rejects configuration, composition and acceptance do
 				}
 			});
 		}
-		for (const file of ["src/.oxlintrc.json", ".prettierignore", "oxlint-suppressions.json"]) {
+		for (const file of [
+			"src/.oxlintrc.json",
+			".oxlintrc.local.json",
+			".editorconfig",
+			".prettierrc.json",
+			".prettierignore",
+			"oxlint-suppressions.json",
+		]) {
 			await t.test(file, () => {
 				try {
 					writeFileSync(
@@ -72,6 +80,40 @@ await test("the real policy rejects configuration, composition and acceptance do
 					]);
 				} finally {
 					rmSync(join(project.root, file));
+				}
+			});
+		}
+		await t.test(".oxfmtrc.json production override", () => {
+			const original = readFileSync(join(project.root, ".oxfmtrc.json"), "utf8");
+			try {
+				changeConfiguration(
+					project.root,
+					".oxfmtrc.json",
+					["overrides"],
+					[{ files: ["src/**"], options: { printWidth: 500, useTabs: false } }],
+				);
+				assert.deepEqual(checkPolicy(project.root), [
+					".oxfmtrc.json:overrides[0] must not override production source formatting",
+				]);
+			} finally {
+				writeFileSync(join(project.root, ".oxfmtrc.json"), original);
+			}
+		});
+		for (const hook of ["postinstall", "preverify", "pretest"]) {
+			await t.test(`package.json unauthorized hook ${hook}`, () => {
+				const original = readFileSync(join(project.root, "package.json"), "utf8");
+				try {
+					changeConfiguration(
+						project.root,
+						"package.json",
+						["scripts", hook],
+						"node evil.mjs",
+					);
+					assert.deepEqual(checkPolicy(project.root), [
+						`package.json:scripts.${hook} is an unauthorized npm lifecycle hook`,
+					]);
+				} finally {
+					writeFileSync(join(project.root, "package.json"), original);
 				}
 			});
 		}
@@ -97,11 +139,45 @@ await test("native JSONC lint config can add strict rules without weakening gate
 		"no-debugger": "error",
 		"no-var": "error",
 		"prefer-const": "error",
+		"no-eval": "error",
+		"no-implied-eval": "error",
+		"no-new-func": "error",
 		"typescript/no-explicit-any": "error",
-		"typescript/no-floating-promises": "error",
+		"typescript/no-floating-promises": [
+			"error",
+			{
+				checkThenables: true,
+				ignoreIIFE: false,
+				ignoreVoid: false,
+				allowForKnownSafeCalls: [],
+				allowForKnownSafePromises: [],
+			},
+		],
 		"typescript/no-misused-promises": "error",
 		"typescript/no-non-null-assertion": "error",
-		"typescript/strict-boolean-expressions": "error",
+		"typescript/strict-boolean-expressions": [
+			"error",
+			{
+				allowAny: false,
+				allowNullableBoolean: false,
+				allowNullableEnum: false,
+				allowNullableNumber: false,
+				allowNullableObject: true,
+				allowNullableString: false,
+				allowNumber: false,
+				allowString: false,
+			},
+		],
+		"typescript/no-unsafe-type-assertion": "error",
+		"typescript/no-unsafe-argument": "error",
+		"typescript/no-unsafe-assignment": "error",
+		"typescript/no-unsafe-call": "error",
+		"typescript/no-unsafe-member-access": "error",
+		"typescript/no-unsafe-return": "error",
+		"typescript/consistent-type-imports": "error",
+		"typescript/no-deprecated": "error",
+		"import/no-cycle": "error",
+		"unicorn/prefer-node-protocol": "error",
 		"promise/catch-or-return": "error",
 		"promise/always-return": "error",
 		complexity: ["error", { max: 15, variant: "modified" }],
@@ -110,6 +186,7 @@ await test("native JSONC lint config can add strict rules without weakening gate
 		"max-lines": ["error", { max: 1000 }],
 		"no-alert": "error",
 	};
+	const allPlugins = ["eslint", "typescript", "unicorn", "oxc", "import", "promise", "node"];
 	const config: {
 		plugins: string[];
 		options: Record<string, unknown>;
@@ -117,7 +194,7 @@ await test("native JSONC lint config can add strict rules without weakening gate
 		rules: Record<string, unknown>;
 		overrides: { files: string[]; rules: Record<string, unknown> }[];
 	} = {
-		plugins: ["eslint", "typescript", "promise"],
+		plugins: [...allPlugins],
 		options: {
 			typeAware: true,
 			denyWarnings: true,
@@ -138,28 +215,91 @@ await test("native JSONC lint config can add strict rules without weakening gate
 		write();
 		assert.deepEqual(checkPolicy(project.root), []);
 
-		// Root rule downgrades must be rejected.
-		config.rules = { ...strictRules, eqeqeq: "off", "no-debugger": "off" };
+		// Root rule downgrades must be rejected (including explicit strict rules).
+		config.rules = {
+			...strictRules,
+			eqeqeq: "off",
+			"no-debugger": "off",
+			"no-eval": "off",
+			"typescript/no-unsafe-type-assertion": "off",
+		};
 		write();
 		assert.deepEqual(checkPolicy(project.root), [
 			".oxlintrc.json:rules.eqeqeq must be error",
 			".oxlintrc.json:rules.no-debugger must be error",
+			".oxlintrc.json:rules.no-eval must be error",
+			".oxlintrc.json:rules.typescript/no-unsafe-type-assertion must be error",
 		]);
 
-		// Production override bypasses must be rejected, including brace-expanded patterns.
+		// Weakened rule options at root must be rejected.
+		config.rules = {
+			...strictRules,
+			complexity: ["error", { max: 999, variant: "modified" }],
+			"max-depth": ["error", { max: 10 }],
+			"max-params": ["error", { max: 20 }],
+			"max-lines": ["error", { max: 99999 }],
+			eqeqeq: ["error", "smart"],
+			"typescript/no-floating-promises": ["error", { ignoreVoid: true, ignoreIIFE: true }],
+			"typescript/strict-boolean-expressions": [
+				"error",
+				{ allowAny: true, allowString: true, allowNumber: true },
+			],
+		};
+		write();
+		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:rules.eqeqeq options must not weaken production source",
+			".oxlintrc.json:rules.typescript/no-floating-promises options must not weaken production source",
+			".oxlintrc.json:rules.typescript/strict-boolean-expressions options must not weaken production source",
+			".oxlintrc.json:rules.complexity options must not weaken production source",
+			".oxlintrc.json:rules.max-depth options must not weaken production source",
+			".oxlintrc.json:rules.max-params options must not weaken production source",
+			".oxlintrc.json:rules.max-lines options must not weaken production source",
+		]);
+
+		// Reduced plugin sets must be rejected.
 		config.rules = { ...strictRules };
+		config.plugins = ["eslint", "typescript", "promise"];
+		write();
+		const pluginProblems = checkPolicy(project.root);
+		for (const missing of ["unicorn", "oxc", "import", "node"]) {
+			assert.ok(
+				pluginProblems.includes(`.oxlintrc.json:plugins must enable ${missing}`),
+				pluginProblems.join("\n"),
+			);
+		}
+		config.plugins = [...allPlugins];
+
+		// Production override bypasses must be rejected, including option loosening and brace blowup.
 		config.overrides = [
 			{ files: ["test/**"], rules: { "max-lines": "off" } },
-			{ files: ["src/**"], rules: { "no-debugger": "off" } },
+			{
+				files: ["src/**"],
+				rules: {
+					"no-debugger": "off",
+					"max-lines": ["error", { max: 99999 }],
+				},
+			},
 		];
 		write();
 		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:overrides[1].rules.max-lines must not weaken production source",
 			".oxlintrc.json:overrides[1].rules.no-debugger must not weaken production source",
 		]);
 
 		config.overrides = [
 			{ files: ["test/**"], rules: { "max-lines": "off" } },
 			{ files: ["src/{**/*.test.ts,index.ts}"], rules: { "no-debugger": "off" } },
+		];
+		write();
+		assert.deepEqual(checkPolicy(project.root), [
+			".oxlintrc.json:overrides[1].rules.no-debugger must not weaken production source",
+		]);
+
+		// Exponential brace pattern must fail closed without hanging.
+		assert.equal(expandSimpleBraces("{a,b}".repeat(25)), undefined);
+		config.overrides = [
+			{ files: ["test/**"], rules: { "max-lines": "off" } },
+			{ files: [`test/${"{a,b}".repeat(25)}.test.ts`], rules: { "no-debugger": "off" } },
 		];
 		write();
 		assert.deepEqual(checkPolicy(project.root), [
@@ -352,6 +492,60 @@ await test("filesystem inventory and compiler-resolved imports preserve profile 
 		assert.deepEqual(problems, [
 			"omitted/handwritten.ts: source is not assigned to the canonical tsconfig.json compiler gate",
 		]);
+	} finally {
+		project.dispose();
+	}
+});
+
+await test("inventory handles symlinked directories, ignores build temp dirs, and catches CSS/YAML formatter suppressions", () => {
+	const project = policyFixture();
+	try {
+		// Crash-left build temp dirs do not poison quality:policy.
+		mkdirSync(join(project.root, ".dist-previous-999999-1/dist"), { recursive: true });
+		writeFileSync(
+			join(project.root, ".dist-previous-999999-1/dist/index.js"),
+			"export const stale = 1;\n",
+		);
+		mkdirSync(join(project.root, ".dist-staging-999999-abc/dist"), { recursive: true });
+		writeFileSync(
+			join(project.root, ".dist-staging-999999-abc/dist/index.js"),
+			"export const stale = 1;\n",
+		);
+		assert.deepEqual(checkPolicy(project.root), []);
+
+		// CSS and YAML comments with formatter ignore directives are rejected; quoted strings are allowed.
+		mkdirSync(join(project.root, "roam"), { recursive: true });
+		writeFileSync(
+			join(project.root, "roam/style.module.css"),
+			'.ok { content: "/* prettier-ignore */"; }\n/* prettier-ignore */\n.bad { color: red; }\n',
+		);
+		mkdirSync(join(project.root, ".github/workflows"), { recursive: true });
+		writeFileSync(
+			join(project.root, ".github/workflows/ci.yml"),
+			'name: test\nmsg: "# prettier-ignore"\n# prettier-ignore\non: push\n',
+		);
+		assert.deepEqual(checkPolicy(project.root), [
+			".github/workflows/ci.yml:3: formatting suppressions require a recorded byte or readability contract",
+			"roam/style.module.css:2: formatting suppressions require a recorded byte or readability contract",
+		]);
+		rmSync(join(project.root, "roam"), { recursive: true, force: true });
+		rmSync(join(project.root, ".github"), { recursive: true, force: true });
+
+		// Symlinked directories are traversed (and cyclic symlinks do not hang).
+		if (process.platform !== "win32") {
+			mkdirSync(join(project.root, "src/real-dir"), { recursive: true });
+			writeFileSync(
+				join(project.root, "src/real-dir/evil.ts"),
+				"// @ts-nocheck\nexport const x = 1;\n",
+			);
+			symlinkSync(join(project.root, "src/real-dir"), join(project.root, "src/linked-dir"));
+			symlinkSync(join(project.root, "src"), join(project.root, "src/real-dir/cycle"));
+			const problems = checkPolicy(project.root);
+			assert.ok(
+				problems.includes("src/linked-dir/evil.ts:1: compiler suppression is forbidden"),
+				problems.join("\n"),
+			);
+		}
 	} finally {
 		project.dispose();
 	}

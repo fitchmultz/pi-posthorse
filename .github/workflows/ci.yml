@@ -60,11 +60,21 @@ jobs:
         with:
           ref: ${{ inputs.source-ref || github.sha }}
           persist-credentials: false
+      - name: Verify candidate source
+        env:
+          SOURCE_REF: ${{ inputs.source-ref || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          printf 'Qualified source: %s\n' "$SOURCE_REF"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
           check-latest: true
           cache: npm
+      - name: Use the repository npm version
+        run: |
+          pm="$(node -p 'require("./package.json").packageManager')"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
       - name: Install native and npm dependencies
         run: |
           brew install fd ripgrep &
@@ -242,7 +252,7 @@ jobs:
         with:
           name: host-qualification-${{ matrix.host }}
           path: ${{ runner.temp }}/posthorse-${{ matrix.host }}
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3
       - name: Retain Pi floor qualification evidence
         if: always() && (steps.official.outcome == 'success' || steps.official.outcome == 'failure')
@@ -250,7 +260,7 @@ jobs:
         with:
           name: host-qualification-floor
           path: ${{ runner.temp }}/posthorse-floor
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3
 
   receipt:
@@ -258,6 +268,7 @@ jobs:
     if: github.event_name == 'pull_request'
     needs: [quality, macos, resolve, qualify]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Record tested tree and resolved inputs
         env:

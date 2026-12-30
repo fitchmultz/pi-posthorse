@@ -1,6 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { constants } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { canonicalPath, isMainModule } from "./main-module.mjs";
+
+const RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
+const ALLOWED_EXPORT_CONDITIONS = new Set(["types", "import"]);
 
 /**
  * @param {unknown} value
@@ -39,6 +44,31 @@ function collectDistTargets(value, path, found) {
 /**
  * @param {string} root
  * @param {string} exportKey
+ * @param {string} sourceEntry
+ * @returns {void}
+ */
+function assertValidSourceEntry(root, exportKey, sourceEntry) {
+	const resolvedRoot = resolve(root);
+	const resolvedSource = resolve(resolvedRoot, sourceEntry);
+	const rel = relative(resolvedRoot, resolvedSource);
+	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+		throw new Error(`Export ${exportKey} source entry ${sourceEntry} escapes package root`);
+	}
+	if (!existsSync(resolvedSource)) {
+		throw new Error(`Export ${exportKey} requires missing source entry ${sourceEntry}`);
+	}
+	if (!statSync(resolvedSource).isFile()) {
+		throw new Error(`Export ${exportKey} source entry ${sourceEntry} must be a file`);
+	}
+	const realRel = relative(canonicalPath(resolvedRoot), canonicalPath(resolvedSource));
+	if (realRel === "" || realRel.startsWith("..") || isAbsolute(realRel)) {
+		throw new Error(`Export ${exportKey} source entry ${sourceEntry} escapes package root`);
+	}
+}
+
+/**
+ * @param {string} root
+ * @param {string} exportKey
  * @param {unknown} target
  * @returns {{ entryName: string; sourceEntry: string } | undefined}
  */
@@ -57,7 +87,13 @@ function parseExportEntry(root, exportKey, target) {
 				: `uses unsupported dist export condition ${unsupported.path === "" ? "(string)" : unsupported.path} (${unsupported.target}); only top-level import is built`;
 		throw new Error(`Export ${exportKey} ${detail}`);
 	}
-	const match = /^\.\/dist\/([^/]+)\.js$/u.exec(target.import);
+	const extraCondition = Object.keys(target).find((key) => !ALLOWED_EXPORT_CONDITIONS.has(key));
+	if (extraCondition !== undefined) {
+		throw new Error(
+			`Export ${exportKey} uses unsupported export condition ${extraCondition}; only types and import are supported`,
+		);
+	}
+	const match = /^\.\/dist\/([^/\\]+)\.js$/u.exec(target.import);
 	const entryName = match?.[1];
 	if (entryName === undefined) {
 		throw new Error(
@@ -65,14 +101,16 @@ function parseExportEntry(root, exportKey, target) {
 		);
 	}
 	const sourceEntry = target.types;
-	if (typeof sourceEntry !== "string" || !sourceEntry.startsWith("./")) {
+	if (
+		typeof sourceEntry !== "string" ||
+		!sourceEntry.startsWith("./") ||
+		sourceEntry.includes("\\")
+	) {
 		throw new Error(
 			`Export ${exportKey} (${target.import}) must declare a local types source entry`,
 		);
 	}
-	if (!existsSync(join(root, sourceEntry))) {
-		throw new Error(`Export ${exportKey} requires missing source entry ${sourceEntry}`);
-	}
+	assertValidSourceEntry(root, exportKey, sourceEntry);
 	return { entryName, sourceEntry };
 }
 
@@ -90,11 +128,20 @@ function readExportEntries(root) {
 	const entryPoints = {};
 	/** @type {string[]} */
 	const expectedOutputs = [];
+	/** @type {Map<string, string>} */
+	const owners = new Map();
 	for (const [exportKey, target] of Object.entries(manifest.exports)) {
 		const parsed = parseExportEntry(root, exportKey, target);
 		if (parsed === undefined) {
 			continue;
 		}
+		const previousOwner = owners.get(parsed.entryName);
+		if (previousOwner !== undefined) {
+			throw new Error(
+				`Export ${exportKey} collides with ${previousOwner} on dist/${parsed.entryName}.js`,
+			);
+		}
+		owners.set(parsed.entryName, exportKey);
 		entryPoints[parsed.entryName] = parsed.sourceEntry;
 		expectedOutputs.push(`${parsed.entryName}.js`);
 	}
@@ -102,6 +149,109 @@ function readExportEntries(root) {
 		throw new Error("package.json exports must declare at least one ./dist/*.js entry");
 	}
 	return { entryPoints, expectedOutputs };
+}
+
+/**
+ * @param {number} pid
+ * @returns {boolean}
+ */
+function isProcessDead(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) {
+		return true;
+	}
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (
+			typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH"
+		);
+	}
+}
+
+/**
+ * @param {string} root
+ * @param {string} outdir
+ * @returns {Promise<void>}
+ */
+async function reclaimStaleBuildDirs(root, outdir) {
+	const entries = readdirSync(root, { withFileTypes: true }).filter((entry) =>
+		entry.isDirectory(),
+	);
+	/** @type {string[]} */
+	const deadBackups = [];
+	/** @type {string[]} */
+	const deadStagings = [];
+	for (const entry of entries) {
+		const previousMatch = /^\.dist-previous-(\d+)(?:-|$)/u.exec(entry.name);
+		if (previousMatch !== null && isProcessDead(Number(previousMatch[1]))) {
+			deadBackups.push(entry.name);
+			continue;
+		}
+		const stagingMatch = /^\.dist-staging-(\d+)-/u.exec(entry.name);
+		if (stagingMatch !== null && isProcessDead(Number(stagingMatch[1]))) {
+			deadStagings.push(entry.name);
+		}
+	}
+	deadBackups.sort().reverse();
+	for (const name of deadBackups) {
+		const fullPath = join(root, name);
+		if (!existsSync(outdir)) {
+			try {
+				await rename(fullPath, outdir);
+				continue;
+			} catch {
+				// Fall through to remove stale backup if another writer won outdir.
+			}
+		}
+		await rm(fullPath, RM_OPTIONS);
+	}
+	for (const name of deadStagings) {
+		await rm(join(root, name), RM_OPTIONS);
+	}
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string}
+ */
+function errorMessage(error) {
+	if (error instanceof Error) {
+		return error.message;
+	}
+	return typeof error === "string" ? error : JSON.stringify(error);
+}
+
+/**
+ * @param {string} backup
+ * @param {string} outdir
+ * @param {(oldPath: string, newPath: string) => Promise<void>} renameDir
+ * @param {unknown} swapError
+ * @returns {Promise<void>}
+ */
+async function recoverAfterSwapFailure(backup, outdir, renameDir, swapError) {
+	if (!existsSync(backup)) {
+		return;
+	}
+	if (existsSync(outdir)) {
+		await rm(backup, RM_OPTIONS);
+		return;
+	}
+	/** @type {unknown} */
+	let rollbackError;
+	try {
+		await renameDir(backup, outdir);
+	} catch (error) {
+		rollbackError = error;
+	}
+	if (rollbackError !== undefined) {
+		const swapMsg = errorMessage(swapError);
+		const rollbackMsg = errorMessage(rollbackError);
+		throw new Error(
+			`Failed to swap staged dist (${swapMsg}) and failed to restore backup at ${backup} (${rollbackMsg})`,
+			{ cause: swapError },
+		);
+	}
 }
 
 /**
@@ -115,19 +265,39 @@ async function swapDirectory(staging, outdir, root, renameDir) {
 	const backup = existsSync(outdir)
 		? join(root, `.dist-previous-${process.pid}-${Date.now()}`)
 		: undefined;
-	if (backup !== undefined) {
-		await renameDir(outdir, backup);
-	}
-	try {
-		await renameDir(staging, outdir);
-	} catch (error) {
-		if (backup !== undefined && !existsSync(outdir) && existsSync(backup)) {
-			await renameDir(backup, outdir);
+	let swapped = false;
+	/** @param {NodeJS.Signals} signal */
+	const onSignal = (signal) => {
+		if (!swapped && backup !== undefined && !existsSync(outdir) && existsSync(backup)) {
+			try {
+				renameSync(backup, outdir);
+			} catch {
+				// Best-effort synchronous restore before exiting on signal.
+			}
 		}
-		throw error;
-	}
-	if (backup !== undefined) {
-		await rm(backup, { recursive: true, force: true });
+		process.exit(128 + constants.signals[signal]);
+	};
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
+	try {
+		if (backup !== undefined) {
+			await renameDir(outdir, backup);
+		}
+		try {
+			await renameDir(staging, outdir);
+			swapped = true;
+		} catch (error) {
+			if (backup !== undefined) {
+				await recoverAfterSwapFailure(backup, outdir, renameDir, error);
+			}
+			throw error;
+		}
+		if (backup !== undefined) {
+			await rm(backup, RM_OPTIONS);
+		}
+	} finally {
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
 	}
 }
 
@@ -139,8 +309,9 @@ async function swapDirectory(staging, outdir, root, renameDir) {
  */
 export async function build(esbuild, root = join(import.meta.dirname, ".."), renameDir = rename) {
 	const outdir = join(root, "dist");
+	await reclaimStaleBuildDirs(root, outdir);
 	const { entryPoints, expectedOutputs } = readExportEntries(root);
-	const stagingRoot = await mkdtemp(join(root, ".dist-staging-"));
+	const stagingRoot = await mkdtemp(join(root, `.dist-staging-${process.pid}-`));
 	// Create a child directory under the 0700 mkdtemp parent so swapped dist inherits normal umask permissions.
 	const stagedDist = join(stagingRoot, "dist");
 	try {
@@ -163,10 +334,10 @@ export async function build(esbuild, root = join(import.meta.dirname, ".."), ren
 		}
 		await swapDirectory(stagedDist, outdir, root, renameDir);
 	} finally {
-		await rm(stagingRoot, { recursive: true, force: true });
+		await rm(stagingRoot, RM_OPTIONS);
 	}
 }
 
-if (import.meta.main) {
+if (isMainModule(import.meta.url)) {
 	await build(await import("esbuild"));
 }

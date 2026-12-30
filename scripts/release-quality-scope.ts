@@ -2,9 +2,10 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { posix } from "node:path";
 import { parseArgs } from "node:util";
+import { isMainModule } from "./main-module.mjs";
 
 const help = `Usage:
-  node scripts/release-quality-scope.ts --event EVENT [--base SHA --head SHA]
+  node scripts/release-quality-scope.ts --event EVENT [--base SHA --head SHA] [--release-source SHA]
 
 Compare a pull request against its merge base or a release's unversioned source against
 its parent. Without a source revision the controls run, as they do for unknown paths.
@@ -75,6 +76,7 @@ export interface ScopeValues {
 	readonly event: string;
 	readonly base?: string | undefined;
 	readonly head?: string | undefined;
+	readonly releaseSource?: string | undefined;
 }
 
 export interface ScopePlan {
@@ -89,6 +91,39 @@ function commitSha(value: string | undefined): string {
 	}
 	return value;
 }
+
+function resolveDiffRange(
+	values: ScopeValues,
+	root: string,
+): { readonly before: string; readonly target: string } | ScopePlan {
+	const head = commitSha(values.head);
+	if (values.event === "pull_request") {
+		const base = commitSha(values.base);
+		return { before: git(root, "merge-base", base, head).trim(), target: head };
+	}
+	if (
+		values.releaseSource !== undefined &&
+		values.releaseSource !== "" &&
+		values.releaseSource !== head
+	) {
+		const releaseSource = commitSha(values.releaseSource);
+		const parent = git(root, "rev-parse", "--verify", `${head}^`).trim();
+		try {
+			git(root, "merge-base", "--is-ancestor", releaseSource, parent);
+			const releaseBase = git(root, "rev-parse", "--verify", `${releaseSource}^`).trim();
+			return { before: git(root, "merge-base", releaseBase, parent).trim(), target: parent };
+		} catch {
+			return {
+				controlsRequired: true,
+				reason: "Release source history cannot prove a fast-path scope.",
+				files: [],
+			};
+		}
+	}
+	const base = git(root, "rev-parse", "--verify", `${head}^`).trim();
+	return { before: git(root, "merge-base", base, head).trim(), target: head };
+}
+
 export function scopeReleaseQualityControls(
 	values: ScopeValues,
 	root: string = process.cwd(),
@@ -96,14 +131,21 @@ export function scopeReleaseQualityControls(
 	if (values.event !== "pull_request" && (values.head === undefined || values.head === "")) {
 		return { controlsRequired: true, reason: "No source revision was supplied.", files: [] };
 	}
-	const head = commitSha(values.head);
-	const base =
-		values.event === "pull_request"
-			? commitSha(values.base)
-			: git(root, "rev-parse", "--verify", `${head}^`).trim();
-	const before = git(root, "merge-base", base, head).trim();
+	const range = resolveDiffRange(values, root);
+	if ("controlsRequired" in range) {
+		return range;
+	}
 	// NUL preserves unusual filenames; disabling rename detection retains deleted paths.
-	const files = git(root, "diff", "--name-only", "-z", "--no-renames", before, head, "--")
+	const files = git(
+		root,
+		"diff",
+		"--name-only",
+		"-z",
+		"--no-renames",
+		range.before,
+		range.target,
+		"--",
+	)
 		.split("\0")
 		.filter(Boolean);
 	if (files.length === 0) {
@@ -144,13 +186,14 @@ function writeWorkflowOutputs(plan: ScopePlan): void {
 	}
 }
 
-if (import.meta.main) {
+if (isMainModule(import.meta.url)) {
 	try {
 		const { values } = parseArgs({
 			options: {
 				event: { type: "string" },
 				base: { type: "string" },
 				head: { type: "string" },
+				"release-source": { type: "string" },
 				help: { type: "boolean", short: "h" },
 			},
 		});
@@ -163,6 +206,7 @@ if (import.meta.main) {
 				event: values.event,
 				base: values.base,
 				head: values.head,
+				releaseSource: values["release-source"],
 			});
 			writeWorkflowOutputs(plan);
 			console.log(JSON.stringify(plan, null, 2));

@@ -7,10 +7,33 @@ scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-release-quality.
 child=
 cleanup() {
   trap '' INT TERM
+  local targets=()
   if [[ -n "$child" ]]; then
-    kill -TERM -- "-$child" 2>/dev/null || true
-    wait "$child" 2>/dev/null || true
+    targets+=("$child")
+  else
+    local job_pid
+    while IFS= read -r job_pid; do
+      [[ -n "$job_pid" ]] && targets+=("$job_pid")
+    done < <(jobs -p)
   fi
+  local pgid waited
+  for pgid in "${targets[@]}"; do
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    waited=0
+    while kill -0 -- "-$pgid" 2>/dev/null && (( waited < 20 )); do
+      sleep 0.05
+      waited=$(( waited + 1 ))
+    done
+    if kill -0 -- "-$pgid" 2>/dev/null; then
+      kill -KILL -- "-$pgid" 2>/dev/null || true
+      waited=0
+      while kill -0 -- "-$pgid" 2>/dev/null && (( waited < 20 )); do
+        sleep 0.05
+        waited=$(( waited + 1 ))
+      done
+    fi
+    wait "$pgid" 2>/dev/null || true
+  done
   rm -rf -- "$scratch"
 }
 trap cleanup EXIT
@@ -35,8 +58,10 @@ evidence="$(cd "$evidence" && pwd -P)"
 
 # Use the candidate's real verify pipeline, with one product module and one test.
 # A failed gate must not hide failures (or successes) from the remaining gates.
-mkdir -p "$worktree/src" "$worktree/test/static" "$worktree/.github"
-cp .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json "$worktree/"
+mkdir -p "$worktree/src" "$worktree/test/static" "$worktree/.github" "$worktree/roam"
+cp .gitignore .oxlintrc.json .oxfmtrc.json package.json package-lock.json tsconfig.json "$worktree/"
+cp roam/package.json roam/plugin.json roam/tsconfig.json "$worktree/roam/"
+printf '%s\n' 'export const roamControl = 1;' > "$worktree/roam/control.ts"
 node --input-type=module - "$worktree/package.json" <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
 const path = process.argv[2];
@@ -60,7 +85,7 @@ if [[ -n "$(git -C "$source_root" status --porcelain --untracked-files=normal)" 
 fi
 cd "$worktree"
 git init --quiet
-git add -- .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json index.ts scripts .github/workflows src test
+git add -- .gitignore .oxlintrc.json .oxfmtrc.json package.json package-lock.json tsconfig.json index.ts scripts .github/workflows roam src test
 ln -s "$source_root/node_modules" node_modules
 {
   printf 'source=%s\ntree=%s\ndirty=%s\n' "$source_sha" "$source_tree" "$source_dirty"
@@ -146,7 +171,7 @@ expect_verify_rejection() {
 }
 
 restore_controls() {
-  git restore -- src/boundary.ts test/static/boundary.test.ts
+  git restore -- src/boundary.ts test/static/boundary.test.ts .github/workflows/npm-version.yml package.json
 }
 
 inject() {
@@ -181,6 +206,34 @@ expect_verify_rejection assertion test 'release quality control: failed assertio
 inject $'// prettier-ignore\nexport const releaseGateSuppression = 1;'
 expect_verify_rejection policy 'quality:policy' \
   "src/boundary.ts:$(( control_line - 1 )): formatting suppressions require a recorded byte or readability contract"
+
+restore_controls
+node --input-type=module - .github/workflows/npm-version.yml <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+const path = process.argv[2];
+const text = readFileSync(path, "utf8");
+const mutated = text.replace("  queue: max\n", "  queue: min\n");
+if (mutated === text) {
+	throw new Error("Could not mutate npm-version.yml concurrency queue");
+}
+writeFileSync(path, mutated);
+NODE
+expect_verify_rejection config 'quality:config' \
+  '.github/workflows/npm-version.yml:concurrency.queue: expected "max", got "min"'
+
+restore_controls
+node --input-type=module - package.json <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+const path = process.argv[2];
+const manifest = JSON.parse(readFileSync(path, "utf8"));
+manifest.exports["./broken"] = {
+	types: "./src/missing-entry.ts",
+	import: "./dist/broken.js",
+};
+writeFileSync(path, `${JSON.stringify(manifest, null, "\t")}\n`);
+NODE
+expect_verify_rejection build 'build' \
+  'Export ./broken requires missing source entry ./src/missing-entry.ts'
 
 inject $'var releaseGateValue=1;\nexport const releaseGateFix=releaseGateValue;'
 expect_success lint-fix-first lint:fix

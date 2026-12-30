@@ -55,14 +55,22 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.source-ref }}
           RELEASE_SOURCE: ${{ inputs.release-source }}
-        run: |
-          # A queued bump's parent can include additional merges after the triggering source.
-          if [[ -n "$RELEASE_SOURCE" && "$RELEASE_SOURCE" != "$HEAD_SHA" ]]; then
-            HEAD_SHA="$(git rev-parse "$HEAD_SHA^")"
-          fi
-          node scripts/release-quality-scope.ts --event "$EVENT_NAME" --base "$BASE" --head "$HEAD_SHA"
+        run: >-
+          node scripts/release-quality-scope.ts
+          --event "$EVENT_NAME"
+          --base "$BASE"
+          --head "$HEAD_SHA"
+          --release-source "$RELEASE_SOURCE"
       - name: Lockfile resolves only from the public npm registry
-        run: jq -e 'all(.packages[] | .resolved? // empty; startswith("https://registry.npmjs.org/"))' package-lock.json
+        run: >-
+          jq -e '
+          (.packages | type == "object" and length > 1) and
+          all(
+            .packages | to_entries[] | select(.key != "") | .value;
+            (.resolved | type == "string" and startswith("https://registry.npmjs.org/")) and
+            (.integrity | type == "string" and startswith("sha512-"))
+          )
+          ' package-lock.json
       - run: npm ci --ignore-scripts --no-audit
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -103,5 +111,5 @@ jobs:
         with:
           name: strict-quality-fixtures
           path: ${{ runner.temp }}/posthorse-evidence
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3

@@ -1,6 +1,7 @@
 import { findPackageJSON } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isMainModule } from "./main-module.mjs";
 import { readObject } from "./quality-settings.ts";
 
 const REQUIRED_NODE_MAJOR = 26;
@@ -67,6 +68,6 @@ export function verifyToolchain(root: string, nodeVersion = process.versions.nod
 	);
 }
 
-if (import.meta.main) {
+if (isMainModule(import.meta.url)) {
 	verifyToolchain(resolve(process.argv[2] ?? "."));
 }

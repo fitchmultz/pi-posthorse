@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import { objectValue, readObject } from "./quality-settings.ts";
 
 function assertNonEmptyEqual(actual: unknown, expected: unknown, message: string): void {
-	assert.ok(typeof expected === "string" && expected.length > 0 && actual === expected, message);
+	assert.ok(
+		typeof expected === "string" && expected.trim().length > 0 && actual === expected,
+		message,
+	);
 }
 
-const [candidatePath, qualificationPath, flavor] = process.argv.slice(2);
+const args = process.argv.slice(2);
+assert.equal(
+	args.length,
+	3,
+	"Expected exactly 3 arguments: <candidate-release.json> <qualification.json> <official|fork>",
+);
+const [candidatePath, qualificationPath, flavor] = args;
 assert.ok(
 	candidatePath !== undefined &&
 		qualificationPath !== undefined &&

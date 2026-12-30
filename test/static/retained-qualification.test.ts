@@ -82,8 +82,8 @@ await test("release qualification must cover the retained package and selected h
 			assert.equal(result.status, 1);
 			assert.match(result.stderr, message);
 		}
-		// Both sides missing/empty/null/non-string must still be rejected.
-		for (const bad of [undefined, "", null, 42]) {
+		// Both sides missing/empty/whitespace/null/non-string must still be rejected.
+		for (const bad of [undefined, "", "   ", "\t\n", null, 42]) {
 			const invalidCases = [
 				[
 					await runWith({ ...candidate, source: bad }, { ...report, source: bad }),
@@ -109,6 +109,21 @@ await test("release qualification must cover the retained package and selected h
 				assert.match(result.stderr, message);
 			}
 		}
+		writeFileSync(candidatePath, JSON.stringify(candidate));
+		writeFileSync(reportPath, JSON.stringify(report));
+		const extraArg = await runCli(
+			process.execPath,
+			[
+				join(repository, "scripts/verify-retained-qualification.ts"),
+				candidatePath,
+				reportPath,
+				"official",
+				"unexpected",
+			],
+			root,
+		);
+		assert.equal(extraArg.status, 1);
+		assert.match(extraArg.stderr, /Expected exactly 3 arguments/u);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

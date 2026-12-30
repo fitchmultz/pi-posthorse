@@ -256,6 +256,68 @@ await test("test/quality/ prefix exclusion does not block unrelated test paths",
 	}
 });
 
+await test("queued release bump scopes from release-source through the bump parent", () => {
+	const project = fixtureRepository();
+	try {
+		commit(project.root, { "src/anchor.ts": "export {};\n" });
+		const releaseSource = commit(project.root, { "scripts/verify.ts": "export {};\n" });
+		commit(project.root, { "docs/note.md": "# Note\n" });
+		const bump = commit(project.root, { "package.json": '{"version":"0.10.2"}\n' });
+
+		const plan = scopeReleaseQualityControls(
+			{ event: "push", head: bump, releaseSource },
+			project.root,
+		);
+		assert.equal(plan.controlsRequired, true);
+		assert.deepEqual([...plan.files], ["docs/note.md", "scripts/verify.ts"]);
+
+		const cli = spawnSync(
+			process.execPath,
+			[SCOPE, "--event", "push", "--head", bump, "--release-source", releaseSource],
+			{ cwd: project.root, encoding: "utf8" },
+		);
+		assert.equal(cli.status, 0, cli.stderr);
+		assert.match(cli.stdout, /"controlsRequired": true/u);
+	} finally {
+		project.dispose();
+	}
+});
+
+await test("queued release bump skips controls when every commit from release-source through bump parent is fast-path, and fails closed on non-ancestor history", () => {
+	const project = fixtureRepository();
+	try {
+		const rootCommit = commit(project.root, { "src/anchor.ts": "export {};\n" });
+		const releaseSource = commit(project.root, { "src/feature.ts": "export const x = 1;\n" });
+		commit(project.root, { "docs/note.md": "# Note\n" });
+		const bump = commit(project.root, { "package.json": '{"version":"0.10.2"}\n' });
+
+		const fastPlan = scopeReleaseQualityControls(
+			{ event: "push", head: bump, releaseSource },
+			project.root,
+		);
+		assert.equal(fastPlan.controlsRequired, false);
+		assert.deepEqual([...fastPlan.files], ["docs/note.md", "src/feature.ts"]);
+
+		// Root commit has no parent -> fail closed.
+		const rootPlan = scopeReleaseQualityControls(
+			{ event: "push", head: bump, releaseSource: rootCommit },
+			project.root,
+		);
+		assert.equal(rootPlan.controlsRequired, true);
+
+		// Non-ancestor releaseSource -> fail closed.
+		execFileSync("git", ["-C", project.root, "checkout", "--quiet", "-b", "side", rootCommit]);
+		const sideCommit = commit(project.root, { "docs/side.md": "# Side\n" });
+		const diverged = scopeReleaseQualityControls(
+			{ event: "push", head: bump, releaseSource: sideCommit },
+			project.root,
+		);
+		assert.equal(diverged.controlsRequired, true);
+	} finally {
+		project.dispose();
+	}
+});
+
 await test("the CLI explains its usage and rejects a missing event", () => {
 	const help = spawnSync(process.execPath, [SCOPE, "--help"], { encoding: "utf8" });
 	assert.equal(help.status, 0, help.stderr);

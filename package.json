@@ -39,12 +39,12 @@
 		"./package.json": "./package.json"
 	},
 	"scripts": {
-		"check": "tsc --noEmit",
+		"check": "tsc --noEmit && tsc -p roam/tsconfig.json --noEmit",
 		"typecheck": "npm run check",
 		"check:assets": "node scripts/verify.ts check:python check:shell check:workflows",
 		"check:python": "ruff check --no-cache . && ruff format --check --no-cache . && ty check --error-on-warning --output-format concise ARTIFACTS/controlled-comparison/harness/*.py",
-		"check:shell": "shellcheck scripts/release-quality-controls.sh ARTIFACTS/controlled-comparison/harness/*.sh",
-		"check:workflows": "sc=$(command -v shellcheck) && actionlint -shellcheck \"$sc\" -ignore 'unexpected key \"queue\" for \"concurrency\" section' .github/workflows/*.yml",
+		"check:shell": "shellcheck scripts/*.sh ARTIFACTS/controlled-comparison/harness/*.sh",
+		"check:workflows": "node scripts/check-workflows.ts",
 		"quality:policy": "node scripts/quality-policy.ts",
 		"quality:probes": "node --test \"test/quality/**/*.test.ts\"",
 		"lint": "node scripts/verify.ts quality:policy quality:config lint:oxlint",

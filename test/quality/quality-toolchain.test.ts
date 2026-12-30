@@ -15,9 +15,15 @@ import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "../../scripts/build.mjs";
-import { prepare } from "../../scripts/prepare.mjs";
+import { isMainModule } from "../../scripts/main-module.mjs";
+import {
+	isValidNpmCli,
+	prepare,
+	resolveNpmInvocation,
+	sanitizeNpmEnv,
+} from "../../scripts/prepare.mjs";
 import { objectValue, readObject } from "../../scripts/quality-settings.ts";
 import { verifyNodeVersion } from "../../scripts/toolchain-policy.ts";
 import { repository, runCli } from "../quality-support.ts";
@@ -73,6 +79,40 @@ fi
 		},
 	);
 }
+
+await test(
+	"release controls escalate to SIGKILL for SIGTERM-ignoring grandchildren before exiting",
+	{ skip: process.platform === "win32" },
+	(t) => {
+		const root = mkdtempSync(join(tmpdir(), "posthorse-controls-kill-"));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		writeFileSync(
+			join(root, "npm"),
+			`#!/usr/bin/env bash
+if [[ "$1" == run ]]; then
+  bash -c 'trap "" TERM; echo "$$" > "$RUNNER_TEMP/grandchild.pid"; sleep 30' &
+  while [[ ! -s "$RUNNER_TEMP/grandchild.pid" ]]; do sleep 0.02; done
+  kill -TERM "$PPID"
+  sleep 30
+fi
+`,
+			{ mode: 0o755 },
+		);
+		const result = spawnSync("bash", ["scripts/release-quality-controls.sh"], {
+			cwd: repository,
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: [root, process.env.PATH].join(delimiter),
+				RUNNER_TEMP: root,
+				PI_RELEASE_QUALITY_EVIDENCE: "",
+			},
+		});
+		assert.equal(result.status, 143, result.stderr);
+		const grandchildPid = Number(readFileSync(join(root, "grandchild.pid"), "utf8"));
+		assert.throws(() => process.kill(grandchildPid, 0), { code: "ESRCH" });
+	},
+);
 
 await test("the actual verify command rejects a different invoking npm before any child gate", async () => {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-toolchain-"));
@@ -387,84 +427,504 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 			);
 		},
 	);
+
+	await t.test(
+		"extra export conditions, duplicate entryName, backslashes, root escape, and directory targets are rejected",
+		async () => {
+			const makeRoot = (
+				pkgExports: Record<string, unknown>,
+				extraFiles?: Record<string, string>,
+			) => {
+				const dir = mkdtempSync(join(tmpdir(), "posthorse-build-validate-"));
+				t.after(() => rmSync(dir, { recursive: true, force: true }));
+				writeFileSync(join(dir, "package.json"), JSON.stringify({ exports: pkgExports }));
+				writeFileSync(join(dir, "index.ts"), "export const ok = 1;\n");
+				if (extraFiles !== undefined) {
+					for (const [rel, content] of Object.entries(extraFiles)) {
+						writeFileSync(join(dir, rel), content);
+					}
+				}
+				return dir;
+			};
+			const noopEsbuild = {
+				build: async () => {
+					throw new Error("should not invoke esbuild");
+				},
+			};
+
+			// Extra require condition
+			await assert.rejects(
+				() =>
+					build(
+						noopEsbuild,
+						makeRoot({
+							".": {
+								types: "./index.ts",
+								import: "./dist/index.js",
+								require: "./index.cjs",
+							},
+						}),
+					),
+				/unsupported export condition require/u,
+			);
+
+			// Duplicate entryName collision
+			await assert.rejects(
+				() =>
+					build(
+						noopEsbuild,
+						makeRoot(
+							{
+								".": { types: "./index.ts", import: "./dist/index.js" },
+								"./alt": { types: "./other.ts", import: "./dist/index.js" },
+							},
+							{ "other.ts": "export const alt = 2;\n" },
+						),
+					),
+				/collides with \. on dist\/index\.js/u,
+			);
+
+			// Backslash in entryName
+			await assert.rejects(
+				() =>
+					build(
+						noopEsbuild,
+						makeRoot({
+							".": { types: "./index.ts", import: "./dist/sub\\index.js" },
+						}),
+					),
+				/unsupported dist entry path/u,
+			);
+
+			// Source escaping root
+			const parentDir = mkdtempSync(join(tmpdir(), "posthorse-build-escape-"));
+			t.after(() => rmSync(parentDir, { recursive: true, force: true }));
+			writeFileSync(join(parentDir, "outside.ts"), "export const escaped = 1;\n");
+			const childDir = join(parentDir, "pkg");
+			mkdirSync(childDir);
+			writeFileSync(
+				join(childDir, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./../outside.ts", import: "./dist/index.js" } },
+				}),
+			);
+			await assert.rejects(() => build(noopEsbuild, childDir), /escapes package root/u);
+
+			// Directory target
+			const dirTargetRoot = makeRoot({
+				".": { types: "./src", import: "./dist/index.js" },
+			});
+			mkdirSync(join(dirTargetRoot, "src"));
+			await assert.rejects(() => build(noopEsbuild, dirTargetRoot), /must be a file/u);
+		},
+	);
+
+	await t.test(
+		"failed rollback preserves original swap error as cause with backup path, and concurrent ENOTEMPTY cleans orphaned backup",
+		async () => {
+			// Rollback failure preserves cause and backup path
+			const root = mkdtempSync(join(tmpdir(), "posthorse-build-rb-fail-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(root, "index.ts"), "export const next = 2;\n");
+			mkdirSync(join(root, "dist"));
+			writeFileSync(join(root, "dist/index.js"), "export const previous = true;\n");
+
+			const esbuild = await import("esbuild");
+			const originalSwapError = new Error("original swap failure");
+			let renameCount = 0;
+			let caught: unknown;
+			try {
+				await build(esbuild, root, async (oldPath, newPath) => {
+					renameCount++;
+					if (renameCount === 2) {
+						throw originalSwapError;
+					}
+					if (renameCount === 3) {
+						throw new Error("rollback EACCES");
+					}
+					await rename(oldPath, newPath);
+				});
+			} catch (error) {
+				caught = error;
+			}
+			assert.ok(caught instanceof Error);
+			assert.equal(caught.cause, originalSwapError);
+			assert.match(caught.message, /original swap failure/u);
+			assert.match(caught.message, /\.dist-previous-/u);
+			assert.match(caught.message, /rollback EACCES/u);
+			const backups = readdirSync(root).filter((n) => n.startsWith(".dist-previous-"));
+			assert.equal(backups.length, 1);
+
+			// Concurrent winner ENOTEMPTY cleans up backup and preserves winner dist
+			const raceRoot = mkdtempSync(join(tmpdir(), "posthorse-build-race-"));
+			t.after(() => rmSync(raceRoot, { recursive: true, force: true }));
+			writeFileSync(
+				join(raceRoot, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(raceRoot, "index.ts"), "export const loser = 1;\n");
+			mkdirSync(join(raceRoot, "dist"));
+			writeFileSync(join(raceRoot, "dist/index.js"), "export const old = 0;\n");
+
+			let raceStep = 0;
+			await assert.rejects(
+				() =>
+					build(esbuild, raceRoot, async (oldPath, newPath) => {
+						raceStep++;
+						if (raceStep === 2) {
+							mkdirSync(join(raceRoot, "dist"), { recursive: true });
+							writeFileSync(
+								join(raceRoot, "dist/index.js"),
+								"export const winner = 99;\n",
+							);
+							throw Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" });
+						}
+						await rename(oldPath, newPath);
+					}),
+				/ENOTEMPTY/u,
+			);
+			assert.equal(
+				readFileSync(join(raceRoot, "dist/index.js"), "utf8"),
+				"export const winner = 99;\n",
+			);
+			assert.deepEqual(
+				readdirSync(raceRoot).filter((n) => n.startsWith(".dist-")),
+				[],
+			);
+
+			// Stale dead-pid .dist-previous-* is recovered when dist is missing
+			const reclaimRoot = mkdtempSync(join(tmpdir(), "posthorse-build-reclaim-"));
+			t.after(() => rmSync(reclaimRoot, { recursive: true, force: true }));
+			writeFileSync(
+				join(reclaimRoot, "package.json"),
+				JSON.stringify({
+					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
+				}),
+			);
+			writeFileSync(join(reclaimRoot, "index.ts"), "export const x = 1;\n");
+			mkdirSync(join(reclaimRoot, ".dist-previous-99999999-1"));
+			writeFileSync(
+				join(reclaimRoot, ".dist-previous-99999999-1/index.js"),
+				"export const recovered = true;\n",
+			);
+			mkdirSync(join(reclaimRoot, ".dist-staging-99999999-abc"));
+			await assert.rejects(
+				() =>
+					build(
+						{
+							build: async () => {
+								throw new Error("failing new build");
+							},
+						},
+						reclaimRoot,
+					),
+				/failing new build/u,
+			);
+			assert.equal(
+				readFileSync(join(reclaimRoot, "dist/index.js"), "utf8"),
+				"export const recovered = true;\n",
+			);
+			assert.deepEqual(
+				readdirSync(reclaimRoot).filter((n) => n.startsWith(".dist-")),
+				[],
+			);
+		},
+	);
 });
 
-await test("prepare overrides hostile npm_config_* flags and stops esbuild before removing temp prefix", async (t) => {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	const argsLog = join(root, "args.json");
-	const stopLog = join(root, "stop.json");
-	const fakeNpm = join(root, "fake-npm.mjs");
-	writeFileSync(
-		fakeNpm,
-		`import { mkdirSync, writeFileSync } from "node:fs";
+await test("prepare isolates npm_config_* env, validates npm_execpath and esbuild version, falls back on broken local compiler, and cleans up on SIGTERM", async (t) => {
+	const pkg = readObject(join(repository, "package.json"));
+	assert.ok(objectValue(pkg.devDependencies));
+	const pinnedEsbuild = pkg.devDependencies.esbuild;
+	assert.equal(typeof pinnedEsbuild, "string");
+
+	await t.test(
+		"overrides hostile flags, strips workspace/location/age env vars, verifies pinned version, and stops esbuild",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			const argsLog = join(root, "args.json");
+			const envLog = join(root, "env.json");
+			const stopLog = join(root, "stop.json");
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({ name: "npm", version: "12.2.3" }),
+			);
+			const fakeNpm = join(root, "fake-npm.mjs");
+			writeFileSync(
+				fakeNpm,
+				`import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);
 writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args));
+writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+	location: process.env.npm_config_location,
+	workspaces: process.env.npm_config_workspaces,
+	workspace: process.env.npm_config_workspace,
+	before: process.env.npm_config_before,
+	minReleaseAge: process.env.npm_config_min_release_age,
+}));
 const prefix = args[args.indexOf("--prefix") + 1];
 const pkgDir = join(prefix, "node_modules", "esbuild");
 mkdirSync(pkgDir, { recursive: true });
-writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "esbuild", main: "index.cjs" }));
+writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "esbuild", version: ${JSON.stringify(pinnedEsbuild)}, main: "index.cjs" }));
 writeFileSync(
 	join(pkgDir, "index.cjs"),
 	"const fs = require('node:fs');\\n" +
 	"const prefix = " + JSON.stringify(prefix) + ";\\n" +
+	"exports.version = " + JSON.stringify(${JSON.stringify(pinnedEsbuild)}) + ";\\n" +
 	"exports.build = async () => ({ errors: [], warnings: [] });\\n" +
 	"exports.stop = async () => { fs.writeFileSync(" + JSON.stringify(${JSON.stringify(stopLog)}) + ", JSON.stringify({ prefix, existedAtStop: fs.existsSync(prefix) })); };\\n"
 );
 `,
-	);
-	const savedEnv = {
-		npm_execpath: process.env.npm_execpath,
-		npm_config_global: process.env.npm_config_global,
-		npm_config_dry_run: process.env.npm_config_dry_run,
-		npm_config_package_lock_only: process.env.npm_config_package_lock_only,
-	};
-	process.env.npm_execpath = fakeNpm;
-	process.env.npm_config_global = "true";
-	process.env.npm_config_dry_run = "true";
-	process.env.npm_config_package_lock_only = "true";
-	try {
-		await prepare({
-			checkLocal: () => false,
-			runBuild: async (esbuild) => {
-				await esbuild.build({});
-			},
-		});
-	} finally {
-		for (const [key, value] of Object.entries(savedEnv)) {
-			if (value === undefined) {
-				delete process.env[key];
-			} else {
-				process.env[key] = value;
-			}
-		}
-	}
-	const capturedArgs: unknown = JSON.parse(readFileSync(argsLog, "utf8"));
-	assert.ok(Array.isArray(capturedArgs));
-	assert.ok(capturedArgs.includes("--global=false"));
-	assert.ok(capturedArgs.includes("--dry-run=false"));
-	assert.ok(capturedArgs.includes("--package-lock-only=false"));
+			);
+			await prepare({
+				checkLocal: () => false,
+				env: {
+					...process.env,
+					npm_execpath: fakeNpm,
+					npm_config_global: "true",
+					npm_config_location: "global",
+					npm_config_workspaces: "true",
+					npm_config_workspace: "foo",
+					npm_config_before: "2020-01-01",
+					npm_config_min_release_age: "9999",
+					npm_config_dry_run: "true",
+					npm_config_package_lock_only: "true",
+				},
+				runBuild: async (esbuild) => {
+					await esbuild.build({});
+				},
+			});
+			const capturedArgs: unknown = JSON.parse(readFileSync(argsLog, "utf8"));
+			assert.ok(Array.isArray(capturedArgs));
+			assert.ok(capturedArgs.includes("--global=false"));
+			assert.ok(capturedArgs.includes("--location=project"));
+			assert.ok(capturedArgs.includes("--workspaces=false"));
+			assert.ok(capturedArgs.includes("--dry-run=false"));
+			assert.ok(capturedArgs.includes("--package-lock-only=false"));
 
-	const stopState: unknown = JSON.parse(readFileSync(stopLog, "utf8"));
-	assert.ok(objectValue(stopState));
-	assert.equal(stopState.existedAtStop, true);
-	assert.ok(typeof stopState.prefix === "string");
-	assert.equal(existsSync(stopState.prefix), false);
+			const capturedEnv: unknown = JSON.parse(readFileSync(envLog, "utf8"));
+			assert.deepEqual(capturedEnv, {});
+
+			const stopState: unknown = JSON.parse(readFileSync(stopLog, "utf8"));
+			assert.ok(objectValue(stopState));
+			assert.equal(stopState.existedAtStop, true);
+			assert.ok(typeof stopState.prefix === "string");
+			assert.equal(existsSync(stopState.prefix), false);
+		},
+	);
+
+	await t.test("rejects mismatched esbuild version from temp install", async () => {
+		const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-ver-"));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		writeFileSync(
+			join(root, "package.json"),
+			JSON.stringify({ name: "npm", version: "12.2.3" }),
+		);
+		const fakeNpm = join(root, "fake-npm.mjs");
+		writeFileSync(
+			fakeNpm,
+			`import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+const prefix = args[args.indexOf("--prefix") + 1];
+const pkgDir = join(prefix, "node_modules", "esbuild");
+mkdirSync(pkgDir, { recursive: true });
+writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "esbuild", version: ${JSON.stringify(pinnedEsbuild)}, main: "index.cjs" }));
+writeFileSync(join(pkgDir, "index.cjs"), "exports.version = '0.0.0'; exports.build = async () => ({ errors: [], warnings: [] });\\n");
+`,
+		);
+		await assert.rejects(
+			() =>
+				prepare({
+					checkLocal: () => false,
+					env: { ...process.env, npm_execpath: fakeNpm },
+					runBuild: async () => {},
+				}),
+			/Installed esbuild version mismatch: expected/u,
+		);
+	});
+
+	await t.test(
+		"validates local compiler, calls stop(), and falls back when local compiler is broken",
+		async () => {
+			let stopped = false;
+			let built = false;
+			await prepare({
+				checkLocal: () => true,
+				loadLocal: () => ({
+					version: pinnedEsbuild,
+					transform: async () => ({ code: "", map: "", warnings: [] }),
+					build: async () => ({ errors: [], warnings: [] }),
+					stop: async () => {
+						stopped = true;
+					},
+				}),
+				runBuild: async () => {
+					built = true;
+				},
+			});
+			assert.equal(built, true);
+			assert.equal(stopped, true);
+
+			// Broken local compiler falls back to temp install
+			const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-fallback-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({ name: "npm", version: "12.2.3" }),
+			);
+			const fakeNpm = join(root, "fake-npm.mjs");
+			writeFileSync(
+				fakeNpm,
+				`import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+const prefix = args[args.indexOf("--prefix") + 1];
+const pkgDir = join(prefix, "node_modules", "esbuild");
+mkdirSync(pkgDir, { recursive: true });
+writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "esbuild", version: ${JSON.stringify(pinnedEsbuild)}, main: "index.cjs" }));
+writeFileSync(join(pkgDir, "index.cjs"), "exports.version = " + JSON.stringify(${JSON.stringify(pinnedEsbuild)}) + "; exports.build = async () => ({ errors: [], warnings: [] });\\n");
+`,
+			);
+			let fallbackBuilt = false;
+			await prepare({
+				checkLocal: () => true,
+				loadLocal: () => ({
+					version: pinnedEsbuild,
+					transform: async () => {
+						throw new Error("missing @esbuild platform binary");
+					},
+					build: async () => ({ errors: [], warnings: [] }),
+				}),
+				env: { ...process.env, npm_execpath: fakeNpm },
+				runBuild: async () => {
+					fallbackBuilt = true;
+				},
+			});
+			assert.equal(fallbackBuilt, true);
+		},
+	);
+
+	await t.test(
+		"validates npm_execpath and avoids shell:true on Windows paths with spaces",
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-npm-resolve-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			const cmdFile = join(root, "npm.cmd");
+			writeFileSync(cmdFile, "@echo off\r\n");
+			assert.equal(isValidNpmCli(cmdFile), false);
+
+			const pnpmDir = join(root, "pnpm");
+			mkdirSync(pnpmDir);
+			writeFileSync(
+				join(pnpmDir, "package.json"),
+				JSON.stringify({ name: "pnpm", version: "9.0.0" }),
+			);
+			const pnpmCli = join(pnpmDir, "pnpm.cjs");
+			writeFileSync(pnpmCli, "");
+			assert.equal(isValidNpmCli(pnpmCli), false);
+
+			const spacePrefix = "C:\\Users\\John Doe\\Temp\\posthorse-build-1";
+			const winFallback = resolveNpmInvocation(
+				["install", "--prefix", spacePrefix],
+				{ npm_execpath: cmdFile, PATH: "", ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+				"win32",
+			);
+			assert.equal(winFallback.command, "C:\\Windows\\System32\\cmd.exe");
+			assert.equal(winFallback.windowsVerbatimArguments, true);
+			assert.equal(winFallback.args[3]?.includes(`"${spacePrefix}"`), true);
+
+			const sanitized = sanitizeNpmEnv({
+				PATH: "/usr/bin",
+				npm_config_location: "global",
+				NPM_CONFIG_BEFORE: "2020-01-01",
+				npm_config_workspaces: "true",
+				npm_config_workspace: "a",
+				npm_config_min_release_age: "30",
+			});
+			assert.deepEqual(sanitized, { PATH: "/usr/bin" });
+		},
+	);
+
+	await t.test(
+		"cleans up temp prefix and reaps child on SIGTERM",
+		{ skip: process.platform === "win32" },
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-sigterm-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			const pidFile = join(root, "child.pid");
+			const prefixFile = join(root, "prefix.txt");
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({ name: "npm", version: "12.2.3" }),
+			);
+			const fakeNpm = join(root, "fake-npm.mjs");
+			writeFileSync(
+				fakeNpm,
+				`import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+writeFileSync(${JSON.stringify(prefixFile)}, args[args.indexOf("--prefix") + 1]);
+process.kill(process.ppid, "SIGTERM");
+setTimeout(() => {}, 30_000);
+`,
+			);
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`import { prepare } from ${JSON.stringify(pathToFileURL(join(repository, "scripts/prepare.mjs")).href)};
+try {
+	await prepare({ checkLocal: () => false });
+} catch (error) {
+	if (error && typeof error === "object" && "signal" in error && error.signal === "SIGTERM") {
+		process.exitCode = 143;
+	} else {
+		throw error;
+	}
+}`,
+				],
+				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
+			);
+			assert.equal(result.status, 143, result.stderr);
+			const childPid = Number(readFileSync(pidFile, "utf8"));
+			const prefix = readFileSync(prefixFile, "utf8");
+			assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+			assert.equal(existsSync(prefix), false);
+		},
+	);
 });
 
-await test("verify stops early on SIGTERM and continues on normal non-zero gate exit", async (t) => {
+await test("verify stops early on SIGTERM/SIGKILL, forwards direct signals, and continues on normal non-zero gate exit", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-verify-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const logPath = join(root, "gates.log");
+	const pidPath = join(root, "child.pid");
 	const fakeNpm = join(root, "fake-npm.mjs");
 	writeFileSync(
 		fakeNpm,
-		`import { appendFileSync } from "node:fs";
+		`import { appendFileSync, writeFileSync } from "node:fs";
 const gate = process.argv[3];
 appendFileSync(${JSON.stringify(logPath)}, gate + "\\n");
 if (gate === "sigterm") {
 	process.kill(process.pid, "SIGTERM");
+} else if (gate === "sigkill") {
+	process.kill(process.pid, "SIGKILL");
+} else if (gate === "kill-parent") {
+	writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+	process.kill(process.ppid, "SIGTERM");
+	setTimeout(() => {}, 30_000);
 } else if (gate === "fail") {
 	process.exit(1);
 }
@@ -496,22 +956,110 @@ if (gate === "sigterm") {
 			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["sigterm"]);
 		},
 	);
+
+	await t.test(
+		"stops immediately with exit 137 on SIGKILL",
+		{ skip: process.platform === "win32" },
+		() => {
+			writeFileSync(logPath, "");
+			const result = spawnSync(
+				process.execPath,
+				[join(repository, "scripts/verify.ts"), "sigkill", "after"],
+				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
+			);
+			assert.equal(result.status, 137);
+			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["sigkill"]);
+		},
+	);
+
+	await t.test(
+		"forwards direct SIGTERM to child without orphaning",
+		{ skip: process.platform === "win32" },
+		() => {
+			writeFileSync(logPath, "");
+			const result = spawnSync(
+				process.execPath,
+				[join(repository, "scripts/verify.ts"), "kill-parent", "after"],
+				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
+			);
+			assert.equal(result.status, 143);
+			const childPid = Number(readFileSync(pidPath, "utf8"));
+			assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["kill-parent"]);
+		},
+	);
 });
 
-await test("test runner rejects unowned test files outside test/{static,quality,runtime,native}/", (t) => {
+await test("test runner rejects unowned, noncanonical test files, and extra CLI args", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-orphan-test-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	mkdirSync(join(root, "test/static"), { recursive: true });
 	writeFileSync(join(root, "test/static/ok.test.ts"), "export {};\n");
 	writeFileSync(join(root, "test/orphan.test.ts"), "export {};\n");
 
-	const result = spawnSync(process.execPath, [join(repository, "scripts/test.ts"), "static"], {
+	const unowned = spawnSync(process.execPath, [join(repository, "scripts/test.ts"), "static"], {
 		cwd: root,
 		encoding: "utf8",
 	});
-	assert.equal(result.signal, null);
-	assert.equal(result.status, 1);
-	assert.match(result.stderr, /Unowned test files.*test\/orphan\.test\.ts/u);
+	assert.equal(unowned.signal, null);
+	assert.equal(unowned.status, 1);
+	assert.match(unowned.stderr, /Unowned test files.*test\/orphan\.test\.ts/u);
+
+	rmSync(join(root, "test/orphan.test.ts"));
+	writeFileSync(join(root, "test/static/hidden.spec.ts"), "export {};\n");
+	const spec = spawnSync(process.execPath, [join(repository, "scripts/test.ts"), "static"], {
+		cwd: root,
+		encoding: "utf8",
+	});
+	assert.equal(spec.status, 1);
+	assert.match(spec.stderr, /Noncanonical test files.*test\/static\/hidden\.spec\.ts/u);
+
+	rmSync(join(root, "test/static/hidden.spec.ts"));
+	writeFileSync(join(root, "test/orphan.test.mjs"), "export {};\n");
+	const mjs = spawnSync(process.execPath, [join(repository, "scripts/test.ts"), "static"], {
+		cwd: root,
+		encoding: "utf8",
+	});
+	assert.equal(mjs.status, 1);
+	assert.match(mjs.stderr, /Noncanonical test files.*test\/orphan\.test\.mjs/u);
+
+	rmSync(join(root, "test/orphan.test.mjs"));
+	const extra = spawnSync(
+		process.execPath,
+		[join(repository, "scripts/test.ts"), "static", "extra"],
+		{ cwd: root, encoding: "utf8" },
+	);
+	assert.equal(extra.status, 1);
+	assert.match(extra.stderr, /Unexpected extra arguments: extra/u);
+});
+
+await test("isMainModule handles missing argv and symlinks, and no CLI script relies on bare import.meta.main", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-main-mod-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const target = join(root, "entry.mjs");
+	const link = join(root, "link.mjs");
+	writeFileSync(target, "export {};\n");
+	const url = pathToFileURL(target).href;
+
+	assert.equal(isMainModule(url, undefined), false);
+	assert.equal(isMainModule(url, ""), false);
+	assert.equal(isMainModule(url, target), true);
+	if (process.platform !== "win32") {
+		symlinkSync(target, link);
+		assert.equal(isMainModule(url, link), true);
+	}
+
+	for (const file of readdirSync(join(repository, "scripts"))) {
+		if (!/\.(?:mjs|ts)$/u.test(file)) {
+			continue;
+		}
+		const content = readFileSync(join(repository, "scripts", file), "utf8");
+		assert.doesNotMatch(
+			content,
+			/\bif\s*\(\s*import\.meta\.main\b/u,
+			`scripts/${file} must use isMainModule() instead of import.meta.main`,
+		);
+	}
 });
 
 await test("release-quality-controls.sh passes --no-ext-diff on every git diff invocation", () => {
