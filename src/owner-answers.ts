@@ -26,7 +26,8 @@ function answerPair(item: unknown): string | undefined {
 	if (text === undefined || text === "") {
 		return undefined;
 	}
-	const prompt = presentText(item.question);
+	const prompt =
+		typeof item.question === "string" ? presentText(item.question.trim()) : undefined;
 	return `Owner answer: ${text}${prompt === undefined ? "" : `\nQuestion (context only): ${prompt}`}`;
 }
 function completedAnswer(
@@ -34,7 +35,14 @@ function completedAnswer(
 	pending?: Set<string>,
 	receipt?: { message: MessageLike; call: ToolCallLike },
 ): string | undefined {
-	if (details.cancelled === true || details.timedOut === true || details.dismissed === true) {
+	if (details.dismissed === true) {
+		const id = presentText(details.id);
+		if (id !== undefined) {
+			pending?.delete(id);
+		}
+		return undefined;
+	}
+	if (details.cancelled === true || details.timedOut === true) {
 		return undefined;
 	}
 	if (details.pending === true) {
@@ -66,6 +74,7 @@ function blockingAnswer(message: MessageLike, call: ToolCallLike): string | unde
 export function nestedAnswer(entry: EntryLike, pending?: Set<string>): string | undefined {
 	const { data } = entry;
 	if (
+		entry.type !== "custom" ||
 		entry.customType !== NESTED_QUESTION_TYPE ||
 		!isRecord(data) ||
 		presentText(data.parentToolCallId) === undefined ||
@@ -85,22 +94,38 @@ function resultAnswer(
 		return nestedAnswer(entry, pending);
 	}
 	const { message } = entry;
+	const toolCallId = message?.role === "toolResult" ? presentText(message.toolCallId) : undefined;
 	if (
-		message?.role !== "toolResult" ||
+		message === undefined ||
+		toolCallId === undefined ||
 		message.toolName !== OWNER_QUESTION_TOOL ||
 		message.namespace !== undefined ||
-		message.isError === true ||
-		message.toolCallId === undefined
+		message.isError === true
 	) {
 		return undefined;
 	}
-	const call = calls.get(message.toolCallId);
+	const call = calls.get(toolCallId);
 	if (call === undefined) {
 		return undefined;
 	}
-	calls.delete(message.toolCallId);
+	calls.delete(toolCallId);
 	const details = isRecord(message.details) ? message.details : {};
 	return completedAnswer(details, pending, { message, call });
+}
+function dismissalId(data: unknown): string | undefined {
+	if (typeof data === "string") {
+		return presentText(data);
+	}
+	return isRecord(data) ? presentText(data.id) : undefined;
+}
+function takeDismissal(entry: EntryLike, pending: Set<string>): void {
+	if (entry.type !== "custom" || entry.customType !== "fitch-kit-question-dismissal") {
+		return;
+	}
+	const id = dismissalId(entry.data);
+	if (id !== undefined) {
+		pending.delete(id);
+	}
 }
 function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined {
 	const { details } = entry;
@@ -108,7 +133,8 @@ function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined 
 		entry.type !== "custom_message" ||
 		entry.customType !== "fitch-kit-question-reply" ||
 		entry.display !== true ||
-		!isRecord(details)
+		!isRecord(details) ||
+		details.pending === true
 	) {
 		return undefined;
 	}
@@ -128,15 +154,28 @@ function recordCalls(
 			continue;
 		}
 		for (const call of toolCalls(message.content)) {
+			const callId = presentText(call.id);
 			if (
-				call.id !== undefined &&
+				callId !== undefined &&
 				call.name === OWNER_QUESTION_TOOL &&
 				call.namespace === undefined
 			) {
-				calls.set(call.id, call);
+				calls.set(callId, call);
 			}
 		}
 	}
+}
+function visibleProjectedMessages(
+	projected: readonly ProjectedEntry[],
+): Map<string, readonly MessageLike[]> {
+	const visible = new Map<string, readonly MessageLike[]>();
+	for (const { sourceEntry, messages } of projected) {
+		const id = presentText(sourceEntry.id);
+		if (id !== undefined && messages.length > 0) {
+			visible.set(id, messages);
+		}
+	}
+	return visible;
 }
 
 /** The pending receipt and reply may belong to different automatic windows on the same branch. */
@@ -156,35 +195,31 @@ export function ownerAnswers(
 	const answers = new Map<string, string>();
 	const pending = new Set<string>();
 	const calls = new Map<string, ToolCallLike>();
-	const visible = new Map(
-		projected
-			.filter(({ messages }) => messages.length > 0)
-			.map(({ sourceEntry, messages }) => [sourceEntry.id, messages]),
-	);
+	const visible = visibleProjectedMessages(projected);
 	for (let index = chainStart; index < entries.length; index++) {
 		const entry = entries[index];
-		if (entry?.id === undefined) {
+		if (entry === undefined) {
 			continue;
 		}
-		// A terminal event closes the request even when the answer has been edited out.
+		// A terminal event closes the request even when the answer lacks an id or is edited out.
+		takeDismissal(entry, pending);
 		const reply = takeReply(entry, pending);
-		const { id, message } = entry;
+		const id = presentText(entry.id);
+		if (id === undefined) {
+			continue;
+		}
+		const { message } = entry;
 		const messages = visible.get(id);
 		if (entry.type !== "custom" && index >= currentStart && messages === undefined) {
 			continue;
 		}
 		const edit = edits.get(id);
-		if (edit !== undefined) {
-			const { replacement } = edit;
-			if (
-				message?.role === "assistant" &&
-				replacement !== undefined &&
-				replacement !== null
-			) {
+		if (edit !== undefined && edit.replacement !== undefined) {
+			if (message?.role === "assistant" && edit.replacement !== null) {
 				recordCalls(
 					calls,
 					message,
-					messages ?? [{ ...message, content: replacement.content }],
+					messages ?? [{ ...message, content: edit.replacement.content }],
 				);
 			}
 			continue;

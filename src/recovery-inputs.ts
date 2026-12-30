@@ -1,5 +1,6 @@
 import {
 	isRecord,
+	isReminderType,
 	MAX_RECOVERY_RECORD_CHARS,
 	presentText,
 	unknownArray,
@@ -17,6 +18,8 @@ import {
 	previewCost,
 	recordHeader,
 	recoveryRecord,
+	sanitizeFullId,
+	sanitizeHeaderField,
 	type RecoveryRecord,
 } from "./recovery-records.ts";
 
@@ -37,21 +40,53 @@ function isCorrectionText(text: string): boolean {
 function isPriority(record: RecoveryRecord, lookup: BranchLookup): boolean {
 	return (
 		record.kind === "owner" &&
-		(lookup.answers.has(record.id) || isCorrectionText(record.ownerText ?? record.text))
+		((record.missingId !== true && lookup.answers.has(record.id)) ||
+			isCorrectionText(record.ownerText ?? record.text))
 	);
+}
+export function effectiveEntryId(
+	id: string | undefined,
+	edit: EntryLike | undefined,
+): string | undefined {
+	if (edit === undefined || edit.replacement === undefined || edit.replacement === null) {
+		return id;
+	}
+	return presentText(edit.id) ?? id;
 }
 function recordAllowance(maxChars: number): number {
 	return Math.min(MAX_RECOVERY_RECORD_CHARS, Math.floor(maxChars / RECORD_SHARE));
 }
 
 type BranchLookup = {
+	readonly sessionId: string | undefined;
 	readonly reports: ReadonlyMap<string, ChildReport>;
 	readonly edits: ReturnType<typeof contextEdits>;
 	readonly answers: ReadonlyMap<string, string>;
 	readonly delegated: ReadonlySet<string>;
-	readonly omittedIds: ReadonlySet<string | undefined>;
+	readonly delegatedEntries: ReadonlySet<EntryLike>;
+	readonly omittedIds: ReadonlySet<string>;
+	readonly omittedEntries: ReadonlySet<EntryLike>;
 	readonly indexById: ReadonlyMap<string, number>;
+	readonly indexByEntry: ReadonlyMap<EntryLike, number>;
 };
+function collectOmitted(projected: readonly ProjectedEntry[]): {
+	readonly omittedIds: ReadonlySet<string>;
+	readonly omittedEntries: ReadonlySet<EntryLike>;
+} {
+	const omittedIds = new Set<string>();
+	const omittedEntries = new Set<EntryLike>();
+	for (const { sourceEntry, messages } of projected) {
+		if (messages.length !== 0) {
+			continue;
+		}
+		omittedEntries.add(sourceEntry);
+		const id = presentText(sourceEntry.id);
+		if (id !== undefined) {
+			omittedIds.add(id);
+		}
+	}
+	return { omittedIds, omittedEntries };
+}
 function createBranchLookup(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
@@ -61,31 +96,46 @@ function createBranchLookup(
 		readonly edits: ReturnType<typeof contextEdits>;
 	},
 ): Omit<BranchLookup, "answers"> {
-	const omittedIds = new Set(
-		projected
-			.filter(({ messages }) => messages.length === 0)
-			.map(({ sourceEntry }) => sourceEntry.id),
-	);
+	const { omittedIds, omittedEntries } = collectOmitted(projected);
 	const { edits } = options;
 	const reports = new Map<string, ChildReport>();
 	const scope = { sessionId: options.sessionId, retained: options.retained, edits, omittedIds };
 	const delegated = new Set<string>();
+	const delegatedEntries = new Set<EntryLike>();
 	const indexById = new Map<string, number>();
+	const indexByEntry = new Map<EntryLike, number>();
 	let inDelegation = false;
 	for (const [index, entry] of entries.entries()) {
 		const id = presentText(entry.id);
 		inDelegation = delegationPatch(entry) ?? inDelegation;
-		if (id === undefined || indexById.has(id)) {
+		indexByEntry.set(entry, index);
+		if (id !== undefined && indexById.has(id)) {
 			continue;
 		}
-		indexById.set(id, index);
+		if (id !== undefined) {
+			indexById.set(id, index);
+		}
 		trackChildReport(reports, entry, scope);
 		if (inDelegation && entry.message?.role === "user") {
+			delegatedEntries.add(entry);
 			// projectedSlice substitutes an edit's id, but authorship belongs to the original input.
-			delegated.add(edits.get(id)?.id ?? id);
+			const resolvedId = id === undefined ? undefined : effectiveEntryId(id, edits.get(id));
+			if (resolvedId !== undefined) {
+				delegated.add(resolvedId);
+			}
 		}
 	}
-	return { edits, delegated, omittedIds, indexById, reports };
+	return {
+		sessionId: options.sessionId,
+		edits,
+		delegated,
+		delegatedEntries,
+		omittedIds,
+		omittedEntries,
+		indexById,
+		indexByEntry,
+		reports,
+	};
 }
 
 function formatModelRef(
@@ -130,7 +180,7 @@ function resolvedEntryModel(
 	active: string | undefined,
 ): string | undefined {
 	if (entry.type === "context_edit" && entry.targetId !== undefined) {
-		return models.get(entry.targetId) ?? active;
+		return models.get(entry.targetId);
 	}
 	return active;
 }
@@ -155,7 +205,7 @@ function entryModels(entries: readonly EntryLike[]): ReadonlyMap<string, string>
 		const resolved = resolvedEntryModel(entry, models, active);
 		if (resolved !== undefined) {
 			models.set(id, resolved);
-		} else {
+		} else if (active === undefined) {
 			pendingLeading.push(id);
 		}
 	}
@@ -185,30 +235,35 @@ function projectedSlice(
 	retained: ReadonlySet<string> = new Set(),
 ): EntryLike[] {
 	return slice.flatMap((entry) => {
-		const id = entry.id ?? "";
+		const id = presentText(entry.id);
 		// Custom receipts project no messages, even inside a retained tail. The recovery
 		// record is the only place their answers can reach the model.
-		if (entry.type !== "custom" && (retained.has(id) || lookup.omittedIds.has(id))) {
+		if (
+			entry.type !== "custom" &&
+			(lookup.omittedEntries.has(entry) ||
+				(id !== undefined && (retained.has(id) || lookup.omittedIds.has(id))))
+		) {
 			return [];
 		}
-		const edit = lookup.edits.get(id);
+		const edit = id === undefined ? undefined : lookup.edits.get(id);
 		if (edit?.replacement === undefined) {
 			return [entry];
 		}
 		if (edit.replacement === null) {
 			return [];
 		}
+		const nextId = effectiveEntryId(entry.id, edit);
 		if (entry.type === "message") {
 			return [
 				{
 					...entry,
-					id: edit.id,
+					id: nextId,
 					message: { ...entry.message, content: edit.replacement.content },
 				},
 			];
 		}
 		if (entry.type === "custom_message") {
-			return [{ ...entry, id: edit.id, content: edit.replacement.content }];
+			return [{ ...entry, id: nextId, content: edit.replacement.content }];
 		}
 		return [entry];
 	});
@@ -219,13 +274,17 @@ function inputRecords(
 	superseded?: ReadonlyMap<string, Supersession>,
 ): RecoveryRecord[] {
 	return entries.flatMap((entry) => {
-		if (isChildReport(entry)) {
+		if (lookup.sessionId !== undefined && isChildReport(entry)) {
 			return [];
 		}
+		const id = presentText(entry.id);
 		const record = recoveryRecord(entry, {
-			delegated: lookup.delegated.has(entry.id ?? ""),
-			answer: lookup.answers.get(entry.id ?? ""),
-			supersededBy: entry.id === undefined ? undefined : superseded?.get(entry.id),
+			delegated:
+				lookup.delegatedEntries.has(entry) ||
+				(id !== undefined && lookup.delegated.has(id)),
+			answer: id === undefined ? undefined : lookup.answers.get(id),
+			supersededBy: id === undefined ? undefined : superseded?.get(id),
+			branchIndex: lookup.indexByEntry.get(entry),
 		});
 		return record === undefined ? [] : [record];
 	});
@@ -250,12 +309,15 @@ function anchors(records: readonly RecoveryRecord[]): {
 }
 function hasVisibleText(content: unknown): boolean {
 	if (typeof content === "string") {
-		return content !== "";
+		return content.trim() !== "";
 	}
 	return (
 		unknownArray(content)?.some(
 			(part) =>
-				isRecord(part) && part.type === "text" && presentText(part.text) !== undefined,
+				isRecord(part) &&
+				part.type === "text" &&
+				typeof part.text === "string" &&
+				part.text.trim() !== "",
 		) === true
 	);
 }
@@ -263,18 +325,22 @@ function conversational(entry: EntryLike): boolean {
 	if (entry.type === "message") {
 		return entry.message?.role !== "system";
 	}
-	return entry.type === "custom_message" || entry.type === "branch_summary";
+	if (entry.type === "custom_message") {
+		return entry.display === true && !isReminderType(entry.customType);
+	}
+	return entry.type === "branch_summary";
 }
 function ownerReplyId(
 	entry: EntryLike,
 	lookup: BranchLookup,
 	replies: ReadonlySet<string>,
 ): string | undefined {
-	if (entry.message?.role !== "user" || entry.id === undefined) {
+	const rawId = presentText(entry.id);
+	if (entry.message?.role !== "user" || rawId === undefined) {
 		return undefined;
 	}
-	const id = lookup.edits.get(entry.id)?.id ?? entry.id;
-	if (lookup.delegated.has(id) || !(replies.has(id) || replies.has(entry.id))) {
+	const id = effectiveEntryId(rawId, lookup.edits.get(rawId)) ?? rawId;
+	if (lookup.delegated.has(id) || !(replies.has(id) || replies.has(rawId))) {
 		return undefined;
 	}
 	return id;
@@ -287,13 +353,19 @@ function replyLinks(
 	options: { readonly retained: ReadonlySet<string>; readonly chainStart: number },
 ): string[] {
 	const replies = new Set(
-		selected.filter((record) => record.quote === undefined).map(({ id }) => id),
+		selected
+			.filter((record) => record.quote === undefined && record.missingId !== true)
+			.map(({ id }) => id),
 	);
 	const links: string[] = [];
 	let previous: EntryLike | undefined;
 	for (let i = options.chainStart; i < entries.length; i++) {
 		const entry = entries[i];
-		if (entry === undefined || !conversational(entry)) {
+		if (
+			entry === undefined ||
+			!conversational(entry) ||
+			projectedSlice([entry], lookup).length === 0
+		) {
 			continue;
 		}
 		const before = previous;
@@ -311,15 +383,12 @@ function replyLinks(
 }
 function assistantLink(id: string, before: EntryLike | undefined): string | undefined {
 	const message = before?.message;
-	if (
-		before?.id === undefined ||
-		message?.role !== "assistant" ||
-		message.stopReason !== "stop"
-	) {
+	const beforeId = presentText(before?.id);
+	if (beforeId === undefined || message?.role !== "assistant" || message.stopReason !== "stop") {
 		return undefined;
 	}
 	return hasVisibleText(message.content)
-		? `Assistant context only (not owner input) before ${id}: history read id ${before.id}`
+		? `Assistant context only (not owner input) before ${sanitizeFullId(id)}: history read id ${sanitizeFullId(beforeId)}`
 		: undefined;
 }
 function windowDirectives(
@@ -369,26 +438,43 @@ function earlierWindowSlices(
 		windows,
 	};
 }
-type CarryContext = {
-	readonly compactionsAgo: number;
+type CarryState = {
 	readonly models: ReadonlyMap<string, string>;
-	readonly seen: Set<string>;
+	readonly seenIds: Set<string>;
+	readonly seenRecords: Set<RecoveryRecord>;
+	readonly carriedBySource: Map<RecoveryRecord, RecoveryRecord>;
+	readonly carriedById: Map<string, RecoveryRecord>;
+	hasCarried: boolean;
 };
-function carriedRecord(directive: RecoveryRecord, context: CarryContext): RecoveryRecord {
+function isSeenDirective(directive: RecoveryRecord, state: CarryState): boolean {
+	return (
+		state.seenRecords.has(directive) ||
+		(directive.missingId !== true && state.seenIds.has(directive.id))
+	);
+}
+function markSeenDirective(directive: RecoveryRecord, state: CarryState): void {
+	state.seenRecords.add(directive);
+	if (directive.missingId !== true) {
+		state.seenIds.add(directive.id);
+	}
+}
+function carriedRecord(
+	directive: RecoveryRecord,
+	compactionsAgo: number,
+	models: ReadonlyMap<string, string>,
+): RecoveryRecord {
+	const model = directive.missingId === true ? undefined : models.get(directive.id);
 	return {
 		...directive,
-		label: carriedLabel(
-			directive.label,
-			context.compactionsAgo,
-			context.models.get(directive.id),
-		),
+		label: carriedLabel(directive.label, compactionsAgo, model),
 	};
 }
 /** A window's owner and delegated inputs that still fit the room, taken newest first and returned oldest first. */
 function newestThatFit(
 	directives: readonly RecoveryRecord[],
 	room: number,
-	context: CarryContext,
+	compactionsAgo: number,
+	state: CarryState,
 ): { readonly records: readonly RecoveryRecord[]; readonly used: number } {
 	const records: RecoveryRecord[] = [];
 	let used = 0;
@@ -396,22 +482,33 @@ function newestThatFit(
 		if (used >= room) {
 			break;
 		}
-		if (context.seen.has(directive.id)) {
+		if (isSeenDirective(directive, state)) {
 			continue;
 		}
-		const record = carriedRecord(directive, context);
-		context.seen.add(directive.id);
+		const record = carriedRecord(directive, compactionsAgo, state.models);
+		const recordCost = recordHeader(record).length + 1 + record.text.length;
+		if (state.hasCarried && used + recordCost > room) {
+			break;
+		}
+		markSeenDirective(directive, state);
+		state.hasCarried = true;
+		state.carriedBySource.set(directive, record);
+		if (directive.missingId !== true) {
+			state.carriedById.set(directive.id, record);
+		}
 		records.unshift(record);
-		used += recordHeader(record).length + 1 + record.text.length;
+		used += recordCost;
 	}
 	return { records, used };
 }
 function findRootMission(
 	windows: readonly EarlierWindow[],
 	directivesAt: (index: number) => readonly RecoveryRecord[],
-	models: ReadonlyMap<string, string>,
-	seen: ReadonlySet<string>,
-): RecoveryRecord | undefined {
+	state: CarryState,
+): {
+	readonly rootMission: RecoveryRecord | undefined;
+	readonly carriedRoot: RecoveryRecord | undefined;
+} {
 	for (let index = windows.length - 1; index >= 0; index--) {
 		const window = windows[index];
 		const directives = directivesAt(index);
@@ -419,16 +516,26 @@ function findRootMission(
 		if (root === undefined || window === undefined) {
 			continue;
 		}
-		if (seen.has(root.id)) {
-			return undefined;
+		const carriedRoot =
+			state.carriedBySource.get(root) ??
+			(root.missingId === true ? undefined : state.carriedById.get(root.id));
+		if (carriedRoot !== undefined) {
+			return { rootMission: undefined, carriedRoot };
 		}
+		if (isSeenDirective(root, state)) {
+			return { rootMission: undefined, carriedRoot: undefined };
+		}
+		const model = root.missingId === true ? undefined : state.models.get(root.id);
 		return {
-			...root,
-			label: rootMissionLabel(root.label, window.compactionsAgo, models.get(root.id)),
-			maxChars: MAX_ROOT_MISSION_CHARS,
+			rootMission: {
+				...root,
+				label: rootMissionLabel(root.label, window.compactionsAgo, model),
+				maxChars: MAX_ROOT_MISSION_CHARS,
+			},
+			carriedRoot: undefined,
 		};
 	}
-	return undefined;
+	return { rootMission: undefined, carriedRoot: undefined };
 }
 /**
  * Earlier windows give a record the most recent directives, newest first, until they fill the
@@ -451,6 +558,7 @@ function recoveryAncestry(
 	readonly checkpoint?: EntryLike | undefined;
 	readonly carried: readonly RecoveryRecord[];
 	readonly rootMission: RecoveryRecord | undefined;
+	readonly carriedRoot: RecoveryRecord | undefined;
 	readonly earlierPriority: () => Iterable<RecoveryRecord>;
 	readonly skipped: readonly string[];
 } {
@@ -458,9 +566,21 @@ function recoveryAncestry(
 		.filter((record) => record.kind !== "coordination")
 		.reduce((chars, record) => chars + record.text.length, 0);
 	let room = recordAllowance(options.maxChars) - held;
-	const seen = new Set([...options.current.map((record) => record.id), ...options.retained]);
+	const seenIds = new Set<string>(options.retained);
+	for (const record of options.current) {
+		if (record.missingId !== true) {
+			seenIds.add(record.id);
+		}
+	}
 	const { windows } = options;
-	const models = windows.length > 0 ? entryModels(entries) : new Map<string, string>();
+	const state: CarryState = {
+		models: windows.length > 0 ? entryModels(entries) : new Map<string, string>(),
+		seenIds,
+		seenRecords: new Set<RecoveryRecord>(),
+		carriedBySource: new Map<RecoveryRecord, RecoveryRecord>(),
+		carriedById: new Map<string, RecoveryRecord>(),
+		hasCarried: false,
+	};
 	const directiveCache = new Map<number, readonly RecoveryRecord[]>();
 	const directivesAt = (index: number): readonly RecoveryRecord[] => {
 		const cached = directiveCache.get(index);
@@ -475,7 +595,6 @@ function recoveryAncestry(
 	const carried: RecoveryRecord[] = [];
 	const skipped: EntryLike[] = [];
 	let directiveWindowFound = false;
-	let reached = options.currentBoundary;
 	for (const [index, window] of windows.entries()) {
 		if (directiveWindowFound && room <= 0) {
 			break;
@@ -485,59 +604,64 @@ function recoveryAncestry(
 		}
 		const directives = directivesAt(index);
 		directiveWindowFound ||= directives.length > 0;
-		const fit = newestThatFit(directives, room, {
-			compactionsAgo: window.compactionsAgo,
-			models,
-			seen,
-		});
+		const fit = newestThatFit(directives, room, window.compactionsAgo, state);
 		carried.unshift(...fit.records);
 		room -= fit.used;
-		reached = window.openedBy;
 	}
-	const rootMission = findRootMission(windows, directivesAt, models, seen);
+	const { rootMission, carriedRoot } = findRootMission(windows, directivesAt, state);
 	if (rootMission !== undefined) {
-		seen.add(rootMission.id);
+		markSeenDirective(rootMission, state);
 	}
+	const terminal = windows.at(-1)?.openedBy ?? options.currentBoundary;
 	// The ordinary carry allowance can run out before the first window. Keep walking
 	// for decisions, reusing the projections already consulted for carry and the root.
 	function* earlierPriority(): Generator<RecoveryRecord> {
+		const yieldedIds = new Set<string>();
 		for (const [index, window] of windows.entries()) {
+			const windowIds: string[] = [];
 			for (const directive of directivesAt(index).toReversed()) {
-				if (!seen.has(directive.id) && isPriority(directive, lookup)) {
-					yield carriedRecord(directive, {
-						compactionsAgo: window.compactionsAgo,
-						models,
-						seen,
-					});
+				if (
+					!isSeenDirective(directive, state) &&
+					(directive.missingId === true || !yieldedIds.has(directive.id)) &&
+					isPriority(directive, lookup)
+				) {
+					if (directive.missingId !== true) {
+						windowIds.push(directive.id);
+					}
+					yield carriedRecord(directive, window.compactionsAgo, state.models);
 				}
+			}
+			for (const id of windowIds) {
+				yieldedIds.add(id);
 			}
 		}
 	}
 	return {
-		checkpoint: chainsAncestry(reached) ? undefined : reached,
+		checkpoint: chainsAncestry(terminal) ? undefined : terminal,
 		carried,
 		rootMission,
+		carriedRoot,
 		earlierPriority,
-		skipped: skipped.map((boundary) => boundary.id ?? "unknown"),
+		skipped: skipped.map((boundary) => sanitizeHeaderField(boundary.id, "unknown", 120)),
 	};
 }
 /** Each promoted block pays for its own separator. Never promote a header without text. */
 function promote(candidates: Iterable<RecoveryRecord>, room: number) {
-	const priority = new Map<string, string>();
+	const priority = new Map<RecoveryRecord, string>();
 	const records: RecoveryRecord[] = [];
 	let used = 0;
 	if (room <= 0) {
 		return { priority, records, used };
 	}
 	for (const record of candidates) {
-		if (priority.has(record.id)) {
+		if (priority.has(record)) {
 			continue;
 		}
 		const text = formatRecord(record, room - used - 2);
 		if (text.length <= recordHeader(record).length + 1) {
-			break;
+			continue;
 		}
-		priority.set(record.id, text);
+		priority.set(record, text);
 		records.push(record);
 		used += text.length + 2;
 		if (used >= room) {
@@ -549,6 +673,12 @@ function promote(candidates: Iterable<RecoveryRecord>, room: number) {
 /** An edit replaces the original input in place, even when journaled much later. */
 function branchOrder(entries: readonly EntryLike[], lookup: BranchLookup) {
 	const position = (record: RecoveryRecord) => {
+		if (record.branchIndex !== undefined) {
+			return record.branchIndex;
+		}
+		if (record.missingId === true) {
+			return entries.length;
+		}
 		const index = lookup.indexById.get(record.id) ?? entries.length;
 		const entry = entries[index];
 		return entry?.type === "context_edit"
@@ -557,9 +687,36 @@ function branchOrder(entries: readonly EntryLike[], lookup: BranchLookup) {
 	};
 	return (a: RecoveryRecord, b: RecoveryRecord) => position(a) - position(b);
 }
+function orderedOptionalRecords(
+	coordination: readonly RecoveryRecord[],
+	carried: readonly RecoveryRecord[],
+	rootMission: RecoveryRecord | undefined,
+	carriedRoot: RecoveryRecord | undefined,
+	lookup: BranchLookup,
+): RecoveryRecord[] {
+	const carriedPriority: RecoveryRecord[] = [];
+	const carriedRoutine: RecoveryRecord[] = [];
+	let pinnedRoot: RecoveryRecord | undefined;
+	for (const record of carried.toReversed()) {
+		if (isPriority(record, lookup)) {
+			carriedPriority.push(record);
+		} else if (record === carriedRoot) {
+			pinnedRoot = record;
+		} else {
+			carriedRoutine.push(record);
+		}
+	}
+	return [
+		...carriedPriority,
+		...coordination,
+		...(rootMission === undefined ? [] : [rootMission]),
+		...(pinnedRoot === undefined ? [] : [pinnedRoot]),
+		...carriedRoutine,
+	];
+}
 export type SelectedInputs = {
 	readonly selected: readonly RecoveryRecord[];
-	readonly priority: ReadonlyMap<string, string>;
+	readonly priority: ReadonlyMap<RecoveryRecord, string>;
 	readonly reserved: ReadonlyMap<RecoveryRecord, number>;
 	readonly used: number;
 	readonly others: readonly RecoveryRecord[];
@@ -613,22 +770,22 @@ export function recoveryInputs(
 	);
 	const kept = inputRecords(
 		projectedSlice(
-			currentSlice.filter((entry) => entry.type !== "custom" && retained.has(entry.id ?? "")),
+			currentSlice.filter((entry) => {
+				const id = presentText(entry.id);
+				return entry.type !== "custom" && id !== undefined && retained.has(id);
+			}),
 			lookup,
 		),
 		lookup,
 	);
-	const { carried, rootMission, checkpoint, skipped, earlierPriority } = recoveryAncestry(
-		entries,
-		lookup,
-		{
+	const { carried, rootMission, carriedRoot, checkpoint, skipped, earlierPriority } =
+		recoveryAncestry(entries, lookup, {
 			current: [...discarded, ...kept],
 			currentBoundary,
 			windows,
 			retained,
 			maxChars,
-		},
-	);
+		});
 	const { fixed, others } = anchors(discarded);
 	const directives = fixed.filter((record) => record.kind !== "coordination");
 	const directiveCost = directives.reduce((cost, record) => cost + previewCost(record), 0);
@@ -659,11 +816,14 @@ export function recoveryInputs(
 		used += promoted.used;
 		if (optionalLimit >= directiveCost) {
 			const coordination = fixed.filter((record) => record.kind === "coordination");
-			const older = carried.toReversed();
-			if (rootMission !== undefined) {
-				older.unshift(rootMission);
-			}
-			for (const record of [...coordination, ...older]) {
+			const optional = orderedOptionalRecords(
+				coordination,
+				carried,
+				rootMission,
+				carriedRoot,
+				lookup,
+			);
+			for (const record of optional) {
 				const cost = previewCost(record);
 				if (used + cost <= optionalLimit) {
 					reserved.set(record, cost - 2);

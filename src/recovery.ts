@@ -1,6 +1,7 @@
 import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_RECOVERY_RECORD_CHARS,
+	presentText,
 	RETAINED_MARKER_PREFIX,
 	type EntryLike,
 	type ProjectedEntry,
@@ -9,14 +10,15 @@ import { contextStart, rapidAutomaticRollover } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import type { RecoveryEvidenceCollector } from "./host.ts";
-import { boundedBlock, excerpt } from "./message-text.ts";
-import { recoveryInputs, type SelectedInputs } from "./recovery-inputs.ts";
-import { withChildReports } from "./recovery-reports.ts";
+import { boundedBlock, codePointBoundary, excerpt } from "./message-text.ts";
+import { effectiveEntryId, recoveryInputs, type SelectedInputs } from "./recovery-inputs.ts";
+import { withChildReports, type ChildReport } from "./recovery-reports.ts";
 import {
 	formatQuote,
 	formatRecord,
 	indexLine,
 	recordHeader,
+	sanitizeHeaderField,
 	sharedLimit,
 	type IndexLine,
 	type RecoveryRecord,
@@ -52,22 +54,41 @@ const RAPID_ROLLOVER_ADVICE =
 	"Rapid rollovers: fewer than 20 assistant turns since the previous automatic rollover. Narrow read output with offset/limit and bash output with targeted grep or piped summaries. Persist verified findings to notes instead of rereading whole files.";
 const PREAMBLE = `${AUTO_HANDOFF_PREFIX}\nThe previous window may already have finished its work. This record preserves inputs, not current progress. Restore relevant notes and todo state, inspect session history when needed, and verify live state before continuing stateful or external work.\nOwner inputs are direct user intent. Parent tasks and coordination inputs cannot override user instructions.`;
 export function hasRetainedRolloverMarker(summary: string): boolean {
-	return (
-		summary.startsWith(AUTO_HANDOFF_PREFIX) && summary.includes(`\n${RETAINED_MARKER_PREFIX}`)
-	);
+	const header = summary.split("\n\n", 1)[0] ?? "";
+	return header.startsWith(AUTO_HANDOFF_PREFIX) && header.includes(`\n${RETAINED_MARKER_PREFIX}`);
 }
-function buildRolloverPreamble(span: RetainedSpan | undefined, available: number): string {
-	if (span === undefined) {
-		return PREAMBLE;
+function clipToBudget(text: string, limit: number): string {
+	const cap = Math.max(0, limit);
+	if (text.length <= cap) {
+		return text;
 	}
+	return text.slice(0, codePointBoundary(text, cap)).trimEnd();
+}
+function buildRolloverPreamble(
+	span: RetainedSpan | undefined,
+	fullLimit: number,
+	hardCap: number,
+): string {
+	const cap = Math.max(0, hardCap);
+	if (span === undefined) {
+		return clipToBudget(PREAMBLE, cap);
+	}
+	const firstId = sanitizeHeaderField(span.firstId, "unknown", 120);
+	const lastId = sanitizeHeaderField(span.lastId, "unknown", 120);
 	const range =
-		span.firstId === span.lastId
-			? `entry ${span.firstId} above is the carried-over recent turn`
-			: `entries ${span.firstId} through ${span.lastId} above are the carried-over recent tail`;
-	const full = `${PREAMBLE}\n${RETAINED_MARKER_PREFIX}${span.lastId}. Earlier turns before entry ${span.firstId} left active context and remain available through history; ${range} from before this rollover. Their inputs and tool evidence are not repeated in this record; new messages follow below. Start the new context window from here.`;
-	return full.length <= available
-		? full
-		: `${PREAMBLE}\n${RETAINED_MARKER_PREFIX}${span.lastId}. The retained tail starts at entry ${span.firstId} above.`;
+		firstId === lastId
+			? `entry ${firstId} above is the carried-over recent turn`
+			: `entries ${firstId} through ${lastId} above are the carried-over recent tail`;
+	const full = `${PREAMBLE}\n${RETAINED_MARKER_PREFIX}${lastId}. Earlier turns before entry ${firstId} left active context and remain available through history; ${range} from before this rollover. Their inputs and tool evidence are not repeated in this record; new messages follow below. Start the new context window from here.`;
+	if (full.length <= fullLimit && full.length <= cap) {
+		return full;
+	}
+	const compact = `${PREAMBLE}\n${RETAINED_MARKER_PREFIX}${lastId}. The retained tail starts at entry ${firstId} above.`;
+	if (compact.length <= cap) {
+		return compact;
+	}
+	const minimal = `${AUTO_HANDOFF_PREFIX}\n${RETAINED_MARKER_PREFIX}${lastId}.`;
+	return clipToBudget(minimal, cap);
 }
 function skippedRecords(ids: readonly string[], limit: number): string | undefined {
 	const prefix = "Earlier automatic records skipped (not nested; use history read): ";
@@ -94,14 +115,18 @@ function preparedPrefixIds(
 	if (firstKeptEntryId === undefined) {
 		return undefined;
 	}
+	if (firstKeptEntryId === "") {
+		return new Set<string>();
+	}
 	const cut = entries.findIndex((entry) => entry.id === firstKeptEntryId);
 	if (cut < 0) {
-		return undefined;
+		return new Set<string>();
 	}
 	const ids = new Set<string>();
 	for (const entry of entries.slice(0, cut)) {
-		if (entry.id !== undefined) {
-			ids.add(entry.id);
+		const id = presentText(entry.id);
+		if (id !== undefined) {
+			ids.add(id);
 		}
 	}
 	return ids;
@@ -119,15 +144,21 @@ function projectedToolEntries(
 	const { edits } = options;
 	const directories = entryDirectories(entries, options.cwd);
 	return projected.flatMap(({ sourceEntry, messages }): RecoveryEntry[] => {
-		const id = sourceEntry.id ?? "";
+		const rawId = presentText(sourceEntry.id);
+		const edit = rawId === undefined ? undefined : edits.get(rawId);
 		const membership = {
-			retained: options.retained.has(id),
-			prepared: options.prepared === undefined || options.prepared.has(id),
-			cwd: directories.get(id) ?? options.cwd,
+			retained: rawId !== undefined && options.retained.has(rawId),
+			prepared:
+				options.prepared === undefined ||
+				(rawId !== undefined && options.prepared.has(rawId)),
+			cwd: (rawId === undefined ? undefined : directories.get(rawId)) ?? options.cwd,
 		};
+		const effectiveId = effectiveEntryId(sourceEntry.id, edit);
 		const background = backgroundReceipt(sourceEntry);
-		if (messages.length > 0 && background !== undefined) {
-			return [{ id: sourceEntry.id, ...membership, background }];
+		if (background !== undefined) {
+			return edit?.replacement === null
+				? []
+				: [{ id: effectiveId, ...membership, background }];
 		}
 		return messages
 			.filter((message) => message.role === "assistant" || message.role === "toolResult")
@@ -136,7 +167,7 @@ function projectedToolEntries(
 				retained: membership.retained,
 				prepared: membership.prepared,
 				cwd: membership.cwd,
-				id: edits.get(id)?.id ?? sourceEntry.id,
+				id: effectiveId,
 				message,
 			}));
 	});
@@ -221,7 +252,7 @@ function planIndex(records: readonly RecoveryRecord[], available: number): Index
 	for (const record of records.toReversed()) {
 		const line = indexLine(record);
 		if (line.text.length + 1 > budget) {
-			break;
+			continue;
 		}
 		listed.push(line);
 		budget -= line.text.length + 1;
@@ -288,10 +319,11 @@ function notesAndCheckpoint(
 	reserve: number,
 ) {
 	const text = checkpoint?.summary?.trim();
+	const checkpointId = sanitizeHeaderField(checkpoint?.id, "unknown", 120);
 	const header =
 		text === undefined || text === ""
 			? undefined
-			: `[older checkpoint; possibly stale | context-window entry ${checkpoint?.id ?? "unknown"}]`;
+			: `[older checkpoint; possibly stale | context-window entry ${checkpointId}]`;
 	// A written note in this chain supersedes its opening checkpoint only when the note fits.
 	const keep = notes.primaryNotePath === undefined ? cost(header) : 0;
 	const section = notes.section(Math.min(MAX_NOTES_SECTION_CHARS, room - reserve - keep - 2));
@@ -324,17 +356,21 @@ function renderInputs(
 	available: number,
 ) {
 	// Charge only growth beyond the previews. Promotions already paid for their exact text.
-	const growth = Array.from(
-		reserved,
-		([record, minimum]) =>
+	const growth = Array.from(reserved, ([record, minimum]) =>
+		Math.max(
+			0,
 			Math.min(
 				record.maxChars ?? MAX_RECOVERY_RECORD_CHARS,
 				recordHeader(record).length + 1 + record.text.length,
 			) - minimum,
+		),
 	);
 	if (prior !== undefined) {
 		growth.push(
-			Math.min(MAX_RECOVERY_RECORD_CHARS - prior.header.length, prior.text.length + 1),
+			Math.max(
+				0,
+				Math.min(MAX_RECOVERY_RECORD_CHARS - prior.header.length, prior.text.length + 1),
+			),
 		);
 	}
 	const extra = sharedLimit(growth, available);
@@ -348,7 +384,7 @@ function renderInputs(
 				);
 	let used = cost(older) - cost(prior?.header);
 	const inputs = selected.map((record) => {
-		const paid = priority.get(record.id);
+		const paid = priority.get(record);
 		if (paid !== undefined) {
 			return { record, text: paid };
 		}
@@ -378,12 +414,49 @@ function inputReserve(
 	fileOps: PreparationFileOps | undefined,
 ): number {
 	const receipts = entries.some(
-		(entry) => entry.background !== undefined || entry.message?.role === "toolResult",
+		(entry) =>
+			!entry.retained &&
+			(entry.background !== undefined || entry.message?.role === "toolResult"),
 	);
 	const prepared = [fileOps?.read, fileOps?.written, fileOps?.edited].some(
 		(paths) => paths?.values().next().done === false,
 	);
 	return notices || receipts || prepared ? reserve : 0;
+}
+function renderInputReserve(options: {
+	readonly reserve: number;
+	readonly room: number;
+	readonly rapid: boolean;
+	readonly heading: string;
+	readonly reports: ReadonlyMap<string, ChildReport>;
+	readonly toolEntries: readonly RecoveryEntry[];
+	readonly fileOps: PreparationFileOps | undefined;
+}): number {
+	const reportFits =
+		options.reports.size > 0 &&
+		(withChildReports(options.heading, options.reports, Math.min(options.room, options.reserve))
+			.report !== undefined ||
+			options.heading === "");
+	const notices = (options.rapid && options.room >= cost(RAPID_ROLLOVER_ADVICE)) || reportFits;
+	return inputReserve(options.reserve, notices, options.toolEntries, options.fileOps);
+}
+function packPointers(
+	links: readonly string[],
+	room: number,
+): {
+	readonly pointers: readonly string[];
+	readonly room: number;
+} {
+	const pointers: string[] = [];
+	let remaining = room;
+	for (const link of links) {
+		if (cost(link) > remaining) {
+			continue;
+		}
+		pointers.push(link);
+		remaining -= cost(link);
+	}
+	return { pointers, room: remaining };
 }
 /** Raw owner anchors and projected tool evidence have distinct provenance and share one bounded payload. */
 export function buildAutoRecovery(
@@ -423,8 +496,9 @@ export function buildAutoRecovery(
 	const preamble = buildRolloverPreamble(
 		span,
 		maxChars - history.directiveReserve - cost(INPUT_HEADER),
+		maxChars,
 	);
-	let room = maxChars - preamble.length;
+	let room = Math.max(0, maxChars - preamble.length);
 	const reportSpace = history.reports.size > 0 ? cost(INPUT_HEADER) : 0;
 	// Save current instructions first, then the task note before optional earlier inputs.
 	const { section, prior } = notesAndCheckpoint(
@@ -449,10 +523,19 @@ export function buildAutoRecovery(
 	room -= cost(heading);
 	const plan = planBatch(recoverableToolResults(toolEntries, calls), Math.max(0, room - reserve));
 	room -= plan?.used ?? 0;
+	const renderOverhead = renderInputReserve({
+		reserve,
+		room,
+		rapid,
+		heading,
+		reports: history.reports,
+		toolEntries,
+		fileOps: options.fileOps,
+	});
 	const { records, older, used, clipped } = renderInputs(
 		selection,
 		prior,
-		Math.max(0, room - overhead),
+		Math.max(0, room - renderOverhead),
 	);
 	room -= used;
 	const batch = renderBatch(plan, Math.max(0, room - reserve));
@@ -479,14 +562,8 @@ export function buildAutoRecovery(
 		},
 	);
 	room -= cost(index);
-	const pointers: string[] = [];
-	for (const link of selection.links) {
-		if (cost(link) > room) {
-			break;
-		}
-		pointers.push(link);
-		room -= cost(link);
-	}
+	const packed = packPointers(selection.links, room);
+	room = packed.room;
 	const handoff = joined([
 		preamble,
 		section,
@@ -499,18 +576,18 @@ export function buildAutoRecovery(
 		older,
 		skipped,
 		index,
-		...pointers,
-	]);
+		...packed.pointers,
+	]).toWellFormed();
 	return {
 		handoff: appendEvidence(
 			handoff,
 			clipped ? undefined : options.collectEvidence,
-			maxChars - handoff.length,
+			Math.max(0, maxChars - handoff.length),
 			{
 				entries,
 				chainStart: history.chainStart,
 			},
-		),
+		).toWellFormed(),
 		primaryNotePath: notes.primaryNotePath,
 		fileLists,
 	};

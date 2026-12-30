@@ -2,11 +2,13 @@ import {
 	isReminderType,
 	MAX_RECOVERY_RECORD_CHARS,
 	PARENT_TASK_LABEL,
+	presentText,
 	type EntryLike,
 } from "./contracts.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
 	boundedBlock,
+	codePointBoundary,
 	contentText,
 	excerpt,
 	graphemes,
@@ -18,8 +20,40 @@ import {
 import type { Supersession } from "./recovery-coordination.ts";
 
 const INPUT_PREVIEW_CHARS = 120;
+const MAX_HEADER_METADATA_CHARS = 80;
+const MAX_HEADER_ID_CHARS = 120;
+const MAX_HEADER_LABEL_CHARS = 400;
+
+export function sanitizeHeaderField(
+	value: string | undefined,
+	fallback: string,
+	maxChars: number,
+): string {
+	const singleLine = value
+		?.toWellFormed()
+		.replace(/[\p{Cc}\s]+/gu, " ")
+		.trim();
+	if (singleLine === undefined || singleLine === "") {
+		return fallback;
+	}
+	if (singleLine.length <= maxChars) {
+		return singleLine;
+	}
+	return singleLine.slice(0, codePointBoundary(singleLine, maxChars));
+}
+
+export function sanitizeFullId(value: string | undefined, fallback = "unknown"): string {
+	const singleLine = value
+		?.toWellFormed()
+		.replace(/[\p{Cc}\s]+/gu, " ")
+		.trim();
+	return singleLine === undefined || singleLine === "" ? fallback : singleLine;
+}
+
 export type RecoveryRecord = {
 	readonly id: string;
+	readonly missingId?: boolean | undefined;
+	readonly branchIndex?: number | undefined;
 	readonly timestamp: string;
 	readonly kind: "owner" | "delegated" | "coordination";
 	readonly label: string;
@@ -61,57 +95,87 @@ function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | und
 		};
 	}
 	if (visibleCoordination(entry)) {
+		const customType = sanitizeHeaderField(
+			entry.customType,
+			"custom",
+			MAX_HEADER_METADATA_CHARS,
+		);
 		return {
 			kind: "coordination",
-			label: `visible ${(entry.customType ?? "custom").slice(0, 80)} coordination input (not direct owner input)`,
+			label: `visible ${customType} coordination input (not direct owner input)`,
 			content: entry.content,
 		};
 	}
 	return;
 }
 function supersessionSuffix(supersededBy: Supersession): string {
+	const byId = sanitizeHeaderField(supersededBy.byEntryId, "unknown", MAX_HEADER_ID_CHARS);
 	return supersededBy.inRetainedTail
-		? `; superseded by entry ${supersededBy.byEntryId} in retained tail`
-		: `; superseded by later entry ${supersededBy.byEntryId}`;
+		? `; superseded by entry ${byId} in retained tail`
+		: `; superseded by later entry ${byId}`;
 }
 function recordLabel(source: RecordSource, supersededBy: Supersession | undefined): string {
 	return supersededBy === undefined
 		? source.label
 		: `${source.label}${supersessionSuffix(supersededBy)}`;
 }
-function callerText(raw: string, owner: boolean): Pick<RecoveryRecord, "text" | "quote"> {
+function joinedSkillText(
+	raw: string,
+	intro: string,
+	skills: readonly ReturnType<typeof skillInvocations>[number][],
+	separator: string,
+	includeSkillPrefix: boolean,
+): string {
+	if (skills.length === 0) {
+		return intro;
+	}
+	const parts = [intro];
+	for (const { name, argsStart, end } of skills) {
+		if (includeSkillPrefix) {
+			parts.push(`/skill:${name}`);
+		}
+		parts.push(argsStart === end ? "\n\n" : separator, raw.slice(argsStart, end));
+	}
+	return parts.join("");
+}
+function callerText(
+	raw: string,
+	owner: boolean,
+): Pick<RecoveryRecord, "text" | "ownerText" | "quote"> {
 	const skills = skillInvocations(raw);
 	const first = skills[0];
 	// Keep a leading command outside the reply parser, as for a standalone invocation.
 	const leading = first?.start === 0 && first.argsStart < first.end ? skills.shift() : undefined;
 	const intro = raw.slice(leading?.argsStart ?? 0, skills[0]?.start);
-	const request = (separator: string) => {
-		if (skills.length === 0) {
-			return intro;
-		}
-		const parts = [intro];
-		for (const { name, argsStart, end } of skills) {
-			parts.push(
-				`/skill:${name}`,
-				argsStart === end ? "\n\n" : separator,
-				raw.slice(argsStart, end),
-			);
-		}
-		return parts.join("");
-	};
+	const displayReq = (separator: string) => joinedSkillText(raw, intro, skills, separator, true);
 	// Preserve paragraph boundaries for selected replies. Never parse examples in the guide.
-	const parsed = owner ? parseReplyBlock(request("\n\n")) : null;
-	const block = parsed === null ? { text: request(" ") } : replyContent(parsed);
+	const parsed = owner ? parseReplyBlock(displayReq("\n\n")) : null;
+	const block = parsed === null ? { text: displayReq(" ") } : replyContent(parsed);
 	const text = block.text.trim();
+	let ownerText: string | undefined;
+	if (owner) {
+		if (skills.length === 0) {
+			ownerText = text;
+		} else {
+			const authoredReq = (separator: string) =>
+				joinedSkillText(raw, intro, skills, separator, false);
+			const authoredParsed = parseReplyBlock(authoredReq("\n\n"));
+			ownerText = (
+				authoredParsed === null ? authoredReq(" ") : replyContent(authoredParsed).text
+			).trim();
+		}
+	}
 	return {
 		...block,
 		text: leading === undefined ? text : `/skill:${leading.name} ${text}`.trimEnd(),
+		ownerText,
 	};
 }
-function requestText(source: RecordSource): Pick<RecoveryRecord, "text" | "quote"> {
+function requestText(source: RecordSource): Pick<RecoveryRecord, "text" | "ownerText" | "quote"> {
 	const raw = contentText(source.content);
 	if (source.label !== "owner input" && source.kind !== "delegated") {
-		return { text: raw.trim() };
+		const text = raw.trim();
+		return { text, ownerText: source.kind === "owner" ? text : undefined };
 	}
 	return callerText(raw, source.label === "owner input");
 }
@@ -119,11 +183,11 @@ function recordBody(
 	source: RecordSource,
 	id: string,
 ): Pick<RecoveryRecord, "text" | "ownerText" | "quote"> {
-	const { text, quote } = requestText(source);
+	const { text, ownerText, quote } = requestText(source);
 	const summary =
 		source.label === "owner answer via ask_question"
 			? ""
-			: mediaRecoveryLine(journalMedia(source.content), id);
+			: mediaRecoveryLine(journalMedia(source.content), sanitizeFullId(id));
 	const body = [text, summary].filter((part) => part !== "").join("\n");
 	const empty =
 		quote === undefined
@@ -131,21 +195,27 @@ function recordBody(
 			: "(no reply text)";
 	return {
 		text: body === "" ? empty : body,
-		ownerText: source.kind === "owner" ? text : undefined,
+		ownerText: source.kind === "owner" ? (ownerText ?? text) : undefined,
 		quote,
 	};
 }
-export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryRecord | undefined {
+export function recoveryRecord(
+	entry: EntryLike,
+	origin: InputOrigin & { readonly branchIndex?: number | undefined },
+): RecoveryRecord | undefined {
 	const source = recordSource(entry, origin);
 	if (source === undefined) {
 		return undefined;
 	}
-	const id = entry.id ?? "unknown";
+	const realId = presentText(entry.id);
+	const id = realId ?? "unknown";
 	const coordinationSupersession =
 		source.kind === "coordination" ? origin.supersededBy : undefined;
 	return {
 		id,
-		timestamp: entry.timestamp?.slice(0, 80) ?? "unknown time",
+		...(realId === undefined ? { missingId: true } : {}),
+		...(origin.branchIndex === undefined ? {} : { branchIndex: origin.branchIndex }),
+		timestamp: sanitizeHeaderField(entry.timestamp, "unknown time", MAX_HEADER_METADATA_CHARS),
 		kind: source.kind,
 		label: recordLabel(source, coordinationSupersession),
 		...recordBody(source, id),
@@ -155,7 +225,14 @@ export function recoveryRecord(entry: EntryLike, origin: InputOrigin): RecoveryR
 	};
 }
 export function recordHeader(record: RecoveryRecord): string {
-	return `[${record.label} | ${record.timestamp} | entry ${record.id}]`;
+	const label = sanitizeHeaderField(record.label, "input", MAX_HEADER_LABEL_CHARS);
+	const timestamp = sanitizeHeaderField(
+		record.timestamp,
+		"unknown time",
+		MAX_HEADER_METADATA_CHARS,
+	);
+	const id = sanitizeHeaderField(record.id, "unknown", MAX_HEADER_ID_CHARS);
+	return `[${label} | ${timestamp} | entry ${id}]`;
 }
 /** Charge the separator, complete header, newline, and a usable excerpt before admitting a record. */
 export function previewCost(record: RecoveryRecord): number {
