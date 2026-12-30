@@ -739,11 +739,12 @@ await test("delegation preserves carry selection and rollover eligibility across
 		),
 	);
 	const summary = requireValue(delegated(1_156));
-	assert.match(summary, /\[parent task; carried/);
+	assert.match(summary, /\[session root mission[^\n]+\]\nRoot\./u);
 	assert.ok(summary.length <= 1_156);
+	assert.match(requireValue(delegated(1_400)), /\[parent task; carried/);
 	// Native capacity advances four characters at a time. Compare both sides of the cutoff,
 	// including budgets where neither record fits, without fixing the cutoff to today's wording.
-	for (let chars = 1_000; chars <= 1_240; chars += 4) {
+	for (let chars = 1_000; chars <= 1_400; chars += 4) {
 		assert.equal(
 			delegated(chars)?.replaceAll("[parent task", "[owner input"),
 			direct(chars),
@@ -809,6 +810,32 @@ await test("a fresh delegation keeps its origin through edits, unrelated section
 	assert.match(handoff, /\[parent task; carried [^\n]+entry edit\]\nUpdated assignment\./);
 	assert.match(handoff, /\[parent task [^\n]+entry continued\]\nContinue\./);
 	assert.doesNotMatch(handoff, /\[owner input|Discard this version/);
+});
+
+await test("a tight recovery budget admits the root mission before newer carried directives", () => {
+	const owner = (id: string, content: string): EntryLike => ({
+		type: "message",
+		id,
+		message: { role: "user", content },
+	});
+	const auto = (id: string): EntryLike => ({
+		type: "compaction",
+		id,
+		firstKeptEntryId: null,
+		details: posthorseDetails("threshold"),
+		summary: AUTO_HANDOFF_PREFIX,
+	});
+	const entries = [
+		owner("root", `Design the color chart. ${"Detail. ".repeat(60)}`),
+		auto("c1"),
+		owner("earlier", "Explore a teal palette for a sample chart."),
+		auto("c2"),
+		owner("later", "Try a blue theme for another sample chart."),
+		auto("c3"),
+	];
+	const { handoff } = buildAutoRecovery(entries, [], 1_000, { ownerQuestionRegistered: false });
+	assert.match(handoff, /session root mission[^\n]+entry root\]\nDesign the color chart/u);
+	assert.doesNotMatch(handoff, /entry later\]/u);
 });
 
 await test("3D: root mission stays pinned past C05 in a ~1,000-char slot and carried inputs carry age + active model", () => {

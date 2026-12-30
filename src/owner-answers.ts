@@ -107,12 +107,13 @@ function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined 
 	if (
 		entry.type !== "custom_message" ||
 		entry.customType !== "fitch-kit-question-reply" ||
+		entry.display !== true ||
 		!isRecord(details)
 	) {
 		return undefined;
 	}
 	const id = presentText(details.id);
-	return id !== undefined && pending.delete(id) && entry.display === true ? details : undefined;
+	return id !== undefined && pending.delete(id) ? details : undefined;
 }
 function recordCalls(
 	calls: Map<string, ToolCallLike>,
@@ -169,10 +170,23 @@ export function ownerAnswers(
 		const reply = takeReply(entry, pending);
 		const { id, message } = entry;
 		const messages = visible.get(id);
-		if (
-			edits.has(id) ||
-			(entry.type !== "custom" && index >= currentStart && messages === undefined)
-		) {
+		if (entry.type !== "custom" && index >= currentStart && messages === undefined) {
+			continue;
+		}
+		const edit = edits.get(id);
+		if (edit !== undefined) {
+			const { replacement } = edit;
+			if (
+				message?.role === "assistant" &&
+				replacement !== undefined &&
+				replacement !== null
+			) {
+				recordCalls(
+					calls,
+					message,
+					messages ?? [{ ...message, content: replacement.content }],
+				);
+			}
 			continue;
 		}
 		recordCalls(calls, message, messages);

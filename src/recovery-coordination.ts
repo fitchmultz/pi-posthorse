@@ -55,7 +55,8 @@ function callArgs(
 ): Readonly<Record<string, unknown>> | undefined {
 	const callId = optionalString(entry.message?.toolCallId);
 	const call = callId === undefined ? undefined : calls.get(callId);
-	return call?.namespace === undefined && isRecord(call?.arguments) ? call.arguments : undefined;
+	const args = call?.executionArguments ?? call?.arguments;
+	return call?.namespace === undefined && isRecord(args) ? args : undefined;
 }
 
 function backgroundCompleteJobIds(entry: EntryLike): readonly string[] {
@@ -215,6 +216,9 @@ function recordNestedSuperseders(
 
 function recordCustomSuperseder(item: ActiveEntry, index: SupersederIndex): void {
 	const { entry } = item;
+	if (entry.display !== true) {
+		return;
+	}
 	if (entry.customType === "background-command-complete") {
 		const jobIds = backgroundCompleteJobIds(entry);
 		index.jobsByIndex.set(item.index, jobIds);
@@ -323,7 +327,14 @@ function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): Supe
 	for (const item of active) {
 		if (item.entry.type === "custom_message") {
 			recordCustomSuperseder(item, index);
-			recordNestedSuperseders(item, index, backgroundCodemodeCalls(item.entry), knownRuns);
+			if (item.entry.display === true) {
+				recordNestedSuperseders(
+					item,
+					index,
+					backgroundCodemodeCalls(item.entry),
+					knownRuns,
+				);
+			}
 		} else if (isPlainToolResultEntry(item.entry, catalog.disallowed)) {
 			recordToolResultSuperseder(item, catalog, index, knownRuns);
 		}
@@ -331,19 +342,23 @@ function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): Supe
 	return index;
 }
 
-function addDisallowedCalls(content: unknown, disallowed: Set<string>): void {
-	for (const call of toolCalls(content)) {
-		if (call.id !== undefined && call.id !== "") {
+function addDisallowedCalls(
+	calls: readonly ToolCallLike[],
+	disallowed: Set<string>,
+	preserved?: ReadonlySet<string | undefined>,
+): void {
+	for (const call of calls) {
+		if (call.id !== undefined && call.id !== "" && preserved?.has(call.id) !== true) {
 			disallowed.add(call.id);
 		}
 	}
 }
 
 function addActiveCalls(
-	content: unknown,
+	calls: readonly ToolCallLike[],
 	state: { readonly active: Map<string, ToolCallLike>; readonly disallowed: Set<string> },
 ): void {
-	for (const call of toolCalls(content)) {
+	for (const call of calls) {
 		if (call.id === undefined || call.id === "") {
 			continue;
 		}
@@ -362,13 +377,21 @@ function recordAssistantEntryCalls(
 	state: { readonly active: Map<string, ToolCallLike>; readonly disallowed: Set<string> },
 ): void {
 	const id = entry.id ?? "";
-	const edited = edits.get(id)?.replacement?.content;
+	const original = toolCalls(entry.message?.content);
+	const replacement = edits.get(id)?.replacement;
+	const edited =
+		replacement === undefined || replacement === null
+			? undefined
+			: toolCalls(replacement.content);
 	if (excluded.has(id)) {
-		addDisallowedCalls(entry.message?.content, state.disallowed);
-		addDisallowedCalls(edited, state.disallowed);
+		addDisallowedCalls(original, state.disallowed);
+		addDisallowedCalls(edited ?? [], state.disallowed);
 		return;
 	}
-	addActiveCalls(edited ?? entry.message?.content, state);
+	if (edited !== undefined) {
+		addDisallowedCalls(original, state.disallowed, new Set(edited.map((call) => call.id)));
+	}
+	addActiveCalls(edited ?? original, state);
 }
 
 function callCatalog(

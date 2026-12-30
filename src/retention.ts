@@ -116,28 +116,57 @@ export function fitsRecentTail(
 	}
 	return !entries.slice(0, cut).some((entry) => visibleMessages(entry).length > 0);
 }
-function pairedTail(entries: readonly ProjectionEntry[]): boolean {
-	const calls = new Set<string>();
-	for (const message of entries.flatMap(visibleMessages)) {
-		if (message.role === "assistant") {
-			for (const part of message.content.filter((block) => block.type === "toolCall")) {
-				calls.add(part.id);
+function pairSuffixMessage(
+	message: ProjectionEntry["messages"][number] | undefined,
+	needResult: Set<string>,
+	matched: Set<string>,
+): boolean {
+	if (message?.role === "toolResult") {
+		const id = message.toolCallId;
+		// One call cannot satisfy two consecutive results for this ID.
+		if (needResult.has(id)) {
+			return false;
+		}
+		needResult.add(id);
+		matched.delete(id);
+	} else if (message?.role === "assistant") {
+		for (const part of message.content) {
+			if (part.type !== "toolCall") {
+				continue;
 			}
-		} else if (message.role === "toolResult") {
-			if (!calls.delete(message.toolCallId)) {
+			if (needResult.delete(part.id)) {
+				matched.add(part.id);
+			} else if (!matched.has(part.id)) {
+				// Prepending messages cannot supply a later result for this call.
 				return false;
 			}
 		}
 	}
-	return calls.size === 0;
+	return true;
+}
+
+/** Resolve missing calls from right to left; once a suffix cannot be repaired, earlier cuts fail too. */
+function pairedSuffixes(entries: readonly ProjectionEntry[]): readonly boolean[] {
+	const paired = Array<boolean>(entries.length + 1).fill(false);
+	paired[entries.length] = true;
+	const needResult = new Set<string>();
+	const matched = new Set<string>();
+	let valid = true;
+	for (let index = entries.length - 1; index >= 0 && valid; index--) {
+		const messages = entries[index]?.messages ?? [];
+		for (let m = messages.length - 1; m >= 0 && valid; m--) {
+			valid = pairSuffixMessage(messages[m], needResult, matched);
+		}
+		paired[index] = valid && needResult.size === 0;
+	}
+	return paired;
 }
 function boundedTail(
 	costs: Costs,
 	start: number,
 	pending: number,
-	options: { maxTokens: number; requiresAssistantStart: boolean },
+	options: { maxTokens: number; requiresAssistantStart: boolean; paired: readonly boolean[] },
 ): RetainedTail | undefined {
-	const entries = costs.map(({ entry }) => entry);
 	let tokens = costs.slice(start, pending).reduce((sum, cost) => sum + cost.content, 0);
 	for (let index = start; index <= pending; index++) {
 		const cost = costs[index];
@@ -148,10 +177,12 @@ function boundedTail(
 		const requiresAssistantStart =
 			options.requiresAssistantStart && (index < pending || assistantStart(entry));
 		const valid = requiresAssistantStart ? assistantStart(entry) : safeStart(entry);
-		if (valid && tokens <= options.maxTokens && pairedTail(entries.slice(index))) {
+		if (valid && tokens <= options.maxTokens && options.paired[index] === true) {
 			return {
 				firstKeptEntryId: entry.sourceEntry.id,
-				ids: new Set(entries.slice(index).map((retained) => retained.sourceEntry.id)),
+				ids: new Set(
+					costs.slice(index).map(({ entry: retained }) => retained.sourceEntry.id),
+				),
 				requiresAssistantStart,
 			};
 		}
@@ -166,6 +197,7 @@ function retainedTail(
 	capacity: RecoveryCapacity,
 	pending: number,
 	maxTokens: number,
+	paired: readonly boolean[],
 ): RetainedTail | undefined {
 	const keep = recentTokens(capacity.host);
 	const prepared = costs.findIndex(
@@ -177,6 +209,7 @@ function retainedTail(
 	return boundedTail(costs, Math.min(start, pending), pending, {
 		maxTokens: Math.max(0, maxTokens),
 		requiresAssistantStart: capacity.providerSummary === "prefix",
+		paired,
 	});
 }
 function historyCut(history: Costs, keep: number, prepared: number): number {
@@ -189,10 +222,13 @@ function historyCut(history: Costs, keep: number, prepared: number): number {
 	}
 	return projectedCut(history, keep);
 }
-function pendingMediaStart(costs: Costs): number {
-	const entries = costs.map(({ entry }) => entry);
+function pendingMediaStart(
+	costs: Costs,
+	entries: readonly ProjectionEntry[],
+	paired: readonly boolean[],
+): number {
 	const start = pendingTurnStart(entries);
-	return costs.slice(start).some((cost) => cost.media) && pairedTail(entries.slice(start))
+	return paired[start] === true && costs.slice(start).some((cost) => cost.media)
 		? start
 		: costs.length;
 }
@@ -237,7 +273,12 @@ export function automaticRecovery(
 	| undefined {
 	const offset = activeBoundaryIndex(projected) + 1;
 	const costs = retentionCosts(projected, capacity.host.estimationModel).slice(offset);
-	const pending = capacity.reservePending === false ? costs.length : pendingMediaStart(costs);
+	const tailEntries = costs.map(({ entry }) => entry);
+	const paired = pairedSuffixes(tailEntries);
+	const pending =
+		capacity.reservePending === false
+			? costs.length
+			: pendingMediaStart(costs, tailEntries, paired);
 	const mandatory = costs.slice(pending).reduce((sum, cost) => sum + cost.replay, 0);
 	const budget = recoveryBudget(capacity, mandatory);
 	if (budget === undefined) {
@@ -252,6 +293,7 @@ export function automaticRecovery(
 		{ ...capacity, providerSummary: scope },
 		pending,
 		Math.floor((payload - limit) / 4) - (scope === undefined ? 0 : PROVIDER_SUMMARY_TOKENS),
+		paired,
 	);
 	if (retained === undefined) {
 		return undefined;

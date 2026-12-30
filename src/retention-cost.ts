@@ -18,7 +18,12 @@ function pendingStart(entries: Projection): number {
 	let start = entries.length;
 	const results = new Set<string>();
 	for (let index = entries.length - 1; index >= 0; index--) {
-		for (const message of entries[index]?.messages ?? []) {
+		const messages = entries[index]?.messages ?? [];
+		for (let m = messages.length - 1; m >= 0; m--) {
+			const message = messages[m];
+			if (message === undefined) {
+				continue;
+			}
 			if (completedAssistant(message)) {
 				return ownsResults(message, results) ? index : start;
 			}
@@ -85,14 +90,20 @@ function modalityGrowth(previous: Assistant | undefined, next: Assistant): numbe
 	return currentMedia !== undefined && priorMedia !== undefined ? currentMedia - priorMedia : 0;
 }
 /** The prompt for `next` contains the preceding reply and all intervening input. Charge only
- * the excess above their static cost, at the media itself, never at the reply that consumed it. */
-function chargeSpan(weights: number[], span: Span, next: Assistant, end: number): void {
+ * the excess above their static cost and update the accounted prefix media total. */
+function chargeSpan(
+	weights: number[],
+	span: Span,
+	next: Assistant,
+	end: number,
+	prefixMediaTokens: number,
+): number {
 	const { previous, start, media, last } = span;
 	if (
 		last < start ||
 		(previous === undefined ? start !== 0 || media < start : !comparable(previous, next))
 	) {
-		return;
+		return prefixMediaTokens;
 	}
 	const target = media >= start ? media : last;
 	const measured = media >= start ? modalityGrowth(previous, next) : 0;
@@ -103,7 +114,14 @@ function chargeSpan(weights: number[], span: Span, next: Assistant, end: number)
 			promptTokens(previous) -
 			weights.slice(start, end).reduce((sum, value) => sum + value, 0);
 	}
-	weights.splice(target, 1, (weights[target] ?? 0) + Math.max(0, uplift));
+	const charged = Math.max(0, uplift);
+	weights.splice(target, 1, (weights[target] ?? 0) + charged);
+	if (target !== media) {
+		return prefixMediaTokens;
+	}
+	// A measured span can be priced as a delta without knowing how much of the earlier
+	// prompt was retained. Keep the total as a baseline for the first post-checkpoint reply.
+	return Math.max(prefixMediaTokens + charged, measured > 0 ? (modalityTokens(next) ?? 0) : 0);
 }
 function hasMedia(message: AgentMessage): boolean {
 	return "content" in message && journalMedia(message.content).length > 0;
@@ -152,6 +170,7 @@ function measureSpans(
 		),
 	);
 	let span = newSpan(0);
+	let prefixMedia = -1;
 	let prefixMediaTokens = 0;
 	for (const [index, { sourceEntry, messages }] of entries.entries()) {
 		if (resetsUsage(sourceEntry.type, index > firstInput) || edited.has(sourceEntry.id)) {
@@ -161,16 +180,24 @@ function measureSpans(
 		if (boundary !== undefined && sourceEntry.parentId === boundary) {
 			span.previous = undefined;
 			span.start = 0;
+			if (span.media < 0) {
+				span.media = prefixMedia;
+			}
 			span.mediaTokens = prefixMediaTokens;
 		}
 		const assistant = messages.find(completedAssistant);
 		if (assistant !== undefined) {
-			span = nextSpan(weights, span, assistant, index);
+			const measured = promptTokens(assistant) > 0 ? assistant : undefined;
+			if (measured !== undefined) {
+				prefixMediaTokens = chargeSpan(weights, span, measured, index, prefixMediaTokens);
+			}
+			span = newSpan(index, measured);
 		}
 		const tokens = mediaTokens[index] ?? 0;
 		if (tokens > 0) {
 			span.media = index;
 			span.mediaTokens += tokens;
+			prefixMedia = index;
 			prefixMediaTokens += tokens;
 		}
 		if (messages.some((message) => message.role !== "system")) {
@@ -182,13 +209,6 @@ function resetsUsage(type: string, afterInput: boolean): boolean {
 	return (
 		type === "context_edit" || type === "compaction" || (type === "model_change" && afterInput)
 	);
-}
-function nextSpan(weights: number[], span: Span, assistant: Assistant, index: number): Span {
-	if (promptTokens(assistant) <= 0) {
-		return newSpan(index);
-	}
-	chargeSpan(weights, span, assistant, index);
-	return newSpan(index, assistant);
 }
 function staticTokens(
 	entry: ProjectedSessionEntry,
