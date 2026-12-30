@@ -1138,6 +1138,18 @@ await test("legacy history read previews strip the paging header but keep body t
 	component.setExpanded(false);
 	component.updateResult(result(`${header}[DONE] text`));
 	assert.match(text(component), /\[DONE\] text/);
+
+	// Only line 1's leading header is stripped on legacy history read; body lines stay intact.
+	component.setExpanded(false);
+	component.updateResult(
+		result(
+			"2026-09-06T17:43:46Z [window w] [e1] real first line\nquote: [window old] [e0] SECRET\nthird line",
+		),
+	);
+	const readPreview = text(component);
+	assert.match(readPreview, /real first line/);
+	assert.match(readPreview, /quote: \[window old\] \[e0\] SECRET/);
+	assert.match(readPreview, /third line/);
 });
 
 await test("terminal text drops control strings and formats while preserving readable Unicode", () => {
@@ -1152,9 +1164,34 @@ await test("terminal text drops control strings and formats while preserving rea
 	assert.equal(cleanText(`\ud800${body}${controls}\udc00`), `�${body}�`);
 	assert.equal(cleanText("الع\u061cرب\u200eي\u200fة"), "العربية");
 	assert.equal(cleanText("start\x90-visible-\x1b]hidden\x07end"), "start-visible-end");
+	assert.equal(cleanText("\x1b(0q\x1b(B"), "q");
+	assert.equal(cleanText("a\x1b(Be"), "ae");
+	assert.equal(cleanText("a\x1b7b\x1b8c"), "abc");
+	assert.equal(cleanText("A\x1bcB"), "AB");
+	assert.equal(cleanText("A\x1b#8B"), "AB");
+	assert.equal(cleanText("A\x1b\\B"), "AB");
+	assert.equal(cleanText("a\x1b]52;c;secret"), "a");
+	assert.equal(cleanText("a\x1bPsecret"), "a");
+	assert.equal(cleanText("a\x1b_secret"), "a");
+	assert.equal(cleanText("a\x1bXsecret"), "a");
+	assert.equal(cleanText("a\x1b^secret"), "a");
+	assert.equal(cleanText("a\x1b]ok\x07b\x1b]secret"), "ab");
+	assert.equal(cleanText("a\x1b]52;c;payload\x18visible"), "avisible");
+	assert.equal(cleanText("a\x1bPpayload\x1avisible"), "avisible");
+	assert.equal(cleanText("a\x1b]52;c;payload\x1b[31mvisible"), "avisible");
+	assert.equal(cleanText("a\x1b]first\x1b]second\x07visible"), "avisible");
+	assert.equal(cleanText("a\x1b]first\x1b]unterminated"), "a");
+	assert.equal(cleanText("a\u200bb\ufeffc\u00add\u2060e\u034ff\u3164g"), "abcdefg");
+	assert.equal(cleanText("👩🏽‍💻 👨‍👩‍👧‍👦 می‌خواهم 漢字 עברית العربية"), "👩🏽‍💻 👨‍👩‍👧‍👦 می‌خواهم 漢字 עברית العربية");
 	const theme = captureTheme();
 	assert.deepEqual(textBlock(controls, theme).render(80), []);
 	assert.deepEqual(leadingRows(controls, theme, "toolOutput", 3)(80), []);
+	for (const width of [0, -256, Number.NaN, Number.POSITIVE_INFINITY, 0.5]) {
+		assert.deepEqual(leadingRows("hello", theme, "toolOutput", 3)(width), []);
+	}
+	for (const count of [0, -1, Number.NaN]) {
+		assert.deepEqual(leadingRows("hello", theme, "toolOutput", count)(80), []);
+	}
 });
 
 await test("owned reminders are compact, expandable, and sanitize terminal control content", async () => {
@@ -1207,6 +1244,17 @@ await test("expand hints format keyHint cleanly without doubling 'to expand' and
 	);
 	assert.equal(unbound, "… details hidden");
 	assert.equal(stripTerminalSequences(hint(theme, 80, "")), "… details hidden");
+	const dirtyKeyHint = `${theme.fg("dim", "ctrl+o")}\x1b[?25l\x1bPdcs\x1b\\\r\n\x9b31m${theme.fg("muted", " to expand")}`;
+	const sanitizedHint = hint(theme, 80, dirtyKeyHint);
+	assert.equal(stripTerminalSequences(sanitizedHint).trimEnd(), "… ctrl+o to expand");
+	assert.doesNotMatch(sanitizedHint, /\x1b\[\?25l|\x1bP|dcs|\r|\n|\x9b/);
+	assert.match(sanitizedHint, /\x1b\[[\d;:]*m/);
+	assert.equal(
+		stripTerminalSequences(hint(theme, 80, "ctrl+o to expand\x1b]52;c;secret")).trimEnd(),
+		"… ctrl+o to expand",
+	);
+	assert.equal(hint(theme, 0, boundKeyHint), "");
+	assert.equal(hint(theme, -1, boundKeyHint), "");
 
 	const component = card("notes", { op: "read", path: "long.md" });
 	component.updateResult(result("line 1\nline 2\nline 3\nline 4\nline 5"));
@@ -1314,9 +1362,44 @@ await test("reminder cards omit expand cues when content fits and use custom mes
 	assert.doesNotMatch(shortText, /[▸▾] Checkpoint reminder/);
 	assert.match(shortText, /Line 3/);
 	assert.doesNotMatch(shortText, /details hidden|to expand/);
+	if (!(short instanceof MouseRegion)) {
+		assert.fail("legacy Pi wraps short reminder in MouseRegion");
+	}
+	assert.equal(
+		click(short, 80, 1),
+		undefined,
+		"non-expandable legacy reminders do not swallow clicks",
+	);
 	assert.ok(colors.includes("customMessageLabel"));
 	assert.ok(colors.includes("customMessageText"));
 	assert.equal(colors.includes("warning"), false);
+
+	let activeTag = "OLD";
+	const mutableTheme = new Proxy(captureTheme(), {
+		get(_target, property) {
+			if (property === "fg") {
+				return (_color: Parameters<Theme["fg"]>[0], value: string) =>
+					`[${activeTag}:${value}]`;
+			}
+			if (property === "bg") {
+				return (_color: Parameters<Theme["bg"]>[0], value: string) => value;
+			}
+			if (property === "bold") {
+				return (value: string) => value;
+			}
+			throw new Error(`unexpected theme property ${String(property)}`);
+		},
+	});
+	const themedReminder = requireValue(
+		renderer({ ...message, content: "alpha\nbeta\ngamma\ndelta" }, options, mutableTheme),
+	);
+	const beforeRows = themedReminder.render(80).join("\n");
+	assert.match(beforeRows, /\[OLD:alpha/);
+	activeTag = "NEW";
+	themedReminder.invalidate();
+	const afterRows = themedReminder.render(80).join("\n");
+	assert.match(afterRows, /\[NEW:alpha/);
+	assert.doesNotMatch(afterRows, /\[OLD:/);
 
 	colors.length = 0;
 	const long = requireValue(
@@ -1455,5 +1538,78 @@ await test("new_context trims handoffs and reports when none is supplied", () =>
 		const emptyText = text(empty, 80);
 		assert.match(emptyText, /No handoff supplied/);
 		assert.doesNotMatch(emptyText, /Handoff supplied:/);
+	}
+});
+
+await test("tool cards guard zero/negative widths, validate numeric call details, and keep non-empty zero-length note slices honest", () => {
+	const theme = captureTheme();
+	const notesDef = requireValue(renderers.tools.get("notes"));
+	const renderCall = requireValue(notesDef.renderCall);
+	const renderResult = requireValue(notesDef.renderResult);
+	const callCtx = {
+		args: { op: "read", path: "a.md", offset: Number.NaN, imageOffset: -1, limit: null },
+		toolCallId: "tool-1",
+		invalidate: () => {},
+		lastComponent: undefined,
+		state: {},
+		cwd: tmpdir(),
+		executionStarted: false,
+		argsComplete: true,
+		isPartial: false,
+		expanded: true,
+		showImages: true,
+		isError: false,
+		durationMs: undefined,
+		outputPad: 0,
+		keyText,
+		keyHint,
+	};
+	const invalidCall = renderCall(callCtx.args, theme, callCtx);
+	const invalidCallText = lines(invalidCall, 100).join("\n");
+	assert.match(invalidCallText, /Offset: \[invalid offset\]/);
+	assert.match(invalidCallText, /Image offset: \[invalid imageOffset\]/);
+	assert.doesNotMatch(invalidCallText, /Limit:/);
+
+	const badFractional = renderCall(
+		{ op: "read", path: "a.md", offset: 1.5, limit: 0, imageOffset: Number.POSITIVE_INFINITY },
+		theme,
+		callCtx,
+	);
+	const badFractionalText = lines(badFractional, 120).join("\n");
+	assert.match(badFractionalText, /Offset: \[invalid offset\]/);
+	assert.match(badFractionalText, /Image offset: \[invalid imageOffset\]/);
+	assert.match(badFractionalText, /Limit: \[invalid limit\]/);
+
+	const collapsed = renderResult(
+		result("File: a.md\n\n[chars 0-0 of 5; continue with offset 0]", {
+			kind: "note-read",
+			headerLength: 11,
+			offset: 0,
+			end: 0,
+			total: 5,
+		}),
+		{ expanded: false, isPartial: false },
+		theme,
+		resultContext({ op: "read", path: "a.md" }, theme),
+	);
+	const expanded = renderResult(
+		result("File: a.md\n\n[chars 0-0 of 5; continue with offset 0]", {
+			kind: "note-read",
+			headerLength: 11,
+			offset: 0,
+			end: 0,
+			total: 5,
+		}),
+		{ expanded: true, isPartial: false },
+		theme,
+		resultContext({ op: "read", path: "a.md" }, theme),
+	);
+	assert.doesNotMatch(text(collapsed, 80), /Empty note/);
+	assert.doesNotMatch(text(expanded, 80), /Empty note/);
+
+	for (const width of [-1, 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+		assert.deepEqual(invalidCall.render(width), []);
+		assert.deepEqual(collapsed.render(width), []);
+		assert.deepEqual(expanded.render(width), []);
 	}
 });

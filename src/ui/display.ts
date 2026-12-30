@@ -3,6 +3,8 @@ import { Check } from "typebox/value";
 import { formatCount, type ImageLike, type Immutable } from "../contracts.ts";
 
 const nonNegativeInteger = Type.Integer({ minimum: 0 });
+const nonNegativeNumber = Type.Number({ minimum: 0 });
+const positiveNumber = Type.Number({ exclusiveMinimum: 0 });
 const pageRangeSchema = Type.Object({
 	offset: nonNegativeInteger,
 	end: nonNegativeInteger,
@@ -13,9 +15,9 @@ const historySpanSchema = Type.Object({
 	length: nonNegativeInteger,
 });
 const usageSchema = Type.Object({
-	tokens: Type.Union([Type.Number(), Type.Null()]),
-	contextWindow: Type.Number(),
-	percent: Type.Union([Type.Number(), Type.Null()]),
+	tokens: Type.Union([nonNegativeNumber, Type.Null()]),
+	contextWindow: positiveNumber,
+	percent: Type.Union([nonNegativeNumber, Type.Null()]),
 });
 /** The saved-result contract: one schema decides which display facts a renderer may trust. */
 export const displaySchema = Type.Union([
@@ -23,7 +25,7 @@ export const displaySchema = Type.Union([
 		kind: Type.Literal("context"),
 		usage: Type.Optional(usageSchema),
 		rollover: Type.Optional(Type.Enum(["enabled", "disabled", "unsupported"])),
-		rolloverAt: Type.Optional(Type.Number()),
+		rolloverAt: Type.Optional(nonNegativeNumber),
 	}),
 	Type.Object({
 		kind: Type.Enum(["notes-list", "notes-search"]),
@@ -156,15 +158,19 @@ export function historySections(
 	}
 	let start = 0;
 	const sections: HistorySection[] = [];
-	for (const span of spans) {
+	for (const [index, span] of spans.entries()) {
 		if (!validSpan(span, start, bodyLength)) {
+			return undefined;
+		}
+		const end = start + span.length;
+		if (index + 1 < spans.length && raw[end] !== "\n") {
 			return undefined;
 		}
 		sections.push({
 			header: raw.slice(start, start + span.headerLength).trimEnd(),
-			body: raw.slice(start + span.headerLength, start + span.length),
+			body: raw.slice(start + span.headerLength, end),
 		});
-		start += span.length + 1;
+		start = end + 1;
 	}
 	return start === bodyLength + 1 ? sections : undefined;
 }
@@ -214,19 +220,36 @@ function noteBodyEnd(
 	rawHeader: number,
 	start: number,
 	range: PageRange | undefined,
+	truncated: boolean,
 ): number {
-	if (range === undefined || range.end >= range.total) {
+	if (range === undefined) {
 		return raw.length;
 	}
 	const bodyLength = range.end - range.offset;
 	const candidate = rawHeader + bodyLength;
-	return Number.isInteger(bodyLength) &&
-		bodyLength >= 0 &&
-		candidate >= start &&
-		candidate <= raw.length &&
-		raw.startsWith("\n[chars ", candidate)
-		? candidate
-		: raw.length;
+	if (
+		!Number.isInteger(bodyLength) ||
+		bodyLength < 0 ||
+		candidate < start ||
+		candidate > raw.length
+	) {
+		return raw.length;
+	}
+	if (range.end < range.total) {
+		return raw.startsWith("\n[chars ", candidate) ? candidate : raw.length;
+	}
+	if (truncated && raw.startsWith("\n[Search truncated at offset ", candidate)) {
+		return candidate;
+	}
+	return raw.length;
+}
+
+function validNoteHeader(raw: string, headerLength: number | undefined): headerLength is number {
+	return (
+		headerLength !== undefined &&
+		validLength(headerLength, raw.length) &&
+		(headerLength === 0 || raw[headerLength - 1] === "\n")
+	);
 }
 
 export function notePreview(
@@ -241,7 +264,7 @@ export function notePreview(
 		return undefined;
 	}
 	const rawHeader = display.headerLength;
-	if (rawHeader === undefined || !validLength(rawHeader, raw.length)) {
+	if (!validNoteHeader(raw, rawHeader)) {
 		return { body: raw, trimmed: false };
 	}
 	const stripHeader =
@@ -249,12 +272,13 @@ export function notePreview(
 		Math.max(display.warningCount ?? 0, display.skipped ?? 0) > 0;
 	const start = stripHeader ? rawHeader : 0;
 	const range = display.kind === "note-read" ? display : display.page;
-	const end = noteBodyEnd(raw, rawHeader, start, range);
+	const truncated = display.kind === "notes-search" && display.truncated === true;
+	const end = noteBodyEnd(raw, rawHeader, start, range, truncated);
 	return { body: raw.slice(start, end), trimmed: start > 0 || end < raw.length };
 }
 
 function pageLines(page: PageRange, more = false, truncated = false): readonly SummaryLine[] {
-	if (page.offset === 0 && page.end === page.total && !truncated) {
+	if (page.offset === 0 && page.end === page.total && !more && !truncated) {
 		return [
 			{
 				text: `${formatCount(page.total)} ${page.total === 1 ? "char" : "chars"} · complete`,
@@ -267,6 +291,9 @@ function pageLines(page: PageRange, more = false, truncated = false): readonly S
 	}
 	if (truncated) {
 		return [{ text: `${range} · truncated; refine query`, priority: true }];
+	}
+	if (more) {
+		return [{ text: range }, { text: `Next offset ${formatCount(page.end)}`, priority: true }];
 	}
 	return [{ text: `${range} · final page` }];
 }
@@ -373,7 +400,7 @@ type NotesDisplay = Extract<PosthorseDisplay, { readonly kind: "notes-list" | "n
 function notesPageLines({ page, more, truncated }: NotesDisplay): readonly SummaryLine[] {
 	return page !== undefined &&
 		page.total > 0 &&
-		(page.offset > 0 || page.end < page.total || truncated === true)
+		(page.offset > 0 || page.end < page.total || more === true || truncated === true)
 		? pageLines(page, more, truncated)
 		: [];
 }
