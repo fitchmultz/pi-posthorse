@@ -17,12 +17,16 @@ export function caret(expanded: boolean): "▸" | "▾" {
 	return expanded ? "▾" : "▸";
 }
 
+function isBellTerminatedOpener(token: string): boolean {
+	return token === "\x1b]" || token === "\x1b_" || token === "\x9d" || token === "\x9f";
+}
+
 function stripControlStrings(value: string): string {
 	// Find the last terminators once so a run of unterminated openers cannot rescan the suffix.
 	const lastST = Math.max(value.lastIndexOf("\x1b\\"), value.lastIndexOf("\x9c"));
 	const lastBell = value.lastIndexOf("\x07");
 	const lastEnd = Math.max(lastST, lastBell);
-	if (lastEnd < 0) {
+	if (lastEnd < 0 && !value.includes("\x1b")) {
 		return value;
 	}
 	let result = "";
@@ -30,9 +34,6 @@ function stripControlStrings(value: string): string {
 	let start = -1;
 	let acceptsBell = false;
 	for (const { 0: token, index } of value.matchAll(/\x1b[\]_PX^\\]|[\x07\x90\x98\x9c-\x9f]/g)) {
-		if (index > lastEnd) {
-			break;
-		}
 		const st = token === "\x1b\\" || token === "\x9c";
 		if (st || token === "\x07") {
 			if (start >= 0 && (st || acceptsBell)) {
@@ -42,9 +43,13 @@ function stripControlStrings(value: string): string {
 			}
 		} else if (start < 0) {
 			// In addition to ST, terminals accept BEL for OSC and APC.
-			acceptsBell = /^(?:\x1b[\]_]|[\x9d\x9f])$/.test(token);
+			acceptsBell = isBellTerminatedOpener(token);
 			if (index < lastST || (acceptsBell && index < lastBell)) {
 				start = index;
+			} else if (token.startsWith("\x1b")) {
+				// Drop unterminated 7-bit control strings (OSC/APC/DCS/SOS/PM) through end-of-string
+				// so their payload never becomes visible text.
+				return result + value.slice(from, index);
 			}
 		}
 	}

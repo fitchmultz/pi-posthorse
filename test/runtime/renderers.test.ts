@@ -1055,7 +1055,7 @@ await test("history pages keep paging, metadata, and native image attachments wi
 	shortCard.updateResult({ ...shortRead, isError: false });
 	const shortCompact = text(shortCard, 80);
 	assert.match(shortCompact, /SHORT BODY/);
-	assert.doesNotMatch(shortCompact, /Next offset/);
+	assert.match(shortCompact, /Next offset/);
 	assert.match(shortCompact, /Image offset/);
 	assert.doesNotMatch(shortCompact, /More remains|Omit limit/);
 	shortCard.setExpanded(true);
@@ -1170,8 +1170,12 @@ await test("terminal text drops control strings and formats while preserving rea
 	assert.equal(cleanText("A\x1bcB"), "AB");
 	assert.equal(cleanText("A\x1b#8B"), "AB");
 	assert.equal(cleanText("A\x1b\\B"), "AB");
-	assert.equal(cleanText("a\x1b]52;c;secret").includes("]"), false);
-	assert.equal(cleanText("a\x1b]52;c;secret").includes("\x1b"), false);
+	assert.equal(cleanText("a\x1b]52;c;secret"), "a");
+	assert.equal(cleanText("a\x1bPsecret"), "a");
+	assert.equal(cleanText("a\x1b_secret"), "a");
+	assert.equal(cleanText("a\x1bXsecret"), "a");
+	assert.equal(cleanText("a\x1b^secret"), "a");
+	assert.equal(cleanText("a\x1b]ok\x07b\x1b]secret"), "ab");
 	assert.equal(cleanText("a\u200bb\ufeffc\u00add\u2060e\u034ff\u3164g"), "abcdefg");
 	assert.equal(cleanText("👩🏽‍💻 👨‍👩‍👧‍👦 می‌خواهم 漢字 עברית العربية"), "👩🏽‍💻 👨‍👩‍👧‍👦 می‌خواهم 漢字 עברית العربية");
 	const theme = captureTheme();
@@ -1240,6 +1244,10 @@ await test("expand hints format keyHint cleanly without doubling 'to expand' and
 	assert.equal(stripTerminalSequences(sanitizedHint).trimEnd(), "… ctrl+o to expand");
 	assert.doesNotMatch(sanitizedHint, /\x1b\[\?25l|\x1bP|dcs|\r|\n|\x9b/);
 	assert.match(sanitizedHint, /\x1b\[[\d;:]*m/);
+	assert.equal(
+		stripTerminalSequences(hint(theme, 80, "ctrl+o to expand\x1b]52;c;secret")).trimEnd(),
+		"… ctrl+o to expand",
+	);
 	assert.equal(hint(theme, 0, boundKeyHint), "");
 	assert.equal(hint(theme, -1, boundKeyHint), "");
 

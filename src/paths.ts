@@ -73,8 +73,13 @@ export function normalizeWindowsShellPath(filePath: string): string {
 	return `${match[1].toUpperCase()}:\\${suffix}`;
 }
 
+/** True when `path` starts with a Windows UNC prefix (`\\server\share` or `//server/share`). */
+export function hasWindowsUncPrefix(path: string): boolean {
+	return /^(?:\\\\|\/\/)[^/\\]+[/\\][^/\\]+/u.test(path);
+}
+
 function hasWindowsPathContext(path: string): boolean {
-	return hasWindowsDrivePrefix(path) || /^(?:\\\\|\/\/)[^/\\]+[/\\][^/\\]+/u.test(path);
+	return hasWindowsDrivePrefix(path) || hasWindowsUncPrefix(path);
 }
 
 /** Compare strings case-insensitively on Windows (or when either side carries a Windows drive or UNC prefix). */

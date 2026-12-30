@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { normalize } from "node:path";
 import { test } from "node:test";
 import type { EntryLike, Immutable } from "../../src/core-contracts.ts";
 import {
@@ -21,11 +22,15 @@ type AssertSame<Left, Right> = [Left] extends [Right]
 		: never
 	: never;
 
+type AssertNotAssignable<Source, Target> = [Source] extends [Target] ? never : true;
+
 await test("Immutable preserves tuple arity, element positions, labels, and variadic shapes", () => {
 	type Pair = Immutable<[string, number]>;
 	type Labeled = Immutable<[label: string, nested: { count: number }]>;
 	type Variadic = Immutable<[head: string, ...items: { flag: boolean }[]]>;
+	type OptionalVariadic = Immutable<[id?: string, ...items: { x: number }[]]>;
 	type TrailingVariadic = Immutable<[...items: { flag: boolean }[], tail: number]>;
+	type MiddleVariadic = Immutable<[first: string, ...mid: { x: number }[], last: boolean]>;
 	type EmptyTuple = Immutable<[]>;
 	type PlainArray = Immutable<{ x: number }[]>;
 
@@ -40,13 +45,43 @@ await test("Immutable preserves tuple arity, element positions, labels, and vari
 			readonly [head: string, ...items: readonly { readonly flag: boolean }[]]
 		>,
 		AssertSame<
+			OptionalVariadic,
+			readonly [id?: string, ...items: readonly { readonly x: number }[]]
+		>,
+		AssertSame<
 			TrailingVariadic,
 			readonly [...items: readonly { readonly flag: boolean }[], tail: number]
 		>,
+		AssertSame<
+			MiddleVariadic,
+			readonly [first: string, ...mid: readonly { readonly x: number }[], last: boolean]
+		>,
 		AssertSame<EmptyTuple, readonly []>,
 		AssertSame<PlainArray, readonly { readonly x: number }[]>,
-	] = [true, true, true, true, true, true, true, true, true];
-	assert.equal(typeChecks.length, 9);
+		AssertNotAssignable<[{ x: number }], OptionalVariadic>,
+		AssertNotAssignable<[string], Pair>,
+		AssertNotAssignable<[string, number, boolean], Pair>,
+		AssertNotAssignable<[number, string], Pair>,
+		AssertNotAssignable<readonly (string | number)[], Pair>,
+	] = [
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+		true,
+	];
+	assert.equal(typeChecks.length, 16);
 });
 
 await test("core-tool-paths handles uppercase FILE:// URLs and tries both NFC and NFD candidates", () => {
@@ -94,12 +129,21 @@ await test("core-tool-paths handles uppercase FILE:// URLs and tries both NFC an
 });
 
 await test("recordedTarget and fileTargets normalize consistently, reject NUL/empty ids, and retain archived Windows targets", () => {
-	assert.equal(recordedTarget({ workingTarget: "/tmp/../etc/passwd" }), "/etc/passwd");
+	const hostEtcPasswd = normalize("/tmp/../etc/passwd");
+	assert.equal(recordedTarget({ workingTarget: "/tmp/../etc/passwd" }), hostEtcPasswd);
 	assert.equal(recordedTarget({ workingTarget: "/tmp/a\0b" }), undefined);
 	assert.equal(recordedTarget({ workingTarget: "C:\\repo\\sub\\..\\a.md" }), "C:\\repo\\a.md");
 	assert.equal(
 		recordedTarget({ workingPath: "\\\\server\\share\\sub\\..\\a.md" }),
 		"\\\\server\\share\\a.md",
+	);
+	assert.equal(
+		recordedTarget({ workingTarget: "//server/share/../note.md" }),
+		"\\\\server\\share\\note.md",
+	);
+	assert.equal(
+		recordedTarget({ workingTarget: "//server/share/sub/../note.md" }),
+		"\\\\server\\share\\note.md",
 	);
 	assert.equal(recordedTarget({ workingTarget: "C:relative.md" }), undefined);
 
@@ -134,14 +178,20 @@ await test("recordedTarget and fileTargets normalize consistently, reject NUL/em
 			customType: FILE_TARGET,
 			data: { version: 1, toolCallId: "win-unc", path: "\\\\server\\share\\sub\\..\\b.md" },
 		},
+		{
+			type: "custom",
+			customType: FILE_TARGET,
+			data: { version: 1, toolCallId: "slash-unc", path: "//server/share/../note.md" },
+		},
 	];
 	const targets = fileTargets(entries);
 	assert.equal(targets.has(""), false);
 	assert.equal(targets.has("nul"), false);
 	assert.equal(targets.has("rel"), false);
-	assert.equal(targets.get("posix"), "/etc/passwd");
+	assert.equal(targets.get("posix"), hostEtcPasswd);
 	assert.equal(targets.get("win-drive"), "C:\\repo\\a.md");
 	assert.equal(targets.get("win-unc"), "\\\\server\\share\\b.md");
+	assert.equal(targets.get("slash-unc"), "\\\\server\\share\\note.md");
 });
 
 await test("paths normalizes mixed-separator Git Bash paths and case-folds Windows UNC contexts", () => {

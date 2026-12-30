@@ -350,7 +350,7 @@ await test("history read summaries report structured image ranges, priority cont
 			imageEnd: 3,
 			imageTotal: 5,
 		}),
-		["Chars 0–100 of 100", "Images 1–3 of 5", "Image offset 3"],
+		["Chars 0–100 of 100", "Images 1–3 of 5", "Next offset 100", "Image offset 3"],
 	);
 	assert.deepEqual(
 		texts({
@@ -363,7 +363,7 @@ await test("history read summaries report structured image ranges, priority cont
 			imageEnd: 1,
 			imageTotal: 2,
 		}),
-		["No text", "Images 1–1 of 2", "Image offset 1"],
+		["No text", "Images 1–1 of 2", "Next offset 0", "Image offset 1"],
 	);
 	assert.deepEqual(
 		texts({

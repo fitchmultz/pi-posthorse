@@ -44,22 +44,38 @@ await test("page ends clamp to the text and advance by a whole code point", () =
 	assert.equal(codePointBoundary("a🚀b", Number.NaN), 0);
 	assert.equal(codePointBoundary("a🚀b", Number.NEGATIVE_INFINITY), 0);
 	assert.equal(Object.is(codePointBoundary("a🚀b", -0), 0), true);
-	for (const start of [0, 1, 2, 3, 2.5, Number.NaN]) {
-		const normalizedStart = codePointBoundary("a😀", Math.max(0, Math.min(3, start)));
-		for (const requestedEnd of [0, 1, 2, 3, Number.NaN, Number.POSITIVE_INFINITY]) {
-			const end = pageEnd("a😀", start, requestedEnd);
-			const slice = "a😀".slice(normalizedStart, end);
-			assert.equal(slice.isWellFormed(), true, JSON.stringify({ start, requestedEnd, end }));
-			if (normalizedStart < "a😀".length) {
-				assert.ok(end > normalizedStart, JSON.stringify({ start, requestedEnd, end }));
+	// pageEnd always returns an integer code-point boundary >= clamped start and never splits pairs.
+	for (const sample of ["a😀", "a😀🚀"]) {
+		for (const start of [0, 1, 2, 3, 2.5, Number.NaN, sample.length]) {
+			const clampedStart = Number.isFinite(start)
+				? Math.max(0, Math.min(sample.length, Math.trunc(start)))
+				: 0;
+			const boundaryStart = codePointBoundary(sample, clampedStart);
+			for (const requestedEnd of [0, 1, 2, 3, 4, Number.NaN, Number.POSITIVE_INFINITY]) {
+				const end = pageEnd(sample, start, requestedEnd);
+				assert.equal(Number.isInteger(end), true, JSON.stringify({ sample, start, end }));
+				assert.equal(
+					codePointBoundary(sample, end),
+					end,
+					JSON.stringify({ sample, start, requestedEnd, end }),
+				);
+				assert.ok(
+					end >= clampedStart,
+					JSON.stringify({ sample, start, requestedEnd, end }),
+				);
+				// Production callers normalize start via codePointBoundary before slicing.
+				const pageEndFromBoundary = pageEnd(sample, boundaryStart, requestedEnd);
+				assert.equal(pageEndFromBoundary, end);
+				const slice = sample.slice(boundaryStart, pageEndFromBoundary);
+				assert.equal(slice.isWellFormed(), true);
+				if (boundaryStart < sample.length) {
+					assert.ok(pageEndFromBoundary > boundaryStart);
+				}
 			}
 		}
 	}
 	assert.equal(pageEnd("a🚀", 2, 2), 3);
-	assert.equal(
-		"a🚀".slice(codePointBoundary("a🚀", 2), pageEnd("a🚀", 2, 2)).isWellFormed(),
-		true,
-	);
+	assert.equal(pageEnd("a😀🚀", 2, 4), 3);
 });
 
 await test("notes and history page whole code points with lossless continuation offsets", async (t) => {

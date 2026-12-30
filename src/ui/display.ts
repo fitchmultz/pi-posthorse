@@ -324,13 +324,12 @@ function historyReadSummary(
 	}
 	const { imageTotal, imageEnd } = display;
 	const imageStart = display.imageOffset ?? 0;
-	const textRemains = display.end < display.total;
 	const imagesRemain =
 		imageTotal !== undefined &&
 		imageTotal > 0 &&
 		imageEnd !== undefined &&
 		imageEnd < imageTotal;
-	const complete = !textRemains && !imagesRemain;
+	const complete = display.end >= display.total && !imagesRemain;
 	const lines: SummaryLine[] = [{ text: historyCharsLine(display, complete) }];
 	let coversAttachments = false;
 	if (
@@ -346,11 +345,11 @@ function historyReadSummary(
 		});
 		coversAttachments = imageCount > 0;
 	}
-	if (textRemains) {
+	if (!complete) {
 		lines.push({ text: `Next offset ${formatCount(display.end)}`, priority: true });
-	}
-	if (imagesRemain) {
-		lines.push({ text: `Image offset ${formatCount(imageEnd)}`, priority: true });
+		if (imagesRemain) {
+			lines.push({ text: `Image offset ${formatCount(imageEnd)}`, priority: true });
+		}
 	}
 	return { lines, coversAttachments };
 }

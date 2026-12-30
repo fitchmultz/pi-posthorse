@@ -20,7 +20,11 @@ function clampOffset(text: string, offset: number, fallback: number): number {
 	return Math.trunc(offset);
 }
 
-/** Offsets count UTF-16 units. A one-unit page still delivers a whole first code point. */
+/**
+ * Offsets count UTF-16 units. Always returns a code-point boundary and delivers at least one whole
+ * code point from the normalized start when space remains. Callers slicing `text.slice(start, end)`
+ * must normalize `start` with `codePointBoundary(text, start)` so both endpoints stay well-formed.
+ */
 export function pageEnd(text: string, start: number, requestedEnd: number): number {
 	const from = codePointBoundary(text, clampOffset(text, start, 0));
 	const requested = clampOffset(text, requestedEnd, from);

@@ -4,7 +4,12 @@ import { isAbsolute, normalize, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createLsTool } from "@earendil-works/pi-coding-agent";
 import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
-import { isFullyQualifiedWindowsPath, normalizeWindowsShellPath, platformPath } from "./paths.ts";
+import {
+	hasWindowsUncPrefix,
+	isFullyQualifiedWindowsPath,
+	normalizeWindowsShellPath,
+	platformPath,
+} from "./paths.ts";
 
 export type CoreFileTool = "read" | "write" | "edit";
 export function isCoreFileTool(tool: string | undefined): tool is CoreFileTool {
@@ -142,6 +147,9 @@ export async function firstExisting(
 function validAbsoluteTarget(target: unknown): string | undefined {
 	if (typeof target !== "string" || target.length === 0 || target.includes("\0")) {
 		return undefined;
+	}
+	if (hasWindowsUncPrefix(target)) {
+		return platformPath("win32").normalize(target);
 	}
 	if (isAbsolute(target)) {
 		return normalize(target);
