@@ -111,7 +111,7 @@ def _split_segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
             i += 2
             continue
         if SEG_SEP.fullmatch(tok):
-            next_pipe = tok in ("|", "|&")
+            next_pipe = tok.strip("\n") in ("|", "|&")
             if current:
                 segments.append((current, prev_pipe or next_pipe))
                 current = []

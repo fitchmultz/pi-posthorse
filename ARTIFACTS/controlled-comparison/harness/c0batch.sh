@@ -98,26 +98,29 @@ def split_manifest_line(line: str) -> list[str]:
                 in_token = True
                 i += 1
         elif ch == "\x27":
+            end = line.find("\x27", i + 1)
             mid_word = (
                 i > 0
                 and i + 1 < n
                 and line[i - 1].isalnum()
                 and line[i + 1].isalnum()
             )
-            if mid_word:
+            inner = line[i + 1 : end] if end != -1 else ""
+            literal_apostrophe = mid_word and (
+                end == -1
+                or (
+                    not any(c.isspace() for c in inner)
+                    and not any(c in "\"\\;&|<>`$" for c in inner)
+                )
+            )
+            if literal_apostrophe or end == -1:
                 buf.append(ch)
                 in_token = True
                 i += 1
             else:
-                end = line.find("\x27", i + 1)
-                if end != -1:
-                    buf.append(line[i + 1 : end])
-                    in_token = True
-                    i = end + 1
-                else:
-                    buf.append(ch)
-                    in_token = True
-                    i += 1
+                buf.append(inner)
+                in_token = True
+                i = end + 1
         else:
             buf.append(ch)
             in_token = True

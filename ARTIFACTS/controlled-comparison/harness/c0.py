@@ -950,6 +950,8 @@ def cmd_regrade(args: argparse.Namespace) -> None:
                         missing_ok=True
                     )  # invalidate stale final and snapshot grades before overwriting patch.diff
                     write_json_atomic(run_dir / "meta.json", meta)
+                else:
+                    (run_dir / "score.json").unlink(missing_ok=True)
                 result = grade(task, patch, out)
                 stop.pop("regrade_pending", None)
                 stop.update(result, test_files_changed=touched)
@@ -1077,6 +1079,10 @@ def cmd_score(args: argparse.Namespace) -> None:
             meta = json.loads(meta_path.read_text())
             if "final" not in meta:
                 continue
+            if any(stop.get("regrade_pending") for stop in meta.get("stops") or []):
+                sys.exit(
+                    f"{run_dir.name} has an interrupted regrade pending; rerun regrade before score"
+                )
             task = load_task(meta["lib"])
             score_path = run_dir / "score.json"
             score = (

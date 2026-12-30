@@ -10,6 +10,7 @@ pi="$root/pi-official/node_modules/.bin/pi"
 mkdir -p "$root/agents"
 staging=$(mktemp -d "$root/agents/.setup.XXXXXXXX")
 child=
+staging_complete=0
 committed=0
 cleanup() {
   trap '' INT TERM
@@ -26,6 +27,10 @@ cleanup() {
           continue
         fi
         if ! mv -- "$staging/backup-$arm" "$root/agents/$arm"; then
+          restore_failed=1
+        fi
+      elif (( staging_complete )) && [[ ! -e "$staging/$arm" && -e "$root/agents/$arm" ]]; then
+        if ! rm -rf -- "$root/agents/$arm"; then
           restore_failed=1
         fi
       fi
@@ -57,6 +62,7 @@ wait "$child" || status=$?
 child=
 if (( status != 0 )); then exit "$status"; fi
 
+staging_complete=1
 for arm in A B; do
   if [[ -e "$root/agents/$arm" ]]; then
     mv -- "$root/agents/$arm" "$staging/backup-$arm"

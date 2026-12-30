@@ -26,6 +26,7 @@ mkdir "$out"
 child=
 committed=0
 lock_held=0
+term_requested=0
 cleanup() {
   trap '' INT TERM
   if [[ -n "$child" ]]; then
@@ -127,7 +128,22 @@ if (( status != 0 )); then exit "$status"; fi
 
 lock_tries="${REPORT_LOCK_TRIES:-100}"
 waited=0
-while ! mkdir "$lockdir" 2>/dev/null; do
+while true; do
+  trap 'term_requested=1' INT TERM
+  if mkdir "$lockdir" 2>/dev/null; then
+    lock_held=1
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if (( term_requested )); then
+      exit 143
+    fi
+    break
+  fi
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if (( term_requested )); then
+    exit 143
+  fi
   if (( waited >= lock_tries )); then
     echo "report.sh: another report publish is already in progress for $tag" >&2
     exit 1
@@ -135,7 +151,6 @@ while ! mkdir "$lockdir" 2>/dev/null; do
   sleep 0.05
   waited=$((waited + 1))
 done
-lock_held=1
 
 if [[ -e "$results" ]]; then
   mv -- "$results" "$backup"

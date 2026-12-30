@@ -15,6 +15,7 @@ labellers split on 3 of them, so `documented` became its own label and both labe
 """
 
 import argparse
+import fcntl
 import json
 import os
 import random
@@ -58,10 +59,7 @@ def labelled_texts(folders: list[str]) -> set[str]:
     }
 
 
-def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
-    if not prefix.strip():
-        sys.exit("PREFIX must be non-empty")
-    marker = out_dir / ".blind.in-progress"
+def _check_existing_round(out_dir: Path, marker: Path) -> None:
     if (out_dir / "labels.tsv").exists():
         sys.exit(f"Refusing to overwrite existing {out_dir / 'labels.tsv'}")
     if not marker.exists():
@@ -69,6 +67,14 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
             existing = out_dir / filename
             if existing.exists():
                 sys.exit(f"Refusing to overwrite existing {existing}")
+
+
+def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
+    if not prefix.strip():
+        sys.exit("PREFIX must be non-empty")
+    marker = out_dir / ".blind.in-progress"
+    if out_dir.exists():
+        _check_existing_round(out_dir, marker)
     stops = [parse_record(line) for line in sys.stdin if line.strip()]
     done = labelled_texts(earlier)
     own = []
@@ -116,35 +122,61 @@ def blind(out_dir: Path, prefix: str, earlier: list[str]) -> None:
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 raise
         else:
-            marker.write_text("in-progress\n")
-            staged: list[tuple[Path, Path]] = []
-            published: list[Path] = []
+            lock_path = out_dir / ".blind.lock"
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            locked = False
             try:
-                for filename, content in payloads:
-                    dest = out_dir / filename
-                    fd, tmp_name = tempfile.mkstemp(
-                        dir=out_dir, prefix=f".{filename}.", suffix=".tmp"
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    sys.exit(
+                        f"Another blind publish is already in progress in {out_dir}"
                     )
-                    tmp = Path(tmp_name)
-                    staged.append((tmp, dest))
-                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                        handle.write(content)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                for tmp, dest in staged:
-                    published.append(dest)
-                    os.replace(tmp, dest)
-                marker.unlink(missing_ok=True)
-            except BaseException:
-                for tmp, _ in staged:
-                    with suppress(OSError):
-                        tmp.unlink()
-                for dest in published:
-                    with suppress(OSError):
-                        dest.unlink()
-                with suppress(OSError):
+                try:
+                    if os.fstat(lock_fd).st_ino != os.stat(lock_path).st_ino:
+                        sys.exit(
+                            f"Another blind publish is already in progress in {out_dir}"
+                        )
+                except FileNotFoundError:
+                    sys.exit(
+                        f"Another blind publish is already in progress in {out_dir}"
+                    )
+                locked = True
+                _check_existing_round(out_dir, marker)
+                marker.write_text("in-progress\n")
+                staged: list[tuple[Path, Path]] = []
+                published: list[Path] = []
+                try:
+                    for filename, content in payloads:
+                        dest = out_dir / filename
+                        fd, tmp_name = tempfile.mkstemp(
+                            dir=out_dir, prefix=f".{filename}.", suffix=".tmp"
+                        )
+                        tmp = Path(tmp_name)
+                        staged.append((tmp, dest))
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            handle.write(content)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                    for tmp, dest in staged:
+                        published.append(dest)
+                        os.replace(tmp, dest)
                     marker.unlink(missing_ok=True)
-                raise
+                except BaseException:
+                    for tmp, _ in staged:
+                        with suppress(OSError):
+                            tmp.unlink()
+                    for dest in published:
+                        with suppress(OSError):
+                            dest.unlink()
+                    with suppress(OSError):
+                        marker.unlink(missing_ok=True)
+                    raise
+            finally:
+                if locked:
+                    with suppress(OSError):
+                        lock_path.unlink()
+                os.close(lock_fd)
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGHUP, prev_hup)
