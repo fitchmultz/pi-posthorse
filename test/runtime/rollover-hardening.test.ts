@@ -430,8 +430,12 @@ await test("partial, projected-prefix, settled, and tool-only contexts cannot re
 	const tool = { name: "codemode", description: "d".repeat(400_000), parameters: {} };
 	const cheap = { ...system, toolsAdded: [{ ...tool, description: "cheap" }] };
 	const expensive = { ...system, toolsAdded: [tool] };
-	const reset = () =>
-		executeFixtureTool(f.extension, "new_context", { handoff: "continue" }, f.context);
+	const reset = async () => {
+		for (const handler of requireValue(f.extension.handlers.get("turn_start"))) {
+			await handler({}, f.context);
+		}
+		return executeFixtureTool(f.extension, "new_context", { handoff: "continue" }, f.context);
+	};
 	await start({ systemPromptOptions: { hiddenTools: ["extra"] } }, f.context);
 	await prepare({ messages: [expensive] }, f.context);
 	await assert.rejects(reset(), /limit 0/u);
