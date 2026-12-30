@@ -1500,6 +1500,40 @@ await test("the same process can publish again after a failed claim release", as
 	assert.equal(existsSync(claim), false);
 });
 
+await test("a live publisher can recover its oldest abandoned claim after 4096 more releases fail", async (t) => {
+	const { cwd } = temporaryNotes(t);
+	const claims = Array.from({ length: 4097 }, (_, index) => join(cwd, `${index}.claim`));
+	const { rename } = fsPromises;
+	const denied = Object.assign(new Error("claim release failed"), { code: "EIO" });
+	const renames = t.mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			// Fail only release, not installation or takeover, and skip busy retries.
+			if (String(args[0]).endsWith(".claim")) {
+				throw denied;
+			}
+			await rename(...args);
+		},
+	);
+	const publish = async () => {};
+	syncBuiltinESMExports();
+	try {
+		for (const claim of claims) {
+			await withPublicationClaim(claim, publish);
+		}
+	} finally {
+		renames.mock.restore();
+		syncBuiltinESMExports();
+	}
+	const oldest = requireValue(claims[0]);
+	assert.equal(readdirSync(oldest).length, 1);
+	for (const claim of claims) {
+		assert.equal(await withPublicationClaim(claim, publish), true);
+		assert.equal(existsSync(claim), false);
+	}
+});
+
 await test("a vanished copy source cannot unlink an already published private or checkout note", async (t) => {
 	const { cwd, root } = temporaryNotes(t);
 	const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
