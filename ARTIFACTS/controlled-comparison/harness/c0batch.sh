@@ -53,7 +53,7 @@ status=0
   echo "batch $list_arg started $(date -u +%FT%TZ) with $parallel side by side"
   if [[ -s "$jobs_file" ]]; then
     xargs -0 -P "$parallel" -n 1 python3 -c '
-import os, sys
+import os, re, sys
 
 def split_manifest_line(line: str) -> list[str]:
     args: list[str] = []
@@ -106,14 +106,10 @@ def split_manifest_line(line: str) -> list[str]:
                 and line[i + 1].isalnum()
             )
             inner = line[i + 1 : end] if end != -1 else ""
-            closing_starts_token = end != -1 and line[end - 1].isspace()
             literal_apostrophe = mid_word and (
                 end == -1
-                or closing_starts_token
-                or (
-                    not any(c.isspace() for c in inner)
-                    and not any(c in "\"\\;&|<>`$" for c in inner)
-                )
+                or not any(c.isspace() for c in inner)
+                or re.search(r"\s-", inner) is not None
             )
             if literal_apostrophe or end == -1:
                 buf.append(ch)

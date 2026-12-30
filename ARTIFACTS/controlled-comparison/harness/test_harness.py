@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from datetime import UTC, datetime
@@ -533,7 +534,9 @@ class HarnessTests(unittest.TestCase):
                 "lib8 B 7 --label 'don'\\''t stop'   \n"
                 "lib9 A 8 --label prefix'joined value'suffix   \n"
                 "lib10 A 9 --label O'Brien's --thinking 'high'   \n"
-                "lib11 B 10 --label O'Brien --thinking 'high'   \n"
+                "lib11 B 10 --label O'Brien's --thinking='high'   \n"
+                "lib12 A 11 --label O'Brien --thinking='high'   \n"
+                "lib13 B 12 --label prefix'joined 'suffix   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -557,7 +560,9 @@ class HarnessTests(unittest.TestCase):
                     "lib8|B|7|--label|don't stop|",
                     "lib9|A|8|--label|prefixjoined valuesuffix|",
                     "lib10|A|9|--label|O'Brien's|--thinking|high|",
-                    "lib11|B|10|--label|O'Brien|--thinking|high|",
+                    "lib11|B|10|--label|O'Brien's|--thinking=high|",
+                    "lib12|A|11|--label|O'Brien|--thinking=high|",
+                    "lib13|B|12|--label|prefixjoined suffix|",
                 ],
             )
             log_text = (root / "logs" / "c0batch.log").read_text()
@@ -711,75 +716,66 @@ class HarnessTests(unittest.TestCase):
                 (root / "results" / "model-x" / "end-condition.txt").is_file()
             )
 
-            # Live held publish lock rejects overlapping publisher cleanly instead of nesting.
-            lock_dir = root / "results" / ".report-model-x.lock"
-            lock_dir.mkdir()
-            (lock_dir / "pid").write_text(f"{os.getpid()}\n")
-            try:
-                res_locked = subprocess.run(
+            # SIGKILL of a process holding the kernel flock immediately releases the lock for the next publisher.
+            lock_file = root / "results" / ".report-model-x.lock"
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import fcntl, sys, time; "
+                    "f = open(sys.argv[1], 'a+'); "
+                    "fcntl.flock(f.fileno(), fcntl.LOCK_EX); "
+                    "print('HOLDING', flush=True); "
+                    "time.sleep(30)",
+                    str(lock_file),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as holder:
+                if holder.stdout is None:
+                    self.fail("holder stdout missing")
+                self.assertEqual(holder.stdout.readline().strip(), "HOLDING")
+                with subprocess.Popen(
                     ["bash", str(report), "model-x", "A"],
                     cwd=root,
-                    env={**os.environ, "REPORT_LOCK_TRIES": "2"},
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    check=False,
-                )
-                self.assertNotEqual(res_locked.returncode, 0)
-                self.assertFalse((root / "results" / "model-x" / "report").exists())
-            finally:
-                shutil.rmtree(lock_dir, ignore_errors=True)
-
-            # Dead SIGKILL stale lock (pid no longer running) is reclaimed automatically.
-            dead_proc = subprocess.Popen(["true"])
-            dead_proc.wait()
-            lock_dir.mkdir()
-            (lock_dir / "pid").write_text(f"{dead_proc.pid}\n")
-            res_reclaim = subprocess.run(
-                ["bash", str(report), "model-x", "A"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_reclaim.returncode, 0, res_reclaim.stderr)
-            self.assertFalse(lock_dir.exists())
+                ) as waiter:
+                    time.sleep(0.2)
+                    self.assertIsNone(waiter.poll())
+                    holder.kill()
+                    holder.wait()
+                    _wo, we = waiter.communicate(timeout=15)
+                    self.assertEqual(waiter.returncode, 0, we)
             self.assertFalse((root / "results" / "model-x" / "report").exists())
 
-            # SIGTERM (143) and SIGINT (130) right after mkdir "$lockdir" both release the lockdir cleanly.
-            real_mkdir = subprocess.run(
-                ["which", "mkdir"], capture_output=True, text=True, check=True
-            ).stdout.strip()
-            for sig_name, expected_code in (("TERM", 143), ("INT", 130)):
-                fake_bin_lock_sig = root / f"fake_bin_lock_{sig_name.lower()}"
-                _make_executable(
-                    fake_bin_lock_sig / "mkdir",
-                    "#!/usr/bin/env bash\n"
-                    f'{json.dumps(real_mkdir)} "$@"\n'
-                    "rc=$?\n"
-                    f'if [[ "$*" == *"/.report-model-x.lock"* ]]; then kill -{sig_name} "$PPID"; fi\n'
-                    "exit $rc\n",
-                )
-                res_lock_sig = subprocess.run(
-                    ["bash", str(report), "model-x", "A"],
-                    cwd=root,
-                    env={
-                        **os.environ,
-                        "PATH": f"{fake_bin_lock_sig}:{os.environ['PATH']}",
-                    },
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res_lock_sig.returncode, expected_code)
-                self.assertFalse(lock_dir.exists())
-            res_after_term = subprocess.run(
+            # SIGINT (130) and SIGTERM (143) while blocked on the flock exit cleanly with exact signal status.
+            for sig, expected_code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+                with lock_file.open("a+") as held:
+                    fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                    try:
+                        proc = subprocess.Popen(
+                            ["bash", str(report), "model-x", "A"],
+                            cwd=root,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        time.sleep(0.2)
+                        proc.send_signal(sig)
+                        proc.communicate(timeout=15)
+                        self.assertEqual(proc.returncode, expected_code)
+                    finally:
+                        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            res_after_sig = subprocess.run(
                 ["bash", str(report), "model-x", "A"],
                 cwd=root,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(res_after_term.returncode, 0, res_after_term.stderr)
+            self.assertEqual(res_after_sig.returncode, 0, res_after_sig.stderr)
 
     def test_r2_030_setup_arms_sh_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
