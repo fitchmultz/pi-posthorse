@@ -111,7 +111,7 @@ export class ArchiveCache {
 	private headers?: Map<string, Row | undefined>;
 	private listings?: Map<string, Row | undefined>;
 	constructor(agentDir: string, root: string) {
-		this.file = databasePath(agentDir, root);
+		this.file = archiveDatabasePath(agentDir, root);
 		this.root = root;
 	}
 	// Stat-cache hits never need SQLite. A failed connection stays disabled for this search.
@@ -351,15 +351,11 @@ export function archiveDatabasePath(
 	);
 }
 
-function databasePath(agentDir: string, root: string): string {
-	return archiveDatabasePath(agentDir, root);
-}
-
 /** A locator is a hint, never evidence of current project membership. */
 export function archivedRun(agentDir: string, root: string, key: string): string | undefined {
 	try {
 		const sqlite = process.getBuiltinModule("node:sqlite");
-		using db = new sqlite.DatabaseSync(databasePath(agentDir, root), {
+		using db = new sqlite.DatabaseSync(archiveDatabasePath(agentDir, root), {
 			readOnly: true,
 			timeout: BUSY_TIMEOUT_MS,
 		});

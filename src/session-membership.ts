@@ -36,6 +36,10 @@ type VisitFrame = {
 	readonly header: SessionHeaderInfo;
 	readonly edge: VisitEdge;
 };
+type VisitTrace = {
+	readonly stack: VisitFrame[];
+	readonly indices: Map<string, number>;
+};
 
 /** Scope memoization is owned by one enumeration; forked and subagent runs inherit their parent's project. */
 export function membership(config: MembershipConfig): (file: string) => Promise<boolean> {
@@ -46,9 +50,9 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 	const resolveOwnerCycle = async (
 		cycleStart: number,
 		edge: VisitEdge,
-		visiting: readonly VisitFrame[],
+		trace: VisitTrace,
 	): Promise<boolean> => {
-		const cycle = visiting.slice(cycleStart);
+		const cycle = trace.stack.slice(cycleStart);
 		const ownerFrames = cycle.slice(1).filter((frame) => frame.edge === "owner");
 		if (edge === "owner" && cycle[0] !== undefined) {
 			ownerFrames.push(cycle[0]);
@@ -64,7 +68,7 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 			}
 			if (owner !== undefined) {
 				const ownerKey = pathComparisonKey(resolve(owner.file));
-				if (!cycleKeys.has(ownerKey) && (await walk(owner.file, "owner", visiting))) {
+				if (!cycleKeys.has(ownerKey) && (await walk(owner.file, "owner", trace))) {
 					return true;
 				}
 			}
@@ -78,7 +82,7 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 		resolvedFile: string,
 		key: string,
 		header: SessionHeaderInfo,
-		visiting: readonly VisitFrame[],
+		trace: VisitTrace,
 	): Promise<boolean> => {
 		if (key === currentKey || ancestors.has(key)) {
 			return true;
@@ -87,7 +91,7 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 		if (parent !== undefined) {
 			const resolvedParent = resolve(parent);
 			if ((await config.readHeader(resolvedParent)) !== undefined) {
-				return walk(resolvedParent, "parent", visiting);
+				return walk(resolvedParent, "parent", trace);
 			}
 		}
 		const owner = await config.ownerOf(resolvedFile);
@@ -95,36 +99,38 @@ export function membership(config: MembershipConfig): (file: string) => Promise<
 			return true;
 		}
 		if (owner !== undefined) {
-			return walk(owner.file, "owner", visiting);
+			return walk(owner.file, "owner", trace);
 		}
 		return matchesProjectCwd(header.cwd, config);
 	};
-	const walk = async (
-		file: string,
-		edge: VisitEdge,
-		visiting: readonly VisitFrame[],
-	): Promise<boolean> => {
+	const walk = async (file: string, edge: VisitEdge, trace: VisitTrace): Promise<boolean> => {
 		const resolved = resolve(file);
 		const key = pathComparisonKey(resolved);
 		const known = visible.get(key);
 		if (known !== undefined) {
 			return known;
 		}
-		const cycleStart = visiting.findIndex((frame) => frame.key === key);
-		if (cycleStart !== -1) {
-			return resolveOwnerCycle(cycleStart, edge, visiting);
+		const cycleStart = trace.indices.get(key);
+		if (cycleStart !== undefined) {
+			return resolveOwnerCycle(cycleStart, edge, trace);
 		}
 		const header = await config.readHeader(resolved);
 		if (header === undefined) {
 			visible.set(key, false);
 			return false;
 		}
-		const allowed = await fileBelongs(resolved, key, header, [
-			...visiting,
-			{ key, file: resolved, header, edge },
-		]);
+		trace.indices.set(key, trace.stack.length);
+		trace.stack.push({ key, file: resolved, header, edge });
+		let allowed: boolean;
+		try {
+			allowed = await fileBelongs(resolved, key, header, trace);
+		} finally {
+			trace.stack.pop();
+			trace.indices.delete(key);
+		}
 		visible.set(key, allowed);
 		return allowed;
 	};
-	return (file: string): Promise<boolean> => walk(file, "root", []);
+	return (file: string): Promise<boolean> =>
+		walk(file, "root", { stack: [], indices: new Map() });
 }
