@@ -27,7 +27,10 @@ awk '!/^[[:space:]]*(#|$)/' "$1" > "$jobs_file"
 {
   echo "batch $1 started $(date -u +%FT%TZ) with $2 side by side"
   if [[ -s "$jobs_file" ]]; then
-    xargs -P "$2" -L 1 bash "$here/c0run.sh" < "$jobs_file" 2>&1 &
+    # A run locked by another batch is an expected skip.
+    xargs -P "$2" -L 1 bash -c '
+      bash "$@" || { status=$?; (( status == 75 )) || exit "$status"; }
+    ' bash "$here/c0run.sh" < "$jobs_file" 2>&1 &
     child=$!
     wait "$child"
     child=

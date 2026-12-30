@@ -21,6 +21,7 @@ Layout (ROOT is the directory above this script's directory):
 
 import argparse
 import bz2
+import fcntl
 import hashlib
 import json
 import os
@@ -573,6 +574,24 @@ def cmd_run(args: argparse.Namespace) -> None:
         f"-{args.label}" if args.label else ""
     )
     run_dir = RUNS / model_id / run_name
+    locks = ROOT / "locks"
+    locks.mkdir(exist_ok=True)
+    key = hashlib.sha256(os.fsencode(run_dir.resolve())).hexdigest()
+    with (locks / f"{key}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"{run_name} is running in another process; skipped here",
+                file=sys.stderr,
+            )
+            raise SystemExit(75) from None
+        run_locked(args, run_dir, run_name, provider, model_id)
+
+
+def run_locked(
+    args: argparse.Namespace, run_dir: Path, run_name: str, provider: str, model_id: str
+) -> None:
     container = f"c0-{model_id.replace('.', '-')}-{run_name}"
     if run_dir.exists():
         meta_path = run_dir / "meta.json"
@@ -803,9 +822,10 @@ def cmd_run(args: argparse.Namespace) -> None:
             if watcher is not None and watcher.ident is not None:
                 watcher.join()
             if meta is not None:
-                meta.update(ended=now(), outcome="harness-error")
+                meta["outcome"] = "harness-error"
                 with snapshot_lock:
                     meta["final"] = snapshot(run_dir, "final")
+                    meta["ended"] = now()
                 meta["outcome"] = outcome or "harness-error"
         finally:
             try:
