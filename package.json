@@ -39,12 +39,12 @@
 		"./package.json": "./package.json"
 	},
 	"scripts": {
-		"check": "tsc --noEmit",
+		"check": "tsc --noEmit && tsc -p roam/tsconfig.json --noEmit",
 		"typecheck": "npm run check",
 		"check:assets": "node scripts/verify.ts check:python check:shell check:workflows",
 		"check:python": "ruff check --no-cache . && ruff format --check --no-cache . && ty check --error-on-warning --output-format concise ARTIFACTS/controlled-comparison/harness/*.py",
-		"check:shell": "shellcheck scripts/release-quality-controls.sh ARTIFACTS/controlled-comparison/harness/*.sh",
-		"check:workflows": "sc=$(command -v shellcheck) && actionlint -shellcheck \"$sc\" -ignore 'unexpected key \"queue\" for \"concurrency\" section' .github/workflows/*.yml",
+		"check:shell": "shellcheck scripts/check-size.sh scripts/release-quality-controls.sh ARTIFACTS/controlled-comparison/harness/*.sh",
+		"check:workflows": "sc=$(command -v shellcheck) && actionlint -shellcheck \"$sc\" .github/workflows/*.yml",
 		"quality:policy": "node scripts/quality-policy.ts",
 		"quality:probes": "node --test \"test/quality/**/*.test.ts\"",
 		"lint": "node scripts/verify.ts quality:policy quality:config lint:oxlint",
@@ -54,9 +54,9 @@
 		"format:check": "oxfmt --check .",
 		"build": "node scripts/build.mjs && npm pack --dry-run --ignore-scripts",
 		"prepare": "node scripts/prepare.mjs",
-		"verify": "node scripts/toolchain-policy.ts && node scripts/verify.ts quality:policy quality:config lint:oxlint format:check check test build",
+		"verify": "node scripts/toolchain-policy.ts && node scripts/verify.ts check:size check:waivers quality:policy quality:config lint:oxlint format:check check test build",
 		"check:compat": "node scripts/verify.ts check test",
-		"check:static": "node scripts/toolchain-policy.ts && node scripts/verify.ts quality:policy quality:config lint:oxlint format:check test:static",
+		"check:static": "node scripts/toolchain-policy.ts && node scripts/verify.ts check:size check:waivers quality:policy quality:config lint:oxlint format:check test:static",
 		"check:runtime": "node scripts/verify.ts check test:runtime",
 		"test:static": "node scripts/test.ts static",
 		"test:runtime": "node scripts/test.ts runtime",
@@ -66,10 +66,14 @@
 		"quality:config": "node scripts/config-policy.ts",
 		"lint:oxlint": "oxlint --deny-warnings .",
 		"lint:agent:oxlint": "oxlint --deny-warnings --format=agent .",
-		"lint:fix:oxlint": "oxlint --fix ."
+		"lint:fix:oxlint": "oxlint --fix .",
+		"check:size": "sh scripts/check-size.sh --root .",
+		"check:waivers": "node scripts/check-waivers.mjs --probe",
+		"check:audit": "npm audit --audit-level=moderate"
 	},
 	"devDependencies": {
 		"@earendil-works/elanor-markdown": "0.3.1",
+		"@earendil-works/pi-agent-core": "1.12.0",
 		"@earendil-works/pi-ai": "1.12.0",
 		"@earendil-works/pi-coding-agent": "1.12.0",
 		"@earendil-works/pi-durable": "1.12.0",
@@ -78,14 +82,15 @@
 		"@types/node": "26.6.12",
 		"esbuild": "0.28.2",
 		"oxc-parser": "0.163.0",
-		"oxfmt": "0.84.0",
-		"oxlint": "1.99.0",
+		"oxfmt": "0.85.0",
+		"oxlint": "1.100.0",
 		"tsrs": "7.1.0",
 		"typebox": "1.3.27",
 		"typescript": "7.1.2",
 		"yaml": "2.9.1"
 	},
 	"peerDependencies": {
+		"@earendil-works/pi-agent-core": "*",
 		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*",
 		"@earendil-works/pi-durable": "*",
@@ -94,6 +99,9 @@
 		"typebox": "*"
 	},
 	"peerDependenciesMeta": {
+		"@earendil-works/pi-agent-core": {
+			"optional": true
+		},
 		"@earendil-works/pi-ai": {
 			"optional": true
 		},
@@ -114,7 +122,7 @@
 		}
 	},
 	"overrides": {
-		"minimatch": "11.0.15"
+		"minimatch": "11.0.31"
 	},
 	"engines": {
 		"node": ">=24 <25 || >=26.13.1"

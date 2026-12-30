@@ -5,26 +5,31 @@ set -euo pipefail
 # Writes every table of one model to ROOT/results/MODEL_TAG/: per-run rows, side-by-side summaries for each pair of
 # sides, the planted rule, the boundary mechanics, the rules carried across boundaries, the audit leads and the
 # agent's last message at every stop. ARMS is the list of sides present, first the baseline (default: A,B).
+[ "$#" -ge 1 ] || { echo "Usage: report.sh MODEL_TAG [ARMS]" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/.." || exit 1
 tag="$1"; arms="${2:-A,B}"
 results="results/$tag"
 mkdir -p "$results"
-out=$(mktemp -d "$results/.report.XXXXXXXX")
+out=
 child=
 cleanup() {
+  trap - EXIT
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  rm -rf -- "$out"
+  if [[ -n "$out" ]]; then
+    rm -rf -- "$out"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
 
+out=$(mktemp -d "$results/.report.XXXXXXXX")
 (
   name() { case "$1" in A) echo stock;; B) echo Posthorse;; G) echo "stock + paragraph";; *) echo "$1";; esac; }
   # Two generators write part of the report to stderr. Replay that stream if they fail.
@@ -79,8 +84,10 @@ set -m
   python3 "$here/c0endcond.py" "c0runs/$tag" "${labels[@]}" --lines > "$out/end-condition.txt"
 ) &
 child=$!
-wait "$child"
+status=0
+wait "$child" || status=$?
 child=
+if (( status != 0 )); then exit "$status"; fi
 
 mv -- "$out"/* "$results/"
 for file in "$results"/*; do

@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { buildAutoRecovery } from "../../src/recovery.ts";
-import { noteReadHeader, type EntryLike } from "../../src/contracts.ts";
+import { noteReadHeader, type EntryLike } from "../../src/core-contracts.ts";
 import { NOTES_TOUCH } from "../../src/note-scopes.ts";
 import { noteOperations } from "../../src/note-tool-effects.ts";
 import { collectTouches } from "../../src/recovery-note-touches.ts";
@@ -412,8 +412,8 @@ await test("automatic handoff carries trailing synchronous results, with entry i
 			},
 		},
 	];
-	const pending = record(record(automaticResult(handlers, context, batch)).compaction);
-	assert.equal(pending.firstKeptEntryId, "assistant-1");
+	const pending = record(record(automaticResult(handlers, context, batch))["compaction"]);
+	assert.equal(pending["firstKeptEntryId"], "assistant-1");
 	const handoff = discardedHandoff(batch);
 	assert.ok(handoff.length <= 20_000);
 	assert.match(
@@ -1666,8 +1666,8 @@ await test("automatic recovery summarizes non-image media in owner inputs and to
 			},
 		},
 	];
-	const pending = record(record(automaticResult(handlers, context, batch)).compaction);
-	assert.equal(pending.firstKeptEntryId, "call-entry");
+	const pending = record(record(automaticResult(handlers, context, batch))["compaction"]);
+	assert.equal(pending["firstKeptEntryId"], "call-entry");
 	const handoff = discardedHandoff(batch);
 	assert.match(
 		handoff,

@@ -18,7 +18,17 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { usePaneShown } from "@earendil-works/pi-roam/v1/web/layout";
 import { type SidePartProps, useSessionSide } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type ReactElement, type RefObject, useId, useLayoutEffect, useMemo, useRef } from "react";
+import {
+	type ReactElement,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { validateRelativeNotePath } from "../src/core-contracts.ts";
 import { compareNoteIndexEntries } from "../src/durable/tool-support.ts";
 import { PosthorseNotes } from "./contract.ts";
@@ -102,13 +112,13 @@ const components: Partial<MarkdownComponents> = {
 		return task === null ? (
 			<List.Item dir="auto">{children}</List.Item>
 		) : (
-			<List.Item className={styles.task} dir="auto" id={id}>
+			<List.Item className={styles["task"]} dir="auto" id={id}>
 				<span
 					role="checkbox"
 					aria-labelledby={id}
 					aria-readonly="true"
 					aria-checked={task.checked}
-					className={styles.tick}
+					className={styles["tick"]}
 				>
 					{task.checked && <CheckIcon />}
 				</span>
@@ -121,7 +131,7 @@ const components: Partial<MarkdownComponents> = {
 		const hasCaption = caption !== undefined && caption !== null;
 		return (
 			<Table.Container
-				className={styles.table}
+				className={styles["table"]}
 				fade
 				tabIndex={0}
 				role="group"
@@ -160,13 +170,13 @@ export function NoteText({
 	path?: string | undefined;
 }): ReactElement {
 	return (
-		<div className={styles.text} data-selectable="">
+		<div className={styles["text"]} data-selectable="">
 			{path === undefined || /\.(?:md|markdown)$/iu.test(path) ? (
 				<MarkdownEnginesProvider engines={{}}>
 					<Markdown text={text} components={components} breaks />
 				</MarkdownEnginesProvider>
 			) : (
-				<div className={styles.plain}>{text}</div>
+				<div className={styles["plain"]}>{text}</div>
 			)}
 		</div>
 	);
@@ -175,7 +185,7 @@ export function NoteText({
 function Path({ path }: { path: string }) {
 	const start = path.lastIndexOf("/") + 1;
 	return (
-		<span className={styles.path}>
+		<span className={styles["path"]}>
 			{start > 0 && (
 				<>
 					{path.slice(0, start)}
@@ -206,9 +216,9 @@ export function NotePath({
 		metadata === undefined ? (
 			<Path path={path} />
 		) : (
-			<span className={styles.receipt}>
+			<span className={styles["receipt"]}>
 				<Path path={path} />
-				<span className={styles.meta} id={metaId}>
+				<span className={styles["meta"]} id={metaId}>
 					{metadata}
 				</span>
 			</span>
@@ -218,7 +228,7 @@ export function NotePath({
 	) : (
 		<button
 			type="button"
-			className={styles.open}
+			className={styles["open"]}
 			aria-label={t("open", path)}
 			aria-describedby={metadata === undefined ? undefined : metaId}
 			onClick={() =>
@@ -339,20 +349,20 @@ function Reader({
 		return () => observer.disconnect();
 	}, [external, lastFocus, list, shown]);
 	return (
-		<section className={styles.reader} aria-labelledby={titleId}>
-			<header className={styles.header}>
+		<section className={styles["reader"]} aria-labelledby={titleId}>
+			<header className={styles["header"]}>
 				<IconButton
 					ref={back}
-					className={styles.back}
+					className={styles["back"]}
 					aria-label={t("back")}
 					onClick={onBack}
 				>
 					<ArrowBackIcon />
 				</IconButton>
-				<h2 id={titleId} className={styles.title} dir="auto">
+				<h2 id={titleId} className={styles["title"]} dir="auto">
 					<Path path={path} />
 					{note && (
-						<span className={styles.meta}>
+						<span className={styles["meta"]}>
 							{t("revision", note.version, note.bytes)}
 						</span>
 					)}
@@ -379,8 +389,9 @@ function Reader({
 			</header>
 			<div
 				ref={scroll}
-				className={styles.scroll}
+				className={styles["scroll"]}
 				role="region"
+				// oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable note reader region must be keyboard-focusable for arrow and page scrolling (WCAG 2.2 SC 2.1.1).
 				tabIndex={0}
 				aria-labelledby={titleId}
 			>
@@ -388,7 +399,7 @@ function Reader({
 					<NoteText text={note.content} path={path} />
 				) : (
 					<div
-						className={styles.meta}
+						className={styles["meta"]}
 						role={hold.kind === "failed" ? "alert" : "status"}
 						aria-live={hold.kind === "failed" ? undefined : "polite"}
 					>
@@ -412,7 +423,7 @@ function OtherConversationBanner({
 		return null;
 	}
 	return (
-		<header className={[styles.header, styles.foreignNotes].join(" ")}>
+		<header className={[styles["header"], styles["foreignNotes"]].join(" ")}>
 			<span>{t("otherConversationNotes")}</span>
 			<Button onClick={onReturn}>{t("returnToOwnNotes")}</Button>
 		</header>
@@ -459,15 +470,12 @@ export function NotesPane(props: PaneProps): ReactElement {
 	const selectedKey =
 		selected === undefined ? undefined : noteKey(session, conversation, selected);
 	const seen = useRef<{ key: string; paths: readonly string[] } | undefined>(undefined);
-	const openedFromList = useRef<string | undefined>(undefined);
+	const [openedFromListKey, setOpenedFromListKey] = useOpenedFromList(selectedKey);
 	useLayoutEffect(() => {
 		if (selected !== undefined && selectedKey !== undefined) {
 			previousTarget.current = { session, conversation, path: selected };
 			if (seen.current?.key !== selectedKey) {
 				seen.current = undefined;
-			}
-			if (openedFromList.current !== selectedKey) {
-				openedFromList.current = undefined;
 			}
 			if (entries.some(({ path }) => path === selected)) {
 				seen.current = { key: selectedKey, paths: entries.map(({ path }) => path) };
@@ -486,16 +494,16 @@ export function NotesPane(props: PaneProps): ReactElement {
 		}
 		previousTarget.current = undefined;
 		seen.current = undefined;
-		openedFromList.current = undefined;
 		restoreFocus.current = false;
 	}, [conversation, entries, index, ownConversation, route, selected, selectedKey, session]);
-	const backToList = () => {
+	const backToList = useCallback(() => {
 		restoreFocus.current = true;
 		route.replace(conversation === ownConversation ? undefined : { conversation });
-	};
+	}, [conversation, ownConversation, route]);
+	useEscapeKey(pane, selected !== undefined, backToList);
 	return (
 		<div
-			className={styles.pane}
+			className={styles["pane"]}
 			data-posthorse-notes-pane=""
 			ref={pane}
 			onFocusCapture={(event) => {
@@ -510,13 +518,6 @@ export function NotesPane(props: PaneProps): ReactElement {
 					lastFocus.current = null;
 				}
 			}}
-			onKeyDown={(event) => {
-				if (selected === undefined || event.key !== "Escape" || event.defaultPrevented) {
-					return;
-				}
-				event.preventDefault();
-				backToList();
-			}}
 		>
 			<OtherConversationBanner
 				visible={conversation !== ownConversation}
@@ -525,11 +526,11 @@ export function NotesPane(props: PaneProps): ReactElement {
 					route.replace(undefined);
 				}}
 			/>
-			<div className={styles.layout} data-reading={selected !== undefined}>
-				<nav ref={list} tabIndex={-1} className={styles.list} aria-label={t("notes")}>
+			<div className={styles["layout"]} data-reading={selected !== undefined}>
+				<nav ref={list} tabIndex={-1} className={styles["list"]} aria-label={t("notes")}>
 					{entries.length === 0 && (
 						<div
-							className={styles.empty}
+							className={styles["empty"]}
 							role={hold.kind === "failed" ? "alert" : "status"}
 							aria-live={hold.kind === "failed" ? undefined : "polite"}
 						>
@@ -545,7 +546,7 @@ export function NotesPane(props: PaneProps): ReactElement {
 						<button
 							key={path}
 							type="button"
-							className={styles.row}
+							className={styles["row"]}
 							aria-current={path === selected ? "true" : undefined}
 							ref={(element) => {
 								if (element === null) {
@@ -555,14 +556,16 @@ export function NotesPane(props: PaneProps): ReactElement {
 								}
 							}}
 							onClick={() => {
-								openedFromList.current = noteKey(session, conversation, path);
+								setOpenedFromListKey(noteKey(session, conversation, path));
 								route.go({ conversation, path });
 							}}
 						>
 							<DescriptionIcon />
-							<span className={styles.title}>
+							<span className={styles["title"]}>
 								<Path path={path} />
-								<span className={styles.meta}>{t("revision", version, bytes)}</span>
+								<span className={styles["meta"]}>
+									{t("revision", version, bytes)}
+								</span>
 							</span>
 						</button>
 					))}
@@ -573,7 +576,7 @@ export function NotesPane(props: PaneProps): ReactElement {
 						conversation={conversation}
 						key={selectedKey}
 						path={selected}
-						external={openedFromList.current !== selectedKey}
+						external={openedFromListKey !== selectedKey}
 						list={list}
 						lastFocus={lastFocus}
 						onBack={backToList}
@@ -613,4 +616,40 @@ function shouldReturnFocus(
 	lastFocus: Element | null,
 ): boolean {
 	return target !== undefined && notesOwnFocus(pane, lastFocus);
+}
+
+function useOpenedFromList(
+	selectedKey: string | undefined,
+): readonly [string | undefined, (key: string) => void] {
+	const [openedKey, setOpenedKey] = useState<string | undefined>(undefined);
+	const [trackedKey, setTrackedKey] = useState<string | undefined>(selectedKey);
+	if (trackedKey !== selectedKey) {
+		setTrackedKey(selectedKey);
+		if (openedKey !== selectedKey) {
+			setOpenedKey(undefined);
+		}
+	}
+	return [openedKey, setOpenedKey];
+}
+
+function useEscapeKey(
+	target: RefObject<HTMLElement | null>,
+	active: boolean,
+	onEscape: () => void,
+): void {
+	useEffect(() => {
+		const element = target.current;
+		if (element === null || !active) {
+			return;
+		}
+		const handleKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Escape" || event.defaultPrevented) {
+				return;
+			}
+			event.preventDefault();
+			onEscape();
+		};
+		element.addEventListener("keydown", handleKeyDown);
+		return () => element.removeEventListener("keydown", handleKeyDown);
+	}, [active, onEscape, target]);
 }

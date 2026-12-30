@@ -17,6 +17,7 @@ model="${MODEL:-openai-codex/gpt-6.1-sol}"
 
 child=
 cleanup() {
+  trap - EXIT
   trap '' INT TERM HUP
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true

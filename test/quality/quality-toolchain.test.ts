@@ -18,7 +18,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "../../scripts/build.mjs";
 import { prepare } from "../../scripts/prepare.mjs";
-import { objectValue, readObject } from "../../scripts/quality-settings.ts";
+import { readObject } from "../../scripts/quality-settings.ts";
+import { isRecord } from "../../src/core-contracts.ts";
 import { verifyNodeVersion } from "../../scripts/toolchain-policy.ts";
 import { repository, runCli } from "../quality-support.ts";
 
@@ -51,7 +52,7 @@ fi
 				encoding: "utf8",
 				env: {
 					...process.env,
-					PATH: [root, process.env.PATH].join(delimiter),
+					PATH: [root, process.env["PATH"]].join(delimiter),
 					RUNNER_TEMP: root,
 					PI_RELEASE_QUALITY_EVIDENCE: evidence,
 				},
@@ -78,14 +79,14 @@ await test("the actual verify command rejects a different invoking npm before an
 	const root = mkdtempSync(join(tmpdir(), "posthorse-toolchain-"));
 	try {
 		const pkg = readObject(join(repository, "package.json"));
-		assert.ok(objectValue(pkg.scripts));
+		assert.ok(isRecord(pkg["scripts"]));
 		writeFileSync(
 			join(root, "package.json"),
 			JSON.stringify({
 				...pkg,
 				packageManager: "npm@0.0.0",
 				scripts: {
-					...pkg.scripts,
+					...pkg["scripts"],
 					"quality:policy": `node -e "require('node:fs').writeFileSync('child-ran', 'yes')"`,
 				},
 			}),
@@ -415,15 +416,15 @@ writeFileSync(
 `,
 	);
 	const savedEnv = {
-		npm_execpath: process.env.npm_execpath,
-		npm_config_global: process.env.npm_config_global,
-		npm_config_dry_run: process.env.npm_config_dry_run,
-		npm_config_package_lock_only: process.env.npm_config_package_lock_only,
+		npm_execpath: process.env["npm_execpath"],
+		npm_config_global: process.env["npm_config_global"],
+		npm_config_dry_run: process.env["npm_config_dry_run"],
+		npm_config_package_lock_only: process.env["npm_config_package_lock_only"],
 	};
-	process.env.npm_execpath = fakeNpm;
-	process.env.npm_config_global = "true";
-	process.env.npm_config_dry_run = "true";
-	process.env.npm_config_package_lock_only = "true";
+	process.env["npm_execpath"] = fakeNpm;
+	process.env["npm_config_global"] = "true";
+	process.env["npm_config_dry_run"] = "true";
+	process.env["npm_config_package_lock_only"] = "true";
 	try {
 		await prepare({
 			checkLocal: () => false,
@@ -447,10 +448,10 @@ writeFileSync(
 	assert.ok(capturedArgs.includes("--package-lock-only=false"));
 
 	const stopState: unknown = JSON.parse(readFileSync(stopLog, "utf8"));
-	assert.ok(objectValue(stopState));
-	assert.equal(stopState.existedAtStop, true);
-	assert.ok(typeof stopState.prefix === "string");
-	assert.equal(existsSync(stopState.prefix), false);
+	assert.ok(isRecord(stopState));
+	assert.equal(stopState["existedAtStop"], true);
+	assert.ok(typeof stopState["prefix"] === "string");
+	assert.equal(existsSync(stopState["prefix"]), false);
 });
 
 await test("verify stops early on SIGTERM and continues on normal non-zero gate exit", async (t) => {

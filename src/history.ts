@@ -14,9 +14,9 @@ import {
 	prepareHistoryArguments,
 	requireValue,
 	type Immutable,
-	type PolicyContext,
 	type ProjectedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { MAX_HISTORY_CURSOR_LENGTH } from "./history-cursor.ts";
 import { sessionBranchMetadata } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
@@ -125,7 +125,7 @@ export function registerHistory(
 		],
 		parameters: historyParameters,
 		prepareArguments: prepareHistoryArguments,
-		async execute(...[, rawParams, signal, , ctx]) {
+		async execute(_id, rawParams, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();
 			if (!Check(historyParameters, rawParams)) {
 				throw new Error("Invalid history arguments.");

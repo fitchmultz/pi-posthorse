@@ -483,9 +483,9 @@ await test("project packages with separate Git metadata keep shared notes in tha
 for (const segment of ["container", "repository"]) {
 	await test(`global package ${segment} symlink coverage remains explicit`, () => {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-global-linked-")));
-		const previous = process.env.PI_CODING_AGENT_DIR;
+		const previous = process.env["PI_CODING_AGENT_DIR"];
 		const agent = join(dir, "agent");
-		process.env.PI_CODING_AGENT_DIR = agent;
+		process.env["PI_CODING_AGENT_DIR"] = agent;
 		try {
 			const external = join(dir, "external");
 			const checkout = join(agent, "git", "github.com", "acme", "tool");
@@ -502,9 +502,9 @@ for (const segment of ["container", "repository"]) {
 			assert.equal(notesDir(checkout), expected);
 		} finally {
 			if (previous === undefined) {
-				delete process.env.PI_CODING_AGENT_DIR;
+				delete process.env["PI_CODING_AGENT_DIR"];
 			} else {
-				process.env.PI_CODING_AGENT_DIR = previous;
+				process.env["PI_CODING_AGENT_DIR"] = previous;
 			}
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -514,9 +514,9 @@ for (const segment of ["container", "repository"]) {
 for (const linked of [false, true]) {
 	await test(`global-nested notes preserve the existing store with checkout link=${linked}`, () => {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-global-nested-")));
-		const previousAgent = process.env.PI_CODING_AGENT_DIR;
+		const previousAgent = process.env["PI_CODING_AGENT_DIR"];
 		const agent = join(dir, "agent");
-		process.env.PI_CODING_AGENT_DIR = agent;
+		process.env["PI_CODING_AGENT_DIR"] = agent;
 		try {
 			const outer = join(agent, "git", "github.com", "acme", "outer");
 			const checkout = packageCheckout(outer);
@@ -553,9 +553,9 @@ for (const linked of [false, true]) {
 			assert.equal(existsSync(join(agent, "package-notes")), false);
 		} finally {
 			if (previousAgent === undefined) {
-				delete process.env.PI_CODING_AGENT_DIR;
+				delete process.env["PI_CODING_AGENT_DIR"];
 			} else {
-				process.env.PI_CODING_AGENT_DIR = previousAgent;
+				process.env["PI_CODING_AGENT_DIR"] = previousAgent;
 			}
 			rmSync(dir, { recursive: true, force: true });
 		}

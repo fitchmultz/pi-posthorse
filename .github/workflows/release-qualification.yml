@@ -47,7 +47,7 @@ jobs:
       - name: Use the repository npm version
         run: |
           pm="$(node -p 'require("./package.json").packageManager')"
-          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global --ignore-scripts "$pm"
       - name: Scope release quality controls
         id: controls-scope
         env:
@@ -64,6 +64,7 @@ jobs:
       - name: Lockfile resolves only from the public npm registry
         run: jq -e 'all(.packages[] | .resolved? // empty; startswith("https://registry.npmjs.org/"))' package-lock.json
       - run: npm ci --ignore-scripts --no-audit
+      - run: npm run check:audit
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"

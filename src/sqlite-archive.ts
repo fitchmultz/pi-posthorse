@@ -5,7 +5,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import type { SessionHeaderInfo, SessionListing } from "./archive-types.ts";
 import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
-import { isRecord, optionalString } from "./contracts.ts";
+import { isRecord, optionalString } from "./core-contracts.ts";
 import { shortKey } from "./message-text.ts";
 import { pathComparisonKey } from "./paths.ts";
 
@@ -80,7 +80,7 @@ function schemaToken(db: DatabaseSync, file: string): string {
 	const info = statSync(file, { bigint: true });
 	// SQLite persists and increments this cookie on every schema change, including
 	// DROP/CREATE with unchanged user_version: https://sqlite.org/pragma.html#pragma_schema_version
-	const version = db.prepare("PRAGMA schema_version").get()?.schema_version;
+	const version = db.prepare("PRAGMA schema_version").get()?.["schema_version"];
 	if (typeof version !== "number") {
 		throw new Error("Missing SQLite schema version");
 	}
@@ -103,11 +103,11 @@ function schemaIdentity(db: DatabaseSync, file: string): ArchiveIdentity {
 function valid(row: Row | undefined, info: FileStatFingerprint): row is Row {
 	return (
 		row !== undefined &&
-		row.dev === info.dev &&
-		row.ino === info.ino &&
-		row.size === info.size &&
-		row.mtime_ms === info.mtimeMs &&
-		row.ctime_ms === info.ctimeMs
+		row["dev"] === info.dev &&
+		row["ino"] === info.ino &&
+		row["size"] === info.size &&
+		row["mtime_ms"] === info.mtimeMs &&
+		row["ctime_ms"] === info.ctimeMs
 	);
 }
 function names(json: unknown): string[] | undefined {
@@ -256,15 +256,15 @@ export class ArchiveCache {
 			if (!valid(row, info)) {
 				return;
 			}
-			const id = optionalString(row.header_id);
+			const id = optionalString(row["header_id"]);
 			return {
 				value:
 					id === undefined || id === ""
 						? undefined
 						: {
 								id,
-								cwd: optionalString(row.header_cwd),
-								parentSession: optionalString(row.parent_session),
+								cwd: optionalString(row["header_cwd"]),
+								parentSession: optionalString(row["parent_session"]),
 							},
 			};
 		} catch {
@@ -328,8 +328,8 @@ export class ArchiveCache {
 			if (!valid(row, info)) {
 				return;
 			}
-			const dirs = names(row.dirs);
-			const files = names(row.files);
+			const dirs = names(row["dirs"]);
+			const files = names(row["files"]);
 			if (dirs === undefined || files === undefined) {
 				return;
 			}
@@ -365,7 +365,7 @@ export class ArchiveCache {
 		const dir = resolve(path);
 		this.writes.push((sql) => {
 			const files = JSON.stringify(listing.files.map((file) => basename(file)));
-			const previous = names(sql.getListing.get(dir)?.dirs);
+			const previous = names(sql.getListing.get(dir)?.["dirs"]);
 			if (previous !== undefined) {
 				this.prune(sql, dir, previous, listing.dirs);
 			}
@@ -426,8 +426,8 @@ export function archivedRun(agentDir: string, root: string, key: string): string
 			timeout: BUSY_TIMEOUT_MS,
 		});
 		const row = db.prepare("SELECT dir,name FROM headers WHERE run_key=?").get(key);
-		if (typeof row?.dir === "string" && typeof row.name === "string") {
-			return join(row.dir, row.name);
+		if (typeof row?.["dir"] === "string" && typeof row["name"] === "string") {
+			return join(row["dir"], row["name"]);
 		}
 	} catch {
 		// Missing, old or busy cache: use ordinary filesystem discovery.
@@ -437,8 +437,10 @@ export function archivedRun(agentDir: string, root: string, key: string): string
 
 function sqlitePrimaryCode(error: unknown): number | undefined {
 	// SQLite stores the primary code in the low byte of an extended result code.
-	return isRecord(error) && error.code === "ERR_SQLITE_ERROR" && typeof error.errcode === "number"
-		? error.errcode % 256
+	return isRecord(error) &&
+		error["code"] === "ERR_SQLITE_ERROR" &&
+		typeof error["errcode"] === "number"
+		? error["errcode"] % 256
 		: undefined;
 }
 
@@ -459,7 +461,7 @@ function connectDatabase(file: string) {
 	const db = new sqlite.DatabaseSync(file, { timeout: BUSY_TIMEOUT_MS });
 	try {
 		const version = db.prepare("PRAGMA user_version");
-		const current = version.get()?.user_version;
+		const current = version.get()?.["user_version"];
 		if (typeof current === "number" && current > SCHEMA_VERSION) {
 			db.close();
 			return null;
@@ -469,7 +471,7 @@ function connectDatabase(file: string) {
 		if (sql === undefined) {
 			// WAL persists across connections. Recheck the version after winning the writer lock.
 			db.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;");
-			const locked = version.get()?.user_version;
+			const locked = version.get()?.["user_version"];
 			if (typeof locked === "number" && locked > SCHEMA_VERSION) {
 				db.exec("ROLLBACK");
 				db.close();

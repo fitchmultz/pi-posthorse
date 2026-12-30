@@ -5,7 +5,7 @@ import {
 	presentText,
 	type EntryLike,
 	type ProjectedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 
 export type BoundaryKind = "native" | "automatic" | "rollover" | "explicit" | "posthorse";
 /** Everything the app derives from one persisted context boundary, decided in one place. */
@@ -24,7 +24,7 @@ function automaticHandoff(entry: EntryLike): boolean {
 	return entry.summary?.trim().startsWith(AUTO_HANDOFF_PREFIX) === true;
 }
 export function hasProviderSummaryBlock(value: unknown): boolean {
-	return isRecord(value) && isRecord(value.block);
+	return isRecord(value) && isRecord(value["block"]);
 }
 /**
  * A compaction with a provider summary block carries forward the previous window's leading system
@@ -34,11 +34,11 @@ function providerSummaryBlock(entry: EntryLike): boolean {
 	return entry.type === "compaction" && hasProviderSummaryBlock(entry.providerSummary);
 }
 function compactionKind(details: Readonly<Record<string, unknown>>): BoundaryKind {
-	if (details.reason === "threshold" || details.reason === "overflow") {
+	if (details["reason"] === "threshold" || details["reason"] === "overflow") {
 		return "automatic";
 	}
-	return details.reason === "explicit" || details.reason === "rollover"
-		? details.reason
+	return details["reason"] === "explicit" || details["reason"] === "rollover"
+		? details["reason"]
 		: "posthorse";
 }
 export function classifyBoundary(entry?: EntryLike): Boundary | undefined {
@@ -47,7 +47,7 @@ export function classifyBoundary(entry?: EntryLike): Boundary | undefined {
 	}
 	const details = isRecord(entry.details) ? entry.details : undefined;
 	const freshGuidance = !providerSummaryBlock(entry);
-	if (details?.posthorse !== POSTHORSE_COMPACTION) {
+	if (details?.["posthorse"] !== POSTHORSE_COMPACTION) {
 		return { kind: "native", window: false, chainsAncestry: false, freshGuidance };
 	}
 	const kind = compactionKind(details);

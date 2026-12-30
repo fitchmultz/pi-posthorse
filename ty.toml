@@ -6,8 +6,16 @@ respect-type-ignore-comments = false
 
 [rules]
 blanket-ignore-comment = "error"
-unused-ignore-comment = "error"
-missing-type-argument = "error"
+division-by-zero = "error"
 disjoint-cast = "error"
+missing-type-argument = "error"
+non-exhaustive-match = "error"
+possibly-unresolved-reference = "error"
+redundant-cast = "warn"
+renamed-rule-in-ignore-comment = "warn"
 unsound-return = "error"
 unsound-yield = "error"
+unused-coroutine = "error"
+unused-ignore-comment = "error"
+# Kept ignored because stdlib boundaries such as json.loads and re.findall return Any.
+unsound-assignment = "ignore"

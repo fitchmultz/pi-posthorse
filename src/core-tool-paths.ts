@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, normalize, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createLsTool } from "@earendil-works/pi-coding-agent";
-import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
+import { errorCode, isRecord, type EntryLike } from "./core-contracts.ts";
 import {
 	hasWindowsUncPrefix,
 	isFullyQualifiedWindowsPath,
@@ -163,7 +163,7 @@ export function recordedTarget(details: unknown): string | undefined {
 	if (!isRecord(details)) {
 		return undefined;
 	}
-	for (const target of [details.workingTarget, details.workingPath]) {
+	for (const target of [details["workingTarget"], details["workingPath"]]) {
 		const normalized = validAbsoluteTarget(target);
 		if (normalized !== undefined) {
 			return normalized;
@@ -196,13 +196,13 @@ export function fileTargets(entries: readonly EntryLike[]): ReadonlyMap<string, 
 			type === "custom" &&
 			customType === FILE_TARGET &&
 			isRecord(data) &&
-			data.version === 1 &&
-			typeof data.toolCallId === "string" &&
-			data.toolCallId.length > 0
+			data["version"] === 1 &&
+			typeof data["toolCallId"] === "string" &&
+			data["toolCallId"].length > 0
 		) {
-			const normalized = validAbsoluteTarget(data.path);
+			const normalized = validAbsoluteTarget(data["path"]);
 			if (normalized !== undefined) {
-				targets.set(data.toolCallId, normalized);
+				targets.set(data["toolCallId"], normalized);
 			}
 		}
 	}

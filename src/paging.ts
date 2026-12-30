@@ -6,8 +6,8 @@ import {
 	MIN_PAGE_CHARS,
 	PAGE_MARGIN_TOKENS,
 	formatCount,
-	type PolicyContext,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { codePointBoundary, excerpt, pageEnd } from "./message-text.ts";
 import {
 	skippedNotesNotice,

@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
 import { freshPayloadChars } from "../../src/budget.ts";
+import type { PolicyContext } from "../../src/contracts.ts";
 import {
 	AUTO_HANDOFF_PREFIX,
 	MAX_AUTOMATIC_HANDOFF_CHARS,
@@ -21,8 +22,7 @@ import {
 	posthorseDetails,
 	unknownArray,
 	type EntryLike,
-	type PolicyContext,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { NOTES_BINDING, NOTES_TOUCH, type NoteBinding } from "../../src/note-scopes.ts";
 import { tokenEstimates } from "../../src/host.ts";
 import {
@@ -582,7 +582,7 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 			);
 			if (out !== undefined) {
 				changed = out;
-				current = record(out).messages;
+				current = record(out)["messages"];
 			}
 		}
 		return changed;
@@ -685,41 +685,41 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 		],
 		ctx,
 	);
-	const outMessages = requireValue(unknownArray(record(withoutBlock).messages));
+	const outMessages = requireValue(unknownArray(record(withoutBlock)["messages"]));
 	const outPre = outMessages.find(
-		(message) => record(message).role === "assistant" && record(message).timestamp === 20,
+		(message) => record(message)["role"] === "assistant" && record(message)["timestamp"] === 20,
 	);
 	const outEmpty = outMessages.find(
-		(message) => record(message).role === "assistant" && record(message).timestamp === 21,
+		(message) => record(message)["role"] === "assistant" && record(message)["timestamp"] === 21,
 	);
 	const outClaude = outMessages.find(
-		(message) => record(message).role === "assistant" && record(message).timestamp === 22,
+		(message) => record(message)["role"] === "assistant" && record(message)["timestamp"] === 22,
 	);
 	const outClaudeRedacted = outMessages.find(
-		(message) => record(message).role === "assistant" && record(message).timestamp === 23,
+		(message) => record(message)["role"] === "assistant" && record(message)["timestamp"] === 23,
 	);
 	const outPost = outMessages.find(
-		(message) => record(message).role === "assistant" && record(message).timestamp === 40,
+		(message) => record(message)["role"] === "assistant" && record(message)["timestamp"] === 40,
 	);
-	assert.deepEqual(record(outPre).content, [
+	assert.deepEqual(record(outPre)["content"], [
 		{ type: "thinking", thinking: "Pre-compaction thought." },
 		{ type: "text", text: "Pre-compaction reply." },
 	]);
-	assert.deepEqual(record(outEmpty).content, [
+	assert.deepEqual(record(outEmpty)["content"], [
 		{ type: "text", text: "Pre-compaction encrypted-only reply." },
 	]);
 	assert.deepEqual(
-		record(outClaude).content,
+		record(outClaude)["content"],
 		retainedAnthropic.content,
 		"Anthropic signed thinking must stay intact without a providerSummary block",
 	);
 	assert.deepEqual(
-		record(outClaudeRedacted).content,
+		record(outClaudeRedacted)["content"],
 		retainedAnthropicRedacted.content,
 		"Anthropic redacted thinking must stay intact without a providerSummary block",
 	);
 	assert.deepEqual(
-		record(outPost).content,
+		record(outPost)["content"],
 		postCompactionAssistant.content,
 		"post-compaction assistant reasoning signatures stay intact",
 	);
@@ -730,7 +730,9 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 			role: "system" as const,
 			content: "System.",
 			timestamp: 1,
-			sections: { posthorse: stringValue(record(record(outMessages[0]).sections).posthorse) },
+			sections: {
+				posthorse: stringValue(record(record(outMessages[0])["sections"])["posthorse"]),
+			},
 		},
 		{
 			providerSummary: {
@@ -761,7 +763,7 @@ await test("3B: context_with_system strips dead pre-compaction thinkingSignature
 		ctx,
 	);
 	assert.deepEqual(
-		record(reordered).messages,
+		record(reordered)["messages"],
 		[blockSystem, ...tail, summaryMessage, postCompactionAssistant],
 		"no [Retained pre-rollover tail] marker or signature changes under a provider block",
 	);
@@ -1176,12 +1178,12 @@ await test("manual rollover strips stale Responses signatures and carries task s
 	for (const handler of extension.handlers.get("context_with_system") ?? []) {
 		const result: unknown = await handler({ type: "context_with_system", messages }, ctx);
 		if (result !== undefined) {
-			messages = record(result).messages;
+			messages = record(result)["messages"];
 		}
 	}
 	const replay = requireValue(unknownArray(messages));
 	assert.deepEqual(
-		record(replay.find((message) => record(message).role === "assistant")).content,
+		record(replay.find((message) => record(message)["role"] === "assistant"))["content"],
 		[
 			{ type: "thinking", thinking: "Retained thought." },
 			{ type: "text", text: "Latest answer." },
@@ -1620,9 +1622,9 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 		},
 		ctx,
 	);
-	const compaction = record(record(result).compaction);
+	const compaction = record(record(result)["compaction"]);
 	const summary = requireValue(
-		typeof compaction.summary === "string" ? compaction.summary : undefined,
+		typeof compaction["summary"] === "string" ? compaction["summary"] : undefined,
 	);
 	const workingSetSection = requireValue(
 		summary
@@ -1656,15 +1658,15 @@ await test("3F: session_before_compact merges preparation.fileOps.edited and rea
 		/nested-fail\.ts|invalid-host/,
 		"failed nested codemode core edits (including malformed file:// URLs) must not leak into Working set",
 	);
-	const details = record(compaction.details);
-	assert.equal(details.posthorse, 1);
-	assert.equal(details.reason, "threshold");
-	assert.deepEqual(details.modifiedFiles, [
+	const details = record(compaction["details"]);
+	assert.equal(details["posthorse"], 1);
+	assert.equal(details["reason"], "threshold");
+	assert.deepEqual(details["modifiedFiles"], [
 		"/repo/src/patched.ts",
 		"/repo/src/nbsp\u00A0file.ts",
 		"/repo/src/created.ts",
 	]);
-	assert.deepEqual(details.readFiles, [
+	assert.deepEqual(details["readFiles"], [
 		"/repo/src/inspected.ts",
 		"/repo/src/failed-core.ts",
 		"/other/config.ts",

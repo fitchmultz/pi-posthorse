@@ -11,7 +11,7 @@ import {
 	REMINDER_TYPE,
 	RESET_DEFERRED_TYPE,
 	isRecord,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { SUPPRESSED_REMINDER_TYPE } from "../../src/reminders.ts";
 import {
 	deepFreeze,
@@ -734,9 +734,9 @@ await test("each safety evaluation reads native usage and policy once, including
 				),
 			),
 		);
-		assert.ok(Array.isArray(drafts.entries));
+		assert.ok(Array.isArray(drafts["entries"]));
 		assert.equal(
-			record(drafts.entries[0]).summary,
+			record(drafts["entries"][0])["summary"],
 			"continue",
 			"final handoff evaluation is independent of execute",
 		);
@@ -913,7 +913,7 @@ await test("guidance uses request-local sections and preserves custom or forced 
 		),
 		undefined,
 	);
-	assert.equal(sections.other, "Keep this policy");
+	assert.equal(sections["other"], "Keep this policy");
 	const guidance = guidanceFor(handlers, context);
 	assert.match(guidance, /Automatic context management \(Posthorse\)/);
 	assert.match(guidance, /goal, progress, decisions, and next steps/);
@@ -933,9 +933,9 @@ await test("guidance uses request-local sections and preserves custom or forced 
 	};
 	const forced = projectContext(handlers, context, event.messages);
 	assert.equal(forcedOptions.forceSystemPrompt, "Forced instructions");
-	assert.equal(requireValue(forced[0]).content, "Forced instructions");
+	assert.equal(requireValue(forced[0])["content"], "Forced instructions");
 	assert.match(
-		stringValue(requireValue(forced[1]).content),
+		stringValue(requireValue(forced[1])["content"]),
 		/Configured context capacity: 100,000 tokens/,
 	);
 
@@ -947,7 +947,7 @@ await test("guidance uses request-local sections and preserves custom or forced 
 		],
 	};
 	assert.deepEqual(
-		projectContext(handlers, context, compacted.messages).map((message) => message.role),
+		projectContext(handlers, context, compacted.messages).map((message) => message["role"]),
 		["system", "system", "custom", "compactionSummary"],
 		"the hidden guidance follows every leading system message",
 	);
@@ -970,7 +970,7 @@ await test("guidance uses request-local sections and preserves custom or forced 
 	const projected = projectContext(handlers, context, settled);
 	assert.equal(projected.length, 1, "a settled run clears the forced-prompt options");
 	assert.match(
-		stringValue(record(requireValue(projected[0]).sections).posthorse),
+		stringValue(record(requireValue(projected[0])["sections"])["posthorse"]),
 		/Configured context capacity: 100,000 tokens/,
 	);
 });
@@ -1118,7 +1118,7 @@ await test("context filtering removes reminders from an older window or a differ
 			context,
 		),
 	);
-	assert.deepEqual(filtered.messages, [head, other, current]);
+	assert.deepEqual(filtered["messages"], [head, other, current]);
 	assert.equal(
 		requireValue(handlers.get("context_with_system"))(
 			{ messages: [head, other, current] },
@@ -1139,7 +1139,7 @@ await test("context filtering removes reminders from an older window or a differ
 			context,
 		),
 	);
-	assert.deepEqual(filteredInitial.messages, [head, initial]);
+	assert.deepEqual(filteredInitial["messages"], [head, initial]);
 });
 
 await test("a reminder before a native compaction does not suppress the next reminder", async () => {
@@ -1446,12 +1446,12 @@ await test("explicit reset deferral names capacity rather than queued messages w
 			constrained,
 		),
 	);
-	const entries = result.entries;
+	const entries = result["entries"];
 	assert.ok(Array.isArray(entries));
 	const deferred = record(entries.at(-1));
-	assert.equal(deferred.customType, RESET_DEFERRED_TYPE);
-	assert.match(stringValue(deferred.content), /too little fresh context capacity/);
-	assert.doesNotMatch(stringValue(deferred.content), /queued messages/);
+	assert.equal(deferred["customType"], RESET_DEFERRED_TYPE);
+	assert.match(stringValue(deferred["content"]), /too little fresh context capacity/);
+	assert.doesNotMatch(stringValue(deferred["content"]), /queued messages/);
 
 	const queuedId = nextToolCallId();
 	await run(tools, "new_context", { handoff: "continue" }, pendingFree, undefined, queuedId);
@@ -1468,11 +1468,11 @@ await test("explicit reset deferral names capacity rather than queued messages w
 			constrained,
 		),
 	);
-	const queuedEntries = queued.entries;
+	const queuedEntries = queued["entries"];
 	assert.ok(Array.isArray(queuedEntries));
 	const queuedDeferred = record(queuedEntries.at(-1));
-	assert.equal(queuedDeferred.customType, RESET_DEFERRED_TYPE);
-	assert.match(stringValue(queuedDeferred.content), /queued messages leave too little room/);
+	assert.equal(queuedDeferred["customType"], RESET_DEFERRED_TYPE);
+	assert.match(stringValue(queuedDeferred["content"]), /queued messages leave too little room/);
 });
 
 await test("suppressed reminder persistence failures do not block stale reminder filtering", async () => {
@@ -1526,10 +1526,10 @@ await test("suppressed reminder persistence failures do not block stale reminder
 	const handlers = requireValue(extension.handlers.get("context_with_system"));
 	assert.equal(handlers.length, 3);
 	const result = await requireValue(handlers[1])({ messages }, context);
-	const filtered = record(result).messages;
+	const filtered = record(result)["messages"];
 	assert.ok(Array.isArray(filtered));
 	assert.equal(
-		filtered.some((message) => isRecord(message) && message.customType === REMINDER_TYPE),
+		filtered.some((message) => isRecord(message) && message["customType"] === REMINDER_TYPE),
 		false,
 		"the stale reminder is filtered even though the suppression write failed",
 	);
@@ -1549,11 +1549,11 @@ await test("suppressed reminder persistence failures do not block stale reminder
 	};
 	failSuppressed = false;
 	const retried = await requireValue(handlers[1])({ messages }, context);
-	const retriedFiltered = record(retried).messages;
+	const retriedFiltered = record(retried)["messages"];
 	assert.ok(Array.isArray(retriedFiltered));
 	assert.equal(
 		retriedFiltered.some(
-			(message) => isRecord(message) && message.customType === REMINDER_TYPE,
+			(message) => isRecord(message) && message["customType"] === REMINDER_TYPE,
 		),
 		false,
 	);
@@ -1573,10 +1573,12 @@ await test("suppressed reminder persistence failures do not block stale reminder
 		...manager.buildSessionProjection().messages,
 	]);
 	const afterReply = await requireValue(handlers[1])({ messages: laterMessages }, context);
-	const afterFiltered = record(afterReply).messages;
+	const afterFiltered = record(afterReply)["messages"];
 	assert.ok(Array.isArray(afterFiltered));
 	assert.equal(
-		afterFiltered.some((message) => isRecord(message) && message.customType === REMINDER_TYPE),
+		afterFiltered.some(
+			(message) => isRecord(message) && message["customType"] === REMINDER_TYPE,
+		),
 		false,
 		"persisted suppression keeps the reminder filtered after a later assistant reply",
 	);
@@ -1719,12 +1721,12 @@ await test("thresholdFallback preserves fileLists, catches automaticRecovery err
 				baseCtx,
 			),
 		);
-		assert.ok(Array.isArray(draft.entries));
-		const compaction = record(draft.entries.at(-1));
-		const details = record(compaction.details);
-		assert.equal(details.reason, "threshold");
-		assert.deepEqual(details.readFiles, [join(dir, "src/app.ts")]);
-		assert.deepEqual(details.modifiedFiles, [join(dir, "src/fix.ts")]);
+		assert.ok(Array.isArray(draft["entries"]));
+		const compaction = record(draft["entries"].at(-1));
+		const details = record(compaction["details"]);
+		assert.equal(details["reason"], "threshold");
+		assert.deepEqual(details["readFiles"], [join(dir, "src/app.ts")]);
+		assert.deepEqual(details["modifiedFiles"], [join(dir, "src/fix.ts")]);
 
 		// Oversized pending toolResult media triggers a throw inside automaticRecovery; thresholdFallback catches and notifies UI.
 		const mediaManager = SessionManager.inMemory();
@@ -1938,7 +1940,7 @@ await test("activeToolTokens deduplicates colliding tool names preferring unname
 	const stripped = stripRetainedThinkingSignatures([anthropic, signedOpenAi]);
 	assert.notEqual(stripped, unchanged);
 	assert.equal(stripped[0], anthropic);
-	assert.deepEqual(record(stripped[1]).content, [
+	assert.deepEqual(record(stripped[1])["content"], [
 		{ type: "thinking", thinking: "keep text" },
 		{ type: "text", text: "answer" },
 	]);

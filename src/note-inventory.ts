@@ -2,7 +2,7 @@ import type { Stats } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BoundedCache, matchesStat } from "./bounded-cache.ts";
-import { errorCode, presentText } from "./contracts.ts";
+import { errorCode, presentText } from "./core-contracts.ts";
 import { isHiddenNoteName } from "./files.ts";
 import {
 	canonicalPath,

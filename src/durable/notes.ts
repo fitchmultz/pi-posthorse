@@ -95,15 +95,15 @@ function parseNotesArgs(raw: unknown): ParsedNotesArgs {
 	if (!isRecord(raw)) {
 		throw new ToolValidationError("Arguments must be an object.");
 	}
-	if (!isNotesOp(raw.op)) {
+	if (!isNotesOp(raw["op"])) {
 		throw new ToolValidationError('"op" must be one of list, read, search, write, or append.');
 	}
-	const op = raw.op;
+	const op = raw["op"];
 	const { defaultLimit, maxLimit } = notesPageLimit(op);
-	const path = optionalString(raw.path);
-	const content = optionalString(raw.content);
-	const query = optionalString(raw.query);
-	const idempotencyKey = presentText(raw.idempotencyKey);
+	const path = optionalString(raw["path"]);
+	const content = optionalString(raw["content"]);
+	const query = optionalString(raw["query"]);
+	const idempotencyKey = presentText(raw["idempotencyKey"]);
 	if (idempotencyKey !== undefined) {
 		if (idempotencyKey.includes("\0")) {
 			throw new ToolValidationError('"idempotencyKey" cannot contain NUL characters.');
@@ -116,8 +116,8 @@ function parseNotesArgs(raw: unknown): ParsedNotesArgs {
 	}
 	return {
 		op,
-		offset: parseNonNegativeInt(raw.offset, "offset", 0),
-		limit: parsePositiveInt(raw.limit, "limit", defaultLimit, maxLimit),
+		offset: parseNonNegativeInt(raw["offset"], "offset", 0),
+		limit: parsePositiveInt(raw["limit"], "limit", defaultLimit, maxLimit),
 		...(path === undefined ? {} : { path }),
 		...(content === undefined ? {} : { content }),
 		...(query === undefined ? {} : { query }),

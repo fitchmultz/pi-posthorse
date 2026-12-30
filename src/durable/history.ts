@@ -59,18 +59,18 @@ function parseHistoryArgs(raw: unknown): ParsedHistoryArgs {
 	if (!isRecord(raw)) {
 		throw new ToolValidationError("Arguments must be an object.");
 	}
-	if (raw.op !== "search" && raw.op !== "read") {
+	if (raw["op"] !== "search" && raw["op"] !== "read") {
 		throw new ToolValidationError('"op" must be "search" or "read".');
 	}
-	const op = raw.op;
+	const op = raw["op"];
 	const defaultLimit = op === "read" ? MAX_PAGE_CHARS : HISTORY_SEARCH_DEFAULT_LIMIT;
 	const maxLimit = op === "read" ? MAX_PAGE_CHARS : HISTORY_SEARCH_MAX_LIMIT;
-	const query = optionalString(raw.query);
-	const id = optionalString(raw.id);
+	const query = optionalString(raw["query"]);
+	const id = optionalString(raw["id"]);
 	return {
 		op,
-		offset: parseNonNegativeInt(raw.offset, "offset", 0),
-		limit: parsePositiveInt(raw.limit, "limit", defaultLimit, maxLimit),
+		offset: parseNonNegativeInt(raw["offset"], "offset", 0),
+		limit: parsePositiveInt(raw["limit"], "limit", defaultLimit, maxLimit),
 		...(query === undefined ? {} : { query }),
 		...(id === undefined ? {} : { id }),
 	};
@@ -94,25 +94,25 @@ function entryLabel(entry: EntryRecord): string {
 }
 
 function mediaSummary(part: Readonly<Record<string, unknown>>): string | undefined {
-	const type = optionalString(part.type);
+	const type = optionalString(part["type"]);
 	if (type === "text" || type === "thinking" || type === "toolCall") {
 		return undefined;
 	}
-	const mimeType = optionalString(part.mimeType);
-	const blobRef = optionalString(part.blobRef);
+	const mimeType = optionalString(part["mimeType"]);
+	const blobRef = optionalString(part["blobRef"]);
 	if (type === undefined && mimeType === undefined && blobRef === undefined) {
 		return undefined;
 	}
 	const fields = [type ?? "media", mimeType ?? "unknown"];
-	const filename = optionalString(part.filename);
+	const filename = optionalString(part["filename"]);
 	if (filename !== undefined && filename !== "") {
 		fields.push(`filename=${filename}`);
 	}
 	if (blobRef !== undefined && blobRef !== "") {
 		fields.push(`blobRef=${blobRef}`);
 	}
-	if (typeof part.size === "number" && Number.isFinite(part.size)) {
-		fields.push(`size=${part.size}`);
+	if (typeof part["size"] === "number" && Number.isFinite(part["size"])) {
+		fields.push(`size=${part["size"]}`);
 	}
 	return `[${fields.join(" ")}]`;
 }
@@ -121,16 +121,16 @@ function partText(
 	item: Readonly<Record<string, unknown>>,
 	historyToolName: string,
 ): string | undefined {
-	const type = optionalString(item.type);
+	const type = optionalString(item["type"]);
 	if (type === "text" || type === "thinking") {
-		const value = optionalString(type === "text" ? item.text : item.thinking)?.trim();
+		const value = optionalString(type === "text" ? item["text"] : item["thinking"])?.trim();
 		return value !== undefined && value.length > 0 ? value : undefined;
 	}
 	if (type === "toolCall") {
-		const name = optionalString(item.name) ?? "tool";
+		const name = optionalString(item["name"]) ?? "tool";
 		return name === historyToolName
 			? undefined
-			: `${name}(${safeJsonStringify(item.arguments ?? {})})`;
+			: `${name}(${safeJsonStringify(item["arguments"] ?? {})})`;
 	}
 	return mediaSummary(item);
 }

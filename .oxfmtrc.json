@@ -9,13 +9,16 @@
 	"endOfLine": "lf",
 	"insertFinalNewline": true,
 	"sortImports": false,
-	"sortPackageJson": true,
+	"sortPackageJson": false,
 	"sortTailwindcss": false,
 	"jsdoc": false,
 	"overrides": [
 		{
 			"files": ["**/*.md", "**/*.yml", "**/*.yaml"],
-			"options": { "useTabs": false, "tabWidth": 2 }
+			"options": {
+				"useTabs": false,
+				"tabWidth": 2
+			}
 		}
 	]
 }

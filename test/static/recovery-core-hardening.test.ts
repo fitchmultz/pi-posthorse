@@ -10,7 +10,7 @@ import {
 	RETAINED_MARKER_PREFIX,
 	type EntryLike,
 	type ProjectedEntry,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { contextEdits } from "../../src/history-entries.ts";
 import { nestedAnswer, ownerAnswers } from "../../src/owner-answers.ts";
 import { recoveryInputs } from "../../src/recovery-inputs.ts";

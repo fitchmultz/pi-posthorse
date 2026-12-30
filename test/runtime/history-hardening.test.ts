@@ -6,7 +6,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { EntryLike, HistoryHit, MessageLike, ProjectedEntry } from "../../src/contracts.ts";
+import type {
+	EntryLike,
+	HistoryHit,
+	MessageLike,
+	ProjectedEntry,
+} from "../../src/core-contracts.ts";
 import { cursorFor, decodeCursor, MAX_HISTORY_CURSOR_LENGTH } from "../../src/history-cursor.ts";
 import { toWindowedEntry, windowProjection } from "../../src/history-entries.ts";
 import { historyReadPage, searchPage } from "../../src/history-pages.ts";
@@ -100,15 +105,15 @@ function continuation(output: string): string {
 	return requireValue(output.match(/continue with cursor "([^"]+)"/u)?.[1]);
 }
 async function withoutRipgrep<T>(runWithout: () => Promise<T>): Promise<T> {
-	const saved = process.env.PATH;
-	process.env.PATH = "";
+	const saved = process.env["PATH"];
+	process.env["PATH"] = "";
 	try {
 		return await runWithout();
 	} finally {
 		if (saved === undefined) {
-			delete process.env.PATH;
+			delete process.env["PATH"];
 		} else {
-			process.env.PATH = saved;
+			process.env["PATH"] = saved;
 		}
 	}
 }

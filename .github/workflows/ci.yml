@@ -73,7 +73,11 @@ jobs:
           npm ci --ignore-scripts --no-audit || status=$?
           wait "$brew_pid" || status=$?
           exit "$status"
-      - run: npm run check:runtime
+      - run: |
+          test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" || [ -n "${CHROMIUM_BIN:-}" ]
+          npm run check:runtime
+        env:
+          PI_ROAM_BROWSER_TESTS: "1"
 
   resolve:
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
@@ -151,7 +155,7 @@ jobs:
         name: Use the reviewed npm version
         run: |
           pm="$(node -p 'require("./automation/package.json").packageManager')"
-          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global --ignore-scripts "$pm"
       - if: matrix.host == 'fork' && inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         name: Build the current fork
         working-directory: fork
@@ -174,7 +178,7 @@ jobs:
       - name: Use the extension npm version
         run: |
           pm="$(node -p 'require("./extension/package.json").packageManager')"
-          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"
+          [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global --ignore-scripts "$pm"
       - if: inputs.candidate-artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

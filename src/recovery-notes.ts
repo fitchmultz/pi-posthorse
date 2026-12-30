@@ -7,7 +7,7 @@ import {
 	type EntryLike,
 	type MessageLike,
 	type ProjectedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { textOf, toolCalls } from "./message-text.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
 import { bareToolName } from "./note-tool-effects.ts";
@@ -165,7 +165,7 @@ function matchingReadCall(
 						bareToolName(call.name) === "notes" &&
 						call.namespace === undefined &&
 						isRecord(args) &&
-						args.op === "read"
+						args["op"] === "read"
 					);
 				}),
 		) === true

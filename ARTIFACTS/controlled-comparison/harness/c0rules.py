@@ -106,11 +106,11 @@ def run_row(run_dir: Path) -> dict[str, object]:
                     child_runs += not own
     full_runs.sort()
     # Archived runs can retain the journal without the workspace or its Git history.
-    history = subprocess.run(
+    history = subprocess.run(  # noqa: S603 -- fixed git log; the checkout path is only the absolute -C operand
         [
             "git",
             "-C",
-            str(run_dir / "ws" / "repo"),
+            str((run_dir / "ws" / "repo").absolute()),
             "log",
             "--reverse",
             "--format=%cI%x09%s",

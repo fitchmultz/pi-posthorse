@@ -23,7 +23,7 @@ export type UniversalBoundaryRecord = {
 };
 
 function userText(model: unknown): string {
-	const message = unknownArray(model)?.find((item) => isRecord(item) && item.role === "user");
+	const message = unknownArray(model)?.find((item) => isRecord(item) && item["role"] === "user");
 	if (!isRecord(message)) {
 		return "";
 	}
@@ -33,7 +33,9 @@ function userText(model: unknown): string {
 		unknownArray(content)
 			?.flatMap((part) => {
 				const text =
-					isRecord(part) && part.type === "text" ? presentText(part.text) : undefined;
+					isRecord(part) && part["type"] === "text"
+						? presentText(part["text"])
+						: undefined;
 				return text === undefined ? [] : [text];
 			})
 			.join("\n") ??
@@ -51,12 +53,12 @@ function durableFirstKeptId(head: unknown): string | number | null {
 function codingAgentBoundary(
 	entry: Readonly<Record<string, unknown>>,
 ): UniversalBoundaryRecord | undefined {
-	const summaryText = optionalString(entry.summary) ?? "";
+	const summaryText = optionalString(entry["summary"]) ?? "";
 	const boundary = classifyBoundary({
 		type: "compaction",
 		summary: summaryText,
-		details: entry.details,
-		providerSummary: entry.providerSummary,
+		details: entry["details"],
+		providerSummary: entry["providerSummary"],
 	});
 	if (boundary === undefined) {
 		return;
@@ -64,8 +66,8 @@ function codingAgentBoundary(
 	return {
 		...boundary,
 		source: "coding-agent",
-		reason: isRecord(entry.details) ? optionalString(entry.details.reason) : undefined,
-		firstKeptId: presentText(entry.firstKeptEntryId) ?? null,
+		reason: isRecord(entry["details"]) ? optionalString(entry["details"]["reason"]) : undefined,
+		firstKeptId: presentText(entry["firstKeptEntryId"]) ?? null,
 		providerSummaryBlocked: !boundary.freshGuidance,
 		summaryText,
 	};
@@ -81,7 +83,7 @@ function durableCompactionBoundary(
 ): UniversalBoundaryRecord | undefined {
 	const stripped = stripDurableSummaryEnvelope(text.trim());
 	const body = stripped.wrapped ? stripped.body : text;
-	const reason = isRecord(entry.data) ? entry.data.reason : undefined;
+	const reason = isRecord(entry["data"]) ? entry["data"]["reason"] : undefined;
 	if (reason !== "threshold" && reason !== "overflow" && reason !== "manual") {
 		if (!base.providerSummaryBlocked) {
 			return;
@@ -112,22 +114,22 @@ export function classifyUniversalBoundary(entry: unknown): UniversalBoundaryReco
 	if (!isRecord(entry)) {
 		return;
 	}
-	if (entry.type === "compaction") {
+	if (entry["type"] === "compaction") {
 		return codingAgentBoundary(entry);
 	}
-	if (entry.kind !== "pi.compaction" && entry.kind !== "pi.reset") {
+	if (entry["kind"] !== "pi.compaction" && entry["kind"] !== "pi.reset") {
 		return;
 	}
 	const providerSummaryBlocked =
-		entry.kind === "pi.compaction" && hasStoredProviderSummary(entry);
+		entry["kind"] === "pi.compaction" && hasStoredProviderSummary(entry);
 	const base = {
 		source: "durable",
 		freshGuidance: !providerSummaryBlocked,
-		firstKeptId: durableFirstKeptId(entry.head),
+		firstKeptId: durableFirstKeptId(entry["head"]),
 		providerSummaryBlocked,
 	} as const;
-	const text = userText(entry.model);
-	if (entry.kind === "pi.reset") {
+	const text = userText(entry["model"]);
+	if (entry["kind"] === "pi.reset") {
 		return {
 			...base,
 			kind: "reset",

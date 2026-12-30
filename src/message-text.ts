@@ -12,7 +12,7 @@ import {
 	type MessageLike,
 	type ReplyBlock,
 	type ToolCallLike,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { codePointBoundary } from "./text-boundaries.ts";
 
 export { codePointBoundary, pageEnd } from "./text-boundaries.ts";
@@ -20,10 +20,10 @@ export { codePointBoundary, pageEnd } from "./text-boundaries.ts";
 export const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export function isMediaPart(part: unknown): part is { readonly type: string } {
-	if (!isRecord(part) || typeof part.type !== "string") {
+	if (!isRecord(part) || typeof part["type"] !== "string") {
 		return false;
 	}
-	return part.type !== "text" && part.type !== "thinking" && part.type !== "toolCall";
+	return part["type"] !== "text" && part["type"] !== "thinking" && part["type"] !== "toolCall";
 }
 
 const BLOB_REF = /^[a-f0-9]{64}\.[a-z0-9]{1,8}$/u;
@@ -31,16 +31,22 @@ const MEDIA_ORDER: readonly MediaKind[] = ["image", "audio", "video", "document"
 
 function hasBlobRef(part: Readonly<Record<string, unknown>>): part is { readonly blobRef: string } {
 	return (
-		part.data === undefined && typeof part.blobRef === "string" && BLOB_REF.test(part.blobRef)
+		part["data"] === undefined &&
+		typeof part["blobRef"] === "string" &&
+		BLOB_REF.test(part["blobRef"])
 	);
 }
 function hasMediaSource(
 	part: Readonly<Record<string, unknown>>,
 ): part is { readonly source: { readonly kind: string } } {
-	return part.data === undefined && isRecord(part.source) && typeof part.source.kind === "string";
+	return (
+		part["data"] === undefined &&
+		isRecord(part["source"]) &&
+		typeof part["source"]["kind"] === "string"
+	);
 }
 function hasInlineOrBlob(part: Readonly<Record<string, unknown>>): boolean {
-	return typeof part.data === "string" || hasBlobRef(part);
+	return typeof part["data"] === "string" || hasBlobRef(part);
 }
 function hasMediaPayload(part: Readonly<Record<string, unknown>>): boolean {
 	return hasInlineOrBlob(part) || hasMediaSource(part);
@@ -48,24 +54,24 @@ function hasMediaPayload(part: Readonly<Record<string, unknown>>): boolean {
 function isJournalImage(part: unknown): part is JournalImage {
 	return (
 		isRecord(part) &&
-		part.type === "image" &&
-		typeof part.mimeType === "string" &&
+		part["type"] === "image" &&
+		typeof part["mimeType"] === "string" &&
 		hasInlineOrBlob(part)
 	);
 }
 function isJournalMedia(part: unknown): part is JournalMedia {
-	if (!isRecord(part) || typeof part.mimeType !== "string") {
+	if (!isRecord(part) || typeof part["mimeType"] !== "string") {
 		return false;
 	}
-	if (part.type === "image" || part.type === "audio") {
+	if (part["type"] === "image" || part["type"] === "audio") {
 		return hasInlineOrBlob(part);
 	}
-	if (part.type === "video") {
+	if (part["type"] === "video") {
 		return hasMediaPayload(part);
 	}
 	return (
-		part.type === "document" &&
-		(part.filename === undefined || typeof part.filename === "string") &&
+		part["type"] === "document" &&
+		(part["filename"] === undefined || typeof part["filename"] === "string") &&
 		hasMediaPayload(part)
 	);
 }
@@ -78,7 +84,7 @@ export function journalMedia(content: unknown): JournalMedia[] {
 	const media: JournalMedia[] = [];
 	for (const part of unknownArray(content) ?? []) {
 		const normalized =
-			isRecord(part) && part.type === "document" && part.filename === null
+			isRecord(part) && part["type"] === "document" && part["filename"] === null
 				? { ...part, filename: undefined }
 				: part;
 		if (isJournalMedia(normalized)) {
@@ -136,19 +142,19 @@ export function executionArgumentsText(call: ToolCallLike): string {
 	return `${execution}${error === undefined || error === "" ? "" : `\nArguments error: ${error}`}`;
 }
 function toolCallOf(part: unknown): ToolCallLike | undefined {
-	if (!isRecord(part) || part.type !== "toolCall") {
+	if (!isRecord(part) || part["type"] !== "toolCall") {
 		return undefined;
 	}
-	const argumentsError = optionalString(part.argumentsError);
+	const argumentsError = optionalString(part["argumentsError"]);
 	return {
 		type: "toolCall",
-		id: optionalString(part.id),
-		name: optionalString(part.name),
-		namespace: optionalString(part.namespace),
-		arguments: part.arguments,
-		executionArguments: part.executionArguments,
+		id: optionalString(part["id"]),
+		name: optionalString(part["name"]),
+		namespace: optionalString(part["namespace"]),
+		arguments: part["arguments"],
+		executionArguments: part["executionArguments"],
 		...(argumentsError === undefined ? {} : { argumentsError }),
-		async: part.async === true,
+		async: part["async"] === true,
 	};
 }
 export function toolCalls(content: unknown): ToolCallLike[] {
@@ -166,14 +172,14 @@ export function toolCalls(content: unknown): ToolCallLike[] {
 	return calls;
 }
 export function nestedToolCalls(value: unknown): readonly unknown[] | undefined {
-	return isRecord(value) ? unknownArray(value.calls) : undefined;
+	return isRecord(value) ? unknownArray(value["calls"]) : undefined;
 }
 export function nestedResultCalls(message: MessageLike): readonly unknown[] | undefined {
 	const details = isRecord(message.details) ? message.details : undefined;
 	return (
 		nestedToolCalls(message.nestedCalls) ??
-		unknownArray(details?.calls) ??
-		nestedToolCalls(details?.nestedCalls)
+		unknownArray(details?.["calls"]) ??
+		nestedToolCalls(details?.["nestedCalls"])
 	);
 }
 export function backgroundCodemodeCalls(entry: EntryLike): readonly unknown[] | undefined {
@@ -181,17 +187,17 @@ export function backgroundCodemodeCalls(entry: EntryLike): readonly unknown[] | 
 		return undefined;
 	}
 	const { details } = entry;
-	return isRecord(details) ? nestedToolCalls(details.nestedCalls) : undefined;
+	return isRecord(details) ? nestedToolCalls(details["nestedCalls"]) : undefined;
 }
 function blockText(part: unknown): string {
 	if (!isRecord(part)) {
 		return "";
 	}
-	if (part.type === "text") {
-		return optionalString(part.text) ?? "";
+	if (part["type"] === "text") {
+		return optionalString(part["text"]) ?? "";
 	}
-	if (part.type === "thinking") {
-		return optionalString(part.thinking) ?? "";
+	if (part["type"] === "thinking") {
+		return optionalString(part["thinking"]) ?? "";
 	}
 	const call = toolCallOf(part);
 	if (call === undefined) {

@@ -1,6 +1,6 @@
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { formatCount, type ImageLike, type Immutable } from "../contracts.ts";
+import { formatCount, type ImageLike, type Immutable } from "../core-contracts.ts";
 
 const nonNegativeInteger = Type.Integer({ minimum: 0 });
 const nonNegativeNumber = Type.Number({ minimum: 0 });
@@ -462,7 +462,7 @@ export function displaySummary(
 			return { lines: noteReadSummary(display, context.raw) };
 		case "note-write":
 		case "note-append": {
-			const write = args.content === "" ? "Cleared note" : "Saved note";
+			const write = args["content"] === "" ? "Cleared note" : "Saved note";
 			const action = display.kind === "note-write" ? write : "Appended to note";
 			return {
 				lines: [{ text: `${action}${display.replayed === true ? " (replayed)" : ""}` }],
@@ -472,7 +472,7 @@ export function displaySummary(
 			return {
 				lines: historySearchSummary(
 					display,
-					args.all === true,
+					args["all"] === true,
 					context.validSections === true,
 				),
 			};
@@ -489,7 +489,7 @@ export function displaySummary(
 			return {
 				lines:
 					context.toolName === "notes" &&
-					args.op === "read" &&
+					args["op"] === "read" &&
 					context.raw?.startsWith("Read-only live reference:") === true
 						? [READ_ONLY_REFERENCE]
 						: [],

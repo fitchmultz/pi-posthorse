@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import {
 	isRecord,
 	optionalString,
@@ -6,7 +5,7 @@ import {
 	unknownArray,
 	type EntryLike,
 	type MessageLike,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import {
 	backgroundCodemodeCalls,
 	isMediaPart,
@@ -14,24 +13,17 @@ import {
 	textOf,
 	toolCalls,
 } from "./message-text.ts";
-import {
-	isCoreFileTool,
-	legacySpelling,
-	normalizeCoreToolPath,
-	type CoreFileTool as CoreOp,
-} from "./core-tool-paths.ts";
+import { isCoreFileTool, type CoreFileTool as CoreOp } from "./core-tool-paths.ts";
 import { verifiedNoteOperations } from "./note-tool-effects.ts";
 import {
-	hasWindowsDrivePrefix,
-	isFullyQualifiedWindowsPath,
-	pathComparisonKey,
-	platformPath,
-} from "./paths.ts";
-import {
-	hasWindowsJournalPathSyntax,
-	nestedArgs,
-	nestedCallFailed,
-} from "./recovery-note-touches.ts";
+	absolutePath,
+	activityKey,
+	activityPath,
+	normalizedActivityPath,
+	pathKey,
+	pathPlatform,
+} from "./recovery-file-paths.ts";
+import { nestedArgs, nestedCallFailed } from "./recovery-note-touches.ts";
 import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-results.ts";
 
 const HEADER = "Working set (compacted window; verify live state if modified):";
@@ -48,10 +40,10 @@ export function entryDirectories(
 		if (
 			entry.customType === "change-working-dir:context" &&
 			isRecord(entry.details) &&
-			typeof entry.details.cwd === "string" &&
-			absolutePath(entry.details.cwd)
+			typeof entry.details["cwd"] === "string" &&
+			absolutePath(entry.details["cwd"])
 		) {
-			cwd = entry.details.cwd;
+			cwd = entry.details["cwd"];
 		}
 		if (entry.id !== undefined && cwd !== undefined && cwd !== base) {
 			directories.set(entry.id, cwd);
@@ -65,7 +57,7 @@ export function backgroundReceipt(entry: EntryLike): RecoveryEntry["background"]
 	if (calls === undefined) {
 		return;
 	}
-	const runId = isRecord(entry.details) ? optionalString(entry.details.runId) : undefined;
+	const runId = isRecord(entry.details) ? optionalString(entry.details["runId"]) : undefined;
 	return { runId, calls };
 }
 
@@ -94,93 +86,6 @@ function clock(): TouchClock {
 	return { next: 0 };
 }
 
-function pathPlatform(path: string, cwd?: string, fallback = process.platform): NodeJS.Platform {
-	if (
-		hasWindowsJournalPathSyntax(path, fallback) ||
-		/^file:\/\/\/[A-Za-z]:[/\\]/u.test(path) ||
-		(cwd !== undefined &&
-			hasWindowsJournalPathSyntax(cwd, fallback) &&
-			isFullyQualifiedWindowsPath(cwd))
-	) {
-		return "win32";
-	}
-	if (cwd?.startsWith("/") === true || (fallback !== "win32" && path.startsWith("/"))) {
-		return "linux";
-	}
-	return fallback;
-}
-
-function absolutePath(path: string, platform = pathPlatform(path)): boolean {
-	return platform === "win32"
-		? isFullyQualifiedWindowsPath(path)
-		: platformPath(platform).isAbsolute(path);
-}
-
-function activityKey(path: string): string {
-	return pathComparisonKey(path, pathPlatform(path));
-}
-
-function pathKey(
-	path: string,
-	cwd: string | undefined,
-	platform = pathPlatform(path, cwd),
-): string | undefined {
-	if (path === "") {
-		return undefined;
-	}
-	const api = platformPath(platform);
-	if (absolutePath(path, platform)) {
-		return api.normalize(path);
-	}
-	if (cwd === undefined || (platform === "win32" && !isFullyQualifiedWindowsPath(cwd))) {
-		return undefined;
-	}
-	// win32.resolve otherwise consults this process's per-drive working directory.
-	if (
-		hasWindowsDrivePrefix(path) &&
-		path.slice(0, 2).toLowerCase() !== cwd.slice(0, 2).toLowerCase()
-	) {
-		return undefined;
-	}
-	return api.resolve(cwd, path);
-}
-
-function normalizedActivityPath(
-	path: string,
-	cwd: string | undefined,
-	platform: NodeJS.Platform,
-): string | undefined {
-	let home = homedir();
-	if (
-		platform === "win32" &&
-		!isFullyQualifiedWindowsPath(home) &&
-		/^(?:~$|~[/\\])/u.test(path)
-	) {
-		// An archived Windows session cannot use the replay host's POSIX home.
-		const profile = /^[A-Za-z]:[/\\](?:Users|Documents and Settings)[/\\][^/\\]+/iu.exec(
-			cwd ?? "",
-		)?.[0];
-		if (profile === undefined) {
-			return undefined;
-		}
-		home = profile;
-	}
-	const normalized = normalizeCoreToolPath(path, platform, home);
-	return path.startsWith("file://") && path === normalized ? undefined : normalized;
-}
-
-function activityPath(
-	tool: string,
-	path: string,
-	cwd: string | undefined,
-	fallback?: NodeJS.Platform,
-): string | undefined {
-	const spelling = isCoreFileTool(tool) || tool === "change_dir" ? legacySpelling(path) : path;
-	const platform = pathPlatform(spelling, cwd, fallback);
-	const resolved = normalizedActivityPath(spelling, cwd, platform);
-	return resolved === undefined ? undefined : pathKey(resolved, cwd, platform);
-}
-
 function lineNumber(value: unknown): number | undefined {
 	// Pi validates a clone; the persisted assistant call may still contain numeric strings.
 	const number = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
@@ -190,7 +95,9 @@ function lineNumber(value: unknown): number | undefined {
 /** Both hosts report the actual output line count when a text read hits their own cap. */
 function returnedLines(receipt: MessageLike): number | undefined {
 	const details = isRecord(receipt.details) ? receipt.details : undefined;
-	return isRecord(details?.truncation) ? lineNumber(details.truncation.outputLines) : undefined;
+	return isRecord(details?.["truncation"])
+		? lineNumber(details["truncation"]["outputLines"])
+		: undefined;
 }
 
 function countLines(body: string): number {
@@ -227,8 +134,8 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	const args = isRecord(input) ? input : {};
 	const text = textOf(receipt);
 	if (
-		args.json === true ||
-		isRecord(args.json) ||
+		args["json"] === true ||
+		isRecord(args["json"]) ||
 		text === "" ||
 		unknownArray(receipt.content)?.some(isMediaPart) === true ||
 		// When conversion or resizing fails, Pi returns just the caption (with or without a path) and notice.
@@ -238,8 +145,8 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	}
 	return measuredRange(
 		text,
-		Math.max(1, lineNumber(args.offset) ?? 1),
-		lineNumber(args.limit) ?? Number.MAX_SAFE_INTEGER,
+		Math.max(1, lineNumber(args["offset"]) ?? 1),
+		lineNumber(args["limit"]) ?? Number.MAX_SAFE_INTEGER,
 		returnedLines(receipt),
 	);
 }
@@ -318,9 +225,9 @@ function hasChangeDir(calls: readonly unknown[]): boolean {
 	return calls.some(
 		(call) =>
 			isRecord(call) &&
-			call.namespace === undefined &&
+			call["namespace"] === undefined &&
 			!nestedCallFailed(call) &&
-			call.name === "change_dir",
+			call["name"] === "change_dir",
 	);
 }
 
@@ -329,7 +236,7 @@ function changedDirectory(
 	cwd: string | undefined,
 	platform: NodeJS.Platform,
 ): string | undefined {
-	const path = presentText(args.path);
+	const path = presentText(args["path"]);
 	return path === undefined ? undefined : activityPath("change_dir", path, cwd, platform);
 }
 
@@ -362,10 +269,10 @@ function collectNestedCalls(
 	let nestedCwd = outerCall?.entry.cwd ?? (hasChangeDir(calls) ? undefined : receipt.cwd);
 	const directoryPlatform = pathPlatform(receipt.cwd ?? "");
 	for (const call of calls) {
-		if (!isRecord(call) || call.namespace !== undefined) {
+		if (!isRecord(call) || call["namespace"] !== undefined) {
 			continue;
 		}
-		const name = presentText(call.name);
+		const name = presentText(call["name"]);
 		const args = nestedArgs(call);
 		const ok = !nestedCallFailed(call);
 		if (name === "change_dir") {
@@ -374,8 +281,8 @@ function collectNestedCalls(
 			}
 			continue;
 		}
-		const details = call.details ?? call.result;
-		const target = activityTarget(targets.fileTargets, call.id, details);
+		const details = call["details"] ?? call["result"];
+		const target = activityTarget(targets.fileTargets, call["id"], details);
 		recordNestedCall(
 			{
 				name,
@@ -509,10 +416,10 @@ export function compactionFileLists(entry: EntryLike | undefined): ReconciledFil
 	if (!isRecord(entry?.details)) {
 		return undefined;
 	}
-	const readFiles = (unknownArray(entry.details.readFiles) ?? []).filter(
+	const readFiles = (unknownArray(entry.details["readFiles"]) ?? []).filter(
 		(file) => typeof file === "string",
 	);
-	const modifiedFiles = (unknownArray(entry.details.modifiedFiles) ?? []).filter(
+	const modifiedFiles = (unknownArray(entry.details["modifiedFiles"]) ?? []).filter(
 		(file) => typeof file === "string",
 	);
 	return readFiles.length + modifiedFiles.length === 0 ? undefined : { readFiles, modifiedFiles };
@@ -524,7 +431,7 @@ function activityTarget(
 	details: unknown,
 ): string | undefined {
 	if (isRecord(details)) {
-		for (const target of [details.workingTarget, details.workingPath]) {
+		for (const target of [details["workingTarget"], details["workingPath"]]) {
 			const resolved = typeof target === "string" ? pathKey(target, undefined) : undefined;
 			if (resolved !== undefined) {
 				return resolved;
@@ -560,13 +467,13 @@ function coreCallReceipt(
 		return undefined;
 	}
 	const input = call.block.executionArguments ?? call.block.arguments;
-	const path = isRecord(input) ? presentText(input.path) : undefined;
+	const path = isRecord(input) ? presentText(input["path"]) : undefined;
 	if (path === undefined) {
 		return undefined;
 	}
 	// Pi prepares fileOps from the original arguments, even after an execution rewrite.
 	const rawPath = isRecord(call.block.arguments)
-		? (presentText(call.block.arguments.path) ?? path)
+		? (presentText(call.block.arguments["path"]) ?? path)
 		: path;
 	const resolved = target ?? activityPath(op, path, call.entry.cwd);
 	return { op, rawPath, receipt: { resolved, ok: message.isError !== true } };
@@ -594,7 +501,7 @@ function recordNestedCoreReceipt(
 	if (!isCoreFileTool(call.name)) {
 		return;
 	}
-	const rawPath = isRecord(call.args) ? presentText(call.args.path) : undefined;
+	const rawPath = isRecord(call.args) ? presentText(call.args["path"]) : undefined;
 	if (rawPath !== undefined) {
 		const resolved = call.target ?? activityPath(call.name, rawPath, call.cwd);
 		pushCoreReceipt(receipts, call.name, rawPath, { resolved, ok: call.ok });
@@ -652,8 +559,8 @@ export function sessionHasChangeDir(entries: readonly EntryLike[]): boolean {
 		if (
 			entry.customType === "change-working-dir:context" &&
 			isRecord(entry.details) &&
-			typeof entry.details.cwd === "string" &&
-			absolutePath(entry.details.cwd)
+			typeof entry.details["cwd"] === "string" &&
+			absolutePath(entry.details["cwd"])
 		) {
 			return true;
 		}

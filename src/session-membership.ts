@@ -1,12 +1,9 @@
 import { resolve } from "node:path";
 
-import { presentText } from "./contracts.ts";
+import { presentText } from "./core-contracts.ts";
 import { pathComparisonKey } from "./paths.ts";
-import {
-	projectCwdMatcher,
-	type HeaderReader,
-	type SessionHeaderInfo,
-} from "./session-project-scope.ts";
+import { projectCwdMatcher, type HeaderReader } from "./session-discovery.ts";
+import type { SessionHeaderInfo } from "./archive-types.ts";
 
 type RunOwner =
 	| { readonly kind: "file"; readonly file: string }

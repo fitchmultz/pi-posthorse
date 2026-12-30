@@ -5,7 +5,7 @@ import {
 	RETAINED_MARKER_PREFIX,
 	type EntryLike,
 	type ProjectedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { contextStart, rapidAutomaticRollover } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";

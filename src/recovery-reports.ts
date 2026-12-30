@@ -1,5 +1,5 @@
 import { chainsAncestry } from "./boundary.ts";
-import { isRecord, presentText, unknownArray, type EntryLike } from "./contracts.ts";
+import { isRecord, presentText, unknownArray, type EntryLike } from "./core-contracts.ts";
 import { excerptAround } from "./message-text.ts";
 
 export type ChildReport = {
@@ -21,7 +21,7 @@ export function isChildReport(entry: EntryLike): entry is Notice {
 		entry.type === "custom_message" &&
 		entry.customType === "agent-completion" &&
 		isRecord(entry.details) &&
-		entry.details.reportVersion === 1
+		entry.details["reportVersion"] === 1
 	);
 }
 
@@ -35,20 +35,20 @@ function validReportStatus(value: unknown): string | undefined {
 }
 
 function reportStatus(details: Readonly<Record<string, unknown>>): string | undefined {
-	if (details.status === "interrupted") {
+	if (details["status"] === "interrupted") {
 		return "interrupted";
 	}
-	const resultStatus = isRecord(details.result)
-		? validReportStatus(details.result.status)
+	const resultStatus = isRecord(details["result"])
+		? validReportStatus(details["result"]["status"])
 		: undefined;
-	return resultStatus ?? validReportStatus(details.status);
+	return resultStatus ?? validReportStatus(details["status"]);
 }
 
 function applyHandled(reports: Map<string, ChildReport>, data: unknown, owner: string): void {
-	if (!isRecord(data) || data.owner !== owner) {
+	if (!isRecord(data) || data["owner"] !== owner) {
 		return;
 	}
-	for (const id of unknownArray(data.ids) ?? []) {
+	for (const id of unknownArray(data["ids"]) ?? []) {
 		if (typeof id === "string") {
 			reports.delete(id);
 		}
@@ -72,8 +72,8 @@ export function trackChildReport(
 	} else if (
 		isChildReport(entry) &&
 		entry.display === true &&
-		entry.details.owner === owner &&
-		entry.details.completed === true
+		entry.details["owner"] === owner &&
+		entry.details["completed"] === true
 	) {
 		recordNotice(reports, entry, scope);
 	}
@@ -88,13 +88,13 @@ function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: R
 	) {
 		return;
 	}
-	const id = presentText(entry.details.id);
+	const id = presentText(entry.details["id"]);
 	const status = reportStatus(entry.details);
 	if (id !== undefined && status !== undefined) {
 		if (source !== undefined && scope.retained.has(source)) {
 			reports.delete(id);
 		} else {
-			reports.set(id, { status, name: presentText(entry.details.name) });
+			reports.set(id, { status, name: presentText(entry.details["name"]) });
 		}
 	}
 }

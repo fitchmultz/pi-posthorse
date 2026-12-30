@@ -39,7 +39,7 @@ import { StringDecoder } from "node:string_decoder";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { codePointBoundary } from "./message-text.ts";
-import { errorCode } from "./contracts.ts";
+import { errorCode } from "./core-contracts.ts";
 import { availableAgentDir, requireAgentDir } from "./host.ts";
 import { CONFIG_DIR_NAME } from "./note-scopes.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";

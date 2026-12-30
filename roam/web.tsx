@@ -18,10 +18,10 @@ import { PosthorseSettingsMake, PosthorseSettingsView } from "./settings-ui.tsx"
 import { budgetCard, historyCard, newContextCard, notesCard } from "./tool-cards.tsx";
 
 function reminderText(data: unknown): string | undefined {
-	if (!isRecord(data) || typeof data.text !== "string") {
+	if (!isRecord(data) || typeof data["text"] !== "string") {
 		return undefined;
 	}
-	const text = data.text.trim().replace(/^\[posthorse\]\s*/u, "");
+	const text = data["text"].trim().replace(/^\[posthorse\]\s*/u, "");
 	return text === "" ? undefined : text;
 }
 
@@ -33,22 +33,28 @@ export function CheckpointReminder({
 	const { t } = useMessages(messages);
 	const titleId = useId();
 	const data = entry.data;
+	const tokens = isRecord(data) ? data["tokens"] : undefined;
+	const contextWindow = isRecord(data) ? data["contextWindow"] : undefined;
 	const share =
-		isRecord(data) &&
-		typeof data.tokens === "number" &&
-		Number.isFinite(data.tokens) &&
-		data.tokens >= 0 &&
-		typeof data.contextWindow === "number" &&
-		Number.isFinite(data.contextWindow) &&
-		data.contextWindow > 0
-			? data.tokens / data.contextWindow
+		typeof tokens === "number" &&
+		Number.isFinite(tokens) &&
+		tokens >= 0 &&
+		typeof contextWindow === "number" &&
+		Number.isFinite(contextWindow) &&
+		contextWindow > 0
+			? tokens / contextWindow
 			: NaN;
 	return (
-		<aside className={styles.reminder} data-selectable="" role="note" aria-labelledby={titleId}>
-			<header className={styles.receipt}>
+		<aside
+			className={styles["reminder"]}
+			data-selectable=""
+			role="note"
+			aria-labelledby={titleId}
+		>
+			<header className={styles["receipt"]}>
 				<strong id={titleId}>{t("checkpoint")}</strong>
 				{Number.isFinite(share * 100) && (
-					<span className={styles.meta}>{t("usage", share)}</span>
+					<span className={styles["meta"]}>{t("usage", share)}</span>
 				)}
 			</header>
 			<span>{reminderText(data) ?? t("checkpointDetail")}</span>

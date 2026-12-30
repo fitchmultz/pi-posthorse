@@ -55,7 +55,7 @@ if (PI_COMPAT_EXPECTED_VERSION !== undefined && PI_COMPAT_EXPECTED_VERSION !== "
 }
 console.log(
 	JSON.stringify({
-		host: process.env.PI_COMPAT_HOST ?? "local",
+		host: process.env["PI_COMPAT_HOST"] ?? "local",
 		version,
 		sdk: sdkEntry,
 		packageDir,

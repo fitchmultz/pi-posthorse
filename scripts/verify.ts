@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { constants } from "node:os";
 
-const npm = process.env.npm_execpath;
+const npm = process.env["npm_execpath"];
 const gates = process.argv.slice(2);
 if (npm === undefined || npm === "" || gates.length === 0) {
 	throw new Error("Run acceptance through an npm script with at least one required gate.");

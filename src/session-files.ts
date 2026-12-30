@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ripgrepFilter, type ArchiveOffsets } from "./archive-filter.ts";
-import type { SessionScope } from "./archive-types.ts";
+import type { SessionFile, SessionScope } from "./archive-types.ts";
 import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import {
 	NESTED_QUESTION_TYPE,
@@ -9,7 +9,7 @@ import {
 	presentText,
 	type EntryLike,
 	type WindowedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
@@ -27,20 +27,20 @@ import {
 	destinationHistoryDir,
 	fileSource,
 	headerReader,
+	isSubagentFile,
+	resolveProjectLayout,
+	searchRootFor,
+	type ProjectLayout,
+} from "./session-project-scope.ts";
+import {
 	isEncodedSessionDir,
 	isIgnorableDiscoveryError,
 	isNonProjectSessionsDir,
-	isSubagentFile,
 	newestFirst,
-	resolveProjectLayout,
-	searchRootFor,
 	sessionFiles,
 	sessionListing,
 	type HeaderReader,
-	type ProjectLayout,
-	type SessionFile,
-} from "./session-project-scope.ts";
-
+} from "./session-discovery.ts";
 /** Newest archive bytes searched before the rest; common queries finish within them. */
 const FIRST_SEARCH_BYTES = 4 * 1024 * 1024;
 const MAX_SEARCH_BYTES = 256 * 1024 * 1024;

@@ -262,7 +262,7 @@ export function optionalString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 export function errorCode(error: unknown): string | undefined {
-	return isRecord(error) ? optionalString(error.code) : undefined;
+	return isRecord(error) ? optionalString(error["code"]) : undefined;
 }
 export function formatCount(value: number): string {
 	return value.toLocaleString("en-US");
@@ -300,7 +300,7 @@ export function prepareHistoryArguments(args: unknown): unknown {
 	if (operation === undefined) {
 		return rest;
 	}
-	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== operation) {
+	if (Object.hasOwn(args, "op") && args["op"] !== undefined && args["op"] !== operation) {
 		return args;
 	}
 	return { ...rest, op: operation };

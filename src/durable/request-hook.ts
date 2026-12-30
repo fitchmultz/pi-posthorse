@@ -1,4 +1,3 @@
-import type { Message } from "@earendil-works/pi-ai";
 import type {
 	ContextEdit,
 	Cursor,
@@ -42,6 +41,7 @@ import {
 	type EntryCheckpoint,
 } from "./tool-support.ts";
 import type {
+	BeforeRequestMessage,
 	DurableMessage,
 	NotesIndexState,
 	PosthorseContext,
@@ -103,7 +103,7 @@ function recoveryStateWeight(state: ConversationRecoveryState): number {
 	);
 }
 
-function isStandInOrNativeSummaryMessage(message: DurableMessage | undefined): boolean {
+function isStandInOrNativeSummaryMessage(message: BeforeRequestMessage | undefined): boolean {
 	if (message?.role !== "user") {
 		return false;
 	}
@@ -115,7 +115,7 @@ function isStandInOrNativeSummaryMessage(message: DurableMessage | undefined): b
 	);
 }
 
-function hasLeadingCompactionSummaryMessage(messages: readonly Message[]): boolean {
+function hasLeadingCompactionSummaryMessage(messages: readonly BeforeRequestMessage[]): boolean {
 	for (const message of messages) {
 		if (message.role === "system") {
 			continue;
@@ -125,7 +125,7 @@ function hasLeadingCompactionSummaryMessage(messages: readonly Message[]): boole
 	return false;
 }
 
-function needsCompanionRecovery(messages: readonly Message[]): boolean {
+function needsCompanionRecovery(messages: readonly BeforeRequestMessage[]): boolean {
 	const first = messages[0];
 	return (
 		(first?.role === "system" && isRecord(Reflect.get(first, "providerSummary"))) ||
@@ -137,7 +137,7 @@ function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overf
 	if (!isRecord(entry.data)) {
 		return undefined;
 	}
-	const reason = entry.data.reason;
+	const reason = entry.data["reason"];
 	return reason === "manual" || reason === "threshold" || reason === "overflow"
 		? reason
 		: undefined;
@@ -356,7 +356,7 @@ function recoveryTimestamp(head: EntryRecord, fallback: number): number {
 	return modelTimestamp !== undefined && modelTimestamp > 0 ? modelTimestamp : fallback;
 }
 
-function findProviderSummaryBoundary(messages: readonly Message[]): number {
+function findProviderSummaryBoundary(messages: readonly BeforeRequestMessage[]): number {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (
@@ -369,7 +369,7 @@ function findProviderSummaryBoundary(messages: readonly Message[]): number {
 	return -1;
 }
 
-function skipLeadingSystemAndStandIn(messages: readonly Message[]): number {
+function skipLeadingSystemAndStandIn(messages: readonly BeforeRequestMessage[]): number {
 	let index = 0;
 	while (index < messages.length && messages[index]?.role === "system") {
 		index += 1;
@@ -383,7 +383,7 @@ function skipLeadingSystemAndStandIn(messages: readonly Message[]): number {
 	return index;
 }
 
-function advancePastToolResults(messages: readonly Message[], start: number): number {
+function advancePastToolResults(messages: readonly BeforeRequestMessage[], start: number): number {
 	let index = start;
 	for (;;) {
 		let probe = index;
@@ -401,7 +401,7 @@ function advancePastToolResults(messages: readonly Message[], start: number): nu
 }
 
 function recoveryInsertionIndex(
-	messages: readonly Message[],
+	messages: readonly BeforeRequestMessage[],
 	retainedAnchor: readonly string[],
 ): number {
 	const boundary = findProviderSummaryBoundary(messages);
@@ -579,9 +579,9 @@ type ProviderRecoveryEnv = {
 };
 
 function spliceCompanionRecovery(
-	messages: readonly Message[],
+	messages: readonly BeforeRequestMessage[],
 	recovery: CachedProviderRecovery,
-): readonly Message[] {
+): readonly BeforeRequestMessage[] {
 	const insertAt = recoveryInsertionIndex(messages, recovery.retainedAnchor);
 	return messages.toSpliced(insertAt, 0, {
 		role: "user",
@@ -601,7 +601,7 @@ function compositionFingerprint(composition: RecoveryComposition): string {
 }
 
 async function resolveIncrementalCacheHit(
-	messages: readonly Message[],
+	messages: readonly BeforeRequestMessage[],
 	api: HookApi,
 	env: ProviderRecoveryEnv,
 	lookup: {
@@ -611,7 +611,7 @@ async function resolveIncrementalCacheHit(
 	},
 	loadComposition: () => Promise<RecoveryComposition | undefined>,
 	context: PosthorseContext,
-): Promise<readonly Message[] | undefined> {
+): Promise<readonly BeforeRequestMessage[] | undefined> {
 	const { convKey, reqHeadTag, cached } = lookup;
 	if (cached.requestHeadTag !== reqHeadTag) {
 		return undefined;
@@ -690,7 +690,7 @@ function matchesCachedInjection(
 }
 
 async function attachCompanionRecovery(
-	messages: readonly Message[],
+	messages: readonly BeforeRequestMessage[],
 	api: HookApi,
 	env: ProviderRecoveryEnv,
 	loaders: {
@@ -698,7 +698,7 @@ async function attachCompanionRecovery(
 		readonly loadComposition: () => Promise<RecoveryComposition | undefined>;
 	},
 	context: PosthorseContext,
-): Promise<readonly Message[]> {
+): Promise<readonly BeforeRequestMessage[]> {
 	if (!needsCompanionRecovery(messages)) {
 		return messages;
 	}

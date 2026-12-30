@@ -262,21 +262,21 @@ function extractOwnerInputs(
 function isNoteIndexEntry(value: unknown): value is NoteIndexEntry {
 	return (
 		isRecord(value) &&
-		typeof value.path === "string" &&
-		typeof value.updatedAt === "number" &&
-		Number.isFinite(value.updatedAt) &&
-		typeof value.bytes === "number" &&
-		Number.isFinite(value.bytes) &&
-		typeof value.version === "number" &&
-		Number.isFinite(value.version)
+		typeof value["path"] === "string" &&
+		typeof value["updatedAt"] === "number" &&
+		Number.isFinite(value["updatedAt"]) &&
+		typeof value["bytes"] === "number" &&
+		Number.isFinite(value["bytes"]) &&
+		typeof value["version"] === "number" &&
+		Number.isFinite(value["version"])
 	);
 }
 
 function sanitizeNotesIndex(value: unknown): Readonly<NotesIndexState> | undefined {
-	if (!isRecord(value) || !Array.isArray(value.entries)) {
+	if (!isRecord(value) || !Array.isArray(value["entries"])) {
 		return undefined;
 	}
-	return { entries: value.entries.filter(isNoteIndexEntry) };
+	return { entries: value["entries"].filter(isNoteIndexEntry) };
 }
 
 function pluralCount(count: number, singular: string): string {

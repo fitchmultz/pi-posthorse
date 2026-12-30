@@ -18,10 +18,9 @@ import {
 	presentText,
 	safeJsonStringify,
 	type MessageLike,
-	type PolicyContext,
 	type ProjectedEntry,
-	type SnapshotReader,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext, SnapshotReader } from "./contracts.ts";
 import { registerContextTools } from "./context-tools.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
 import { registerGuidance, type WindowGuidance } from "./guidance.ts";

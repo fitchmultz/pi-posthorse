@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { MAX_PAGE_CHARS, type EntryLike } from "../../src/contracts.ts";
+import { MAX_PAGE_CHARS, type EntryLike } from "../../src/core-contracts.ts";
 import { registerHistory } from "../../src/history.ts";
 import { PageReservations } from "../../src/paging.ts";
 import { encodedCwd } from "../../src/session-project-scope.ts";

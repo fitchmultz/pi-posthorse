@@ -116,10 +116,10 @@ function parseResetHandoff(raw: unknown): ResetArguments {
 	if (!isRecord(raw)) {
 		throw new Error(invalidResetArgumentsMessage());
 	}
-	if (raw.handoff !== undefined && typeof raw.handoff !== "string") {
+	if (raw["handoff"] !== undefined && typeof raw["handoff"] !== "string") {
 		throw new Error(invalidResetArgumentsMessage());
 	}
-	const trimmed = typeof raw.handoff === "string" ? raw.handoff.trim() : "";
+	const trimmed = typeof raw["handoff"] === "string" ? raw["handoff"].trim() : "";
 	if (trimmed.length > MAX_HANDOFF_CHARS) {
 		throw new Error(handoffLimitMessage(trimmed.length, MAX_HANDOFF_CHARS));
 	}
@@ -485,11 +485,11 @@ function isUsageLike(
 ): value is Parameters<PosthorseDurablePrimitives["calculateContextTokens"]>[0] {
 	return (
 		isRecord(value) &&
-		typeof value.input === "number" &&
-		typeof value.output === "number" &&
-		typeof value.cacheRead === "number" &&
-		typeof value.cacheWrite === "number" &&
-		typeof value.totalTokens === "number"
+		typeof value["input"] === "number" &&
+		typeof value["output"] === "number" &&
+		typeof value["cacheRead"] === "number" &&
+		typeof value["cacheWrite"] === "number" &&
+		typeof value["totalTokens"] === "number"
 	);
 }
 

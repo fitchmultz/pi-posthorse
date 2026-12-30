@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { EntryLike, HistoryHit, MessageLike, ProjectedEntry } from "../../src/contracts.ts";
+import type {
+	EntryLike,
+	HistoryHit,
+	MessageLike,
+	ProjectedEntry,
+} from "../../src/core-contracts.ts";
 import { historyHit, toWindowedEntry, windowProjection } from "../../src/history-entries.ts";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
 

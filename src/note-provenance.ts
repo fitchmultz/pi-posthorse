@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StatCache } from "./bounded-cache.ts";
-import { errorCode, isRecord, type EntryLike } from "./contracts.ts";
+import { errorCode, isRecord, type EntryLike } from "./core-contracts.ts";
 import { sessionBranchMetadata } from "./host.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";
 import { parseSessionLine, sessionLines } from "./session-lines.ts";
@@ -448,8 +448,8 @@ async function isReadOnlySubagent(manager: NotesManager, ownerId: string): Promi
 		);
 		return (
 			isRecord(raw) &&
-			raw.readOnly === true &&
-			(raw.sessionFile === sessionFile || raw.sessionId === ownerId)
+			raw["readOnly"] === true &&
+			(raw["sessionFile"] === sessionFile || raw["sessionId"] === ownerId)
 		);
 	} catch (error) {
 		const code = errorCode(error);

@@ -4,7 +4,7 @@ import {
 	PARENT_TASK_LABEL,
 	presentText,
 	type EntryLike,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
 	boundedBlock,

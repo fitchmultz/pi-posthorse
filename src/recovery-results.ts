@@ -1,4 +1,9 @@
-import { presentText, safeJsonStringify, type EntryLike, type ToolCallLike } from "./contracts.ts";
+import {
+	presentText,
+	safeJsonStringify,
+	type EntryLike,
+	type ToolCallLike,
+} from "./core-contracts.ts";
 import {
 	excerpt,
 	journalMedia,

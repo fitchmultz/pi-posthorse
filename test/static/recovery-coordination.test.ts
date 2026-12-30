@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { EntryLike, ProjectedEntry } from "../../src/contracts.ts";
+import type { EntryLike, ProjectedEntry } from "../../src/core-contracts.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { supersededCoordinationMap } from "../../src/recovery-coordination.ts";
 

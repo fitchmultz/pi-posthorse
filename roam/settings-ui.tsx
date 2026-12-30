@@ -1,10 +1,9 @@
 import { Button, Stack } from "@earendil-works/elanor-react";
-import { type InputOf, reportError, type ThingId } from "@earendil-works/pi-roam/v1";
+import { reportError, type ThingId } from "@earendil-works/pi-roam/v1";
 import {
 	ActionRow,
 	ErrorLine,
 	InputRow,
-	type MakeProps,
 	PickRow,
 	RestartAltIcon,
 	RowHeading,
@@ -17,7 +16,7 @@ import {
 	useOverriddenStart,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactElement, useMemo, useRef, useState } from "react";
 import { messages } from "./messages.ts";
 import {
 	applySettingsPatch,
@@ -26,176 +25,44 @@ import {
 	formatPosthorseNumericInput,
 	hasAnySettingsOverride,
 	type HostDefaultsValue,
-	type NumericValidationKey,
 	parsePosthorseNumericInput,
-	type PosthorseNumericField,
 	PosthorseSettingsKind,
 	type PosthorseSettingsPatch,
 	type PosthorseSettingsState,
 	PROVIDER_SUMMARIES,
-	type ProviderSummaryMode,
 	SETTINGS_READ,
 } from "./own.ts";
+import {
+	BUDGET_FIELDS,
+	DEFAULT_START,
+	type DraftMap,
+	type EnabledChoice,
+	enabledChoiceOf,
+	enabledValueOf,
+	hasFileFallback,
+	hasIncompleteBand,
+	hostNumericDefaultOf,
+	isTokenField,
+	NUMERIC_GROUPS,
+	type NumericField,
+	numericFallbackOf,
+	type NumericGroup,
+	type OverriddenValues,
+	type Problems,
+	type ProviderSummaryChoice,
+	pruneMatchingDrafts,
+	pruneSubmittedDrafts,
+	REMINDER_FIELDS,
+	removeProblem,
+	type SettingsGroup,
+	type SettingsMakeProps,
+	settingsStateFromData,
+	SUMMARY_MESSAGE_KEYS,
+	updateDraft,
+	validateMakeDrafts,
+	type ValidationProblem,
+} from "./settings-form-state.ts";
 import styles from "./settings-ui.module.css";
-
-type NumericGroup = "budgets" | "reminders";
-type SettingsGroup = "rollover" | NumericGroup | "reset";
-type EnabledChoice = "default" | "enabled" | "disabled";
-type ProviderSummaryChoice = "default" | ProviderSummaryMode;
-type NumericField = PosthorseNumericField;
-type DraftMap = Partial<Record<NumericField, string>>;
-type ValidationKey = NumericValidationKey;
-type ValidationProblem = {
-	readonly field: NumericField;
-	readonly group: NumericGroup;
-	readonly key: ValidationKey;
-};
-type Problems = Partial<Record<NumericField, ValidationProblem>>;
-type SettingsMakeProps = MakeProps<InputOf<typeof PosthorseSettingsKind>>;
-type OverriddenValues = {
-	readonly values: PosthorseSettingsState;
-	readonly fileFallback: FileFallbackValue | undefined;
-	readonly hostDefaults: HostDefaultsValue | undefined;
-};
-
-const DEFAULT_START: OverriddenValues = {
-	values: DEFAULT_POSTHORSE_SETTINGS,
-	fileFallback: undefined,
-	hostDefaults: undefined,
-};
-
-const NUMERIC_GROUPS: Readonly<Record<NumericField, NumericGroup>> = {
-	reserveTokens: "budgets",
-	keepRecentTokens: "budgets",
-	backgroundTokens: "budgets",
-	softReminderThreshold: "reminders",
-	softReminderBandMaxTokens: "reminders",
-	softReminderBandFraction: "reminders",
-};
-
-const BUDGET_FIELDS: readonly NumericField[] = [
-	"reserveTokens",
-	"keepRecentTokens",
-	"backgroundTokens",
-];
-const REMINDER_FIELDS: readonly NumericField[] = [
-	"softReminderThreshold",
-	"softReminderBandMaxTokens",
-	"softReminderBandFraction",
-];
-const ALL_NUMERIC_FIELDS: readonly NumericField[] = [...BUDGET_FIELDS, ...REMINDER_FIELDS];
-
-const SUMMARY_MESSAGE_KEYS: Readonly<
-	Record<
-		ProviderSummaryMode,
-		| "providerSummaryOff"
-		| "providerSummaryAuto"
-		| "providerSummaryPrefix"
-		| "providerSummaryWindow"
-	>
-> = {
-	off: "providerSummaryOff",
-	auto: "providerSummaryAuto",
-	prefix: "providerSummaryPrefix",
-	window: "providerSummaryWindow",
-};
-
-function enabledChoiceOf(value: boolean | null): EnabledChoice {
-	if (value === null) {
-		return "default";
-	}
-	return value ? "enabled" : "disabled";
-}
-
-function enabledValueOf(choice: EnabledChoice): boolean | null {
-	switch (choice) {
-		case "default":
-			return null;
-		case "enabled":
-			return true;
-		case "disabled":
-			return false;
-	}
-}
-
-function numericFallbackOf(
-	field: NumericField,
-	fallback: FileFallbackValue | undefined,
-): number | undefined {
-	if (fallback === undefined) {
-		return undefined;
-	}
-	switch (field) {
-		case "reserveTokens":
-			return fallback.reserveTokens;
-		case "keepRecentTokens":
-			return fallback.keepRecentTokens;
-		case "backgroundTokens":
-			return fallback.backgroundTokens;
-		case "softReminderThreshold":
-			return fallback.softReminder?.threshold;
-		case "softReminderBandMaxTokens":
-			return fallback.softReminder?.band?.maxTokens;
-		case "softReminderBandFraction":
-			return fallback.softReminder?.band?.fraction;
-	}
-}
-
-function hostNumericDefaultOf(
-	field: NumericField,
-	defaults: HostDefaultsValue | undefined,
-): number | undefined {
-	if (defaults === undefined) {
-		return undefined;
-	}
-	switch (field) {
-		case "reserveTokens":
-			return defaults.reserveTokens;
-		case "keepRecentTokens":
-			return defaults.keepRecentTokens;
-		case "backgroundTokens":
-			return defaults.backgroundTokens;
-		case "softReminderThreshold":
-			return defaults.softReminderThreshold;
-		case "softReminderBandMaxTokens":
-		case "softReminderBandFraction":
-			return undefined;
-	}
-}
-
-function isTokenField(field: NumericField): boolean {
-	return (
-		field === "reserveTokens" ||
-		field === "keepRecentTokens" ||
-		field === "backgroundTokens" ||
-		field === "softReminderBandMaxTokens"
-	);
-}
-
-function hasFileFallback(
-	fallback: FileFallbackValue | undefined,
-	hostDefaults: HostDefaultsValue | undefined,
-): boolean {
-	if (fallback === undefined) {
-		return false;
-	}
-	const summarySupported =
-		hostDefaults === undefined || hostDefaults.providerSummary !== undefined;
-	const remindersSupported =
-		hostDefaults === undefined || hostDefaults.softReminderThreshold !== undefined;
-	return (
-		fallback.enabled !== undefined ||
-		fallback.proactiveNewContext !== undefined ||
-		fallback.reserveTokens !== undefined ||
-		fallback.keepRecentTokens !== undefined ||
-		fallback.backgroundTokens !== undefined ||
-		(summarySupported && fallback.providerSummary !== undefined) ||
-		(remindersSupported &&
-			(fallback.softReminder?.threshold !== undefined ||
-				fallback.softReminder?.band !== undefined))
-	);
-}
-
 function NumericSettingRow({
 	field,
 	value,
@@ -561,17 +428,6 @@ function NumericGroupSection({
 	);
 }
 
-function hasIncompleteBand(
-	values: PosthorseSettingsState,
-	fileFallback: FileFallbackValue | undefined,
-): boolean {
-	const effectiveBandMax =
-		values.softReminderBandMaxTokens ?? fileFallback?.softReminder?.band?.maxTokens;
-	const effectiveBandFraction =
-		values.softReminderBandFraction ?? fileFallback?.softReminder?.band?.fraction;
-	return (effectiveBandMax !== undefined) !== (effectiveBandFraction !== undefined);
-}
-
 function SettingsFields({
 	values,
 	fileFallback,
@@ -634,7 +490,7 @@ function SettingsFields({
 		<Stack
 			align="stretch"
 			aria-busy={pending}
-			className={styles.settings}
+			className={styles["settings"]}
 			data-posthorse-settings=""
 			gap="xxSmall"
 			ref={form}
@@ -737,71 +593,21 @@ export function PosthorseSettingsView({
 	const [error, setError] = useState<{ readonly group: SettingsGroup; readonly text: string }>();
 	const [savingField, setSavingField] = useState<NumericField>();
 
-	const {
-		reserveTokens,
-		keepRecentTokens,
-		backgroundTokens,
-		softReminderThreshold,
-		softReminderBandMaxTokens,
-		softReminderBandFraction,
-	} = held.data;
-	const values: PosthorseSettingsState = {
-		enabled: held.data.enabled,
-		proactiveNewContext: held.data.proactiveNewContext,
-		reserveTokens,
-		keepRecentTokens,
-		backgroundTokens,
-		providerSummary: held.data.providerSummary,
-		softReminderThreshold,
-		softReminderBandMaxTokens,
-		softReminderBandFraction,
-	};
-
+	const values = settingsStateFromData(held.data);
 	const editable = edit !== undefined;
-	useEffect(() => {
+	const [wasEditable, setWasEditable] = useState(editable);
+	if (wasEditable !== editable) {
+		setWasEditable(editable);
 		if (!editable) {
 			setProblems({});
 			setError(undefined);
 		}
-	}, [editable]);
+	}
 
-	useEffect(() => {
-		if (action.pending) {
-			return;
-		}
-		const committed: Record<NumericField, number | null> = {
-			reserveTokens,
-			keepRecentTokens,
-			backgroundTokens,
-			softReminderThreshold,
-			softReminderBandMaxTokens,
-			softReminderBandFraction,
-		};
-		setDrafts((current) => {
-			let changed = false;
-			const next: DraftMap = {};
-			for (const field of ALL_NUMERIC_FIELDS) {
-				const text = current[field];
-				if (text === undefined) {
-					continue;
-				}
-				if (text.trim() === formatPosthorseNumericInput(committed[field])) {
-					changed = true;
-					continue;
-				}
-				next[field] = text;
-			}
-			return changed ? next : current;
-		});
-	}, [
-		action.pending,
-		reserveTokens,
-		keepRecentTokens,
-		backgroundTokens,
-		softReminderThreshold,
-		softReminderBandMaxTokens,
-		softReminderBandFraction,
-	]);
+	const prunedDrafts = action.pending ? drafts : pruneMatchingDrafts(drafts, values);
+	if (prunedDrafts !== drafts) {
+		setDrafts(prunedDrafts);
+	}
 
 	const runPatch = (
 		patch: PosthorseSettingsPatch,
@@ -831,42 +637,21 @@ export function PosthorseSettingsView({
 				if (submitted === undefined) {
 					return;
 				}
-				setDrafts((current) => {
-					let changed = false;
-					const next: DraftMap = {};
-					for (const field of ALL_NUMERIC_FIELDS) {
-						const text = current[field];
-						if (text === undefined) {
-							continue;
-						}
-						if (Object.hasOwn(submitted, field) && submitted[field] === text) {
-							changed = true;
-							continue;
-						}
-						next[field] = text;
-					}
-					return changed ? next : current;
-				});
+				setDrafts((current) => pruneSubmittedDrafts(current, submitted));
 			})
 			.finally(() => setSavingField(undefined))
 			.catch((failure: unknown) => reportError("posthorse settings", failure));
 	};
 
 	const clearProblem = (field: NumericField) => {
-		setProblems((current) => {
-			if (current[field] === undefined) {
-				return current;
-			}
-			const { [field]: _removed, ...rest } = current;
-			return rest;
-		});
+		setProblems((current) => removeProblem(current, field));
 	};
 
 	const commitField = (field: NumericField): void => {
 		if (action.pending) {
 			return;
 		}
-		const raw = drafts[field] ?? formatPosthorseNumericInput(values[field]);
+		const raw = prunedDrafts[field] ?? formatPosthorseNumericInput(values[field]);
 		const parsed = parsePosthorseNumericInput(field, raw);
 		const group = NUMERIC_GROUPS[field];
 		if (!parsed.ok) {
@@ -880,7 +665,7 @@ export function PosthorseSettingsView({
 
 	return (
 		<SettingsFields
-			drafts={drafts}
+			drafts={prunedDrafts}
 			error={editable ? error?.text : undefined}
 			errorGroup={error?.group}
 			fileFallback={held.data.fileFallback}
@@ -897,17 +682,9 @@ export function PosthorseSettingsView({
 							runPatch(patch, group);
 						},
 						onDraft: (field, text) => {
-							const committed = formatPosthorseNumericInput(values[field]);
-							setDrafts((current) => {
-								if (text.trim() === committed) {
-									if (!Object.hasOwn(current, field)) {
-										return current;
-									}
-									const { [field]: _removed, ...rest } = current;
-									return rest;
-								}
-								return { ...current, [field]: text };
-							});
+							setDrafts((current) =>
+								updateDraft(current, field, text, values[field]),
+							);
 							clearProblem(field);
 							setError(undefined);
 						},
@@ -916,7 +693,7 @@ export function PosthorseSettingsView({
 							runPatch(
 								DEFAULT_POSTHORSE_SETTINGS,
 								"reset",
-								drafts,
+								prunedDrafts,
 								undefined,
 								afterReset,
 							);
@@ -924,24 +701,6 @@ export function PosthorseSettingsView({
 					})}
 		/>
 	);
-}
-
-function validateMakeDrafts(base: PosthorseSettingsState, drafts: DraftMap) {
-	const previewValues = { ...base };
-	let firstProblem: ValidationProblem | undefined;
-	for (const field of ALL_NUMERIC_FIELDS) {
-		const raw = drafts[field];
-		if (raw === undefined) {
-			continue;
-		}
-		const parsed = parsePosthorseNumericInput(field, raw);
-		if (!parsed.ok) {
-			firstProblem ??= { field, group: NUMERIC_GROUPS[field], key: parsed.key };
-		} else {
-			previewValues[field] = parsed.value;
-		}
-	}
-	return { previewValues, firstProblem };
 }
 
 function MakeForm({
@@ -998,17 +757,7 @@ function FromOverridden({
 		thing,
 		SETTINGS_READ,
 		(data): OverriddenValues => ({
-			values: {
-				enabled: data.enabled,
-				proactiveNewContext: data.proactiveNewContext,
-				reserveTokens: data.reserveTokens,
-				keepRecentTokens: data.keepRecentTokens,
-				backgroundTokens: data.backgroundTokens,
-				providerSummary: data.providerSummary,
-				softReminderThreshold: data.softReminderThreshold,
-				softReminderBandMaxTokens: data.softReminderBandMaxTokens,
-				softReminderBandFraction: data.softReminderBandFraction,
-			},
+			values: settingsStateFromData(data),
 			fileFallback: data.fileFallback,
 			hostDefaults: data.hostDefaults,
 		}),

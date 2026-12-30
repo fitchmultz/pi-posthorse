@@ -1,8 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CompactionPolicy, ContextUsage, GuidanceTools } from "./core-contracts.ts";
 
-export * from "./core-contracts.ts";
-
 export type GuidanceUpdates = {
 	readonly leading: string;
 	readonly updates: readonly { readonly text: string }[];

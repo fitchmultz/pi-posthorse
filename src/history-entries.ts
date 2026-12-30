@@ -8,7 +8,7 @@ import {
 	type MessageLike,
 	type ProjectedEntry,
 	type WindowedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { isWindow } from "./boundary.ts";
 import { nestedAnswer } from "./owner-answers.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
@@ -37,7 +37,7 @@ export function delegationPatch(entry: EntryLike): boolean | undefined {
 	if (entry.type !== "message" || message?.role !== "system" || !isRecord(message.sections)) {
 		return undefined;
 	}
-	const role = message.sections.delegation_role;
+	const role = message.sections["delegation_role"];
 	if (role === null) {
 		return false;
 	}
@@ -84,10 +84,10 @@ function messageBodyParts(message: MessageLike): readonly string[] {
 	].filter((part) => part !== "");
 }
 function providerSummaryParts(value: unknown): readonly string[] {
-	if (!isRecord(value) || !isRecord(value.block) || value.block.type !== "compaction") {
+	if (!isRecord(value) || !isRecord(value["block"]) || value["block"]["type"] !== "compaction") {
 		return [];
 	}
-	const { content, encrypted_content: encrypted } = value.block;
+	const { content, encrypted_content: encrypted } = value["block"];
 	if (typeof encrypted === "string" && encrypted !== "") {
 		return ["Provider summary: window (encrypted content)"];
 	}

@@ -1,0 +1,44 @@
+{
+	"$schema": "https://fitchhub.com/standards/waivers.schema.json",
+	"standards": [
+		{
+			"slug": "agent-baseline",
+			"version": "v1.8",
+			"url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+		},
+		{
+			"slug": "oxlint-oxfmt",
+			"version": "v6.4",
+			"url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+		},
+		{
+			"slug": "python",
+			"version": "v1.6",
+			"url": "https://fitchhub.com/standards/python/v1.6.md"
+		}
+	],
+	"waivers": [
+		{
+			"id": "upstream-pi-sdk-skip-lib-check",
+			"rule": "oxlint-oxfmt/4.2/skip-lib-check",
+			"scope": ".",
+			"approvedBy": "standards-audit-primitives-update",
+			"approvedAt": "2026-12-30",
+			"expiresOn": "2027-06-30",
+			"reason": "Upstream @earendil-works/*@1.12.0 declarations fail tsc --skipLibCheck false with 172 root / 128 roam errors under exactOptionalPropertyTypes and @types/node 26.6.12; zero maintained .d.ts files exist.",
+			"compensatingCheck": "scripts/quality-source.ts bans handwritten .d.ts files under skipLibCheck: true, and release/CI runs packed-tarball host qualification.",
+			"removalCommand": "node -e 'const { spawnSync } = require(\"node:child_process\"); const sdkDiag = /^(?:[^\\r\\n]*[/\\\\])?node_modules[/\\\\]@earendil-works[/\\\\][^\\r\\n]*\\.d\\.ts\\(\\d+,\\d+\\): error TS\\d+:/u; const projDiag = /^(?:error TS\\d+:|(?:[^\\r\\n]*[/\\\\])?tsconfig\\.json\\(\\d+,\\d+\\): error TS\\d+:)/u; let reproduced = false; for (const cfg of [\"tsconfig.json\", \"roam/tsconfig.json\"]) { const r = spawnSync(process.execPath, [\"./node_modules/typescript/bin/tsc\", \"-p\", cfg, \"--noEmit\", \"--skipLibCheck\", \"false\", \"--pretty\", \"false\"], { encoding: \"utf8\" }); if (r.error || r.signal) process.exit(2); if (r.status === 0) continue; const diags = `${r.stdout || \"\"}\\n${r.stderr || \"\"}`.split(/\\r?\\n/u).filter((line) => /: error TS\\d+:/u.test(line) || /^error TS\\d+:/u.test(line)); if (diags.some((line) => projDiag.test(line)) || !diags.some((line) => sdkDiag.test(line))) process.exit(2); reproduced = true; } process.exit(reproduced ? 1 : 0);'"
+		},
+		{
+			"id": "first-party-release-workflows-main",
+			"rule": "agent-baseline/8/sha-pin-secret-release-workflows",
+			"scope": ".github/workflows",
+			"approvedBy": "standards-audit-primitives-update",
+			"approvedAt": "2026-12-30",
+			"expiresOn": "2027-06-30",
+			"reason": "First-party fitchmultz/.github reusable release workflows track @main fleet-wide per pi-ecosystem/AGENTS.md and release-coverage automationRef parity.",
+			"compensatingCheck": "scripts/config-policy.ts enforces 40-hex commit SHA pinning on every third-party action and dynamic automation-ref checkouts on first-party workflows."
+		}
+	],
+	"sizeOverrides": []
+}

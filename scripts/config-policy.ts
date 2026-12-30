@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
-import { objectValue, readObject } from "./quality-settings.ts";
+import { readObject } from "./quality-settings.ts";
+import { isRecord } from "../src/core-contracts.ts";
 
 type Configuration = Readonly<Record<string, unknown>>;
 const CI = ".github/workflows/ci.yml";
@@ -22,7 +23,7 @@ const CONTROLS_GUARD = "steps.controls-scope.outputs.controls-required == 'true'
 
 function field(value: unknown, ...keys: readonly string[]): unknown {
 	return keys.reduce<unknown>(
-		(parent, key) => (objectValue(parent) ? parent[key] : undefined),
+		(parent, key) => (isRecord(parent) ? parent[key] : undefined),
 		value,
 	);
 }
@@ -32,7 +33,7 @@ function workflow(root: string, file: string): Configuration {
 		throw new Error(`${file}: ${document.errors.map((error) => error.message).join("; ")}`);
 	}
 	const value: unknown = document.toJS();
-	if (!objectValue(value)) {
+	if (!isRecord(value)) {
 		throw new Error(`${file}: expected a workflow mapping`);
 	}
 	return value;
@@ -46,7 +47,7 @@ function mismatch(path: string, actual: unknown, expected: string | boolean): st
 }
 function jobEntries(config: Configuration): readonly [string, unknown][] {
 	const jobs = field(config, "jobs");
-	return objectValue(jobs) ? Object.entries(jobs) : [];
+	return isRecord(jobs) ? Object.entries(jobs) : [];
 }
 function stepEntries(job: unknown): readonly [number, unknown][] {
 	const steps = field(job, "steps");
@@ -82,7 +83,7 @@ function sharedJobProblems(file: string, name: string, job: unknown, uses: strin
 }
 function sharedJobs(config: Configuration, file: string, requireShared = true): string[] {
 	const jobs = field(config, "jobs");
-	if (!objectValue(jobs)) {
+	if (!isRecord(jobs)) {
 		return requireShared ? [`${file}: expected jobs using ${SHARED_WORKFLOWS} at @main`] : [];
 	}
 	let shared = 0;
@@ -190,7 +191,7 @@ function releaseQualificationProblems(config: Configuration): string[] {
 		"shared workflows resolve their own SHA",
 	);
 	const qualityJob = field(config, "jobs", "quality");
-	if (!objectValue(qualityJob)) {
+	if (!isRecord(qualityJob)) {
 		problems.push(`${QUALIFICATION}: expected jobs.quality`);
 		return problems;
 	}
@@ -198,7 +199,7 @@ function releaseQualificationProblems(config: Configuration): string[] {
 		problems.push(`${QUALIFICATION}:jobs.quality must run unconditionally without an if guard`);
 	}
 	const qualitySteps = stepEntries(qualityJob).map(([, step]) => step);
-	for (const command of ["npm run check:assets", "npm run check:static"] as const) {
+	for (const command of ["npm run check:audit", "npm run check:assets", "npm run check:static"]) {
 		const matchingSteps = qualitySteps.filter((step) => stepRunsCommand(step, command));
 		if (matchingSteps.length === 0) {
 			problems.push(`${QUALIFICATION}: must retain a step running ${command}`);
@@ -337,7 +338,7 @@ function forbiddenHostDepsProblems(manifest: Configuration, file: string): strin
 	const problems: string[] = [];
 	for (const section of ["dependencies", "optionalDependencies"] as const) {
 		const deps = field(manifest, section);
-		if (!objectValue(deps)) {
+		if (!isRecord(deps)) {
 			continue;
 		}
 		for (const name of Object.keys(deps).toSorted()) {
@@ -364,7 +365,7 @@ function forbiddenHostDepsProblems(manifest: Configuration, file: string): strin
 	return problems;
 }
 function piPackageNames(section: unknown): readonly string[] {
-	const declared = objectValue(section)
+	const declared = isRecord(section)
 		? Object.keys(section).filter((name) => name.startsWith(PI_SCOPE))
 		: [];
 	return [...new Set([...REQUIRED_PI_PACKAGES, ...declared])].toSorted();
@@ -460,7 +461,7 @@ function pluginPiNames(manifest: Configuration): readonly string[] {
 	const devDeps = field(manifest, "devDependencies");
 	const names = new Set<string>();
 	for (const section of [peers, devDeps]) {
-		if (!objectValue(section)) {
+		if (!isRecord(section)) {
 			continue;
 		}
 		for (const name of Object.keys(section)) {
@@ -491,12 +492,12 @@ function chordPluginProblems(
 			continue;
 		}
 		const pluginManifest = readObject(pluginPath);
-		if (typeof manifest.version === "string") {
+		if (typeof manifest["version"] === "string") {
 			problems.push(
 				...mismatch(
 					`${pluginFile}:version (match root package.json version)`,
-					pluginManifest.version,
-					manifest.version,
+					pluginManifest["version"],
+					manifest["version"],
 				),
 			);
 		}

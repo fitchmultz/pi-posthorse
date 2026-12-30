@@ -31,7 +31,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO, TypedDict
@@ -145,6 +145,7 @@ echo "Saved patches/$1.diff ($(wc -l < "$here/patches/$1.diff") lines)."
 
 
 def sh(
+    program: str | Path,
     *args: str | Path | int,
     capture: bool = False,
     check: bool = True,
@@ -152,8 +153,13 @@ def sh(
     stdin: str | None = None,
     errors: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(a) for a in args],
+    if isinstance(program, Path):
+        if not program.is_absolute() or program.parts[-3:] != ("ws", "bin", "envrun"):
+            raise ValueError(f"Expected a workspace bin/envrun path, got {program}")
+    elif program not in {"cp", "docker", "git", "node", "stat"}:
+        raise ValueError(f"Unsupported harness program: {program}")
+    return subprocess.run(  # noqa: S603 -- only allowlisted programs or the harness's workspace envrun
+        [str(program), *(str(arg) for arg in args)],
         check=check,
         cwd=cwd,
         input=stdin,
@@ -181,11 +187,17 @@ def kill_process_group(process: subprocess.Popen[bytes]) -> None:
         os.killpg(process.pid, signal.SIGKILL)
 
 
+def sandbox_argv(command: list[str]) -> list[str]:
+    if command[:1] != ["bwrap"]:
+        raise ValueError("Pi must run through bubblewrap")
+    return command
+
+
 def wait_for_pi(
     command: list[str], deadline: float, out: TextIO, err: TextIO
 ) -> tuple[int, bool]:
-    with subprocess.Popen(
-        command,
+    with subprocess.Popen(  # noqa: S603 -- the harness builds the argv and sandbox_argv requires bwrap
+        sandbox_argv(command),
         stdin=subprocess.DEVNULL,
         stdout=out,
         stderr=err,
@@ -387,15 +399,26 @@ def build_workspace(
             (ws / "bin" / name).chmod(0o755)
         return issues
     except BaseException:
-        for issue in issues:
-            remove_container(issue["container"])
+        remove_issue_containers(issues)
         raise
 
 
+def remove_issue_containers(issues: list[Issue]) -> None:
+    # Defer signals until every removal has been attempted, even if a callback raises.
+    mask = signal.pthread_sigmask(
+        signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    )
+    try:
+        with ExitStack() as cleanup:
+            for issue in reversed(issues):
+                cleanup.callback(remove_container, issue["container"])
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def teardown(ws: Path, issues: list[Issue], out_dir: Path, keep: bool) -> None:
-    """Record the final state of each checkout, then remove the containers and checkouts."""
-    for issue in issues:
-        remove_container(issue["container"])
+    """Remove the containers, save the final diffs, and optionally remove the checkouts."""
+    remove_issue_containers(issues)
     out_dir.mkdir(parents=True, exist_ok=True)
     for issue in issues:
         repo = ws / "repos" / str(issue["n"])
@@ -506,11 +529,11 @@ def write_run_auth(
                 f"The {provider} login on this machine expires in {remaining / 3600:.1f} h. Refresh it with the host's Pi before starting a run."
             )
         credential["refresh"] = "not-copied"
-    elif str(credential.get("key", "")).startswith("!"):
+    elif isinstance(key := credential.get("key"), str) and key.startswith("!"):
         # Pi runs a key that starts with "!" as a shell command. That command reads the host's home, which the
         # sandbox hides, so the harness runs it here and hands the run the value. c0.py deletes the file after the run.
-        result = subprocess.run(
-            ["bash", "-c", credential["key"][1:]],
+        result = subprocess.run(  # noqa: S603 -- a !key in the host's trusted auth.json opts into bash -c
+            ["bash", "-c", key[1:]],
             capture_output=True,
             text=True,
             timeout=30,

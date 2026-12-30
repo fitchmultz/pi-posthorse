@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 
-import { isRecord, type CompactionPolicy } from "../src/contracts.ts";
+import { isRecord, type CompactionPolicy } from "../src/core-contracts.ts";
 import { fixtureResult } from "./results.ts";
 
 // Each test file runs in its own process. Managers without getAgentDir use Pi's environment.
@@ -61,9 +61,9 @@ export function fixturePolicy(context: ExtensionContext): CompactionPolicy {
 		throw new Error("Fixture context must expose its compaction policy");
 	}
 	const value = record(context.getCompactionSettings());
-	assert.ok(typeof value.enabled === "boolean");
-	assert.ok(typeof value.reserveTokens === "number");
-	return { enabled: value.enabled, reserveTokens: value.reserveTokens };
+	assert.ok(typeof value["enabled"] === "boolean");
+	assert.ok(typeof value["reserveTokens"] === "number");
+	return { enabled: value["enabled"], reserveTokens: value["reserveTokens"] };
 }
 
 export async function loadFixture(
@@ -124,7 +124,7 @@ export async function executeFixtureTool(
 			undefined,
 			context,
 		]);
-		isError = isRecord(value) && value.isError === true;
+		isError = isRecord(value) && value["isError"] === true;
 	} catch (error) {
 		value = error;
 		throw error;

@@ -41,7 +41,31 @@ select = [
 	"ANN205",
 	"ANN206",
 ]
-ignore = ["E111", "E114", "E117", "W191", "E501", "S311", "S603", "S606", "S607"]
+ignore = ["W191", "E501", "S311", "S606", "S607"]
 
-[lint.per-file-ignores]
-"ARTIFACTS/controlled-comparison/harness/**/*.py" = ["T20"]
+[lint.flake8-annotations]
+mypy-init-return = true
+
+[lint.per-file-ignores] # CLI benchmark commands and their stdout-emitting subcommand helpers
+"ARTIFACTS/controlled-comparison/harness/c0.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0_grade.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0_tasks.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0audit.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0carried.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0crossed.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0curve.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0endcond.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0mech.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0mechsum.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0once.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0quitrate.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0rules.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0rulesum.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0sizes.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0stops.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0summary.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0table.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0void.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/cc.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/stoplabels.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/table.py" = ["T20"]

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { objectValue, readObject } from "./quality-settings.ts";
+import { readObject } from "./quality-settings.ts";
+import { isRecord } from "../src/core-contracts.ts";
 
 function assertNonEmptyEqual(actual: unknown, expected: unknown, message: string): void {
 	assert.ok(typeof expected === "string" && expected.length > 0 && actual === expected, message);
@@ -13,20 +14,20 @@ assert.ok(
 );
 const candidate = readObject(candidatePath);
 const qualification = readObject(qualificationPath);
-assert.ok(objectValue(candidate.hosts) && objectValue(candidate.hosts[flavor]));
-assert.ok(objectValue(qualification.package) && objectValue(qualification.host));
+assert.ok(isRecord(candidate["hosts"]) && isRecord(candidate["hosts"][flavor]));
+assert.ok(isRecord(qualification["package"]) && isRecord(qualification["host"]));
 
-assert.equal(qualification.result, "passed", "Host qualification did not pass");
+assert.equal(qualification["result"], "passed", "Host qualification did not pass");
 assertNonEmptyEqual(
-	qualification.source,
-	candidate.source,
+	qualification["source"],
+	candidate["source"],
 	"Host qualification used a different source",
 );
-assert.equal(qualification.sourceDirty, false, "Host qualification used a dirty source");
-assert.equal(qualification.flavor, flavor, "Host qualification used a different flavor");
+assert.equal(qualification["sourceDirty"], false, "Host qualification used a dirty source");
+assert.equal(qualification["flavor"], flavor, "Host qualification used a different flavor");
 for (const key of ["name", "version", "sha256"]) {
 	assertNonEmptyEqual(
-		qualification.package[key],
+		qualification["package"][key],
 		candidate[key],
 		`Qualified package differs: ${key}`,
 	);
@@ -39,8 +40,8 @@ for (const key of [
 	"runtimeGraphSha256",
 ]) {
 	assertNonEmptyEqual(
-		qualification.host[key],
-		candidate.hosts[flavor][key],
+		qualification["host"][key],
+		candidate["hosts"][flavor][key],
 		`Qualified host differs: ${key}`,
 	);
 }

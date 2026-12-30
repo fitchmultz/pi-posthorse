@@ -3,24 +3,29 @@ set -euo pipefail
 
 # Grade every 5-minute snapshot of the main runs of one model, several runs side by side.
 # usage: c0scoreall.sh MODEL_TAG PARALLEL [LABEL]     (run from ROOT; log: logs/c0score-MODEL_TAG.log)
+[ "$#" -ge 2 ] || { echo "Usage: c0scoreall.sh MODEL_TAG PARALLEL [LABEL]" >&2; exit 2; }
 tag="$1"; parallel="$2"; label="${3:-}"
 suffix="${label:+-$label}"
 mkdir -p logs
-jobs_file=$(mktemp)
+jobs_file=
 child=
 cleanup() {
+  trap - EXIT
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  rm -f -- "$jobs_file"
+  if [[ -n "$jobs_file" ]]; then
+    rm -f -- "$jobs_file"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
 
+jobs_file=$(mktemp)
 shopt -s nullglob
 runs=()
 for path in "c0runs/$tag"/*"$suffix"; do

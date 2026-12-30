@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
-import { unknownArray } from "../../src/contracts.ts";
+import { unknownArray } from "../../src/core-contracts.ts";
 import { createNotesRootResolver } from "../../src/note-store.ts";
 import { scanSourceEntries } from "../../src/note-provenance.ts";
 import { NOTES_BINDING, forkScope, resolveNoteScopes } from "../../src/note-scopes.ts";
@@ -305,19 +305,19 @@ await test("all three context hooks accept deep-frozen input, copy only edits an
 	const guide = requireValue(contextHandlers[2]);
 	assert.equal(await observe({ messages }, ctx), undefined);
 	assert.equal(await filter({ messages }, ctx), undefined);
-	const updated = requireValue(unknownArray(record(await guide({ messages }, ctx)).messages));
+	const updated = requireValue(unknownArray(record(await guide({ messages }, ctx))["messages"]));
 	assert.notEqual(updated, messages);
 	assert.notEqual(updated[0], messages[0]);
-	assert.equal(record(updated[0]).toolsAdded, messages[0]?.toolsAdded);
+	assert.equal(record(updated[0])["toolsAdded"], messages[0]?.toolsAdded);
 	assert.equal(updated[1], messages[1]);
-	const sections = record(record(updated[0]).sections);
+	const sections = record(record(updated[0])["sections"]);
 	const stale = {
 		role: "custom",
 		customType: "posthorse-reminder",
 		details: { windowId: "old" },
 	};
 	const withReminder = deepFreeze([...updated, stale]);
-	assert.deepEqual(record(await filter({ messages: withReminder }, ctx)).messages, updated);
+	assert.deepEqual(record(await filter({ messages: withReminder }, ctx))["messages"], updated);
 	const mixed = {
 		role: "system",
 		content: "",
@@ -327,14 +327,14 @@ await test("all three context hooks accept deep-frozen input, copy only edits an
 	const replay = {
 		role: "system",
 		content: "",
-		sections: { posthorse: sections.posthorse },
+		sections: { posthorse: sections["posthorse"] },
 		timestamp: 3,
 	};
 	const patches = deepFreeze([...updated, mixed, replay]);
-	const pruned = record(await guide({ messages: patches }, ctx)).messages;
+	const pruned = record(await guide({ messages: patches }, ctx))["messages"];
 	assert.deepEqual(pruned, [
 		...updated,
-		{ ...mixed, sections: { codemode: sections.codemode, extra: "keep" } },
+		{ ...mixed, sections: { codemode: sections["codemode"], extra: "keep" } },
 	]);
 	assert.ok(Array.isArray(pruned));
 	assert.equal(pruned[0], updated[0]);

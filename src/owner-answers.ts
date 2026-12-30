@@ -8,7 +8,7 @@ import {
 	type MessageLike,
 	type ProjectedEntry,
 	type ToolCallLike,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { contentText, toolCalls } from "./message-text.ts";
 
 type Details = Readonly<Record<string, unknown>>;
@@ -16,18 +16,18 @@ function answerPair(item: unknown): string | undefined {
 	if (!isRecord(item)) {
 		return undefined;
 	}
-	const selections = unknownArray(item.selectedOptions)?.filter(
+	const selections = unknownArray(item["selectedOptions"])?.filter(
 		(value): value is string => typeof value === "string" && value.trim() !== "",
 	);
 	const text =
 		selections !== undefined && selections.length > 0
 			? JSON.stringify(selections)
-			: presentText(item.answer)?.trim();
+			: presentText(item["answer"])?.trim();
 	if (text === undefined || text === "") {
 		return undefined;
 	}
 	const prompt =
-		typeof item.question === "string" ? presentText(item.question.trim()) : undefined;
+		typeof item["question"] === "string" ? presentText(item["question"].trim()) : undefined;
 	return `Owner answer: ${text}${prompt === undefined ? "" : `\nQuestion (context only): ${prompt}`}`;
 }
 function completedAnswer(
@@ -35,27 +35,27 @@ function completedAnswer(
 	pending?: Set<string>,
 	receipt?: { message: MessageLike; call: ToolCallLike },
 ): string | undefined {
-	if (details.dismissed === true) {
-		const id = presentText(details.id);
+	if (details["dismissed"] === true) {
+		const id = presentText(details["id"]);
 		if (id !== undefined) {
 			pending?.delete(id);
 		}
 		return undefined;
 	}
-	if (details.cancelled === true || details.timedOut === true) {
+	if (details["cancelled"] === true || details["timedOut"] === true) {
 		return undefined;
 	}
-	if (details.pending === true) {
-		const id = presentText(details.id);
+	if (details["pending"] === true) {
+		const id = presentText(details["id"]);
 		if (id !== undefined) {
 			pending?.add(id);
 		}
 		return undefined;
 	}
-	if (receipt !== undefined && details.answers === undefined) {
+	if (receipt !== undefined && details["answers"] === undefined) {
 		return blockingAnswer(receipt.message, receipt.call);
 	}
-	const pairs = (unknownArray(details.answers) ?? [])
+	const pairs = (unknownArray(details["answers"]) ?? [])
 		.map(answerPair)
 		.filter((pair) => pair !== undefined);
 	return presentText(pairs.join("\n"));
@@ -64,7 +64,7 @@ function completedAnswer(
 // A successful blocking tool can return just text. Never use this fallback on a delayed reply.
 function blockingAnswer(message: MessageLike, call: ToolCallLike): string | undefined {
 	const args = call.executionArguments ?? call.arguments;
-	if (isRecord(args) && args.delivery === "steer") {
+	if (isRecord(args) && args["delivery"] === "steer") {
 		return undefined;
 	}
 	return presentText(contentText(message.content).trim());
@@ -84,13 +84,13 @@ function nestedDetails(entry: EntryLike): Details | undefined {
 		entry.type !== "custom" ||
 		entry.customType !== NESTED_QUESTION_TYPE ||
 		!isRecord(data) ||
-		presentText(data.parentToolCallId) === undefined ||
-		presentText(data.toolCallId) === undefined ||
-		!isRecord(data.details)
+		presentText(data["parentToolCallId"]) === undefined ||
+		presentText(data["toolCallId"]) === undefined ||
+		!isRecord(data["details"])
 	) {
 		return undefined;
 	}
-	return data.details;
+	return data["details"];
 }
 function matchedDirectReceipt(
 	entry: EntryLike,
@@ -140,7 +140,7 @@ function dismissalId(data: unknown): string | undefined {
 	if (typeof data === "string") {
 		return presentText(data);
 	}
-	return isRecord(data) ? presentText(data.id) : undefined;
+	return isRecord(data) ? presentText(data["id"]) : undefined;
 }
 function takeCustomDismissal(entry: EntryLike, pending: Set<string>): boolean {
 	if (entry.type !== "custom" || entry.customType !== "fitch-kit-question-dismissal") {
@@ -157,13 +157,13 @@ function consumeDismissedReceipt(
 	calls: Map<string, ToolCallLike>,
 	pending: Set<string>,
 ): boolean {
-	if (receipt === undefined || receipt.details.dismissed !== true) {
+	if (receipt === undefined || receipt.details["dismissed"] !== true) {
 		return false;
 	}
 	if (receipt.kind === "direct") {
 		calls.delete(receipt.toolCallId);
 	}
-	const id = presentText(receipt.details.id);
+	const id = presentText(receipt.details["id"]);
 	if (id !== undefined) {
 		pending.delete(id);
 	}
@@ -193,11 +193,11 @@ function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined 
 		entry.customType !== "fitch-kit-question-reply" ||
 		entry.display !== true ||
 		!isRecord(details) ||
-		details.pending === true
+		details["pending"] === true
 	) {
 		return undefined;
 	}
-	const id = presentText(details.id);
+	const id = presentText(details["id"]);
 	return id !== undefined && pending.delete(id) ? details : undefined;
 }
 function recordCalls(

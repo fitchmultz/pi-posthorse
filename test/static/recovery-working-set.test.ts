@@ -9,7 +9,7 @@ import {
 	posthorseDetails,
 	type EntryLike,
 	type MessageLike,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 import { FILE_TARGET } from "../../src/core-tool-paths.ts";
 import {

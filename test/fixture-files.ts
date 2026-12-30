@@ -29,7 +29,7 @@ function isFileExistsError(error: unknown): boolean {
 }
 
 function fixtureEvidence(root: string): string | undefined {
-	const evidence = process.env.PI_COMPAT_EVIDENCE_DIR;
+	const evidence = process.env["PI_COMPAT_EVIDENCE_DIR"];
 	if (evidence === undefined || evidence === "") {
 		return undefined;
 	}

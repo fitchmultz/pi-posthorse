@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { noteReadHeader, type EntryLike, type MessageLike } from "../../src/contracts.ts";
+import { noteReadHeader, type EntryLike, type MessageLike } from "../../src/core-contracts.ts";
 import { FILE_TARGET } from "../../src/core-tool-paths.ts";
 import { sessionNoteTouches } from "../../src/note-evidence.ts";
 import { verifiedNoteOperations } from "../../src/note-tool-effects.ts";

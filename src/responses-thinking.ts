@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { Immutable } from "./contracts.ts";
+import type { Immutable } from "./core-contracts.ts";
 
 const RESPONSES_APIS = new Set([
 	"openai-responses",

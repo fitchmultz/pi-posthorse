@@ -344,7 +344,7 @@ for (const timing of ["between searches", "after commit before close", "at conne
 		await search("unchanged");
 		const db = new DatabaseSync(database);
 		t.after(() => db.close());
-		const ddl = db.prepare("SELECT sql FROM sqlite_schema WHERE name='headers'").get()?.sql;
+		const ddl = db.prepare("SELECT sql FROM sqlite_schema WHERE name='headers'").get()?.["sql"];
 		assert.ok(typeof ddl === "string");
 		const rebuild = () =>
 			db.exec(
@@ -373,9 +373,9 @@ for (const timing of ["between searches", "after commit before close", "at conne
 			pending?.close();
 		}
 		const count = db.prepare("SELECT count(*) AS n FROM headers");
-		assert.equal(count.get()?.n, 0);
+		assert.equal(count.get()?.["n"], 0);
 		await search("unchanged");
-		assert.equal(count.get()?.n, 1);
+		assert.equal(count.get()?.["n"], 1);
 	});
 }
 
@@ -464,13 +464,13 @@ await test("only project searches persist discovery; a new process skips every u
 	assert.ok(Number(replay.spawns) > 0);
 	const db = new DatabaseSync(database);
 	t.after(() => db.close());
-	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 3);
-	assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.["n"], 3);
+	assert.equal(db.prepare("PRAGMA journal_mode").get()?.["journal_mode"], "wal");
 	assert.deepEqual(
 		db
 			.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
 			.all()
-			.map((row) => row.name),
+			.map((row) => row["name"]),
 		["headers", "listings"],
 	);
 	if (process.platform !== "win32") {
@@ -483,8 +483,9 @@ await test("only project searches persist discovery; a new process skips every u
 	assert.equal(changed.discoveryOpens, 1);
 	assert.equal(changed.listings, 0);
 	assert.equal(
-		db.prepare("SELECT parent_session FROM headers WHERE header_id='other'").get()
-			?.parent_session,
+		db.prepare("SELECT parent_session FROM headers WHERE header_id='other'").get()?.[
+			"parent_session"
+		],
 		main,
 	);
 	const result = await search("shared-marker");
@@ -527,7 +528,7 @@ await test("removing a run tree prunes all descendants without deleting a simila
 		const paths = db
 			.prepare(query)
 			.all()
-			.map((row) => String(row.path));
+			.map((row) => String(row["path"]));
 		assert.equal(
 			paths.some((path) => path === removed || path.startsWith(removed + sep)),
 			false,
@@ -536,7 +537,7 @@ await test("removing a run tree prunes all descendants without deleting a simila
 	}
 	rmSync(join(kept, "root.jsonl"));
 	assert.equal((await search("shared-marker")).hits.length, 1);
-	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.["n"], 1);
 });
 
 await test("a fresh process replaces an obsolete schema and preserves the rebuilt discovery cache", async (t) => {
@@ -551,10 +552,10 @@ await test("a fresh process replaces an obsolete schema and preserves the rebuil
 		CREATE TABLE listings(path TEXT PRIMARY KEY);
 		PRAGMA user_version=0;`);
 	assert.deepEqual(cold("absent").result, JSON.parse(JSON.stringify(miss)));
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
-	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.["user_version"], ARCHIVE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.["n"], 1);
 	assert.equal(
-		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
+		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.["n"],
 		2,
 	);
 	assert.equal(cold("absent").discoveryOpens, 0);
@@ -574,15 +575,15 @@ await test("upgrading a v2 archive rescans a cached null header for a BOM-prefix
 		using db = new DatabaseSync(database);
 		db.exec("PRAGMA user_version=2;");
 		assert.equal(
-			db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.header_id,
+			db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.["header_id"],
 			null,
 		);
 	}
 	assert.equal((await search("shared-marker bom")).hits.length, 1);
 	using db = new DatabaseSync(database, { readOnly: true });
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.["user_version"], ARCHIVE_SCHEMA_VERSION);
 	assert.equal(
-		db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.header_id,
+		db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.["header_id"],
 		"bom",
 	);
 });
@@ -598,7 +599,7 @@ await test("a busy writer or corrupt database cannot hide a changed journal", as
 		db.exec("BEGIN IMMEDIATE");
 		writeFileSync(path, journal("new-marker"));
 		busy = cold("new-marker").result;
-		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "old");
+		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.["header_id"], "old");
 	} finally {
 		db.close();
 	}
@@ -609,8 +610,9 @@ await test("a busy writer or corrupt database cannot hide a changed journal", as
 	assert.deepEqual(busy, JSON.parse(JSON.stringify(live)));
 	using repaired = new DatabaseSync(database);
 	assert.equal(
-		repaired.prepare("SELECT header_id FROM headers WHERE name='archive.jsonl'").get()
-			?.header_id,
+		repaired.prepare("SELECT header_id FROM headers WHERE name='archive.jsonl'").get()?.[
+			"header_id"
+		],
 		"new-marker",
 	);
 });
@@ -630,7 +632,7 @@ await test("a corrupt archive is recreated on the same open and saves fresh rows
 		archive.close();
 	}
 	using db = new DatabaseSync(database, { readOnly: true });
-	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.["header_id"], "keep");
 });
 
 await test("a corrupt rollback-journal archive rebuilds after switching the same file to WAL", (t) => {
@@ -641,9 +643,11 @@ await test("a corrupt rollback-journal archive rebuilds after switching the same
 		db.exec(
 			"PRAGMA journal_mode=DELETE; CREATE TABLE headers(legacy); INSERT INTO headers VALUES ('old');",
 		);
-		assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+		assert.equal(db.prepare("PRAGMA journal_mode").get()?.["journal_mode"], "delete");
 		assert.equal(
-			db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='headers'").get()?.rootpage,
+			db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='headers'").get()?.[
+				"rootpage"
+			],
 			2,
 		);
 	}
@@ -663,8 +667,8 @@ await test("a corrupt rollback-journal archive rebuilds after switching the same
 		archive.close();
 	}
 	using db = new DatabaseSync(database, { readOnly: true });
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
-	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+	assert.equal(db.prepare("PRAGMA user_version").get()?.["user_version"], ARCHIVE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.["header_id"], "keep");
 });
 
 await test("corruption repair does not remove an archive replaced while the old database closes", (t) => {
@@ -692,8 +696,8 @@ await test("corruption repair does not remove an archive replaced while the old 
 		archive.close();
 	}
 	using db = new DatabaseSync(database, { readOnly: true });
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, FUTURE_SCHEMA_VERSION);
-	assert.equal(db.prepare("SELECT value FROM future").get()?.value, "keep");
+	assert.equal(db.prepare("PRAGMA user_version").get()?.["user_version"], FUTURE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT value FROM future").get()?.["value"], "keep");
 });
 
 for (const missing of ["tables", "columns"]) {
@@ -714,9 +718,9 @@ for (const missing of ["tables", "columns"]) {
 		writeFileSync(join(dir, "archive.jsonl"), journal("repaired"));
 		assert.equal((await search("repaired")).hits.length, 1);
 		using db = new DatabaseSync(database);
-		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "repaired");
+		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.["header_id"], "repaired");
 		assert.equal(
-			db.prepare("SELECT files FROM listings WHERE path=?").get(dir)?.files,
+			db.prepare("SELECT files FROM listings WHERE path=?").get(dir)?.["files"],
 			'["archive.jsonl"]',
 		);
 	});
@@ -731,8 +735,8 @@ await test("older clients leave newer archive schemas untouched", async (t) => {
 	);
 	writeFileSync(join(dir, "archive.jsonl"), journal("future"));
 	assert.equal((await search("future")).hits.length, 1);
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, FUTURE_SCHEMA_VERSION);
-	assert.equal(db.prepare("SELECT future FROM headers").get()?.future, "keep");
+	assert.equal(db.prepare("PRAGMA user_version").get()?.["user_version"], FUTURE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT future FROM headers").get()?.["future"], "keep");
 });
 
 await test("invalid listing JSON is repaired without discarding sibling header writes", async (t) => {
@@ -752,7 +756,7 @@ await test("invalid listing JSON is repaired without discarding sibling header w
 		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
 		await archive.persist();
 		assert.deepEqual(archive.listing(dir, info), { dirs: [], files: [file] });
-		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.["header_id"], "keep");
 	} finally {
 		archive.close();
 	}
@@ -773,7 +777,7 @@ await test("archive commit explicitly rolls back a failed write batch", async (t
 		const exec = t.mock.method(DatabaseSync.prototype, "exec");
 		await archive.persist();
 		assert.ok(exec.mock.calls.some(({ arguments: [sql] }) => sql === "ROLLBACK"));
-		assert.equal(db.prepare("SELECT COUNT(*) AS count FROM headers").get()?.count, 0);
+		assert.equal(db.prepare("SELECT COUNT(*) AS count FROM headers").get()?.["count"], 0);
 	} finally {
 		archive.close();
 	}
@@ -804,7 +808,7 @@ await test("warm directory listings use normalized paths and repopulate a recrea
 			recreated.close();
 		}
 		using db = new DatabaseSync(database, { readOnly: true });
-		assert.equal(db.prepare("SELECT path FROM listings").get()?.path, dir);
+		assert.equal(db.prepare("SELECT path FROM listings").get()?.["path"], dir);
 	} finally {
 		archive.close();
 		readdir.mock.restore();
@@ -860,8 +864,8 @@ await test("a persisted listing is visible on the same cache and later pruning r
 	archive.close();
 	const db = new DatabaseSync(join(root, "cache", "posthorse", `${hash("sha256", root)}.sqlite`));
 	t.after(() => db.close());
-	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 0);
-	assert.equal(db.prepare("SELECT count(*) AS n FROM listings").get()?.n, 1);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.["n"], 0);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM listings").get()?.["n"], 1);
 });
 
 await test("point lookups validate individual rows and saveListing prunes only its path", (t) => {
@@ -931,19 +935,19 @@ await test("point lookups validate individual rows and saveListing prunes only i
 	const headers = db
 		.prepare("SELECT dir, name FROM headers")
 		.all()
-		.map((row) => join(String(row.dir), String(row.name)))
+		.map((row) => join(String(row["dir"]), String(row["name"])))
 		.sort();
 	const listings = db
 		.prepare("SELECT path FROM listings")
 		.all()
-		.map((row) => String(row.path))
+		.map((row) => String(row["path"]))
 		.sort();
 	assert.deepEqual(headers, [keptListing]);
 	assert.deepEqual(listings, [dir, kept].sort());
 	const updated = db.prepare("SELECT dirs, files FROM listings WHERE path=?").get(dir);
 	assert.ok(updated);
-	assert.equal(updated.dirs, JSON.stringify(["kept"]));
-	assert.equal(updated.files, JSON.stringify(["new.jsonl"]));
+	assert.equal(updated["dirs"], JSON.stringify(["kept"]));
+	assert.equal(updated["files"], JSON.stringify(["new.jsonl"]));
 });
 
 await test("concurrent ArchiveCache writers prune newly committed subtrees under BEGIN IMMEDIATE", (t) => {
@@ -982,12 +986,12 @@ await test("concurrent ArchiveCache writers prune newly committed subtrees under
 
 	const db = new DatabaseSync(archiveDatabasePath(root, root));
 	t.after(() => db.close());
-	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 0);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.["n"], 0);
 	assert.deepEqual(
 		db
 			.prepare("SELECT path FROM listings")
 			.all()
-			.map((row) => String(row.path)),
+			.map((row) => String(row["path"])),
 		[dir],
 	);
 });

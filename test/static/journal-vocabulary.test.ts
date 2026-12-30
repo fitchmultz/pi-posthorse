@@ -13,7 +13,7 @@ import {
 	noteWriteReceipt,
 	notesDirectoryHeader,
 	posthorseDetails,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { classifyBoundary } from "../../src/boundary.ts";
 import { extractNotesResultTarget, notesDirectoryOf } from "../../src/recovery-note-touches.ts";
 import { journalRetainedIds } from "../../src/retained-tail.ts";

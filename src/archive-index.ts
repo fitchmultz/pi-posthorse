@@ -1,7 +1,7 @@
 import { open, type FileHandle } from "node:fs/promises";
 import { MAX_INDEX_ROWS, type ArchiveOffsets } from "./archive-filter.ts";
 import { matchesStat, StatCache } from "./bounded-cache.ts";
-import type { EntryLike, WindowedEntry } from "./contracts.ts";
+import type { EntryLike, WindowedEntry } from "./core-contracts.ts";
 import { toWindowedEntry, windowProjection, type HistoryState } from "./history-entries.ts";
 import { RECOVERY_TOOLS } from "./message-text.ts";
 import { pathComparisonKey } from "./paths.ts";
@@ -12,7 +12,7 @@ import {
 	SessionFileChanged,
 	withoutJournalBom,
 } from "./session-lines.ts";
-import { isIgnorableDiscoveryError } from "./session-project-scope.ts";
+import { isIgnorableDiscoveryError } from "./session-discovery.ts";
 
 const BLOCK = 1024 * 1024;
 const HEAD = 512;

@@ -3,7 +3,8 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { objectValue, readObject } from "../scripts/quality-settings.ts";
+import { readObject } from "../scripts/quality-settings.ts";
+import { isRecord } from "../src/core-contracts.ts";
 import { parseDocument } from "yaml";
 
 export const repository = resolve(import.meta.dirname, "..");
@@ -44,11 +45,11 @@ export function fixture(options: FixtureOptions): {
 		writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));
 		writeFileSync(join(root, ".gitignore"), "node_modules/\n/dist/\n");
 		const compiler = readObject(join(repository, "tsconfig.json"));
-		assert.ok(objectValue(compiler.compilerOptions));
+		assert.ok(isRecord(compiler["compilerOptions"]));
 		writeFileSync(
 			join(root, "tsconfig.json"),
 			JSON.stringify({
-				compilerOptions: { ...compiler.compilerOptions, ...options.compiler },
+				compilerOptions: { ...compiler["compilerOptions"], ...options.compiler },
 				include: [
 					"**/*.ts",
 					"**/*.tsx",

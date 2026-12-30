@@ -65,7 +65,7 @@ export async function prepare(options = {}) {
 	/** @type {EsbuildApi | undefined} */
 	let esbuild;
 	try {
-		const cli = process.env.npm_execpath;
+		const cli = process.env["npm_execpath"];
 		const useCli = cli !== undefined && cli !== "";
 		execFileSync(
 			useCli ? process.execPath : "npm",

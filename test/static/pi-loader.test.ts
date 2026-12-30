@@ -22,9 +22,9 @@ const INSTALLED_VERSION = INSTALLED_MANIFEST.version;
 
 function runLoaderSubprocess(overrides: Readonly<Record<string, string | undefined>>) {
 	const env: NodeJS.ProcessEnv = { ...process.env };
-	delete env.PI_HOST_INDEX;
-	delete env.PI_COMPAT_EXPECTED_PACKAGE_DIR;
-	delete env.PI_COMPAT_EXPECTED_VERSION;
+	delete env["PI_HOST_INDEX"];
+	delete env["PI_COMPAT_EXPECTED_PACKAGE_DIR"];
+	delete env["PI_COMPAT_EXPECTED_VERSION"];
 	for (const [key, value] of Object.entries(overrides)) {
 		if (value === undefined) {
 			delete env[key];

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import * as sdk from "@earendil-works/pi-coding-agent";
-import { MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/contracts.ts";
+import { MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/core-contracts.ts";
 import { isReplyParser } from "../../src/host.ts";
 import { replyContent } from "../../src/message-text.ts";
 import {

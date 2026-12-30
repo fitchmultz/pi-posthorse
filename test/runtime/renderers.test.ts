@@ -136,10 +136,10 @@ function context(cwd: string, branch: readonly unknown[] = []) {
 			getSessionId: () => manager.getSessionId(),
 			getLeafId: () => {
 				const leaf = branch.at(-1);
-				const id = leaf === undefined ? undefined : record(leaf).id;
+				const id = leaf === undefined ? undefined : record(leaf)["id"];
 				return typeof id === "string" ? id : null;
 			},
-			getEntry: (id: string) => branch.find((entry) => record(entry).id === id),
+			getEntry: (id: string) => branch.find((entry) => record(entry)["id"] === id),
 			getEntries: () => branch,
 			getSessionFile: (): string | undefined => undefined,
 			buildSessionProjection: () => ({ entries: [], messages: [] }),

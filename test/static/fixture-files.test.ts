@@ -20,14 +20,14 @@ import { fixtureResult } from "../results.ts";
 
 await test("retainFile and retainSession isolate matching basenames, disambiguate repeated phases, and write snapshot fallbacks", (t) => {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-evidence-test-")));
-	const previousEvidence = process.env.PI_COMPAT_EVIDENCE_DIR;
+	const previousEvidence = process.env["PI_COMPAT_EVIDENCE_DIR"];
 	const evidenceDir = join(dir, "evidence");
-	process.env.PI_COMPAT_EVIDENCE_DIR = evidenceDir;
+	process.env["PI_COMPAT_EVIDENCE_DIR"] = evidenceDir;
 	t.after(() => {
 		if (previousEvidence === undefined) {
-			delete process.env.PI_COMPAT_EVIDENCE_DIR;
+			delete process.env["PI_COMPAT_EVIDENCE_DIR"];
 		} else {
-			process.env.PI_COMPAT_EVIDENCE_DIR = previousEvidence;
+			process.env["PI_COMPAT_EVIDENCE_DIR"] = previousEvidence;
 		}
 		rmSync(dir, { recursive: true, force: true });
 	});
@@ -283,8 +283,8 @@ await test("explicit call ids match turn_end verbatim and auto-generated ids are
 			context,
 		),
 	);
-	assert.ok(Array.isArray(drafts.entries));
-	assert.equal(record(drafts.entries[0]).summary, "first explicit id");
+	assert.ok(Array.isArray(drafts["entries"]));
+	assert.equal(record(drafts["entries"][0])["summary"], "first explicit id");
 });
 
 await test("indexedBranch preserves explicit null parentId on non-root entries", () => {
@@ -325,14 +325,14 @@ await test("fixtureResult requires mimeType on image content blocks", () => {
 });
 
 await test("isolateAgentDir restores PI_CODING_AGENT_DIR in LIFO order for nested calls", async (t) => {
-	const original = process.env.PI_CODING_AGENT_DIR;
+	const original = process.env["PI_CODING_AGENT_DIR"];
 	await t.test("nested isolateAgentDir calls unwind in reverse order", (nested) => {
 		isolateAgentDir(nested, "/tmp/posthorse-agent-outer");
-		assert.equal(process.env.PI_CODING_AGENT_DIR, "/tmp/posthorse-agent-outer");
+		assert.equal(process.env["PI_CODING_AGENT_DIR"], "/tmp/posthorse-agent-outer");
 		isolateAgentDir(nested, "/tmp/posthorse-agent-inner");
-		assert.equal(process.env.PI_CODING_AGENT_DIR, "/tmp/posthorse-agent-inner");
+		assert.equal(process.env["PI_CODING_AGENT_DIR"], "/tmp/posthorse-agent-inner");
 	});
-	assert.equal(process.env.PI_CODING_AGENT_DIR, original);
+	assert.equal(process.env["PI_CODING_AGENT_DIR"], original);
 });
 
 await test("runFixtureGit and gitFixtureEnv isolate fixture repos from host global Git config and GIT_* overrides", (t) => {
@@ -387,17 +387,17 @@ await test("runFixtureGit and gitFixtureEnv isolate fixture repos from host glob
 		GIT_ALTERNATE_OBJECT_DIRECTORIES: "/nonexistent-alt",
 		GIT_TEMPLATE_DIR: "/nonexistent-templates",
 	});
-	assert.equal(isolatedEnv.GIT_CONFIG_GLOBAL, "/dev/null");
-	assert.equal(isolatedEnv.GIT_CONFIG_NOSYSTEM, "1");
+	assert.equal(isolatedEnv["GIT_CONFIG_GLOBAL"], "/dev/null");
+	assert.equal(isolatedEnv["GIT_CONFIG_NOSYSTEM"], "1");
 	for (const key of envKeys.slice(1)) {
 		assert.equal(isolatedEnv[key], undefined, `${key} must be stripped from fixture git env`);
 	}
 
-	process.env.GIT_CONFIG_GLOBAL = hostileConfig;
-	process.env.GIT_CONFIG_COUNT = "1";
-	process.env.GIT_CONFIG_KEY_0 = "core.hooksPath";
-	process.env.GIT_CONFIG_VALUE_0 = "/nonexistent-hooks";
-	process.env.GIT_DIR = "/nonexistent-git-dir";
+	process.env["GIT_CONFIG_GLOBAL"] = hostileConfig;
+	process.env["GIT_CONFIG_COUNT"] = "1";
+	process.env["GIT_CONFIG_KEY_0"] = "core.hooksPath";
+	process.env["GIT_CONFIG_VALUE_0"] = "/nonexistent-hooks";
+	process.env["GIT_DIR"] = "/nonexistent-git-dir";
 	const repo = join(dir, "repo");
 	mkdirSync(repo);
 	runFixtureGit(["init", "-q"], { cwd: repo });

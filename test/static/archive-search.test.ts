@@ -16,7 +16,7 @@ import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
 import { commandGroups, MAX_INDEX_ROWS, ripgrepFilter } from "../../src/archive-filter.ts";
 import { searchIndexed } from "../../src/archive-index.ts";
-import type { HistoryHit, ProjectedEntry } from "../../src/contracts.ts";
+import type { HistoryHit, ProjectedEntry } from "../../src/core-contracts.ts";
 import { cursorFor } from "../../src/history-cursor.ts";
 import { historyHit } from "../../src/history-entries.ts";
 import { searchPage } from "../../src/history-pages.ts";

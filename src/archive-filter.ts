@@ -4,10 +4,10 @@ import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import { resolveAgentDir } from "./host.ts";
 import { StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
-import { isRecord } from "./contracts.ts";
+import { isRecord } from "./core-contracts.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, ripgrepArgumentBudget, ripgrepBinaryName } from "./paths.ts";
-import type { SessionFile } from "./session-project-scope.ts";
+import type { SessionFile } from "./archive-types.ts";
 
 const ARGUMENT_BUDGET = ripgrepArgumentBudget();
 // Linux MAX_ARG_STRLEN is 32 pages (128 KiB on 4 KiB-page hosts), including the NUL.
@@ -130,7 +130,7 @@ function offsetReader(
 				return stdout === "" ? undefined : lineOffsets(stdout, paths);
 			} catch (error) {
 				signal?.throwIfAborted();
-				const code = isRecord(error) ? error.code : undefined;
+				const code = isRecord(error) ? error["code"] : undefined;
 				if (code === 1) {
 					return lineOffsets("", paths);
 				}

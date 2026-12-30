@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
-import { isRecord, type PolicyContext } from "./contracts.ts";
+import { isRecord } from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { tokenEstimates } from "./host.ts";
 import { journalMedia } from "./message-text.ts";
 import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
@@ -65,7 +66,7 @@ function modalityTokens({ usage }: Assistant): number | undefined {
 	if (!isRecord(counts)) {
 		return undefined;
 	}
-	return [counts.image, counts.audio, counts.video, counts.document].reduce<number>(
+	return [counts["image"], counts["audio"], counts["video"], counts["document"]].reduce<number>(
 		(sum, value) => sum + Math.max(0, finiteTokens(value)),
 		0,
 	);
@@ -217,7 +218,7 @@ function resetsUsage(type: string, afterInput: boolean): boolean {
 	);
 }
 function validContent(message: AgentMessage): AgentMessage {
-	const invalid = (part: unknown) => !isRecord(part) || typeof part.type !== "string";
+	const invalid = (part: unknown) => !isRecord(part) || typeof part["type"] !== "string";
 	if (message.role === "assistant") {
 		if (!Array.isArray(message.content)) {
 			return { ...message, content: [] };

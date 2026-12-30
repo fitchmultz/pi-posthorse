@@ -36,7 +36,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { createPosthorse } from "../index.ts";
-import { isRecord, REMINDER_TYPE } from "../src/contracts.ts";
+import { isRecord, REMINDER_TYPE } from "../src/core-contracts.ts";
 import { textOf as plainTextOf } from "../src/ui/text.ts";
 import { retainFile, retainSession } from "./fixture-files.ts";
 import {
@@ -57,7 +57,7 @@ export const FIXTURE_PNG: ImageContent = {
 
 /** Transcript assertions read text blocks without treating tool calls or images as text. */
 export function textOf(message: unknown): string {
-	return plainTextOf(isRecord(message) ? message.content : message);
+	return plainTextOf(isRecord(message) ? message["content"] : message);
 }
 
 export function messageEntry(
@@ -73,7 +73,7 @@ export function posthorseBoundaries(
 	return manager
 		.getBranch()
 		.filter((entry) => entry.type === "compaction")
-		.filter((entry) => isRecord(entry.details) && entry.details.posthorse === 1);
+		.filter((entry) => isRecord(entry.details) && entry.details["posthorse"] === 1);
 }
 
 export function reminderEntries(
@@ -464,7 +464,7 @@ export function requireForkCapability(
 		return true;
 	}
 	assert.notEqual(
-		process.env.PI_COMPAT_HOST,
+		process.env["PI_COMPAT_HOST"],
 		"fork",
 		`The maintained fork must expose ${feature}.`,
 	);

@@ -108,6 +108,7 @@ function configurationFixture() {
 							if: "steps.controls-scope.outputs.controls-required == 'true'",
 							run: "bash scripts/release-quality-controls.sh",
 						},
+						{ run: "npm run check:audit" },
 					],
 				},
 			},
@@ -115,16 +116,19 @@ function configurationFixture() {
 		"package.json": {
 			version: "1.0.0",
 			devDependencies: {
+				"@earendil-works/pi-agent-core": "1.4.0",
 				"@earendil-works/pi-ai": "1.4.0",
 				"@earendil-works/pi-coding-agent": "1.4.0",
 				"@earendil-works/pi-tui": "1.4.0",
 			},
 			peerDependencies: {
+				"@earendil-works/pi-agent-core": "*",
 				"@earendil-works/pi-ai": "*",
 				"@earendil-works/pi-coding-agent": "*",
 				"@earendil-works/pi-tui": "*",
 			},
 			peerDependenciesMeta: {
+				"@earendil-works/pi-agent-core": { optional: true },
 				"@earendil-works/pi-ai": { optional: true },
 				"@earendil-works/pi-coding-agent": { optional: true },
 				"@earendil-works/pi-tui": { optional: true },
@@ -152,7 +156,7 @@ await test("configuration policy accepts coherent @main refs and a future suppor
 			"0.3.1",
 		);
 		assert.deepEqual(checkConfiguration(project.root), []);
-		for (const name of ["pi-ai", "pi-coding-agent", "pi-tui"]) {
+		for (const name of ["pi-agent-core", "pi-ai", "pi-coding-agent", "pi-tui"]) {
 			change(
 				project.root,
 				"package.json",
@@ -537,6 +541,23 @@ await test("configuration policy validates workflow pinning, release qualificati
 			const problems = checkConfiguration(project.root);
 			assert.equal(problems.length, 1, problems.join("\n"));
 			assert.match(problems[0] ?? "", /40-hex commit SHA/u);
+		} finally {
+			project.dispose();
+		}
+	});
+
+	await t.test("release qualification must audit dependencies unconditionally", () => {
+		const project = configurationFixture();
+		try {
+			const step = ["jobs", "quality", "steps", 4];
+			change(project.root, QUALIFICATION, [...step, "if"], "${{ false }}");
+			assert.deepEqual(checkConfiguration(project.root), [
+				`${QUALIFICATION}: npm run check:audit must run unconditionally without an if guard`,
+			]);
+			change(project.root, QUALIFICATION, step, { run: "echo 'npm run check:audit'" });
+			assert.deepEqual(checkConfiguration(project.root), [
+				`${QUALIFICATION}: must retain a step running npm run check:audit`,
+			]);
 		} finally {
 			project.dispose();
 		}
