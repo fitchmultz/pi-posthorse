@@ -109,9 +109,10 @@ function reminderEntryText(entry: EntryRecord, edit: ContextEdit | undefined): s
 	return text !== undefined && text.trim() !== "" ? text : POSTHORSE_SOFT_REMINDER_TEXT;
 }
 
-export type PendingReminderScan =
-	| { readonly pending: true; readonly text: string; readonly fallbackTip?: EntryRecord }
-	| { readonly pending: false; readonly tipEntry: EntryRecord | undefined };
+export type PendingReminderScan = { readonly tipEntry: EntryRecord | undefined } & (
+	| { readonly pending: true; readonly source: "entry" | "key"; readonly text: string }
+	| { readonly pending: false }
+);
 
 export async function pendingSoftReminderText(
 	api: HookApi,
@@ -144,7 +145,7 @@ export async function pendingSoftReminderText(
 				if (text !== undefined) {
 					return sawCompletedAssistant
 						? { pending: false, tipEntry }
-						: { pending: true, text };
+						: { pending: true, source: "entry", text, tipEntry };
 				}
 				sawEditedReminder = true;
 			}
@@ -158,22 +159,33 @@ export async function pendingSoftReminderText(
 				? { pending: false, tipEntry }
 				: {
 						pending: true,
+						source: "key",
 						text: POSTHORSE_SOFT_REMINDER_TEXT,
-						...(tipEntry === undefined ? {} : { fallbackTip: tipEntry }),
+						tipEntry,
 					};
 		}
 		cursor = page.next;
 	}
 }
 
-export type ConsumedReminderState = {
-	readonly key: string;
+type ConsumedReminderScan = {
 	readonly requestHeadTag: string;
 	readonly lastScanned: EntryCheckpoint;
 };
 
+export type ConsumedReminderState = {
+	readonly key: string;
+	readonly fallbackDelivered: boolean;
+	readonly consumed: ConsumedReminderScan | undefined;
+};
+
 export function reminderStateWeight(state: ConsumedReminderState): number {
-	return state.key.length + state.requestHeadTag.length + state.lastScanned.kind.length + 32;
+	return (
+		state.key.length +
+		(state.consumed?.requestHeadTag.length ?? 0) +
+		(state.consumed?.lastScanned.kind.length ?? 0) +
+		32
+	);
 }
 
 type ReminderComposition = {
@@ -246,12 +258,11 @@ function isSoftReminderDeliverable(
 
 async function consumedReminderTip(
 	api: HookApi,
-	consumed: ConsumedReminderState | undefined,
-	key: string,
+	consumed: ConsumedReminderScan | undefined,
 	reqHeadTag: string,
 	context: PosthorseContext,
 ): Promise<EntryCheckpoint | undefined> {
-	if (consumed === undefined || consumed.key !== key || consumed.requestHeadTag !== reqHeadTag) {
+	if (consumed === undefined || consumed.requestHeadTag !== reqHeadTag) {
 		return undefined;
 	}
 	const delta = await scanEntriesDeltaSince(
@@ -264,6 +275,74 @@ async function consumedReminderTip(
 		context,
 	);
 	return delta.kind === "unchanged" ? delta.tip : undefined;
+}
+
+type ReminderLookup = {
+	readonly convKey: string | undefined;
+	readonly key: string;
+	readonly reqHeadTag: string;
+};
+
+function scannedReminderText(
+	scan: PendingReminderScan,
+	alreadyDelivered: boolean,
+	consumedReminders: BoundedCache<string, ConsumedReminderState>,
+	{ convKey, key, reqHeadTag }: ReminderLookup,
+): string | undefined {
+	const fallback = scan.pending && scan.source === "key";
+	if (convKey !== undefined) {
+		// Edits can change the scan result, but they cannot undo a delivered key-only cue.
+		const tip = !scan.pending || fallback ? scan.tipEntry : undefined;
+		const fallbackDelivered = alreadyDelivered || fallback;
+		if (tip === undefined && !fallbackDelivered) {
+			consumedReminders.delete(convKey);
+		} else {
+			consumedReminders.set(convKey, {
+				key,
+				fallbackDelivered,
+				consumed:
+					tip === undefined
+						? undefined
+						: {
+								requestHeadTag: reqHeadTag,
+								lastScanned: entryCheckpoint(tip),
+							},
+			});
+		}
+	}
+	return scan.pending && !(fallback && alreadyDelivered) ? scan.text : undefined;
+}
+
+async function loadReminderText(
+	api: HookApi,
+	consumedReminders: BoundedCache<string, ConsumedReminderState>,
+	lookup: ReminderLookup,
+	loadComposition: () => Promise<ReminderComposition | undefined>,
+	context: PosthorseContext,
+): Promise<string | undefined> {
+	const { convKey, key, reqHeadTag } = lookup;
+	const cached = convKey === undefined ? undefined : consumedReminders.get(convKey);
+	const previous = cached?.key === key ? cached : undefined;
+	if (convKey !== undefined && previous !== undefined) {
+		const tip = await consumedReminderTip(api, previous.consumed, reqHeadTag, context);
+		if (tip !== undefined) {
+			consumedReminders.set(convKey, {
+				...previous,
+				consumed: { requestHeadTag: reqHeadTag, lastScanned: tip },
+			});
+			return undefined;
+		}
+	}
+	if (!isSoftReminderDeliverable(key, await loadComposition())) {
+		return undefined;
+	}
+	const scan = await pendingSoftReminderText(api, context);
+	return scannedReminderText(
+		scan,
+		previous?.fallbackDelivered === true,
+		consumedReminders,
+		lookup,
+	);
 }
 
 export async function attachSoftReminder(
@@ -286,50 +365,21 @@ export async function attachSoftReminder(
 	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
 		return messages;
 	}
-	const convKey = await loaders.loadConvKey();
-	const reqHeadTag = requestHeadTag(messages);
-	if (convKey !== undefined) {
-		const tip = await consumedReminderTip(
-			api,
-			consumedReminders.get(convKey),
-			key,
-			reqHeadTag,
-			context,
-		);
-		if (tip !== undefined) {
-			consumedReminders.set(convKey, {
-				key,
-				requestHeadTag: reqHeadTag,
-				lastScanned: tip,
-			});
-			return messages;
-		}
-	}
-	if (!isSoftReminderDeliverable(key, await loaders.loadComposition())) {
-		return messages;
-	}
-	const scan = await pendingSoftReminderText(api, context);
-	if (convKey !== undefined) {
-		// A host with only a key needs a checkpoint to avoid repeating delivery in each tool round.
-		const tip = scan.pending ? scan.fallbackTip : scan.tipEntry;
-		if (tip === undefined) {
-			consumedReminders.delete(convKey);
-		} else {
-			consumedReminders.set(convKey, {
-				key,
-				requestHeadTag: reqHeadTag,
-				lastScanned: entryCheckpoint(tip),
-			});
-		}
-	}
-	if (!scan.pending) {
+	const text = await loadReminderText(
+		api,
+		consumedReminders,
+		{ convKey: await loaders.loadConvKey(), key, reqHeadTag: requestHeadTag(messages) },
+		loaders.loadComposition,
+		context,
+	);
+	if (text === undefined) {
 		return messages;
 	}
 	return [
 		...messages,
 		{
 			role: "user",
-			content: [{ type: "text", text: scan.text }],
+			content: [{ type: "text", text }],
 			timestamp: api.now(),
 		},
 	];

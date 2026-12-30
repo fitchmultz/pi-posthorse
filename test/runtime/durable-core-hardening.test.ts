@@ -250,12 +250,34 @@ if (peerSkipReason !== undefined) {
 			assert.match(JSON.stringify(await request(initialRequest, api)), /routine|task note/iu);
 			for (let round = 0; round < 2; round++) {
 				const result = toolResult("r", "received");
+				const replacement = toolResult("r", "edited result");
 				await root.commit(async (tx) => {
 					await tx.appendEntry(root.id, { kind: "pi.assistant", model: [tools] });
-					await tx.appendEntry(root.id, { kind: "pi.toolResult", model: [result] });
+					const entry = await tx.appendEntry(root.id, {
+						kind: "pi.toolResult",
+						model: [result],
+					});
+					await tx.appendEntry(root.id, {
+						kind: "test.edit",
+						edits: [{ target: entry.id, action: "replace", messages: [replacement] }],
+					});
 				}, ctx);
-				assert.equal(await request([...initialRequest, tools, result], api), undefined);
+				assert.equal(
+					await request([...initialRequest, tools, replacement], api),
+					undefined,
+				);
 			}
+			await root.commit(
+				(tx) =>
+					tx.appendEntry(root.id, {
+						kind: POSTHORSE_REMINDER_ENTRY_KIND,
+						data: { text: "explicit reminder" },
+					}),
+				ctx,
+			);
+			assert.deepEqual((await request(initialRequest, api))?.messages.at(-1)?.content, [
+				{ type: "text", text: "explicit reminder" },
+			]);
 		});
 	});
 
@@ -741,7 +763,8 @@ if (peerSkipReason !== undefined) {
 				"handoff (callable via tool scripts)",
 			],
 		] as const) {
-			const text = (await render.render(input, ctx)) ?? "";
+			const text: unknown = await render.render(input, ctx);
+			assert.ok(typeof text === "string");
 			assert.ok(text.includes(`${expected} is only when the person asks`), text);
 			assert.match(text, /Task notes/u);
 			assert.doesNotMatch(text, /History:|One routine task-note update reminder/u);
