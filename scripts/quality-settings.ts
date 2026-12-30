@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import { isRecord as objectValue } from "../src/contracts.ts";
 
 type Configuration = Readonly<Record<string, unknown>>;
@@ -78,24 +78,171 @@ export function testProfileFiles(lint: Configuration): readonly string[] {
 	return tests.files.filter((entry): entry is string => typeof entry === "string");
 }
 
-function lintGateProblems(lint: Configuration): string[] {
+const requiredLintOptions = {
+	typeAware: true,
+	denyWarnings: true,
+	// --print-config normalizes the config file's "error" severity to "deny".
+	reportUnusedDisableDirectives: "deny",
+	respectEslintDisableDirectives: false,
+} as const;
+
+const requiredCategories = ["correctness", "suspicious", "perf"] as const;
+
+const requiredRules = [
+	"eqeqeq",
+	"no-debugger",
+	"no-var",
+	"prefer-const",
+	"typescript/no-explicit-any",
+	"typescript/no-floating-promises",
+	"typescript/no-misused-promises",
+	"typescript/no-non-null-assertion",
+	"typescript/strict-boolean-expressions",
+	"promise/catch-or-return",
+	"promise/always-return",
+	"complexity",
+	"max-depth",
+	"max-params",
+	"max-lines",
+] as const;
+
+function ruleSeverity(entry: unknown): string | undefined {
+	if (typeof entry === "string") {
+		return entry;
+	}
+	if (Array.isArray(entry) && typeof entry[0] === "string") {
+		return entry[0];
+	}
+	return undefined;
+}
+
+function expandSimpleBraces(pattern: string): readonly string[] | undefined {
+	const open = pattern.indexOf("{");
+	if (open === -1) {
+		return pattern.includes("}") ? undefined : [pattern];
+	}
+	const close = pattern.indexOf("}", open);
+	if (close === -1 || pattern.slice(open + 1, close).includes("{")) {
+		return undefined;
+	}
+	const prefix = pattern.slice(0, open);
+	const suffix = pattern.slice(close + 1);
+	const results: string[] = [];
+	for (const part of pattern.slice(open + 1, close).split(",")) {
+		const expanded = expandSimpleBraces(`${prefix}${part}${suffix}`);
+		if (expanded === undefined) {
+			return undefined;
+		}
+		results.push(...expanded);
+	}
+	return results;
+}
+
+function isPlainNonProductionGlob(flat: string): boolean {
+	if (flat.includes("..") || flat.includes("{") || flat.includes("}") || flat.includes("!")) {
+		return false;
+	}
+	return (
+		flat.startsWith("test/") ||
+		/\.d\.[cm]?ts$/u.test(flat) ||
+		/(?:^|\/)__tests__\//u.test(flat) ||
+		/(?:^|\/)[^/]*\.(?:test|spec)(?:-d)?\.[cm]?[jt]sx?$/u.test(flat)
+	);
+}
+
+function isOwnedNonProductionGlob(pattern: string): boolean {
+	const expanded = expandSimpleBraces(pattern);
+	return (
+		expanded !== undefined && expanded.length > 0 && expanded.every(isPlainNonProductionGlob)
+	);
+}
+
+function overrideOptionsProblems(options: unknown, prefix: string): string[] {
+	if (!objectValue(options)) {
+		return [];
+	}
+	return Object.entries(requiredLintOptions).flatMap(([key, value]) =>
+		Object.hasOwn(options, key) && options[key] !== value
+			? [`${prefix}.options.${key} must not weaken production source`]
+			: [],
+	);
+}
+
+function overrideCategoriesProblems(categories: unknown, prefix: string): string[] {
+	if (!objectValue(categories)) {
+		return [];
+	}
+	return Object.entries(categories).flatMap(([key, value]) =>
+		value === "allow" || value === "warn"
+			? [`${prefix}.categories.${key} must not weaken production source`]
+			: [],
+	);
+}
+
+function overrideRulesProblems(rules: unknown, prefix: string): string[] {
+	if (!objectValue(rules)) {
+		return [];
+	}
+	return Object.entries(rules).flatMap(([rule, entry]) => {
+		const severity = ruleSeverity(entry);
+		return severity === "allow" || severity === "warn"
+			? [`${prefix}.rules.${rule} must not weaken production source`]
+			: [];
+	});
+}
+
+function overrideProblems(
+	override: unknown,
+	index: number,
+	productionFiles: readonly string[],
+): string[] {
+	if (!objectValue(override)) {
+		return [];
+	}
+	const files = Array.isArray(override.files)
+		? override.files.filter((entry): entry is string => typeof entry === "string")
+		: [];
+	const matchesProduction = productionFiles.some((file) =>
+		files.some((pattern) => posix.matchesGlob(file, pattern)),
+	);
+	if (files.length > 0 && files.every(isOwnedNonProductionGlob) && !matchesProduction) {
+		return [];
+	}
+	const prefix = `.oxlintrc.json:overrides[${index}]`;
+	return [
+		...overrideOptionsProblems(override.options, prefix),
+		...overrideCategoriesProblems(override.categories, prefix),
+		...overrideRulesProblems(override.rules, prefix),
+	];
+}
+
+function lintGateProblems(lint: Configuration, inventory: readonly string[]): string[] {
 	const options = objectValue(lint.options) ? lint.options : {};
 	const categories = objectValue(lint.categories) ? lint.categories : {};
-	const requiredOptions = {
-		typeAware: true,
-		denyWarnings: true,
-		// --print-config normalizes the config file's "error" severity to "deny".
-		reportUnusedDisableDirectives: "deny",
-		respectEslintDisableDirectives: false,
-	};
+	const rules = objectValue(lint.rules) ? lint.rules : {};
+	const overrides: readonly unknown[] = Array.isArray(lint.overrides) ? lint.overrides : [];
+	const productionFiles = inventory.filter(
+		(file) =>
+			/\.[cm]?[jt]sx?$/u.test(file) &&
+			!file.startsWith("test/") &&
+			!/\.d\.[cm]?ts$/u.test(file),
+	);
 	return [
-		...Object.entries(requiredOptions).flatMap(([key, value]) =>
+		...Object.entries(requiredLintOptions).flatMap(([key, value]) =>
 			options[key] === value
 				? []
 				: [`.oxlintrc.json:options.${key} must be ${String(value)}`],
 		),
-		...["correctness", "suspicious", "perf"].flatMap((key) =>
+		...requiredCategories.flatMap((key) =>
 			categories[key] === "deny" ? [] : [`.oxlintrc.json:categories.${key} must be error`],
+		),
+		...requiredRules.flatMap((rule) =>
+			ruleSeverity(rules[rule]) === "deny"
+				? []
+				: [`.oxlintrc.json:rules.${rule} must be error`],
+		),
+		...overrides.flatMap((override, index) =>
+			overrideProblems(override, index, productionFiles),
 		),
 	];
 }
@@ -133,7 +280,7 @@ export function settingsProblems(
 ): readonly string[] {
 	const problems = [
 		...commandProblems(root),
-		...lintGateProblems(lint),
+		...lintGateProblems(lint, inventory),
 		...shadowedInstructionProblems(inventory),
 	];
 	const ignores = readObject(resolve(root, ".oxfmtrc.json")).ignorePatterns;

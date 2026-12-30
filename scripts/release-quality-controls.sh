@@ -37,6 +37,16 @@ evidence="$(cd "$evidence" && pwd -P)"
 # A failed gate must not hide failures (or successes) from the remaining gates.
 mkdir -p "$worktree/src" "$worktree/test/static" "$worktree/.github"
 cp .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json "$worktree/"
+node --input-type=module - "$worktree/package.json" <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+const path = process.argv[2];
+const manifest = JSON.parse(readFileSync(path, "utf8"));
+if (manifest.exports && typeof manifest.exports === "object") {
+	delete manifest.exports["./durable"];
+	delete manifest.exports["./contract"];
+}
+writeFileSync(path, `${JSON.stringify(manifest, null, "\t")}\n`);
+NODE
 cp -R scripts "$worktree/"
 cp -R .github/workflows "$worktree/.github/"
 cp src/core-contracts.ts src/contracts.ts src/boundary.ts "$worktree/src/"
@@ -44,12 +54,16 @@ printf '%s\n' 'export * from "./src/boundary.ts";' > "$worktree/index.ts"
 cp test/pi-loader.ts "$worktree/test/"
 cp test/static/boundary.test.ts "$worktree/test/static/"
 source_tree="$(git rev-parse 'HEAD^{tree}')"
+source_dirty=false
+if [[ -n "$(git -C "$source_root" status --porcelain --untracked-files=normal)" ]]; then
+  source_dirty=true
+fi
 cd "$worktree"
 git init --quiet
 git add -- .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json index.ts scripts .github/workflows src test
 ln -s "$source_root/node_modules" node_modules
 {
-  printf 'source=%s\ntree=%s\n' "$source_sha" "$source_tree"
+  printf 'source=%s\ntree=%s\ndirty=%s\n' "$source_sha" "$source_tree" "$source_dirty"
   node --version
   run_npm --version
   run_npm ls --depth=0
@@ -175,14 +189,14 @@ if grep -Fq 'var releaseGateValue' src/boundary.ts; then
   printf '%s\n' 'Safe lint fix did not change the input.' >&2
   exit 1
 fi
-if [[ "$(git diff --name-only)" != 'src/boundary.ts' ]]; then
+if [[ "$(git diff --no-ext-diff --name-only)" != 'src/boundary.ts' ]]; then
   printf '%s\n' 'Safe fixes changed files outside the control.' >&2
   exit 1
 fi
-git diff --binary > "$evidence/fix-first.diff"
+git diff --no-ext-diff --binary > "$evidence/fix-first.diff"
 expect_success lint-fix-second lint:fix
 expect_success format-second format
-git diff --binary > "$evidence/fix-second.diff"
+git diff --no-ext-diff --binary > "$evidence/fix-second.diff"
 if ! cmp -s "$evidence/fix-first.diff" "$evidence/fix-second.diff"; then
   printf '%s\n' 'Safe lint and formatting did not converge.' >&2
   exit 1
@@ -190,7 +204,7 @@ fi
 expect_success converged verify
 expect_gates converged ''
 restore_controls
-if ! git diff --quiet; then
+if ! git diff --no-ext-diff --quiet; then
   printf '%s\n' 'Disposable fixture was not restored cleanly.' >&2
   exit 1
 fi
