@@ -296,6 +296,49 @@ await test("R2-050: pre-forced before_agent_start prompt strips stale top-level 
 		);
 		assert.equal(customGuidance.length, 1);
 	}
+
+	// Multiple distinct stale top-level <posthorse> guidance blocks in a pre-forced prompt must all
+	// be removed in one pass, while preserving nested/fenced copies and unrelated sections.
+	const stale200kWrapped = wrapGuidanceSection(buildGuidance(host(200_000), ALL_GUIDANCE_TOOLS));
+	const nestedQuote = `<project_context>\nExample:\n\n${staleWrapped}\n</project_context>`;
+	const fencedQuote = `Docs:\n\n\`\`\`xml\n${stale200kWrapped}\n\`\`\``;
+	const unrelatedPosthorse = "<posthorse>\nUnrelated custom block.\n</posthorse>";
+	const multiStaleOptions = {
+		sections: {},
+		forceSystemPrompt: [
+			staleWrapped,
+			stale200kWrapped,
+			nestedQuote,
+			fencedQuote,
+			unrelatedPosthorse,
+			"OTHER_POLICY",
+		].join("\n\n"),
+	};
+	await beforeStart({ systemPromptOptions: multiStaleOptions }, journal.ctx);
+	const multiResult = record(
+		await contextWithSystem(
+			{
+				messages: [
+					{ role: "system", content: "sys", timestamp: 0 },
+					{ role: "user", content: "go", timestamp: 1 },
+				],
+			},
+			journal.ctx,
+		),
+	);
+	assert.equal(
+		multiStaleOptions.forceSystemPrompt,
+		[nestedQuote, fencedQuote, unrelatedPosthorse, "OTHER_POLICY"].join("\n\n"),
+	);
+	assert.ok(Array.isArray(multiResult.messages));
+	const injectedMulti = multiResult.messages.filter(
+		(m) => record(m).customType === "posthorse-guidance",
+	);
+	assert.equal(injectedMulti.length, 1);
+	assert.match(
+		String(record(injectedMulti[0]).content),
+		/Configured context capacity: 272,000 tokens/u,
+	);
 });
 
 await test("R2-051: promptOptions and seededWrapped clear on session_start/session_tree and bind to sessionManager", async () => {

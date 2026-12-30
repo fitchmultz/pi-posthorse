@@ -533,9 +533,13 @@ const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/u;
 const GUIDANCE_HEADING = "## Automatic context management (Posthorse)";
 
 type TopLevelSectionMatch = {
-	readonly removeStart: number;
-	readonly removeEnd: number;
+	readonly start: number;
+	readonly end: number;
 	readonly section: string;
+};
+type SeededStripTargets = {
+	readonly mode: "all" | "last";
+	readonly expected: ReadonlySet<string>;
 };
 
 function normalizeLineEndings(text: string): string {
@@ -661,7 +665,7 @@ function matchPosthorseBlock(
 	text: string,
 	cursor: number,
 	bodyStart: number,
-	expectedNormalized: string | undefined,
+	matchesSection: (section: string, firstLine: string) => boolean,
 ): { readonly next: number; readonly match?: TopLevelSectionMatch } | undefined {
 	const closeEnd = findSectionClose(text, "posthorse", bodyStart);
 	if (closeEnd === -1) {
@@ -671,24 +675,17 @@ function matchPosthorseBlock(
 	const trailingEof = afterSep > 0 ? 0 : trailingNewlineAtEnd(text, closeEnd);
 	const next = closeEnd + afterSep + trailingEof;
 	const section = text.slice(cursor, closeEnd);
-	const matches =
-		expectedNormalized !== undefined
-			? normalizeLineEndings(section) === expectedNormalized
-			: nextLineBreak(text, bodyStart).line === GUIDANCE_HEADING;
-	if (!matches) {
+	if (!matchesSection(section, nextLineBreak(text, bodyStart).line)) {
 		return { next };
 	}
-	const beforeSep = blankSeparatorBefore(text, cursor);
-	const removeStart = cursor - beforeSep;
-	const removeEnd = removeStart === 0 ? next : closeEnd;
-	return { next, match: { removeStart, removeEnd, section } };
+	return { next, match: { start: cursor, end: closeEnd, section } };
 }
-function findTopLevelPosthorseSection(
+function findTopLevelPosthorseSections(
 	text: string,
-	expectedNormalized?: string,
-): TopLevelSectionMatch | undefined {
+	matchesSection: (section: string, firstLine: string) => boolean,
+): TopLevelSectionMatch[] {
 	let cursor = 0;
-	let matched: TopLevelSectionMatch | undefined;
+	const matches: TopLevelSectionMatch[] = [];
 	while (cursor < text.length) {
 		const { line, next, hasNewline } = nextLineBreak(text, cursor);
 		if (!hasNewline) {
@@ -703,9 +700,11 @@ function findTopLevelPosthorseSection(
 		const atBlockStart = cursor === 0 || blankSeparatorBefore(text, cursor) > 0;
 		const tag = atBlockStart ? TOP_LEVEL_SECTION_OPEN.exec(line)?.[1] : undefined;
 		if (tag === "posthorse") {
-			const result = matchPosthorseBlock(text, cursor, next, expectedNormalized);
+			const result = matchPosthorseBlock(text, cursor, next, matchesSection);
 			if (result !== undefined) {
-				matched = result.match ?? matched;
+				if (result.match !== undefined) {
+					matches.push(result.match);
+				}
 				cursor = result.next;
 				continue;
 			}
@@ -721,13 +720,64 @@ function findTopLevelPosthorseSection(
 		}
 		cursor = next;
 	}
-	return matched;
+	return matches;
 }
-function stripSeededSection(forced: string, seeded: string): string {
-	const match = findTopLevelPosthorseSection(forced, normalizeLineEndings(seeded));
-	return match === undefined
-		? forced
-		: forced.slice(0, match.removeStart) + forced.slice(match.removeEnd);
+function removeSectionMatches(text: string, matches: readonly TopLevelSectionMatch[]): string {
+	let result = text;
+	for (let index = matches.length - 1; index >= 0; index--) {
+		const match = matches[index];
+		if (match === undefined) {
+			continue;
+		}
+		const beforeSep = blankSeparatorBefore(result, match.start);
+		const removeStart = match.start - beforeSep;
+		let removeEnd = match.end;
+		if (removeStart === 0) {
+			const afterSep = blankSeparatorAfter(result, match.end);
+			const trailingEof = afterSep > 0 ? 0 : trailingNewlineAtEnd(result, match.end);
+			removeEnd = match.end + afterSep + trailingEof;
+		}
+		result = result.slice(0, removeStart) + result.slice(removeEnd);
+	}
+	return result;
+}
+function stripSeededSections(forced: string, targets: SeededStripTargets): string {
+	const matches = findTopLevelPosthorseSections(forced, (section) =>
+		targets.expected.has(normalizeLineEndings(section)),
+	);
+	if (matches.length === 0) {
+		return forced;
+	}
+	if (targets.mode === "last") {
+		const last = matches.at(-1);
+		return last === undefined ? forced : removeSectionMatches(forced, [last]);
+	}
+	return removeSectionMatches(forced, matches);
+}
+function preForcedStripTargets(
+	forcedPrompt: string | undefined,
+	replayBody: string | undefined,
+): SeededStripTargets | undefined {
+	if (forcedPrompt === undefined) {
+		return undefined;
+	}
+	const replayNormalized =
+		replayBody === undefined
+			? undefined
+			: normalizeLineEndings(wrapGuidanceSection(replayBody));
+	const matches = findTopLevelPosthorseSections(
+		forcedPrompt,
+		(section, firstLine) =>
+			firstLine === GUIDANCE_HEADING ||
+			(replayNormalized !== undefined && normalizeLineEndings(section) === replayNormalized),
+	);
+	if (matches.length === 0) {
+		return undefined;
+	}
+	return {
+		mode: "all",
+		expected: new Set(matches.map((match) => normalizeLineEndings(match.section))),
+	};
 }
 function isForcedStart(entry: EntryLike): boolean {
 	return entry.type === "custom" && entry.customType === FORCED_START_TYPE;
@@ -847,11 +897,11 @@ export function registerGuidance(
 ): void {
 	let promptOptions: SystemPromptOptionsLike | undefined;
 	let promptSessionManager: object | undefined;
-	let seededWrapped: string | undefined;
+	let seededStripTargets: SeededStripTargets | undefined;
 	const clearPromptState = (): void => {
 		promptOptions = undefined;
 		promptSessionManager = undefined;
-		seededWrapped = undefined;
+		seededStripTargets = undefined;
 	};
 	pi.events.on("system-prompt:preview-sections", (payload) => {
 		if (!isRecord(payload) || !isPreviewContext(payload.ctx) || isToolOnlyHost(payload.ctx)) {
@@ -892,19 +942,15 @@ export function registerGuidance(
 			writePosthorseSection(options, body);
 		}
 		if (forced) {
-			const forcedPrompt = options.forceSystemPrompt;
-			seededWrapped =
-				forcedPrompt === undefined
-					? undefined
-					: (findTopLevelPosthorseSection(forcedPrompt)?.section ??
-						(body === undefined
-							? undefined
-							: findTopLevelPosthorseSection(
-									forcedPrompt,
-									normalizeLineEndings(wrapGuidanceSection(body)),
-								)?.section));
+			seededStripTargets = preForcedStripTargets(options.forceSystemPrompt, body);
 		} else {
-			seededWrapped = body === undefined ? undefined : wrapGuidanceSection(body);
+			seededStripTargets =
+				body === undefined
+					? undefined
+					: {
+							mode: "last",
+							expected: new Set([normalizeLineEndings(wrapGuidanceSection(body))]),
+						};
 		}
 	});
 
@@ -924,10 +970,10 @@ export function registerGuidance(
 		const activePromptOptions =
 			promptSessionManager === ctx.sessionManager ? promptOptions : undefined;
 		if (activePromptOptions?.forceSystemPrompt !== undefined) {
-			if (seededWrapped !== undefined) {
-				const stripped = stripSeededSection(
+			if (seededStripTargets !== undefined) {
+				const stripped = stripSeededSections(
 					activePromptOptions.forceSystemPrompt,
-					seededWrapped,
+					seededStripTargets,
 				);
 				if (stripped !== activePromptOptions.forceSystemPrompt) {
 					Reflect.set(activePromptOptions, "forceSystemPrompt", stripped);
