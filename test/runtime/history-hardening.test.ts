@@ -218,6 +218,52 @@ await test("branch search and reads include provider blocks, system sections, an
 	assert.match(await read("tool"), /Tool: tool\n\[error\]/u);
 });
 
+await test("archived history finds persisted provider summaries without exposing encrypted payloads", async (t) => {
+	const dir = fixtureDir(t);
+	const journal = "provider-summaries.jsonl";
+	const file = join(dir, journal);
+	const note = "Recover the archived task note.";
+	const opaque = "opaque-provider-window-payload";
+	const rows = [
+		{
+			type: "compaction",
+			id: "prefix",
+			parentId: null,
+			summary: "Local checkpoint",
+			providerSummary: { block: { type: "compaction", content: note } },
+		},
+		{
+			type: "branch_summary",
+			id: "window",
+			parentId: "prefix",
+			summary: "Local branch checkpoint",
+			providerSummary: { block: { type: "compaction", encrypted_content: opaque } },
+		},
+	];
+	writeArchive(file, rows.map((entry) => JSON.stringify(entry)).join("\n"));
+	const { tools, context: base } = await setup();
+	const context = branchContext(base, { sessionDir: dir, sessionFile: file });
+	const search = async (query: string) =>
+		toolText(await run(tools, "history", { op: "search", query, all: true }, context));
+	const prefixId = archivedId("prefix", journal);
+	const windowId = archivedId("window", journal);
+	const read = async (id: string) =>
+		toolText(await run(tools, "history", { op: "read", id }, context));
+	assert.ok((await search(note)).includes(`[${prefixId}]`));
+	assert.ok((await search("Provider summary: prefix")).includes(`[${prefixId}]`));
+	assert.ok((await read(prefixId)).includes(`Provider summary: prefix\n${note}`));
+
+	const marker = "Provider summary: window (encrypted content)";
+	const window = await search(marker);
+	assert.ok(window.includes(`[${windowId}]`));
+	assert.ok(window.includes(marker));
+	assert.ok(!window.includes(opaque));
+	const windowRead = await read(windowId);
+	assert.ok(windowRead.includes(marker));
+	assert.ok(!windowRead.includes(opaque));
+	assert.match(await search(opaque), /^No history matches /u);
+});
+
 await test("journal text keeps whitespace-sensitive skill blocks, unnamed documents, and short truncation markers", () => {
 	assert.equal(
 		textOf({
