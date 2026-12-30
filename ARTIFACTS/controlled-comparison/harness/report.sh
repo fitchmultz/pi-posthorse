@@ -10,7 +10,7 @@ if (( $# < 1 )); then
   exit 2
 fi
 tag="$1"; arms="${2:-A,B}"
-if [[ -z "$tag" || "$tag" == */* || "$tag" == "." || "$tag" == ".." || "$tag" == *..* ]]; then
+if [[ -z "$tag" || "$tag" == .* || "$tag" == */* || "$tag" == *..* ]]; then
   echo "report.sh: invalid MODEL_TAG: $tag" >&2
   exit 2
 fi
@@ -25,6 +25,7 @@ lockfile="results/.report-$tag.lock"
 mkdir "$out"
 child=
 lock_held=0
+rollback_armed=0
 committed=0
 cleanup() {
   trap '' INT TERM
@@ -33,7 +34,7 @@ cleanup() {
     wait "$child" 2>/dev/null || true
   fi
   local restore_failed=0
-  if (( lock_held && ! committed )) && [[ -e "$backup" ]]; then
+  if (( rollback_armed && ! committed )) && [[ -e "$backup" ]]; then
     if [[ -e "$results" ]] && ! rm -rf -- "$results"; then
       restore_failed=1
     fi
@@ -44,12 +45,20 @@ cleanup() {
   if (( restore_failed )); then
     echo "report.sh: rollback failed; backup preserved at $backup" >&2
     rm -rf -- "$staging"
+    if (( lock_held )); then
+      exec 9>&-
+      lock_held=0
+    fi
     return
   fi
-  if (( lock_held && committed )); then
+  if (( rollback_armed && committed )); then
     rm -rf -- "$backup"
   fi
   rm -rf -- "$staging"
+  if (( lock_held )); then
+    exec 9>&-
+    lock_held=0
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -143,6 +152,7 @@ wait "$child" || status=$?
 child=
 if (( status != 0 )); then exit "$status"; fi
 
+rollback_armed=1
 if [[ -e "$results" ]]; then
   mv -- "$results" "$backup"
 fi
@@ -154,4 +164,3 @@ for file in "$results"/*; do
   size=$(wc -c < "$file")
   printf '%d %s\n' "$size" "${file##*/}"
 done
-exec 9>&-

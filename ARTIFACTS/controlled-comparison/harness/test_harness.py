@@ -525,20 +525,17 @@ class HarnessTests(unittest.TestCase):
             list_file.write_text(
                 "# comment\n"
                 'lib1 A 0 --label "hello world"   \n'
-                "lib2 B 1 --label it's   \n"
-                "lib3 A 2 --label O'Brien's   \n"
+                'lib2 B 1 --label "it\'s"   \n'
+                "lib3 A 2 --label \"O'Brien's\" --thinking 'high'   \n"
                 "lib4 B 3 --label \"O'Brien's test\"   \n"
                 "lib5 A 4 --label 'quoted space'   \n"
                 r"lib6 B 5 --label hello\ world   " + "\n"
                 "lib7 A 6 --label part' two'   \n"
                 "lib8 B 7 --label 'don'\\''t stop'   \n"
-                "lib9 A 8 --label prefix'joined value'suffix   \n"
-                "lib10 A 9 --label O'Brien's --thinking 'high'   \n"
-                "lib11 B 10 --label O'Brien's --thinking='high'   \n"
-                "lib12 A 11 --label O'Brien --thinking='high'   \n"
-                "lib13 B 12 --label prefix'joined 'suffix   \n"
-                "lib14 A 13 --label prefix'joined - value'suffix   \n"
-                "lib15 B 14 --label trial'with --thinking high's   \n"
+                "lib9 A 8 --label prefix'joined'suffix   \n"
+                "lib10 B 9 --label prefix'joined value'suffix   \n"
+                "lib11 A 10 --label prefix'joined - value'suffix   \n"
+                "lib12 B 11 --label trial'with --thinking high's   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -554,21 +551,33 @@ class HarnessTests(unittest.TestCase):
                 [
                     "lib1|A|0|--label|hello world|",
                     "lib2|B|1|--label|it's|",
-                    "lib3|A|2|--label|O'Brien's|",
+                    "lib3|A|2|--label|O'Brien's|--thinking|high|",
                     "lib4|B|3|--label|O'Brien's test|",
                     "lib5|A|4|--label|quoted space|",
                     "lib6|B|5|--label|hello world|",
                     "lib7|A|6|--label|part two|",
                     "lib8|B|7|--label|don't stop|",
-                    "lib9|A|8|--label|prefixjoined valuesuffix|",
-                    "lib10|A|9|--label|O'Brien's|--thinking|high|",
-                    "lib11|B|10|--label|O'Brien's|--thinking=high|",
-                    "lib12|A|11|--label|O'Brien|--thinking=high|",
-                    "lib13|B|12|--label|prefixjoined suffix|",
-                    "lib14|A|13|--label|prefixjoined - valuesuffix|",
-                    "lib15|B|14|--label|trialwith --thinking highs|",
+                    "lib9|A|8|--label|prefixjoinedsuffix|",
+                    "lib10|B|9|--label|prefixjoined valuesuffix|",
+                    "lib11|A|10|--label|prefixjoined - valuesuffix|",
+                    "lib12|B|11|--label|trialwith --thinking highs|",
                 ],
             )
+
+            # Malformed unclosed quote fails cleanly before dispatching ANY job in the manifest.
+            recorded.unlink()
+            bad_quote_list = sub / "bad_quote.txt"
+            bad_quote_list.write_text("lib1 A 0 --label ok\nlib2 B 1 --label O'Brien\n")
+            bad_q = subprocess.run(
+                ["bash", str(batch), "bad_quote.txt", "1"],
+                cwd=sub,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_q.returncode, 0)
+            self.assertIn("invalid quoting", bad_q.stderr)
+            self.assertFalse(recorded.exists())
             log_text = (root / "logs" / "c0batch.log").read_text()
             self.assertIn("finished", log_text)
 
@@ -619,7 +628,15 @@ class HarnessTests(unittest.TestCase):
                 ).returncode,
                 2,
             )
-            for bad_tag in ("../evil", "a/b", "..", "."):
+            for bad_tag in (
+                "../evil",
+                "a/b",
+                "..",
+                ".",
+                ".report-foo",
+                ".report-backup-model-x",
+                ".hidden",
+            ):
                 self.assertEqual(
                     subprocess.run(
                         ["bash", str(report), bad_tag], capture_output=True, check=False
@@ -760,6 +777,40 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(
                 stop_labels.read_text(), "run\tstop\tlabel\nlib-A-r0\t0\tdone\n"
             )
+
+            # SIGTERM during recovery deletion of a stale backup (when live results already exist)
+            # must NOT roll back live results to the stale backup because rollback_armed is still 0.
+            live_marker = root / "results" / "model-x" / "live-good.txt"
+            live_marker.write_text("good-current-gen")
+            stale_backup = root / "results" / ".report-backup-model-x"
+            stale_backup.mkdir()
+            (stale_backup / "stale-bad.txt").write_text("old-corrupt-backup")
+            real_rm = subprocess.run(
+                ["which", "rm"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            fake_bin_term_rm = root / "fake_bin_term_rm"
+            _make_executable(
+                fake_bin_term_rm / "rm",
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"/.report-backup-model-x"* ]]; then kill -TERM "$PPID"; exit 143; fi\n'
+                f'exec {json.dumps(real_rm)} "$@"\n',
+            )
+            res_term_recovery = subprocess.run(
+                ["bash", str(report), "model-x", "A"],
+                cwd=root,
+                env={
+                    **os.environ,
+                    "PATH": f"{fake_bin_term_rm}:{os.environ['PATH']}",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_term_recovery.returncode, 0)
+            self.assertTrue(live_marker.is_file())
+            self.assertEqual(live_marker.read_text(), "good-current-gen")
+            self.assertFalse((root / "results" / "model-x" / "stale-bad.txt").exists())
+            shutil.rmtree(stale_backup, ignore_errors=True)
 
             # SIGKILL of report.sh while its background generator subshell is still running must NOT pin the flock!
             orig_c0table = (hdir / "c0table.py").read_text()

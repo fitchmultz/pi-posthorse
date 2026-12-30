@@ -39,124 +39,37 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
 
-while IFS= read -r line || [[ -n "$line" ]]; do
-  line="${line#"${line%%[![:space:]]*}"}"
-  line="${line%"${line##*[![:space:]]}"}"
-  if [[ -z "$line" || "$line" == \#* ]]; then
-    continue
-  fi
-  printf '%s\0' "$line"
-done < "$list_file" > "$jobs_file"
+python3 - "$list_file" "$jobs_file" <<'PY'
+import shlex, sys
+
+list_path, jobs_path = sys.argv[1], sys.argv[2]
+entries: list[str] = []
+with open(list_path, encoding="utf-8") as handle:
+    for lineno, raw in enumerate(handle, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            args = shlex.split(line, posix=True)
+        except ValueError as exc:
+            sys.exit(
+                f"c0batch.sh: {list_path}:{lineno}: invalid quoting ({exc}); "
+                'use double quotes around literal apostrophes (e.g. "O\'Brien\'s")'
+            )
+        if args:
+            entries.append(line)
+with open(jobs_path, "wb") as out:
+    for entry in entries:
+        out.write(entry.encode("utf-8") + b"\0")
+PY
 
 status=0
 {
   echo "batch $list_arg started $(date -u +%FT%TZ) with $parallel side by side"
   if [[ -s "$jobs_file" ]]; then
     xargs -0 -P "$parallel" -n 1 python3 -c '
-import os, sys
-
-def _quotes_balanced(s: str) -> bool:
-    quote = ""
-    i = 0
-    n = len(s)
-    while i < n:
-        c = s[i]
-        if quote == "\x27":
-            if c == "\x27":
-                quote = ""
-            i += 1
-        elif quote == "\"":
-            if c == "\\" and i + 1 < n:
-                i += 2
-            elif c == "\"":
-                quote = ""
-                i += 1
-            else:
-                i += 1
-        else:
-            if c == "\\" and i + 1 < n:
-                i += 2
-            elif c in ("\"", "\x27"):
-                quote = c
-                i += 1
-            else:
-                i += 1
-    return quote == ""
-
-def split_manifest_line(line: str) -> list[str]:
-    args: list[str] = []
-    buf: list[str] = []
-    in_token = False
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if ch.isspace():
-            if in_token:
-                args.append("".join(buf))
-                buf = []
-                in_token = False
-            i += 1
-        elif ch == "\\" and i + 1 < n:
-            buf.append(line[i + 1])
-            in_token = True
-            i += 2
-        elif ch == "\"":
-            end = i + 1
-            parts: list[str] = []
-            closed = False
-            while end < n:
-                c = line[end]
-                if c == "\\" and end + 1 < n and line[end + 1] in ("\"", "\\", "$", "`"):
-                    parts.append(line[end + 1])
-                    end += 2
-                elif c == "\"":
-                    closed = True
-                    end += 1
-                    break
-                else:
-                    parts.append(c)
-                    end += 1
-            if closed:
-                buf.extend(parts)
-                in_token = True
-                i = end
-            else:
-                buf.append(ch)
-                in_token = True
-                i += 1
-        elif ch == "\x27":
-            end = line.find("\x27", i + 1)
-            mid_word = (
-                i > 0
-                and i + 1 < n
-                and line[i - 1].isalnum()
-                and line[i + 1].isalnum()
-            )
-            inner = line[i + 1 : end] if end != -1 else ""
-            literal_apostrophe = mid_word and (
-                end == -1
-                or not any(c.isspace() for c in inner)
-                or not _quotes_balanced(line[end + 1 :])
-            )
-            if literal_apostrophe or end == -1:
-                buf.append(ch)
-                in_token = True
-                i += 1
-            else:
-                buf.append(inner)
-                in_token = True
-                i = end + 1
-        else:
-            buf.append(ch)
-            in_token = True
-            i += 1
-    if in_token:
-        args.append("".join(buf))
-    return args
-
-c0run, line = sys.argv[1], sys.argv[2]
-os.execvp("bash", ["bash", c0run, *split_manifest_line(line)])
+import os, shlex, sys
+os.execvp("bash", ["bash", sys.argv[1], *shlex.split(sys.argv[2], posix=True)])
 ' "$here/c0run.sh" < "$jobs_file" 2>&1 &
     child=$!
     wait "$child" || status=$?
