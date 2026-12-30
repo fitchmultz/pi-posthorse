@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { MessageLike } from "../../src/contracts.ts";
 import {
+	hostTokenEstimates,
+	journalImageReader,
 	ownerQuestionRegistered,
 	queryExecutionCwd,
 	sessionBranchMetadata,
@@ -10,7 +14,10 @@ import {
 	sessionProjection,
 	toolFacts,
 } from "../../src/host.ts";
-import { isPersonalSignInWithChatGPT } from "../../src/provider-summary.ts";
+import {
+	hostProviderSummaryScope,
+	isPersonalSignInWithChatGPT,
+} from "../../src/provider-summary.ts";
 
 await test("an in-memory session has an identity, an empty projection, and no file or leaf", () => {
 	const manager = SessionManager.inMemory();
@@ -182,6 +189,214 @@ await test("personal OpenAI OAuth detection normalizes trailing slashes on baseU
 				baseUrl: "https://enterprise.example/v1/",
 			},
 			{ isUsingOAuth: true },
+		),
+		false,
+	);
+});
+
+await test("toolFacts honors model callers on active tools and tool_search reached via codemode", () => {
+	const restrictedActive = toolFacts({
+		getActiveTools: () => ["new_context", "tool_search"],
+		getAllTools: () => [
+			{ name: "new_context", exposure: "direct", callers: ["tools"] },
+			{ name: "tool_search", exposure: "model-only", callers: ["tools"] },
+			{ name: "get_context_remaining", exposure: "deferred", callers: ["model"] },
+		],
+	});
+	assert.deepEqual([...restrictedActive.activeUnnamespaced], []);
+	assert.deepEqual([...restrictedActive.deferredUnnamespaced], []);
+
+	for (const exposure of ["codemode", "deferred"] as const) {
+		const viaCodemodeSearch = toolFacts({
+			getActiveTools: () => ["codemode"],
+			getAllTools: () => [
+				{ name: "codemode", exposure: "model-only" },
+				{ name: "tool_search", exposure },
+				{ name: "new_context", exposure: "deferred", callers: ["model"] },
+			],
+		});
+		assert.deepEqual([...viaCodemodeSearch.activeUnnamespaced], ["codemode"]);
+		assert.deepEqual(
+			[...viaCodemodeSearch.deferredUnnamespaced],
+			["tool_search", "new_context"],
+		);
+	}
+});
+
+await test("hostTokenEstimates binds receiver methods and preserves unknown assistant block types", () => {
+	const statefulHost = {
+		factor: 3,
+		estimateTokens(this: { factor: number }, message: MessageLike) {
+			const count = Array.isArray(message.content) ? message.content.length : 1;
+			return count * this.factor;
+		},
+		estimateContentTokens(this: { factor: number }, message: MessageLike) {
+			const count = Array.isArray(message.content) ? message.content.length : 1;
+			return count * this.factor * 2;
+		},
+		computeEntryTokenWeights(this: { factor: number }) {
+			return [this.factor];
+		},
+		findPendingTurnStart(this: { factor: number }) {
+			return this.factor;
+		},
+	};
+	const estimates = hostTokenEstimates(statefulHost);
+	assert.equal(estimates.replay({ role: "user", content: "hi" }), 3);
+	assert.equal(estimates.content({ role: "user", content: "hi", timestamp: 0 }), 6);
+	assert.deepEqual(estimates.computeEntryTokenWeights?.([]), [3]);
+	assert.equal(estimates.findPendingTurnStart?.([]), 3);
+
+	const fallbackHost = hostTokenEstimates({
+		estimateTokens(message: MessageLike) {
+			assert.ok(Array.isArray(message.content));
+			return message.content.reduce((total: number, block: unknown) => {
+				assert.ok(block !== null && typeof block === "object" && "type" in block);
+				return total + 10;
+			}, 0);
+		},
+	});
+	const unknownBlock = { type: "redacted_thinking", data: "opaque" };
+	const assistant = {
+		role: "assistant" as const,
+		content: [{ type: "text" as const, text: "hello" }, unknownBlock],
+		api: "faux",
+		provider: "faux",
+		model: "faux-1",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop" as const,
+		timestamp: 0,
+	};
+	assert.equal(Reflect.apply(fallbackHost.content, undefined, [assistant]), 20);
+});
+
+await test("journalImageReader omits customSessionDir when getCustomSessionDir is absent on a persisted manager", () => {
+	const received: unknown[] = [];
+	const dir = "/tmp/agent-root";
+	const defaultSessionDir = join(dir, "sessions", "--tmp-project--");
+	const ctx = {
+		agentDir: dir,
+		sessionManager: {
+			getSessionDir: () => defaultSessionDir,
+		},
+	};
+	const blobHost = {
+		readJournalImageBlob(file: string, ref: string, options: unknown) {
+			received.push({ file, ref, options });
+			return "YQ==";
+		},
+	};
+	const reader: unknown = Reflect.apply(journalImageReader, undefined, [
+		ctx,
+		join(defaultSessionDir, "s.jsonl"),
+		blobHost,
+	]);
+	assert.ok(typeof reader === "function");
+	assert.equal(Reflect.apply(reader, undefined, ["blob.png"]), "YQ==");
+	assert.deepEqual(received, [
+		{
+			file: join(defaultSessionDir, "s.jsonl"),
+			ref: "blob.png",
+			options: { agentDir: dir, customSessionDir: undefined },
+		},
+	]);
+});
+
+await test("hostProviderSummaryScope respects explicit getProviderSummaryScope results and personal ChatGPT OAuth URLs", () => {
+	const model = { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-5-5" };
+	assert.equal(
+		hostProviderSummaryScope(model, {
+			host: {
+				supportsProviderSummary: () => true,
+				getProviderSummaryScope: () => undefined,
+			},
+		}),
+		undefined,
+	);
+	assert.equal(
+		hostProviderSummaryScope(model, {
+			host: {
+				supportsProviderSummary: () => true,
+				getProviderSummaryScope: () => "future",
+			},
+		}),
+		undefined,
+	);
+	assert.equal(
+		hostProviderSummaryScope(model, {
+			host: {
+				supportsProviderSummary: () => true,
+				getProviderSummaryScope: () => "prefix",
+			},
+		}),
+		"prefix",
+	);
+	assert.equal(
+		hostProviderSummaryScope(model, {
+			host: {
+				supportsProviderSummary: () => true,
+				getProviderSummaryScope: () => "window",
+			},
+		}),
+		"window",
+	);
+	assert.equal(
+		hostProviderSummaryScope(model, {
+			host: {
+				supportsProviderSummary: () => true,
+			},
+		}),
+		"prefix",
+	);
+
+	for (const baseUrl of [
+		"",
+		"   ",
+		"https://API.OPENAI.COM/v1/",
+		"HTTPS://api.openai.com/v1",
+		"https://api.openai.com:443/v1",
+	]) {
+		assert.equal(
+			isPersonalSignInWithChatGPT(
+				{ provider: "openai", api: "openai-responses", baseUrl },
+				{ isUsingOAuth: true },
+			),
+			true,
+		);
+	}
+	for (const baseUrl of [
+		"https://api.openai.com.evil.example/v1",
+		"https://api.openai.com:8443/v1",
+		"http://api.openai.com/v1",
+		"not a url",
+	]) {
+		assert.equal(
+			isPersonalSignInWithChatGPT(
+				{ provider: "openai", api: "openai-responses", baseUrl },
+				{ isUsingOAuth: true },
+			),
+			false,
+		);
+	}
+
+	assert.equal(
+		isPersonalSignInWithChatGPT(
+			{ provider: "chatgpt-rotate", api: "openai-responses", id: "gpt-6.3-astra" },
+			{ isUsingOAuth: true },
+		),
+		true,
+	);
+	assert.equal(
+		isPersonalSignInWithChatGPT(
+			{ provider: "chatgpt-rotate", api: "openai-responses", id: "gpt-6.3-astra" },
+			{ isUsingOAuth: true, lastAssistantApi: "openai-codex-responses" },
 		),
 		false,
 	);

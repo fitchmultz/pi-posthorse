@@ -28,13 +28,16 @@ function contextReport(
 			kind: "context",
 		});
 	}
+	const percent = usage.percent !== null && Number.isFinite(usage.percent) ? usage.percent : null;
+	const sanitizedUsage = percent === usage.percent ? usage : { ...usage, percent };
 	const display: PosthorseDisplay = {
 		kind: "context",
-		usage,
+		usage: sanitizedUsage,
 		rollover: budget.state,
 		...(budget.state === "enabled" ? { rolloverAt: budget.rolloverAt } : {}),
 	};
-	const configured = `≈${formatCount(Math.max(0, usage.contextWindow - usage.tokens))} tokens until the configured context limit (${formatCount(usage.tokens)}/${formatCount(usage.contextWindow)} used, ${Math.round(usage.percent ?? 0)}%). Best available native estimate.`;
+	const percentText = percent === null ? "" : `, ${Math.round(percent)}%`;
+	const configured = `≈${formatCount(Math.max(0, usage.contextWindow - usage.tokens))} tokens until the configured context limit (${formatCount(usage.tokens)}/${formatCount(usage.contextWindow)} used${percentText}). Best available native estimate.`;
 	if (budget.state === "disabled") {
 		return textResult(
 			`Automatic rollover is disabled in the available settings (Pi compaction.enabled=false). ${configured}`,

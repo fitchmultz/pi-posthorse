@@ -35,6 +35,8 @@ function sizingAssistantBlock(block: AssistantBlock): AssistantBlock {
 			return { type: "text", text: block.text };
 		case "toolCall":
 			return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
+		default:
+			return block;
 	}
 }
 function sizingMessage(message: AgentMessage): AgentMessage {
@@ -80,7 +82,7 @@ export function hostTokenEstimates(host: unknown = sdk): {
 		findPendingTurnStart,
 	} = host;
 	function replay(message: MessageLike, model?: Model): number {
-		const tokens = estimateTokens(message, undefined, model);
+		const tokens = estimateTokens.call(host, message, undefined, model);
 		if (estimateContentTokens !== undefined) {
 			return tokens;
 		}
@@ -90,10 +92,17 @@ export function hostTokenEstimates(host: unknown = sdk): {
 	return {
 		replay,
 		content: (message: AgentMessage, model?: Model): number =>
-			estimateContentTokens?.(message, undefined, model) ??
-			replay(sizingMessage(message), model),
-		computeEntryTokenWeights,
-		findPendingTurnStart,
+			estimateContentTokens === undefined
+				? replay(sizingMessage(message), model)
+				: estimateContentTokens.call(host, message, undefined, model),
+		computeEntryTokenWeights:
+			computeEntryTokenWeights === undefined
+				? undefined
+				: (entries, model) => computeEntryTokenWeights.call(host, entries, model),
+		findPendingTurnStart:
+			findPendingTurnStart === undefined
+				? undefined
+				: (entries) => findPendingTurnStart.call(host, entries),
 	};
 }
 export const tokenEstimates = hostTokenEstimates();
@@ -216,7 +225,7 @@ export function journalImageReader(
 			const manager = ctx.sessionManager;
 			const customSessionDir: unknown = hasDirectoryGetter(manager, "getCustomSessionDir")
 				? manager.getCustomSessionDir()
-				: manager.getSessionDir();
+				: undefined;
 			const data = host.readJournalImageBlob(file, ref, {
 				agentDir: resolveAgentDir(ctx),
 				customSessionDir: presentText(customSessionDir),
@@ -416,12 +425,16 @@ export function allowsCaller(callers: unknown, kind: "model" | "tools"): boolean
 function isDeferredExposure(exposure: unknown): boolean {
 	return exposure === "deferred" || exposure === "codemode";
 }
-function isReachableDeferredTool(tool: ToolInfo, activeUnnamespaced: ReadonlySet<string>): boolean {
+function isReachableDeferredTool(
+	tool: ToolInfo,
+	activeUnnamespaced: ReadonlySet<string>,
+	discovery: { readonly hasToolSearch: boolean; readonly hasCodemode: boolean },
+): boolean {
 	if (activeUnnamespaced.has(tool.name) || !isDeferredExposure(tool.exposure)) {
 		return false;
 	}
-	const viaSearch = activeUnnamespaced.has("tool_search") && allowsCaller(tool.callers, "model");
-	const viaCodemode = activeUnnamespaced.has("codemode") && allowsCaller(tool.callers, "tools");
+	const viaSearch = discovery.hasToolSearch && allowsCaller(tool.callers, "model");
+	const viaCodemode = discovery.hasCodemode && allowsCaller(tool.callers, "tools");
 	return viaSearch || viaCodemode;
 }
 /** Active tools share names with namespaced registrations, so capabilities read the intersected set. */
@@ -430,15 +443,32 @@ export function toolFacts(pi: ToolRegistry): ToolFacts {
 	const active = new Set(pi.getActiveTools());
 	const unnamespacedTools = tools.filter((tool) => tool.namespace === undefined);
 	const unnamespaced = new Set(unnamespacedTools.map((tool) => tool.name));
-	const visibleUnnamespaced = new Set(
-		unnamespacedTools.filter((tool) => tool.exposure !== "hidden").map((tool) => tool.name),
+	const visibleModelUnnamespaced = new Set(
+		unnamespacedTools
+			.filter((tool) => tool.exposure !== "hidden" && allowsCaller(tool.callers, "model"))
+			.map((tool) => tool.name),
 	);
-	const activeUnnamespaced = active.intersection(visibleUnnamespaced);
+	const activeUnnamespaced = active.intersection(visibleModelUnnamespaced);
+	const hasCodemode = activeUnnamespaced.has("codemode");
+	const hasToolSearch =
+		activeUnnamespaced.has("tool_search") ||
+		(hasCodemode &&
+			unnamespacedTools.some(
+				(tool) =>
+					tool.name === "tool_search" &&
+					tool.exposure !== "hidden" &&
+					allowsCaller(tool.callers, "tools") &&
+					(isDeferredExposure(tool.exposure) || active.has(tool.name)),
+			));
 	const deferredUnnamespaced = new Set(
 		unnamespacedTools
 			.filter(
 				(tool) =>
-					tool.exposure !== "hidden" && isReachableDeferredTool(tool, activeUnnamespaced),
+					tool.exposure !== "hidden" &&
+					isReachableDeferredTool(tool, activeUnnamespaced, {
+						hasToolSearch,
+						hasCodemode,
+					}),
 			)
 			.map((tool) => tool.name),
 	);
