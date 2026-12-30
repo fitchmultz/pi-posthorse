@@ -401,7 +401,7 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 	);
 
 	// APFS Unicode case folding: Straße.md <-> STRASSE.md <-> STRAẞE.md,
-	// while keeping Turkish dotless ı.md (\u0131) distinct from ASCII i.md.
+	// Greek σ.md <-> ς.md <-> Σ.md, while keeping Turkish dotless ı.md (\u0131) distinct from ASCII i.md.
 	assert.equal(
 		noteOwnershipKey("Straße.md", true, "darwin"),
 		noteOwnershipKey("STRASSE.md", true, "darwin"),
@@ -410,6 +410,14 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 		noteOwnershipKey("Straße.md", true, "darwin"),
 		noteOwnershipKey("STRAẞE.md", true, "darwin"),
 	);
+	assert.equal(
+		noteOwnershipKey("\u03C3.md", true, "darwin"),
+		noteOwnershipKey("\u03C2.md", true, "darwin"),
+	);
+	assert.equal(
+		noteOwnershipKey("\u03C3.md", true, "darwin"),
+		noteOwnershipKey("\u03A3.md", true, "darwin"),
+	);
 	assert.notEqual(
 		noteOwnershipKey("i.md", true, "darwin"),
 		noteOwnershipKey("\u0131.md", true, "darwin"),
@@ -417,6 +425,10 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 	assert.notEqual(
 		noteOwnershipKey("Straße.md", false, "linux"),
 		noteOwnershipKey("STRASSE.md", false, "linux"),
+	);
+	assert.notEqual(
+		noteOwnershipKey("\u03C3.md", false, "linux"),
+		noteOwnershipKey("\u03C2.md", false, "linux"),
 	);
 });
 

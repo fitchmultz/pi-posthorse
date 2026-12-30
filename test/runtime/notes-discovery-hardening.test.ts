@@ -185,9 +185,10 @@ await test("R2-091/R2-092: symlinked manifest root does not duplicate own fork s
 	}
 
 	// APFS Unicode case folding: deleting Straße.md blocks resurrecting STRASSE.md from parent,
-	// while deleting i.md does NOT suppress distinct dotless ı.md (\u0131).
+	// deleting σ.md blocks resurrecting final-sigma ς.md, while deleting i.md keeps distinct dotless ı.md.
 	if (process.platform === "darwin" && isCaseInsensitiveNotesRoot(realRoot)) {
 		writeFileSync(join(realRoot, "Straße.md"), "parent strasse");
+		writeFileSync(join(realRoot, "\u03C3.md"), "parent sigma");
 		writeFileSync(join(realRoot, "i.md"), "parent ascii i");
 		writeFileSync(join(realRoot, "\u0131.md"), "parent dotless i");
 		const foldEntries: EntryLike[] = [
@@ -204,6 +205,7 @@ await test("R2-091/R2-092: symlinked manifest root does not duplicate own fork s
 					toolCallId: "del-strasse",
 					files: [
 						{ root: realRoot, scope, path: "Straße.md", kind: "delete" },
+						{ root: realRoot, scope, path: "\u03C3.md", kind: "delete" },
 						{ root: realRoot, scope, path: "i.md", kind: "delete" },
 					],
 				},
@@ -212,6 +214,8 @@ await test("R2-091/R2-092: symlinked manifest root does not duplicate own fork s
 		const foldResolver = createReferenceResolver(foldEntries);
 		assert.equal(await foldResolver.resolve(realBinding, "STRASSE.md"), undefined);
 		assert.equal(await foldResolver.resolve(realBinding, "STRAẞE.md"), undefined);
+		assert.equal(await foldResolver.resolve(realBinding, "\u03C2.md"), undefined);
+		assert.equal(await foldResolver.resolve(realBinding, "\u03A3.md"), undefined);
 		assert.equal(await foldResolver.resolve(realBinding, "I.md"), undefined);
 		const dotless = await foldResolver.resolve(realBinding, "\u0131.md");
 		assert.ok(dotless !== undefined, "deleting i.md must not suppress distinct APFS file ı.md");
@@ -1069,7 +1073,7 @@ await test("R2-103: outer lexical repo does not shadow inner symlinked repo, git
 		);
 		assert.equal(notesDir(upperCwd), expected);
 
-		// APFS Unicode case folding: Straße and STRASSE resolve to the same package-notes store hash.
+		// APFS Unicode case folding: Straße/STRASSE and Greek σ/ς resolve to the same package-notes store hash.
 		if (process.platform === "darwin") {
 			const unicodeCheckout = join(project, ".pi", "git", "github.com", "acme", "Straße");
 			mkdirSync(unicodeCheckout, { recursive: true });
@@ -1084,6 +1088,20 @@ await test("R2-103: outer lexical repo does not shadow inner symlinked repo, git
 			);
 			assert.equal(notesDir(unicodeCheckout), expectedUnicode);
 			assert.equal(notesDir(upperUnicodeCwd), expectedUnicode);
+
+			const sigmaCheckout = join(project, ".pi", "git", "github.com", "acme", "\u03C3");
+			mkdirSync(sigmaCheckout, { recursive: true });
+			runFixtureGit(["init", "-q"], { cwd: sigmaCheckout });
+			const finalSigmaCwd = join(project, ".pi", "git", "github.com", "acme", "\u03C2");
+			const expectedSigma = join(
+				project,
+				".pi",
+				"package-notes",
+				hash("sha256", "github.com/acme/\u03C3", "hex"),
+				"notes",
+			);
+			assert.equal(notesDir(sigmaCheckout), expectedSigma);
+			assert.equal(notesDir(finalSigmaCwd), expectedSigma);
 		}
 	}
 });

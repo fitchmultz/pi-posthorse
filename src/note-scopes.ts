@@ -113,16 +113,16 @@ export function foldUnicodeCase(
 	text: string,
 	platform: NodeJS.Platform = process.platform,
 ): string {
-	if (platform === "darwin") {
-		// APFS uses Unicode case folding (ß/ẞ <-> ss) and canonical normalization,
-		// while keeping dotless ı (\u0131) distinct from ASCII i.
-		return text
-			.normalize("NFC")
-			.replace(/[\u00DF\u1E9E]/gu, "ss")
-			.toLowerCase()
-			.normalize("NFC");
+	if (platform !== "darwin" || /^[\t\n\r -~]*$/u.test(text)) {
+		return text.toLowerCase();
 	}
-	return text.toLowerCase();
+	// APFS applies full Unicode case folding per code point (ß/ẞ -> ss, ς/Σ -> σ, etc.)
+	// with canonical normalization, while keeping Turkish dotless ı (\u0131) distinct from i.
+	let folded = "";
+	for (const ch of text.normalize("NFC")) {
+		folded += ch === "\u0131" ? ch : ch.toLowerCase().toUpperCase().toLowerCase();
+	}
+	return folded.normalize("NFC");
 }
 function sameResolvedPath(left: string, right: string, caseInsensitive: boolean): boolean {
 	const normalize = (value: string) => {
