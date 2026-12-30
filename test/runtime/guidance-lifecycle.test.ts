@@ -748,9 +748,10 @@ await test("quoted <posthorse> examples in the system prompt do not corrupt guid
 		"<cwd>\n/tmp/project\n</cwd>",
 	].join("\n\n");
 	const quotedInFence = `Custom prompt.\n\n\`\`\`markdown\n${wrapGuidanceSection(fullRendered)}\n\`\`\`\n\nDone.`;
+	const quotedInIndentedFence = `Custom prompt.\n\n  ~~~xml\n${wrapGuidanceSection(fullRendered)}\n  ~~~\n\nDone.`;
 	const used = 81_000;
 	const line = 100_000 - 16_384 + 1;
-	for (const prompt of [quotedInAgents, quotedInAddendum, quotedInFence]) {
+	for (const prompt of [quotedInAgents, quotedInAddendum, quotedInFence, quotedInIndentedFence]) {
 		const ctxWithoutLive: PolicyContext = {
 			...fullBase,
 			getContextUsage: () => ({ tokens: used, contextWindow: fullWindow, percent: 81 }),

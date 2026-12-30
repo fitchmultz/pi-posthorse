@@ -25,7 +25,7 @@ export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
 export type { BudgetState } from "./contracts.ts";
 
 const TOP_LEVEL_SECTION_OPEN = /^<([a-z][a-z0-9_-]*)>$/u;
-const FENCE_OPEN = /^(`{3,}|~{3,})/u;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/u;
 const GUIDANCE_HEADING = "## Automatic context management (Posthorse)";
 export const ALL_GUIDANCE_TOOLS: GuidanceTools = {
 	newContext: true,
@@ -257,10 +257,14 @@ function findSectionClose(text: string, tag: string, from: number, last: boolean
 	return -1;
 }
 function isClosingFence(line: string, ch: string, minLen: number): boolean {
-	if (line.length < minLen) {
+	let start = 0;
+	while (start < 3 && line[start] === " ") {
+		start++;
+	}
+	if (line.length - start < minLen) {
 		return false;
 	}
-	for (let index = 0; index < line.length; index++) {
+	for (let index = start; index < line.length; index++) {
 		if (line[index] !== ch) {
 			return false;
 		}
@@ -499,10 +503,10 @@ export function pageCapacity(ctx: PolicyContext, toolTokens: () => number): numb
 			PAGE_MARGIN_TOKENS
 		);
 	}
-	const budget = budgetFor(ctx, usage.contextWindow);
-	if (budget === undefined) {
+	if (!Number.isFinite(usage.contextWindow) || usage.contextWindow <= 0) {
 		return Infinity;
 	}
-	const line = budget.state === "enabled" ? budget.rolloverAt : budget.contextWindow;
+	const budget = budgetFor(ctx, usage.contextWindow);
+	const line = budget?.state === "enabled" ? budget.rolloverAt : usage.contextWindow;
 	return line - usage.tokens - activeGuidanceTokens(ctx).pending;
 }

@@ -140,10 +140,15 @@ await test("non-finite or non-positive budgets degrade cleanly across budgetFor,
 			getSystemPrompt: () => "Synthetic policy",
 		};
 		assert.equal(budgetFor(policy), undefined);
-		assert.equal(
-			pageCapacity(policy, () => 0),
-			Infinity,
-		);
+		const capacity = pageCapacity(policy, () => 0);
+		if (Number.isFinite(contextWindow) && contextWindow > 0) {
+			assert.ok(
+				Number.isFinite(capacity) && capacity <= contextWindow - 50_000,
+				`expected pageCapacity bounded by contextWindow - tokens, got ${capacity}`,
+			);
+		} else {
+			assert.equal(capacity, Infinity);
+		}
 		turnEnd(handlers, {
 			...context,
 			getCompactionSettings: policy.getCompactionSettings,
