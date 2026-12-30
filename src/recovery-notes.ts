@@ -56,6 +56,7 @@ function completeReadHeader(
 }
 
 type ReadEvidence = {
+	readonly branch: readonly EntryLike[];
 	readonly entries: readonly EntryLike[];
 	readonly projected: readonly ProjectedEntry[];
 	readonly retained: ReadonlySet<string>;
@@ -75,8 +76,13 @@ function possibleAlias(left: string, right: string): boolean {
 
 /** Pi publishes parallel results in call order. Demand a single recorded effect on this
  * file since the call was issued, including effects whose messages were later omitted. */
-function onlyRecordedRead(entries: readonly EntryLike[], read: NoteTouch, path: string): boolean {
-	const start = entries.findIndex((entry) => entry.id === read.entryId);
+function onlyRecordedRead(
+	entries: readonly EntryLike[],
+	callerId: string,
+	toolCallId: string | undefined,
+	path: string,
+): boolean {
+	const start = entries.findIndex((entry) => entry.id === callerId);
 	if (start < 0) {
 		return false;
 	}
@@ -98,25 +104,31 @@ function onlyRecordedRead(entries: readonly EntryLike[], read: NoteTouch, path: 
 		effects.length === 1 &&
 		effect?.kind === "read" &&
 		sameArchivedNotePath(effect.target, path) &&
-		effect.record.rootToolCallId === read.toolCallId &&
-		effect.record.toolCallId === read.toolCallId
+		effect.record.rootToolCallId === toolCallId &&
+		effect.record.toolCallId === toolCallId
 	);
 }
 
-function matchingReadCall(projected: readonly ProjectedEntry[], read: NoteTouch): boolean {
-	const caller = projected.find(({ sourceEntry }) => sourceEntry.id === read.entryId);
+function matchingReadCall(
+	projected: readonly ProjectedEntry[],
+	callerId: string,
+	toolCallId: string | undefined,
+): boolean {
+	const caller = projected.find(({ sourceEntry }) => sourceEntry.id === callerId);
 	return (
 		caller?.messages.some(
 			(message) =>
 				message.role === "assistant" &&
-				toolCalls(message.content).some(
-					(call) =>
-						call.id === read.toolCallId &&
+				toolCalls(message.content).some((call) => {
+					const args = call.executionArguments ?? call.arguments;
+					return (
+						call.id === toolCallId &&
 						call.name === "notes" &&
 						call.namespace === undefined &&
-						isRecord(call.arguments) &&
-						call.arguments.op === "read",
-				),
+						isRecord(args) &&
+						args.op === "read"
+					);
+				}),
 		) === true
 	);
 }
@@ -152,9 +164,19 @@ function withRetainedRead(note: WrittenNote, evidence: ReadEvidence): WrittenNot
 	) {
 		return note;
 	}
-	return matchingReadCall(evidence.projected, lastRead) &&
+	// Note touches cite the edit for history, while projection and effect order use the
+	// original assistant entry. An edit can be journaled after the read receipt.
+	const edit = evidence.branch.find(
+		(entry) =>
+			entry.id === lastRead.entryId &&
+			entry.type === "context_edit" &&
+			entry.replacement !== undefined &&
+			entry.replacement !== null,
+	);
+	const callerId = edit?.targetId ?? lastRead.entryId;
+	return matchingReadCall(evidence.projected, callerId, lastRead.toolCallId) &&
 		matchingReadResult(evidence, lastRead.receiptId, lastRead.toolCallId, absPath) &&
-		onlyRecordedRead(evidence.entries, lastRead, absPath)
+		onlyRecordedRead(evidence.entries, callerId, lastRead.toolCallId, absPath)
 		? { ...note, proof: { kind: "full-read", entryId: lastRead.receiptId } }
 		: note;
 }
@@ -479,6 +501,7 @@ export function sessionNotesEvidence(
 		.slice(0, MAX_WRITTEN_NOTES)
 		.map((note) =>
 			withRetainedRead(note, {
+				branch: chainEntries,
 				entries: options.notes?.entries ?? allEntries,
 				projected,
 				retained: options.retained,

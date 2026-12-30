@@ -9,7 +9,13 @@ import {
 	type EntryLike,
 	type MessageLike,
 } from "./contracts.ts";
-import { backgroundCodemodeCalls, isMediaPart, nestedToolCalls, textOf } from "./message-text.ts";
+import {
+	backgroundCodemodeCalls,
+	isMediaPart,
+	nestedResultCalls,
+	textOf,
+	toolCalls,
+} from "./message-text.ts";
 import {
 	isCoreFileTool,
 	legacyCorePath,
@@ -136,7 +142,8 @@ function readRange(input: unknown, receipt: MessageLike): LineRange | undefined 
 	const args = isRecord(input) ? input : {};
 	const text = textOf(receipt);
 	if (
-		(args.json !== undefined && args.json !== null) ||
+		args.json === true ||
+		isRecord(args.json) ||
 		text === "" ||
 		unknownArray(receipt.content)?.some(isMediaPart) === true ||
 		// When conversion or resizing fails, Pi returns just the caption (with or without a path) and notice.
@@ -210,6 +217,7 @@ type NestedCall = FileLocation & {
 	readonly name: string | undefined;
 	readonly args: unknown;
 	readonly ok: boolean;
+	readonly details?: unknown;
 };
 
 function recordNestedCall(
@@ -227,9 +235,8 @@ function recordNestedCall(
 	if (!call.ok) {
 		return;
 	}
-	// Current Fitch Pi persists status and arguments, but not nested output. Keep the
-	// path without claiming that the requested lines were returned or shown to the model.
-	const list = activities(call.name, call.args, {}, call);
+	// Nested receipt details can confirm mutations without proving which read lines were shown.
+	const list = activities(call.name, call.args, { details: call.details }, call);
 	addActivities(targets.activity, list, targets.order);
 	if (targets.prepared !== undefined) {
 		addActivities(targets.prepared, list, clock());
@@ -237,7 +244,13 @@ function recordNestedCall(
 }
 
 function hasChangeDir(calls: readonly unknown[]): boolean {
-	return calls.some((call) => isRecord(call) && presentText(call.name) === "change_dir");
+	return calls.some(
+		(call) =>
+			isRecord(call) &&
+			call.namespace === undefined &&
+			call.status === "ok" &&
+			call.name === "change_dir",
+	);
 }
 
 function collectNestedCalls(
@@ -265,7 +278,10 @@ function collectNestedCalls(
 	// A completion-time receipt already reflects nested change_dir. Without the launch
 	// caller, relative paths before an absolute change_dir have no reliable base.
 	let nestedCwd = outerCall?.entry.cwd ?? (hasChangeDir(calls) ? undefined : receipt.cwd);
-	for (const call of calls.filter(isRecord)) {
+	for (const call of calls) {
+		if (!isRecord(call) || call.namespace !== undefined) {
+			continue;
+		}
 		const name = presentText(call.name);
 		const ok = call.status === "ok";
 		if (name === "change_dir") {
@@ -274,12 +290,14 @@ function collectNestedCalls(
 			}
 			continue;
 		}
-		const target = replayTarget(targets.fileTargets, call.id, call.details ?? call.result);
+		const details = call.details ?? call.result;
+		const target = replayTarget(targets.fileTargets, call.id, details);
 		recordNestedCall(
 			{
 				name,
 				args: call.arguments,
 				ok,
+				details,
 				cwd: nestedCwd,
 				target,
 			},
@@ -489,24 +507,46 @@ function backgroundCaller(
 	const runId = entry.background?.runId;
 	return runId === undefined ? undefined : calls.get(runId);
 }
-export function sessionHasChangeDir(entries: readonly EntryLike[]): boolean {
-	return entries.some(
-		(entry) =>
-			(entry.customType === "change-working-dir:context" &&
-				isRecord(entry.details) &&
-				typeof entry.details.cwd === "string" &&
-				isAbsolute(entry.details.cwd)) ||
-			(
-				backgroundCodemodeCalls(entry) ??
-				nestedToolCalls(entry.message?.nestedCalls) ??
-				[]
-			).some(
-				(call) =>
-					isRecord(call) &&
-					presentText(call.name) === "change_dir" &&
-					call.status === "ok",
-			),
+function recordNamespacedCalls(content: unknown, namespaced: Set<string>): void {
+	for (const call of toolCalls(content)) {
+		if (call.id !== undefined && call.namespace !== undefined) {
+			namespaced.add(call.id);
+		}
+	}
+}
+function hasLocalNestedChangeDir(entry: EntryLike, namespacedCalls: ReadonlySet<string>): boolean {
+	const { message } = entry;
+	if (message?.role === "toolResult") {
+		return (
+			message.namespace === undefined &&
+			!namespacedCalls.has(message.toolCallId ?? "") &&
+			hasChangeDir(nestedResultCalls(message) ?? [])
+		);
+	}
+	const background = backgroundReceipt(entry);
+	return (
+		background !== undefined &&
+		!namespacedCalls.has(background.runId ?? "") &&
+		hasChangeDir(background.calls)
 	);
+}
+export function sessionHasChangeDir(entries: readonly EntryLike[]): boolean {
+	const namespacedCalls = new Set<string>();
+	return entries.some((entry) => {
+		if (
+			entry.customType === "change-working-dir:context" &&
+			isRecord(entry.details) &&
+			typeof entry.details.cwd === "string" &&
+			isAbsolute(entry.details.cwd)
+		) {
+			return true;
+		}
+		const { message } = entry;
+		if (message?.role === "assistant") {
+			recordNamespacedCalls(message.content, namespacedCalls);
+		}
+		return hasLocalNestedChangeDir(entry, namespacedCalls);
+	});
 }
 
 function collectFiles(
@@ -534,12 +574,10 @@ function collectFiles(
 	};
 	for (const entry of entries) {
 		if (entry.background !== undefined) {
-			collectNestedCalls(
-				entry,
-				backgroundCaller(entry, calls),
-				entry.background.calls,
-				targets,
-			);
+			const caller = backgroundCaller(entry, calls);
+			if (caller?.block.namespace === undefined) {
+				collectNestedCalls(entry, caller, entry.background.calls, targets);
+			}
 			continue;
 		}
 		const message = entry.message;
@@ -556,7 +594,9 @@ function collectFiles(
 			addActivities(prepared, directList, clock());
 			recordCoreReceipt(coreReceipts, call, message, target);
 		}
-		collectNestedCalls(entry, call, nestedToolCalls(message.nestedCalls), targets);
+		if (call?.block.namespace === undefined && message.namespace === undefined) {
+			collectNestedCalls(entry, call, nestedResultCalls(message), targets);
+		}
 	}
 	return {
 		hidden,

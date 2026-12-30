@@ -128,10 +128,22 @@ function stripResponsesThinkingSignatures(
  * (`rs_...`) are bound to a discarded prefix and rejected on every subsequent turn. Strip only
  * those Responses signatures on replay, leaving Anthropic and other providers' thinking intact.
  */
-function stripRetainedThinkingSignatures(messages: readonly BorrowedMessage[]): BorrowedMessage[] {
-	return messages.map((message) =>
-		message.role === "assistant" ? stripResponsesThinkingSignatures(message) : message,
-	);
+export function stripRetainedThinkingSignatures(
+	messages: readonly BorrowedMessage[],
+): readonly BorrowedMessage[] {
+	let copied: BorrowedMessage[] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (message?.role !== "assistant") {
+			continue;
+		}
+		const stripped = stripResponsesThinkingSignatures(message);
+		if (stripped !== message) {
+			copied ??= messages.slice();
+			copied[index] = stripped;
+		}
+	}
+	return copied ?? messages;
 }
 function isOAuthModel(ctx: {
 	readonly model?: unknown;
@@ -384,21 +396,29 @@ function thresholdFallback(
 	const projected = event.context.contextEntries;
 	const ownerQuestionRegistered = ownerQuestionTool(pi);
 	const entries = sessionBranchMetadata(ctx.sessionManager);
-	const recovery = automaticRecovery(
-		entries,
-		projected,
-		{
-			host,
-			sessionId: ctx.sessionManager.getSessionId(),
-			toolTokens: toolTokens(),
-			pendingMessages: event.context.pendingMessages,
-			notes: capacity.notes(ctx),
-			collectEvidence: recoveryEvidenceCollector(pi.events, ctx),
-			cwd: ctx.cwd,
-			providerSummary: automaticProviderSummary(ctx, () => projected),
-		},
-		ownerQuestionRegistered,
-	);
+	let recovery: ReturnType<typeof automaticRecovery>;
+	try {
+		recovery = automaticRecovery(
+			entries,
+			projected,
+			{
+				host,
+				sessionId: ctx.sessionManager.getSessionId(),
+				toolTokens: toolTokens(),
+				pendingMessages: event.context.pendingMessages,
+				notes: capacity.notes(ctx),
+				collectEvidence: recoveryEvidenceCollector(pi.events, ctx),
+				cwd: ctx.cwd,
+				providerSummary: automaticProviderSummary(ctx, () => projected),
+			},
+			ownerQuestionRegistered,
+		);
+	} catch (error) {
+		if (ctx.signal?.aborted !== true) {
+			reportAutomaticFailure(ctx, error);
+		}
+		return { kind: "delegate" };
+	}
 	if (recovery === undefined) {
 		return { kind: "delegate" };
 	}
@@ -413,7 +433,7 @@ function thresholdFallback(
 					type: "compaction",
 					summary: recovery.handoff,
 					firstKeptEntryId: recovery.firstKeptEntryId ?? null,
-					details: posthorseDetails("threshold"),
+					details: compactionDetails("threshold", recovery.fileLists),
 					...providerSummaryField(recovery.providerSummary),
 				},
 			],
@@ -424,9 +444,6 @@ function thresholdFallback(
 type RolloverPreparation =
 	| Preparation<Parameters<typeof rolloverDraft>[2]>
 	| { readonly kind: "cancel" };
-type CompactionResources = CommandResources & {
-	readonly projection?: ProjectionCache | undefined;
-};
 function compactionCancelled(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
 	return event.signal.aborted || ctx.signal?.aborted === true;
 }
@@ -439,13 +456,13 @@ function prepareRollover(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
-	capacity: CompactionResources & { readonly pendingMessages: readonly MessageLike[] },
+	capacity: CommandResources & { readonly pendingMessages: readonly MessageLike[] },
 ): RolloverPreparation {
 	const host = capacity.policy(ctx, event.preparation.settings);
 	const budget = budgetFor(host);
 	if (budget === undefined || budget.state === "unsupported") {
 		if (event.reason === "manual") {
-			throw new Error(capacityError("rollover", false));
+			throw new Error(capacityError("rollover", capacity.pendingMessages.length > 0));
 		}
 		return { kind: "delegate" };
 	}
@@ -498,21 +515,35 @@ function prepareCompaction(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
-	capacity: CompactionResources & { readonly plan: ManualPlan | undefined },
+	capacity: CommandResources & { readonly plan: ManualPlan | undefined },
 ): RolloverPreparation {
 	if (compactionCancelled(event, ctx)) {
 		return { kind: "cancel" };
 	}
 	const { plan } = capacity;
 	if (plan?.reason === "explicit") {
-		return { kind: "draft", value: { ...plan, tokensBefore: event.preparation.tokensBefore } };
+		const host = capacity.policy(ctx, event.preparation.settings);
+		const limit = freshPayloadChars(host, capacity.toolTokens(), {
+			pendingMessages: plan.pendingMessages,
+		});
+		if (plan.handoff.length > limit) {
+			throw new Error(capacityError("new-context", plan.pendingMessages.length > 0));
+		}
+		return {
+			kind: "draft",
+			value: {
+				reason: plan.reason,
+				handoff: plan.handoff,
+				tokensBefore: event.preparation.tokensBefore,
+			},
+		};
 	}
 	return prepareRollover(pi, event, ctx, {
 		...capacity,
 		pendingMessages: plan?.pendingMessages ?? [],
 	});
 }
-function registerCompaction(pi: ExtensionAPI, capacity: CompactionResources): void {
+function registerCompaction(pi: ExtensionAPI, capacity: CommandResources): void {
 	const takeCommand = registerContextCommands(pi, capacity);
 	pi.on("session_before_compact", (event, ctx) => {
 		if (isToolOnlyHost(ctx)) {

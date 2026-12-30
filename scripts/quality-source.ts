@@ -1,7 +1,14 @@
-import { API, type Project, type Snapshot, type CompilerOptions } from "typescript/sync";
+import {
+	API,
+	ModuleKind,
+	ModuleResolutionKind,
+	type Project,
+	type Snapshot,
+	type CompilerOptions,
+} from "typescript/sync";
 import type { SourceFile } from "typescript/ast";
 import { parseSync } from "oxc-parser";
-import { relative, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 
 export interface SourceComment {
 	readonly text: string;
@@ -28,6 +35,8 @@ const required = [
 	"forceConsistentCasingInFileNames",
 	"allowJs",
 	"checkJs",
+	"verbatimModuleSyntax",
+	"erasableSyntaxOnly",
 ] as const satisfies readonly (keyof CompilerOptions)[];
 const strictFamily = [
 	"noImplicitAny",
@@ -49,6 +58,15 @@ function compilerProblems(project: Project, source: SourceFile): readonly string
 		if (options[name] === false) {
 			problems.push(`${name} must not disable the strict family`);
 		}
+	}
+	const effectiveModuleResolution =
+		options.moduleResolution ??
+		(options.module === ModuleKind.NodeNext ? ModuleResolutionKind.NodeNext : undefined);
+	if (options.module !== ModuleKind.NodeNext) {
+		problems.push("module must be NodeNext");
+	}
+	if (effectiveModuleResolution !== ModuleResolutionKind.NodeNext) {
+		problems.push("moduleResolution must be NodeNext");
 	}
 	if (options.noCheck === true) {
 		problems.push("noCheck must be false");
@@ -87,16 +105,28 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 		throw new Error(`Compiler could not assign maintained source ${file}`);
 	}
 	const comments = parsedComments(file, source);
-	const imports = source.imports.flatMap(
-		(node) =>
-			project.checker.getSymbolAtLocation(node)?.declarations.flatMap((declaration) => {
-				// Handles use canonical paths; source filenames retain filesystem spelling.
-				const imported = declaration.resolve()?.getSourceFile();
-				return imported === undefined
-					? []
-					: [relative(root, imported.fileName).replaceAll("\\", "/")];
-			}) ?? [],
-	);
+	const imports = [
+		...new Set([
+			...source.imports.flatMap(
+				(node) =>
+					project.checker
+						.getSymbolAtLocation(node)
+						?.declarations.flatMap((declaration) => {
+							// Handles use canonical paths; source filenames retain filesystem spelling.
+							const imported = declaration.resolve()?.getSourceFile();
+							return imported === undefined
+								? []
+								: [relative(root, imported.fileName).replaceAll("\\", "/")];
+						}) ?? [],
+			),
+			...source.referencedFiles.map((reference) =>
+				relative(root, resolve(dirname(absolute), reference.fileName)).replaceAll(
+					"\\",
+					"/",
+				),
+			),
+		]),
+	];
 	return {
 		file,
 		comments,

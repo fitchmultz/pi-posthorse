@@ -1,6 +1,6 @@
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
-import { formatCount } from "../contracts.ts";
+import { formatCount, isRecord } from "../contracts.ts";
 import {
 	displayOf,
 	displaySummary,
@@ -25,7 +25,7 @@ import {
 	type OutputColor,
 } from "./text.ts";
 
-export type ToolName = "notes" | "history" | "get_context_remaining" | "new_context";
+type ToolName = "notes" | "history" | "get_context_remaining" | "new_context";
 const titles: Readonly<Record<ToolName, string>> = {
 	notes: "Notes",
 	history: "History",
@@ -186,17 +186,40 @@ function resultColor(facts: ResultFacts): OutputColor {
 	return tokens !== undefined && tokens !== null ? "warning" : "toolOutput";
 }
 
+function noteReadBody(body: string): string {
+	if (body.length === 0) {
+		return "Empty note";
+	}
+	return body.trim().length === 0 ? "(whitespace only)" : body;
+}
+
+function fullNoteRead(
+	raw: string,
+	display: Extract<PosthorseDisplay, { readonly kind: "note-read" }> | undefined,
+): string {
+	const preview = notePreview(raw, display);
+	const body = preview?.body ?? raw;
+	const shown = noteReadBody(body);
+	if (shown === body) {
+		return raw;
+	}
+	const start = preview?.trimmed === true ? (display?.headerLength ?? 0) : 0;
+	return raw.slice(0, start) + shown + raw.slice(start + body.length);
+}
+
 function resultBody(facts: ResultFacts): string {
-	if (facts.raw.trim().length > 0) {
-		return facts.raw;
+	const { raw, display } = facts;
+	if (facts.isError || facts.isPartial) {
+		if (raw.trim().length > 0) {
+			return raw;
+		}
+		return facts.isError ? "No error details returned." : "Running…";
 	}
-	if (facts.isError) {
-		return "No error details returned.";
+	const note = display?.kind === "note-read" ? display : undefined;
+	if (note !== undefined || (facts.name === "notes" && facts.args.op === "read")) {
+		return fullNoteRead(raw, note);
 	}
-	if (facts.isPartial) {
-		return "Running…";
-	}
-	return facts.name === "notes" && facts.args.op === "read" ? "Empty note" : "No text returned.";
+	return raw.trim().length > 0 ? raw : "No text returned.";
 }
 
 function previewBody(
@@ -208,13 +231,15 @@ function previewBody(
 		return sections.map(({ body }) => body).join("\n");
 	}
 	if (trimmedNote !== undefined) {
-		return trimmedNote.body;
+		return facts.display?.kind === "note-read"
+			? noteReadBody(trimmedNote.body)
+			: trimmedNote.body;
 	}
 	const body = resultBody(facts);
 	// Old results have no spans. Only the preview sheds the known history prefix.
 	return facts.name === "history" && !facts.isError
 		? body.replace(
-				/^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\](?: \[chars \d+-\d+ of \d+\])? /gm,
+				/^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\] (?:(?:\[[^\]\n]+\] )?\[chars \d+-\d+ of \d+\] )?/gm,
 				"",
 			)
 		: body;
@@ -433,16 +458,20 @@ export function toolCards(
 			return callComponent(name, readArgs(rawArgs), theme, context);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
+			const { content } = result;
 			return resultComponent(
 				{
 					name,
-					raw: textOf(result.content),
+					raw: textOf(content),
 					args: readArgs(context.args),
 					display: displayOf(result.details),
 					isError: context.isError,
 					isPartial,
 					expanded,
-					imageCount: result.content.filter((part) => part.type === "image").length,
+					imageCount: Array.isArray(content)
+						? content.filter((part: unknown) => isRecord(part) && part.type === "image")
+								.length
+						: 0,
 					showImages: context.showImages,
 					expandHint: context.keyHint("app.tools.expand", "to expand"),
 				},

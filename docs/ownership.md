@@ -25,7 +25,7 @@ Shutdown does not delete journal entries or notes.
 | Epoch cache         | One manager, session ID, journal path, and leaf entry object. Pi's `getEntry` returns stored entries; object identity certifies an unchanged leaf or append-only ancestry.                                                                       |
 | Policy snapshot     | One synchronous evaluation. After filesystem or process awaits, callers take a fresh snapshot rather than reuse old settings or usage.                                                                                                           |
 | Note digests        | A discovery instance. A digest is reused only while the file identity and session revision still match.                                                                                                                                          |
-| Card expansion      | A saved message object, weakly held. Pi calls renderers with that message; replacing it starts fresh click state.                                                                                                                                |
+| Card expansion      | Only if the host does not pass a boolean `options.compactView`: a `WeakMap` holds expansion state for each saved message object. Replacing the message starts fresh click state.                                                                 |
 
 The provider-summary capability is fixed by the loaded host packages. Posthorse probes it at
 import without comparing version strings. The package loader must resolve Posthorse's SDK imports
@@ -219,8 +219,10 @@ eligible for the regular history reader.
 ## Borrowed tool contracts
 
 Tool names are not a sandbox or proof of authorship. Extensions execute with host trust.
-Posthorse owns `notes`, `history`, `new_context`, and `get_context_remaining`; integrations must
-respect the host's effective registrations and namespace rules.
+On official Pi and Fitch Pi, Posthorse owns `notes`, `history`, `new_context`, and
+`get_context_remaining`. Durable and Roam negotiate tool ownership: a host can own or rename
+`notes` and provide its own history and reset tools. Integrations must respect the host's effective
+registrations and namespace rules.
 
 Owner-answer recovery requires an effective unnamespaced `ask_question` registration. A
 registration is a host trust decision, not cryptographic proof of authorship. Direct results

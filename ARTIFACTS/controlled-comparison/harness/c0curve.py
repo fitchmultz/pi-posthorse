@@ -11,6 +11,7 @@ JSON on stdout (per library and side, the mean over repetitions at each mark), a
 """
 
 import argparse
+import html
 import json
 import re
 import sys
@@ -27,6 +28,7 @@ class Series(TypedDict):
     arm: str
     rep: int
     ended: bool
+    in_progress: bool
     worked_minutes: float
     points: list[tuple[float, float]]
     unfinished_suites: int
@@ -87,6 +89,7 @@ def run_series(run_dir: Path) -> Series:
         "arm": meta["arm"],
         "rep": meta["rep"],
         "ended": "ended" in meta,
+        "in_progress": "ended" not in meta and meta.get("stops") is not None,
         "worked_minutes": round(worked, 1),
         "points": points,
         "unfinished_suites": unfinished_suites,
@@ -134,7 +137,7 @@ def svg(
         out.append(
             f'<line x1="{x}" y1="38" x2="{x + 26}" y2="38" stroke="{COLORS[index % len(COLORS)]}" stroke-width="3"/>'
         )
-        out.append(f'<text x="{x + 32}" y="42">{name}</text>')
+        out.append(f'<text x="{x + 32}" y="42">{html.escape(name, quote=False)}</text>')
     out.append(
         f'<text x="{left + len(names) * 150}" y="42" fill="#4b5563">thick line: mean of the repetitions; thin lines: single runs</text>'
     )
@@ -145,7 +148,9 @@ def svg(
     for number, panel in enumerate(panels):
         ox = left + (number % columns) * (width + 64)
         oy = top + (number // columns) * (height + 56) + 16
-        out.append(f'<text x="{ox}" y="{oy - 6}" font-weight="600">{panel}</text>')
+        out.append(
+            f'<text x="{ox}" y="{oy - 6}" font-weight="600">{html.escape(panel, quote=False)}</text>'
+        )
         for share in (0, 0.25, 0.5, 0.75, 1):
             y = oy + height - share * height
             out.append(
@@ -200,6 +205,10 @@ def main() -> None:
     parser.add_argument("--step", type=int, default=5)
     parser.add_argument("--limit", type=int, default=120)
     args, arms, names = report_arms(parser)
+    if args.step <= 0:
+        parser.error("--step must be positive")
+    if args.limit <= 0:
+        parser.error("--limit must be positive")
     suffix = f"-{args.label}" if args.label else ""
     pattern = re.compile(
         rf"^(?P<lib>.+)-(?P<arm>{'|'.join(map(re.escape, arms))})-r\d+{re.escape(suffix)}$"
@@ -212,16 +221,8 @@ def main() -> None:
         and (path / "score.json").exists()
     ]
     # A run that is still going has an invocation the harness has not recorded yet, so its time axis is not known.
-    running = [
-        series["run"]
-        for series in per_run
-        if not series["ended"]
-        and json.loads(
-            (Path(args.runs_dir) / series["run"] / "meta.json").read_text()
-        ).get("stops")
-        is not None
-    ]
-    per_run = [series for series in per_run if series["run"] not in running]
+    running = sum(series["in_progress"] for series in per_run)
+    per_run = [series for series in per_run if not series["in_progress"]]
     marks = list(range(0, args.limit + 1, args.step))
     libs = sorted({series["lib"] for series in per_run})
     per_lib = {
@@ -292,7 +293,7 @@ def main() -> None:
             )
             print(f"{lib:<24}{name:<11}{cells}", file=sys.stderr)
     print(
-        f"runs {len(per_run)}; left out because still running: {len(running)}; snapshots whose suite did not finish: {sum(series['unfinished_suites'] for series in per_run)}",
+        f"runs {len(per_run)}; left out because still running: {running}; snapshots whose suite did not finish: {sum(series['unfinished_suites'] for series in per_run)}",
         file=sys.stderr,
     )
     if args.svg:

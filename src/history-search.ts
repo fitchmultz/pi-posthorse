@@ -1,8 +1,13 @@
 import { dirname, resolve } from "node:path";
 import type { SessionScope } from "./archive-types.ts";
 import type { HistoryParams } from "./history.ts";
-import { headerReader, projectRunContext, resolveProjectLayout } from "./session-project-scope.ts";
-import { openArchive } from "./sqlite-archive.ts";
+import {
+	headerReader,
+	projectRunContext,
+	resolveProjectLayout,
+	type ProjectLayout,
+} from "./session-project-scope.ts";
+import { openArchive, type ArchiveCache } from "./sqlite-archive.ts";
 import type { ArchiveOffsets } from "./archive-filter.ts";
 import { searchIndexed } from "./archive-index.ts";
 import type { LineMatcher } from "./session-lines.ts";
@@ -95,7 +100,8 @@ function matchesVisibleContent(entry: EntryLike, target: VisibilityTarget | unde
 	if (typeof target.text !== "string") {
 		target.text = target.text.map(seenText).join("\n");
 	}
-	return target.text.includes(seenText(candidate));
+	const candidateText = seenText(candidate);
+	return candidateText === "" ? target.text === "" : target.text.includes(candidateText);
 }
 function contextVisibility(project: HistorySource["projection"]) {
 	let index: ReturnType<typeof visibilityIndex> | undefined;
@@ -140,6 +146,7 @@ function contextEligible(entry: EntryLike): boolean {
 }
 type Visibility = ReturnType<typeof contextVisibility>;
 type SearchProgress = {
+	readonly cursor: HistoryCursor | undefined;
 	readonly add: (hit: HistoryHit) => void;
 	readonly anchor: () => HistoryCursor | undefined;
 	readonly enough: () => boolean;
@@ -201,7 +208,9 @@ class SearchAccumulator {
 		return this.progress.kind === "seeking" && priority === this.progress.cursor[1];
 	}
 	enough(): boolean {
-		return this.groups[0].length > this.limit;
+		return this.cursor?.[1] === 1
+			? this.groups[1].length > this.limit
+			: this.groups[0].length > this.limit;
 	}
 	remaining(): "all" | "echoes" | "done" {
 		// Even off-page echoes can change the cursor space reserved for a partial hit.
@@ -248,6 +257,18 @@ class SearchAccumulator {
 		};
 	}
 }
+function skipAheadOfAnchor(
+	anchor: HistoryCursor | undefined,
+	id: string | undefined,
+	suffix: string,
+	echo: boolean,
+): boolean {
+	if (anchor === undefined || id === undefined) {
+		return false;
+	}
+	const isAnchor = `${id}${suffix}` === anchor[0];
+	return anchor[1] === 1 ? !echo || !isAnchor : !echo && !isAnchor;
+}
 async function scanArchive(
 	file: string,
 	options: {
@@ -269,29 +290,24 @@ async function scanArchive(
 			: undefined;
 	};
 	const suffix = options.source === "" ? "" : `@${shortKey(options.source)}`;
+	const countSkipped = accumulator.cursor === undefined;
 	if (
 		options.candidates !== undefined &&
 		(await searchIndexed(file, options.candidates, options.signal, {
-			needed(id, echo) {
+			needed(id, visibleId, echo) {
 				const remaining = accumulator.remaining();
-				const visible = options.active.visible();
-				if (visible.size > 0 && (id === undefined || visible.has(id))) {
+				const visible = countSkipped ? options.active.visible() : undefined;
+				const hasVisible = visible !== undefined && visible.size > 0;
+				if (hasVisible && visibleId !== undefined && visible.has(visibleId)) {
 					// Count visible matches even outside the page, including earlier edits.
 					return "all";
 				}
 				if (remaining === "done") {
-					return visible.size === 0 ? "done" : "skip";
+					return hasVisible ? "skip" : "done";
 				}
-				const anchor = accumulator.anchor();
-				if (
-					anchor?.[1] === 0 &&
-					id !== undefined &&
-					!echo &&
-					`${id}${suffix}` !== anchor[0]
-				) {
-					return "skip";
-				}
-				return remaining;
+				return skipAheadOfAnchor(accumulator.anchor(), id, suffix, echo)
+					? "skip"
+					: remaining;
 			},
 			match(item) {
 				const hit = match(item);
@@ -324,7 +340,16 @@ async function scanArchive(
 function archiveCurrent(scope: SessionScope) {
 	return scope.detachedCurrentFile ?? scope.currentFile;
 }
-async function searchScan(agentDir: string, scope: SessionScope, signal?: AbortSignal) {
+export async function openArchiveScan(
+	agentDir: string,
+	scope: SessionScope,
+	signal?: AbortSignal,
+	eagerLayout = false,
+): Promise<{
+	readonly archive: ArchiveCache;
+	readonly scan: ReturnType<typeof sessionScan>;
+	readonly layout: ProjectLayout | undefined;
+}> {
 	signal?.throwIfAborted();
 	// The launch root is known before reading any journal. Cache the ancestry there
 	// so the next process can resolve the layout without reopening those headers.
@@ -335,8 +360,10 @@ async function searchScan(agentDir: string, scope: SessionScope, signal?: AbortS
 		const probe = sessionScan(signal, local);
 		// Runs already know their root. Defer sibling discovery until the branch needs it.
 		const layout =
-			run === undefined ? await resolveProjectLayout(scope, probe.readHeader) : undefined;
-		if (layout === undefined || layout.sessionsRoot === root) {
+			run === undefined || eagerLayout
+				? await resolveProjectLayout(scope, probe.readHeader)
+				: undefined;
+		if (layout === undefined || samePath(layout.sessionsRoot, root)) {
 			return { archive: local, scan: probe, layout };
 		}
 		// A custom-directory fork indexes runs under its ancestor's sessions root.
@@ -365,7 +392,7 @@ async function archivedMatches(
 	const currentFile = archiveCurrent(scope);
 	const current = presentText(currentFile);
 	const agentDir = source.agentDir();
-	const { archive, scan, layout } = await searchScan(agentDir, scope, search.signal);
+	const { archive, scan, layout } = await openArchiveScan(agentDir, scope, search.signal);
 	try {
 		// A non-persisting or not-yet-flushed manager has no archive to supply its branch.
 		if (current === undefined || (await scan.readHeader(current)) === undefined) {

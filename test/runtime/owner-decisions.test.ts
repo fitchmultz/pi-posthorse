@@ -186,6 +186,29 @@ await test("a cancellation closes the request and neither a duplicate nor an old
 	assert.doesNotMatch(recover(manager), /owner answer via|Blue|Red/);
 });
 
+await test("a hidden reply does not consume the request before the visible owner answer", () => {
+	const { manager } = ask();
+	manager.appendCustomMessageEntry("fitch-kit-question-reply", "Hidden receipt", false, {
+		...answer,
+		cancelled: true,
+	});
+	const id = reply(manager, answer);
+	assert.ok(recover(manager).includes(`entry ${id}]\nOwner answer: Blue`));
+});
+
+await test("an edited assistant message can preserve the call that issued the question", () => {
+	const { manager, callId } = ask();
+	const source = manager.getBranch().find(({ id }) => id === callId);
+	assert.ok(source?.type === "message" && source.message.role === "assistant");
+	manager.appendContextEdit(callId, {
+		content: [{ type: "text", text: "Revised introduction." }, ...source.message.content],
+	});
+	const id = reply(manager, answer);
+	assert.ok(recover(manager).includes(`entry ${id}]\nOwner answer: Blue`));
+	roll(manager);
+	assert.match(recover(manager), /Owner answer: Blue/u);
+});
+
 await test("deferred answers use structured free text or selections without requiring redundant question metadata", () => {
 	const { manager, receipt } = ask();
 	reply(manager, { id: answer.id, answers: [{ answer: "Cyan", selectedOptions: [] }] });

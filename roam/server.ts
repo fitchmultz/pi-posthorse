@@ -80,10 +80,17 @@ function mergeFileLayers(layers: {
 }): FileFallbackValue {
 	const pi = fileLayer(layers.pi);
 	const admin = fileLayer(layers.admin);
+	const piReminder = pi?.compaction?.softReminder;
+	const adminReminder = admin?.compaction?.softReminder;
+	const softReminder =
+		piReminder === undefined && adminReminder === undefined
+			? undefined
+			: { ...piReminder, ...adminReminder };
 	const proactiveNewContext = admin?.proactiveNewContext ?? pi?.proactiveNewContext;
 	return {
 		...pi?.compaction,
 		...admin?.compaction,
+		...(softReminder === undefined ? {} : { softReminder }),
 		...(proactiveNewContext === undefined ? {} : { proactiveNewContext }),
 	};
 }

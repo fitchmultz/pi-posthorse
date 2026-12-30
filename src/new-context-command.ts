@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
-	estimateTokens,
 	type CompactionResult,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -20,7 +19,8 @@ import {
 	type PolicyContext,
 	type SnapshotReader,
 } from "./contracts.ts";
-import { sessionBranchMetadata } from "./host.ts";
+import type { ProjectionCache } from "./epoch-cache.ts";
+import { sessionBranchMetadata, tokenEstimates } from "./host.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { journalRetainedIds } from "./retained-tail.ts";
@@ -37,6 +37,7 @@ export type CommandResources = {
 	readonly policy: SnapshotReader;
 	readonly toolTokens: () => number;
 	readonly notes: (ctx: ExtensionContext) => NotesRecovery | undefined;
+	readonly projection?: ProjectionCache | undefined;
 };
 type WindowSnapshot = {
 	readonly branch: readonly SessionEntry[];
@@ -45,7 +46,11 @@ type WindowSnapshot = {
 	readonly toolTokens: number;
 };
 export type ManualPlan =
-	| { readonly reason: "explicit"; readonly handoff: string }
+	| {
+			readonly reason: "explicit";
+			readonly handoff: string;
+			readonly pendingMessages: readonly MessageLike[];
+	  }
 	| { readonly reason: "rollover"; readonly pendingMessages: readonly MessageLike[] };
 type PendingCommand = {
 	readonly plan: ManualPlan;
@@ -122,6 +127,24 @@ function unchangedReason(command: Command, window: WindowSnapshot): Unchanged | 
 	return undefined;
 }
 
+function projectedConversationTokens(window: WindowSnapshot): number {
+	let tokens = 0;
+	let first = true;
+	for (const entry of window.projected) {
+		for (const message of entry.messages) {
+			// The leading system message (or compaction checkpoint) is already accounted for by
+			// fitsActiveWindow via getSystemPrompt() + toolTokens; count every subsequent message,
+			// including mid-window system updates and non-image media.
+			const isLeadingSystem = first && message.role === "system";
+			first = false;
+			if (!isLeadingSystem) {
+				tokens += tokenEstimates.replay(message, window.host.estimationModel);
+			}
+		}
+	}
+	return tokens;
+}
+
 function handleUnchanged(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -133,16 +156,7 @@ function handleUnchanged(
 		notify(ctx, `${reason}.${hint === undefined ? "" : ` ${hint}`}`, "info");
 		return;
 	}
-	const tokens = window.projected.reduce(
-		(sum, entry) =>
-			sum +
-			entry.messages.reduce(
-				(total, message) =>
-					message.role === "system" ? total : total + estimateTokens(message),
-				0,
-			),
-		0,
-	);
+	const tokens = projectedConversationTokens(window);
 	if (!fitsActiveWindow(window.host, window.toolTokens, tokens, followUp)) {
 		notify(
 			ctx,
@@ -212,7 +226,10 @@ function preflight(
 	}
 	const window: WindowSnapshot = {
 		branch: sessionBranchMetadata<SessionEntry>(ctx.sessionManager),
-		projected: ctx.sessionManager.buildSessionProjection().entries,
+		projected:
+			resources.projection === undefined
+				? ctx.sessionManager.buildSessionProjection().entries
+				: resources.projection.read(ctx).entries,
 		host,
 		toolTokens: resources.toolTokens(),
 	};
@@ -225,7 +242,7 @@ function preflight(
 	if (command === "new-context") {
 		const handoff = cleanSummary(window, resources.notes(ctx), pendingMessages);
 		if (handoff !== undefined) {
-			return { reason: "explicit", handoff };
+			return { reason: "explicit", handoff, pendingMessages };
 		}
 	} else if (
 		recoveryBudget({ host, toolTokens: window.toolTokens, pendingMessages }) !== undefined

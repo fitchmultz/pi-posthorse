@@ -6,9 +6,13 @@ import {
 	parseSessionEntries,
 	shouldCompact,
 } from "@earendil-works/pi-coding-agent";
-import { budgetFor } from "../../src/budget.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { budgetFor, fitsActiveWindow, pageCapacity } from "../../src/budget.ts";
 import { tokenEstimates } from "../../src/host.ts";
 import { retentionCosts } from "../../src/retention-cost.ts";
+import { run, setup, turnEnd } from "../posthorse-helpers.ts";
 
 const WINDOW = 335_000;
 const scenarios = [
@@ -115,4 +119,84 @@ await test("zero-baseline media uses measured modality instead of unattributed p
 		inputTokensByModality: { video: 5_000 },
 	});
 	assert.equal(measured, 5_000);
+});
+
+await test("non-finite or non-positive budgets degrade cleanly across budgetFor, pageCapacity, and reminders", async () => {
+	const cases = [
+		{ contextWindow: NaN, reserveTokens: 16_384 },
+		{ contextWindow: Infinity, reserveTokens: 16_384 },
+		{ contextWindow: -Infinity, reserveTokens: 16_384 },
+		{ contextWindow: 0, reserveTokens: 16_384 },
+		{ contextWindow: -100, reserveTokens: 16_384 },
+		{ contextWindow: 100_000, reserveTokens: NaN },
+		{ contextWindow: 100_000, reserveTokens: Infinity },
+		{ contextWindow: 100_000, reserveTokens: -1 },
+	];
+	const { handlers, messages, context } = await setup();
+	for (const { contextWindow, reserveTokens } of cases) {
+		const policy = {
+			getCompactionSettings: () => ({ enabled: true, reserveTokens }),
+			getContextUsage: () => ({ tokens: 50_000, contextWindow, percent: 50 }),
+			getSystemPrompt: () => "Synthetic policy",
+		};
+		assert.equal(budgetFor(policy), undefined);
+		const capacity = pageCapacity(policy, () => 0);
+		if (Number.isFinite(contextWindow) && contextWindow > 0) {
+			assert.ok(
+				Number.isFinite(capacity) && capacity <= contextWindow - 50_000,
+				`expected pageCapacity bounded by contextWindow - tokens, got ${capacity}`,
+			);
+		} else {
+			assert.equal(capacity, Infinity);
+		}
+		turnEnd(handlers, {
+			...context,
+			getCompactionSettings: policy.getCompactionSettings,
+			getContextUsage: policy.getContextUsage,
+		});
+		assert.equal(messages.length, 0);
+	}
+
+	// Non-finite usage.tokens must fall back to fresh-window capacity rather than returning NaN
+	// or poisoning subsequent PageReservations reads through policySnapshot.
+	for (const tokens of [NaN, Infinity, -Infinity]) {
+		const rawPolicy = {
+			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+			getContextUsage: () => ({ tokens, contextWindow: 100_000, percent: NaN }),
+			getSystemPrompt: () => "Synthetic policy",
+		};
+		assert.ok(Number.isFinite(pageCapacity(rawPolicy, () => 0)));
+		assert.equal(fitsActiveWindow(rawPolicy, 0, 0, "next"), true);
+	}
+
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-nonfinite-pages-"));
+	try {
+		const { tools, context: base } = await setup();
+		const noteCtx = { ...base, cwd: dir };
+		await run(
+			tools,
+			"notes",
+			{ op: "write", path: "big.md", content: "a".repeat(6_000) },
+			noteCtx,
+		);
+		for (const tokens of [2_000, NaN, 3_000]) {
+			const res = await run(
+				tools,
+				"notes",
+				{ op: "read", path: "big.md" },
+				{
+					...noteCtx,
+					getContextUsage: () => ({ tokens, contextWindow: 100_000, percent: 2 }),
+				},
+			);
+			assert.equal(res.details?.kind, "note-read");
+			assert.equal(
+				res.details.end,
+				6_000,
+				`expected full 6,000-char read for tokens=${String(tokens)}`,
+			);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

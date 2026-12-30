@@ -25,7 +25,7 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { createPosthorse } from "../../index.ts";
-import { hint } from "../../src/ui/text.ts";
+import { clean as cleanText, hint, leadingRows, textBlock } from "../../src/ui/text.ts";
 import {
 	executeFixtureTool,
 	fixturePolicy,
@@ -95,7 +95,7 @@ function lines(component: Pick<Component, "render">, width = 80) {
 const text = (component: Pick<Component, "render">, width = 80) =>
 	lines(component, width).join("\n");
 const result = (value: string, details?: unknown, isError = false) => ({
-	content: [{ type: "text", text: value }],
+	content: [{ type: "text" as const, text: value }],
 	details,
 	isError,
 });
@@ -178,6 +178,57 @@ function captureTheme(): Theme {
 		0,
 	).render(80);
 	return requireValue(captured, "captured Pi theme");
+}
+
+function spyForeground(
+	theme: Theme,
+	observe: (color: Parameters<Theme["fg"]>[0], value: string) => void,
+): Theme {
+	return new Proxy(theme, {
+		get(target, property) {
+			if (property === "fg") {
+				return (color: Parameters<Theme["fg"]>[0], value: string) => {
+					observe(color, value);
+					return target.fg(color, value);
+				};
+			}
+			if (property === "bg") {
+				return (color: Parameters<Theme["bg"]>[0], value: string) =>
+					target.bg(color, value);
+			}
+			if (property === "bold") {
+				return (value: string) => target.bold(value);
+			}
+			throw new Error(`unexpected theme property ${String(property)}`);
+		},
+	});
+}
+
+function resultContext(
+	args: unknown,
+	theme: Theme,
+): Parameters<NonNullable<ToolDefinition["renderResult"]>>[3] {
+	return {
+		args,
+		toolCallId: "tool-1",
+		invalidate: () => {
+			/* Render fixture invalidation is a no-op. */
+		},
+		lastComponent: undefined,
+		state: {},
+		cwd: tmpdir(),
+		executionStarted: true,
+		argsComplete: true,
+		isPartial: false,
+		expanded: false,
+		showImages: true,
+		isError: false,
+		durationMs: 5,
+		outputPad: 0,
+		keyText: () => "ctrl+o",
+		keyHint: (_id, description) =>
+			`${theme.fg("dim", "ctrl+o")}${theme.fg("muted", ` ${description}`)}`,
+	};
 }
 
 await test("all four native cards render static clean calls, reuse lastComponent, and tolerate malformed streamed arguments", async () => {
@@ -432,6 +483,33 @@ await test("empty notes, no matches, actual errors, and submitted content stay d
 	write.updateResult(result("Wrote .pi/notes/draft.md"));
 	write.setExpanded(true);
 	assert.match(text(write), /SUBMITTED TEXT/);
+});
+
+await test("notes distinguish whitespace-only bodies from empty notes in legacy and structured results", () => {
+	const raw = " \t\n  ";
+	const header = "File: spaced.md\n";
+	for (const output of [
+		result(raw),
+		result(header + raw, {
+			kind: "note-read",
+			headerLength: header.length,
+			offset: 0,
+			end: raw.length,
+			total: raw.length,
+		}),
+	]) {
+		const component = card("notes", { op: "read", path: "spaced.md" });
+		component.updateResult(output);
+		for (const expanded of [false, true]) {
+			component.setExpanded(expanded);
+			const visible = text(component);
+			assert.match(visible, /\(whitespace only\)/);
+			assert.doesNotMatch(visible, /Empty note/);
+			if (expanded && output.details !== undefined) {
+				assert.match(visible, /File: spaced\.md/);
+			}
+		}
+	}
 });
 
 await test("notes discovery warnings never replace empty results or count as rows on any page", async (t) => {
@@ -778,6 +856,58 @@ await test("partial and error results cannot inherit a success summary or termin
 	assert.doesNotMatch(component.render(80).join("\n"), /\x1b\[2J|\x1b\]52|hidden|\x00|\r/);
 });
 
+await test("empty partial and error results show their own fallbacks", () => {
+	const component = card("notes", { op: "read", path: "draft.md" });
+	const details = { kind: "note-read", offset: 0, end: 0, total: 0 };
+	component.updateResult(result("", details), true);
+	assert.match(text(component), /Running…/);
+	assert.doesNotMatch(text(component), /Empty note/);
+	component.updateResult(result("", details, true));
+	assert.match(text(component), /No error details returned\./);
+	assert.doesNotMatch(text(component), /Empty note/);
+});
+
+await test("legacy result content can be text, missing, or an array with invalid blocks", () => {
+	const renderResult = requireValue(renderers.tools.get("history")?.renderResult);
+	const theme = captureTheme();
+	const ctx = resultContext({ op: "read", id: "legacy" }, theme);
+	for (const [content, expected] of [
+		["Legacy result", "Legacy result"],
+		[null, "No text returned."],
+		[[null, { type: "text", text: "Saved text" }, { type: "image" }], "Saved text"],
+	] as const) {
+		const output: Parameters<typeof renderResult>[0] = { content: [], details: undefined };
+		Object.defineProperty(output, "content", { value: content });
+		const rendered = renderResult(output, { expanded: false, isPartial: false }, theme, ctx);
+		assert.ok(text(rendered).includes(expected));
+		if (Array.isArray(content)) {
+			assert.match(text(rendered), /1 image attached/);
+		}
+	}
+});
+
+await test("an unsupported rollover budget is styled as a warning", () => {
+	const foreground: string[] = [];
+	const theme = spyForeground(captureTheme(), (color, value) => {
+		if (value === "Automatic rollover unsupported") {
+			foreground.push(color);
+		}
+	});
+	const renderResult = requireValue(renderers.tools.get("get_context_remaining")?.renderResult);
+	const rendered = renderResult(
+		result("Native estimate", {
+			kind: "context",
+			rollover: "unsupported",
+			usage: { tokens: 1000, contextWindow: 8192, percent: null },
+		}),
+		{ expanded: false, isPartial: false },
+		theme,
+		resultContext({}, theme),
+	);
+	assert.match(text(rendered), /Automatic rollover unsupported/);
+	assert.deepEqual(foreground, ["warning"]);
+});
+
 await test("history pages keep paging, metadata, and native image attachments without copied bodies", async () => {
 	const image = {
 		type: "image",
@@ -993,6 +1123,40 @@ await test("legacy history and malformed display spans fall back to the complete
 	);
 });
 
+await test("legacy history read previews strip the paging header but keep body tags", () => {
+	const component = card("history", { op: "read", id: "owner-1", offset: 4000 });
+	const header = "2026-09-06T17:43:46Z [window old] [owner-1] ";
+	for (const speaker of ["", "[user] "]) {
+		const raw = `${header}${speaker}[chars 4000-8000 of 25007] [DONE] text\n[NEXT] line`;
+		component.setExpanded(false);
+		component.updateResult(result(raw));
+		assert.match(text(component), /\[DONE\] text\n\s*\[NEXT\] line/);
+		assert.doesNotMatch(text(component), /\[chars |\[user\]/);
+		component.setExpanded(true);
+		assert.ok(text(component, 196).includes(raw.split("\n")[0] ?? ""));
+	}
+	component.setExpanded(false);
+	component.updateResult(result(`${header}[DONE] text`));
+	assert.match(text(component), /\[DONE\] text/);
+});
+
+await test("terminal text drops control strings and formats while preserving readable Unicode", () => {
+	const controls =
+		"\x1b[?25l\x1b[2 q\x9b1;2 q" +
+		"\x1b]osc-bell\x07\x1b]osc-st\x1b\\\x9dosc-c1\x9c" +
+		"\x1bPdcs\x07continued\x1b\\\x90dcs-c1\x9c" +
+		"\x1b^pm\x1b\\\x1bXsos\x1b\\\x1b_apc\x1b\\" +
+		"\x9epm-c1\x9c\x98sos-c1\x9c\x9fapc-c1\x9c" +
+		"\x00\r\x7f\x85\ufff9\ufffa\ufffb\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
+	const body = "עברית العربية\t漢字 🚀\nsecond";
+	assert.equal(cleanText(`\ud800${body}${controls}\udc00`), `�${body}�`);
+	assert.equal(cleanText("الع\u061cرب\u200eي\u200fة"), "العربية");
+	assert.equal(cleanText("start\x90-visible-\x1b]hidden\x07end"), "start-visible-end");
+	const theme = captureTheme();
+	assert.deepEqual(textBlock(controls, theme).render(80), []);
+	assert.deepEqual(leadingRows(controls, theme, "toolOutput", 3)(80), []);
+});
+
 await test("owned reminders are compact, expandable, and sanitize terminal control content", async () => {
 	const customType = "posthorse-reminder";
 	const renderer = renderers.messages.get(customType);
@@ -1049,28 +1213,6 @@ await test("expand hints format keyHint cleanly without doubling 'to expand' and
 	assert.match(text(component, 80), /… details hidden/);
 
 	const renderResult = requireValue(renderers.tools.get("notes")?.renderResult);
-	type ResultRenderCtx = Parameters<NonNullable<ToolDefinition["renderResult"]>>[3];
-	const resultCtx: ResultRenderCtx = {
-		args: { op: "read", path: "long.md" },
-		toolCallId: "tool-1",
-		invalidate: () => {
-			/* Render fixture invalidation is a no-op. */
-		},
-		lastComponent: undefined,
-		state: {},
-		cwd: tmpdir(),
-		executionStarted: true,
-		argsComplete: true,
-		isPartial: false,
-		expanded: false,
-		showImages: true,
-		isError: false,
-		durationMs: 5,
-		outputPad: 0,
-		keyText: () => "ctrl+o",
-		keyHint: (_id, description) =>
-			`${theme.fg("dim", "ctrl+o")}${theme.fg("muted", ` ${description}`)}`,
-	};
 	const rendered = renderResult(
 		{
 			content: [{ type: "text", text: "line 1\nline 2\nline 3\nline 4\nline 5" }],
@@ -1078,7 +1220,7 @@ await test("expand hints format keyHint cleanly without doubling 'to expand' and
 		},
 		{ expanded: false, isPartial: false },
 		theme,
-		resultCtx,
+		resultContext({ op: "read", path: "long.md" }, theme),
 	);
 	const collapsed = text(rendered, 80);
 	assert.match(collapsed, /… ctrl\+o to expand/);
@@ -1148,25 +1290,9 @@ await test("registerPosthorseMessages delegates clicks on compactView and keeps 
 });
 
 await test("reminder cards omit expand cues when content fits and use custom message theme tokens", () => {
-	const theme = captureTheme();
 	const colors: string[] = [];
-	const spyTheme: Theme = new Proxy(theme, {
-		get(target, property) {
-			if (property === "fg") {
-				return (color: Parameters<Theme["fg"]>[0], value: string) => {
-					colors.push(color);
-					return target.fg(color, value);
-				};
-			}
-			if (property === "bg") {
-				return (color: Parameters<Theme["bg"]>[0], value: string) =>
-					target.bg(color, value);
-			}
-			if (property === "bold") {
-				return (value: string) => target.bold(value);
-			}
-			throw new Error(`unexpected theme property ${String(property)}`);
-		},
+	const spyTheme = spyForeground(captureTheme(), (color) => {
+		colors.push(color);
 	});
 	const renderer = requireValue(renderers.messages.get("posthorse-reminder"));
 	const options = {
@@ -1207,6 +1333,17 @@ await test("reminder cards omit expand cues when content fits and use custom mes
 	assert.match(text(long, 80), /Line 4/);
 	assert.ok(colors.includes("customMessageText"));
 	assert.ok(colors.includes("customMessageLabel"));
+
+	colors.length = 0;
+	const expanded = requireValue(
+		renderer(
+			{ ...message, content: "Line 1\nLine 2\nLine 3\nLine 4" },
+			{ ...options, expanded: true },
+			spyTheme,
+		),
+	);
+	assert.match(text(expanded, 80), /▾ Checkpoint reminder[\s\S]*Line 4/);
+	assert.equal(colors.filter((color) => color === "customMessageText").length, 1);
 });
 
 await test("collapsed note previews strip continuation footers from real tool output while expanded keeps them", async (t) => {

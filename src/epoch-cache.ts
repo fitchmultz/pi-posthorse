@@ -6,15 +6,13 @@ export type EpochValue<Value> = {
 	readonly identity: SessionIdentity;
 	readonly value: Value;
 };
-export type EpochCache<Value> = {
+type EpochCache<Value> = {
 	readonly read: (ctx: SessionContext) => Value;
 	readonly reset: () => void;
 };
 export type SessionContext = { readonly sessionManager: SessionHost };
-export type SessionProjection = ReturnType<SessionHost["buildSessionProjection"]>;
-export type ExtensionProjection = ReturnType<
-	ExtensionContext["sessionManager"]["buildSessionProjection"]
->;
+type SessionProjection = ReturnType<SessionHost["buildSessionProjection"]>;
+type ExtensionProjection = ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>;
 export type ProjectionCache = {
 	readonly read: {
 		(ctx: ExtensionContext): ExtensionProjection;

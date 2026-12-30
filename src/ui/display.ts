@@ -2,14 +2,15 @@ import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { formatCount, type ImageLike, type Immutable } from "../contracts.ts";
 
+const nonNegativeInteger = Type.Integer({ minimum: 0 });
 const pageRangeSchema = Type.Object({
-	offset: Type.Number(),
-	end: Type.Number(),
-	total: Type.Number(),
+	offset: nonNegativeInteger,
+	end: nonNegativeInteger,
+	total: nonNegativeInteger,
 });
 const historySpanSchema = Type.Object({
-	headerLength: Type.Number(),
-	length: Type.Number(),
+	headerLength: nonNegativeInteger,
+	length: nonNegativeInteger,
 });
 const usageSchema = Type.Object({
 	tokens: Type.Union([Type.Number(), Type.Null()]),
@@ -26,10 +27,10 @@ export const displaySchema = Type.Union([
 	}),
 	Type.Object({
 		kind: Type.Enum(["notes-list", "notes-search"]),
-		count: Type.Number(),
-		warningCount: Type.Optional(Type.Number()),
-		skipped: Type.Optional(Type.Number()),
-		headerLength: Type.Optional(Type.Number()),
+		count: nonNegativeInteger,
+		warningCount: Type.Optional(nonNegativeInteger),
+		skipped: Type.Optional(nonNegativeInteger),
+		headerLength: Type.Optional(nonNegativeInteger),
 		page: Type.Optional(pageRangeSchema),
 		more: Type.Optional(Type.Boolean()),
 		truncated: Type.Optional(Type.Boolean()),
@@ -37,7 +38,7 @@ export const displaySchema = Type.Union([
 	Type.Object({
 		...pageRangeSchema.properties,
 		kind: Type.Literal("note-read"),
-		headerLength: Type.Optional(Type.Number()),
+		headerLength: Type.Optional(nonNegativeInteger),
 		readOnly: Type.Optional(Type.Boolean()),
 	}),
 	Type.Object({
@@ -48,18 +49,18 @@ export const displaySchema = Type.Union([
 	Type.Object({
 		kind: Type.Literal("history-search"),
 		entries: Type.Array(historySpanSchema),
-		footerLength: Type.Optional(Type.Number()),
+		footerLength: Type.Optional(nonNegativeInteger),
 		more: Type.Optional(Type.Boolean()),
-		skipped: Type.Optional(Type.Number()),
+		skipped: Type.Optional(nonNegativeInteger),
 	}),
 	Type.Object({
 		...pageRangeSchema.properties,
 		kind: Type.Literal("history-read"),
-		headerLength: Type.Number(),
-		footerLength: Type.Optional(Type.Number()),
-		imageOffset: Type.Optional(Type.Number()),
-		imageEnd: Type.Optional(Type.Number()),
-		imageTotal: Type.Optional(Type.Number()),
+		headerLength: nonNegativeInteger,
+		footerLength: Type.Optional(nonNegativeInteger),
+		imageOffset: Type.Optional(nonNegativeInteger),
+		imageEnd: Type.Optional(nonNegativeInteger),
+		imageTotal: Type.Optional(nonNegativeInteger),
 	}),
 ]);
 
@@ -67,6 +68,7 @@ export type PageRange = Immutable<Static<typeof pageRangeSchema>>;
 type HistorySpan = Immutable<Static<typeof historySpanSchema>>;
 /** Display-only facts and offsets into content, never a second copy of a note or history page. */
 export type PosthorseDisplay = Immutable<Static<typeof displaySchema>>;
+type HistoryReadDisplay = Extract<PosthorseDisplay, { readonly kind: "history-read" }>;
 export type TextResult = {
 	content: Array<
 		{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
@@ -84,7 +86,38 @@ export function textResult(
 
 /** Saved sessions and streamed tool results can predate the display contract. */
 export function displayOf(value: unknown): PosthorseDisplay | undefined {
-	return Check(displaySchema, value) ? value : undefined;
+	if (!Check(displaySchema, value)) {
+		return undefined;
+	}
+	switch (value.kind) {
+		case "note-read":
+			return validPageRange(value) ? value : undefined;
+		case "notes-list":
+		case "notes-search":
+			return value.page === undefined || validPageRange(value.page) ? value : undefined;
+		case "history-read":
+			return validHistoryReadRanges(value) ? value : undefined;
+		case "context":
+		case "history-search":
+		case "new-context":
+		case "note-append":
+		case "note-write":
+			return value;
+	}
+}
+
+function validPageRange({ offset, end, total }: PageRange): boolean {
+	return offset <= end && end <= total;
+}
+
+function validHistoryReadRanges(display: HistoryReadDisplay): boolean {
+	const { imageOffset = 0, imageEnd, imageTotal } = display;
+	return (
+		validPageRange(display) &&
+		(imageTotal === undefined || imageOffset <= imageTotal) &&
+		(imageEnd === undefined ||
+			(imageOffset <= imageEnd && (imageTotal === undefined || imageEnd <= imageTotal)))
+	);
 }
 
 export interface HistorySection {
@@ -213,8 +246,7 @@ export function notePreview(
 	}
 	const stripHeader =
 		display.kind !== "notes-search" ||
-		display.warningCount !== undefined ||
-		display.skipped !== undefined;
+		Math.max(display.warningCount ?? 0, display.skipped ?? 0) > 0;
 	const start = stripHeader ? rawHeader : 0;
 	const range = display.kind === "note-read" ? display : display.page;
 	const end = noteBodyEnd(raw, rawHeader, start, range);
@@ -222,9 +254,6 @@ export function notePreview(
 }
 
 function pageLines(page: PageRange, more = false, truncated = false): readonly SummaryLine[] {
-	if (page.total === 0) {
-		return [{ text: "Empty note" }];
-	}
 	if (page.offset === 0 && page.end === page.total && !truncated) {
 		return [
 			{
@@ -259,10 +288,13 @@ function contextSummary(
 }
 
 function historyReadSummary(
-	display: Extract<PosthorseDisplay, { readonly kind: "history-read" }>,
+	display: HistoryReadDisplay,
 	imageCount: number,
 	showImages: boolean,
 ): DisplaySummary {
+	if (!validHistoryReadRanges(display)) {
+		return { lines: [] };
+	}
 	const { imageTotal, imageEnd } = display;
 	const imageStart = display.imageOffset ?? 0;
 	const imagesRemain =
@@ -295,10 +327,7 @@ function historyReadSummary(
 	return { lines, coversAttachments };
 }
 
-function historyCharsLine(
-	display: Extract<PosthorseDisplay, { readonly kind: "history-read" }>,
-	complete: boolean,
-): string {
+function historyCharsLine(display: HistoryReadDisplay, complete: boolean): string {
 	if (display.total === 0) {
 		return (display.imageTotal ?? 0) > 0 ? "No text" : "Empty entry";
 	}
@@ -339,10 +368,18 @@ export function skippedNotesNotice(skipped: number): string {
 	return `[Not searched: ${skipped} note${skipped === 1 ? "" : "s"} over 1 MiB.]`;
 }
 
-function notesSummary(
-	display: Extract<PosthorseDisplay, { readonly kind: "notes-list" | "notes-search" }>,
-): readonly SummaryLine[] {
-	const { count, warningCount = 0, skipped, page } = display;
+type NotesDisplay = Extract<PosthorseDisplay, { readonly kind: "notes-list" | "notes-search" }>;
+
+function notesPageLines({ page, more, truncated }: NotesDisplay): readonly SummaryLine[] {
+	return page !== undefined &&
+		page.total > 0 &&
+		(page.offset > 0 || page.end < page.total || truncated === true)
+		? pageLines(page, more, truncated)
+		: [];
+}
+
+function notesSummary(display: NotesDisplay): readonly SummaryLine[] {
+	const { count, warningCount = 0, skipped = 0, page } = display;
 	const warning =
 		warningCount > 0
 			? ` · ${formatCount(warningCount)} warning${warningCount === 1 ? "" : "s"}`
@@ -350,20 +387,14 @@ function notesSummary(
 	const list = display.kind === "notes-list";
 	const [singular, plural] = list ? ["note", "notes"] : ["match", "matches"];
 	const heading =
-		count === 0
+		count === 0 && (page?.total ?? 0) === 0
 			? `${list ? "No notes yet" : "No matches"}${warning}`
 			: `${formatCount(count)} ${count === 1 ? singular : plural} returned${warning}`;
 	const lines: SummaryLine[] = [{ text: heading }];
-	if (skipped !== undefined) {
+	if (skipped > 0) {
 		lines.push({ text: skippedNotesNotice(skipped) });
 	}
-	if (
-		page !== undefined &&
-		(page.offset > 0 || page.end < page.total || display.truncated === true)
-	) {
-		lines.push(...pageLines(page, display.more, display.truncated === true));
-	}
-	return lines;
+	return [...lines, ...notesPageLines(display)];
 }
 
 function isReadOnlyNote(
@@ -385,7 +416,7 @@ function noteReadSummary(
 	display: Extract<PosthorseDisplay, { readonly kind: "note-read" }>,
 	raw: string | undefined,
 ): readonly SummaryLine[] {
-	const lines = pageLines(display);
+	const lines = display.total === 0 ? [{ text: "Empty note" }] : pageLines(display);
 	return isReadOnlyNote(display, raw) ? [READ_ONLY_REFERENCE, ...lines] : lines;
 }
 
@@ -403,9 +434,13 @@ export function displaySummary(
 		case "note-read":
 			return { lines: noteReadSummary(display, context.raw) };
 		case "note-write":
-			return { lines: [{ text: args.content === "" ? "Cleared note" : "Saved note" }] };
-		case "note-append":
-			return { lines: [{ text: "Appended to note" }] };
+		case "note-append": {
+			const write = args.content === "" ? "Cleared note" : "Saved note";
+			const action = display.kind === "note-write" ? write : "Appended to note";
+			return {
+				lines: [{ text: `${action}${display.replayed === true ? " (replayed)" : ""}` }],
+			};
+		}
 		case "history-search":
 			return {
 				lines: historySearchSummary(

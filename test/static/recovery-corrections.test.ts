@@ -81,6 +81,23 @@ const answer: EntryLike = {
 	},
 };
 
+await test("attachment bookkeeping does not compete with real owner holds", () => {
+	const hold = "Hold the deployment until the owner approves the chart.";
+	const media = {
+		type: "message",
+		id: "attachment",
+		message: {
+			role: "user",
+			content: [
+				{ type: "text", text: "See the example." },
+				{ type: "audio", mimeType: "audio/wav", data: "YQ==" },
+			],
+		},
+	};
+	const handoff = recover([root, owner("hold", hold), media, latest], { maxChars: 650 });
+	assert.ok(handoff.includes(`entry hold]\n${hold}`), handoff);
+});
+
 await test("correction wording promotes verbatim replies, not similar words or skill examples", () => {
 	const decisions = [
 		"Stop!",

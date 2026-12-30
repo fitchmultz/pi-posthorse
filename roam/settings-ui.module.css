@@ -1,5 +1,6 @@
 @media (width < 48rem) {
 	.settings :global([data-posthorse-setting="enabled"]),
+	.settings :global([data-posthorse-setting="proactiveNewContext"]),
 	.settings :global([data-posthorse-setting="providerSummary"]) {
 		grid-template-columns: minmax(0, 1fr) max-content;
 	}

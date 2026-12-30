@@ -38,10 +38,22 @@ import {
 } from "./src/peer-contract.ts";
 import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
 
-type RegisteredToolEntry = ToolInfo & { readonly description: string };
+type RegisteredToolEntry = ToolInfo & Pick<Tool, "description" | "parameters">;
 
 function registeredToolMap(pi: ExtensionAPI): ReadonlyMap<string, RegisteredToolEntry> {
-	return new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
+	const byName = new Map<string, RegisteredToolEntry>();
+	for (const tool of pi.getAllTools()) {
+		const entry: RegisteredToolEntry = tool;
+		const existing = byName.get(entry.name);
+		if (
+			existing === undefined ||
+			entry.namespace === undefined ||
+			existing.namespace !== undefined
+		) {
+			byName.set(entry.name, entry);
+		}
+	}
+	return byName;
 }
 
 function codemodeModelTools(
@@ -122,12 +134,19 @@ function activeToolTokens(pi: ExtensionAPI, prepared: PreparedToolCost | undefin
 	) {
 		return prepared.tokens;
 	}
-	return declarationTokens(
-		pi
-			.getAllTools()
-			.filter((tool) => active.has(tool.name))
-			.map(({ name, description, parameters }) => ({ name, description, parameters })),
-	);
+	const registered = registeredToolMap(pi);
+	const toolsAdded: Tool[] = [];
+	for (const name of active) {
+		const tool = registered.get(name);
+		if (tool !== undefined) {
+			toolsAdded.push({
+				name: tool.name,
+				description: tool.description,
+				parameters: tool.parameters,
+			});
+		}
+	}
+	return declarationTokens(toolsAdded);
 }
 function liveCapabilities(ctx: ExtensionContext, projection: ProjectionCache) {
 	const toolHostOnly = isToolOnlyHost(ctx);

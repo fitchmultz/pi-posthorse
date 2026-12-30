@@ -5,11 +5,15 @@ import { promisify } from "node:util";
 import { resolveAgentDir } from "./host.ts";
 import { StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { isRecord } from "./contracts.ts";
+import { mapBatch } from "./note-snapshots.ts";
 import { ripgrepArgumentBudget, ripgrepBinaryName } from "./paths.ts";
 import type { SessionFile } from "./session-project-scope.ts";
 
 /** File-list characters per ripgrep run, within Windows' 32,767 and POSIX ARG_MAX limits. */
 const ARGUMENT_CHARS = ripgrepArgumentBudget();
+/** Per-argument quoting (`"..."`) plus separator headroom in CreateProcess/execve. */
+const ARGUMENT_OVERHEAD = 3;
+const RIPGREP_CONCURRENCY = 4;
 const execFileAsync = promisify(execFile);
 /** File lists that each fit one ripgrep command line. */
 export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHARS): string[][] {
@@ -17,13 +21,14 @@ export function commandGroups(paths: readonly string[], maxChars = ARGUMENT_CHAR
 	let group: string[] = [];
 	let chars = 0;
 	for (const path of paths) {
-		if (group.length > 0 && chars + path.length > maxChars) {
+		const cost = path.length + ARGUMENT_OVERHEAD;
+		if (group.length > 0 && chars + cost > maxChars) {
 			groups.push(group);
 			group = [];
 			chars = 0;
 		}
 		group.push(path);
-		chars += path.length + 1;
+		chars += cost;
 	}
 	return group.length > 0 ? [...groups, group] : groups;
 }
@@ -71,15 +76,8 @@ function lineOffsets(output: string, paths: readonly string[]): Map<string, numb
 	return offsets;
 }
 
-function offsetReader(
-	dir: string,
-	needles: readonly string[],
-	agentDir: string,
-	signal?: AbortSignal,
-) {
-	const rg = ripgrepBinaryName();
-	let binaries = [join(agentDir, "bin", rg), rg];
-	const flags = [
+function ripgrepFlags(needles: readonly string[]): readonly string[] {
+	return [
 		"--no-config",
 		"--text",
 		"--encoding",
@@ -101,6 +99,16 @@ function offsetReader(
 		...needles.flatMap((needle) => ["--regexp", needle]),
 		"--",
 	];
+}
+
+function offsetReader(
+	dir: string,
+	flags: readonly string[],
+	agentDir: string,
+	signal?: AbortSignal,
+) {
+	const rg = ripgrepBinaryName();
+	let binaries = [join(agentDir, "bin", rg), rg];
 	return async (paths: readonly string[]) => {
 		for (const binary of binaries) {
 			try {
@@ -133,7 +141,13 @@ export function ripgrepFilter(
 	signal?: AbortSignal,
 	agentDir = resolveAgentDir(),
 ) {
-	const read = offsetReader(dir, needles, agentDir, signal);
+	const flags = ripgrepFlags(needles);
+	const reserved =
+		join(agentDir, "bin", ripgrepBinaryName()).length +
+		ARGUMENT_OVERHEAD +
+		flags.reduce((sum, flag) => sum + flag.length + ARGUMENT_OVERHEAD, 0);
+	const maxChars = ripgrepArgumentBudget(process.platform, reserved);
+	const read = offsetReader(dir, flags, agentDir, signal);
 	const key = hash("sha256", JSON.stringify(needles));
 	return async (files: readonly SessionFile[]): Promise<Candidates> => {
 		const found: Candidates = new Map();
@@ -148,9 +162,10 @@ export function ripgrepFilter(
 				pending.set(relative(dir, file), item);
 			}
 		}
-		const groups = commandGroups([...pending.keys()]);
-		await Promise.all(
-			groups.map(async (paths) => {
+		const groups = commandGroups([...pending.keys()], maxChars);
+		await mapBatch(
+			groups,
+			async (paths) => {
 				const offsets = await read(paths);
 				for (const path of paths) {
 					const item = pending.get(path);
@@ -168,7 +183,8 @@ export function ripgrepFilter(
 						found.set(file, { starts, info });
 					}
 				}
-			}),
+			},
+			RIPGREP_CONCURRENCY,
 		);
 		return found;
 	};

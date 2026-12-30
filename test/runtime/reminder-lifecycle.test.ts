@@ -10,6 +10,7 @@ import {
 	type ContextMessage,
 	type ReminderLookup,
 } from "../../src/reminders.ts";
+import { messagesHeldByProviderSummary } from "../../src/provider-summary.ts";
 
 const fingerprint = { windowId: "window-1", contextWindow: 100_000, reserveTokens: 16_384 };
 function reminder(details: unknown): ContextMessage {
@@ -307,4 +308,53 @@ await test("suppressing a trailing stale reminder stays durable across later rep
 		reminders,
 	);
 	assert.equal(sibling.removable(trailingReminder, 4), false);
+});
+
+await test("blockless providerSummary metadata never holds messages or blocks ended-window reminder filtering", () => {
+	const old = reminder({ ...fingerprint, windowId: "window-0" });
+	for (const providerSummary of [null, {}, { reason: "unsupported" }, { block: null }]) {
+		const messages = [
+			{ role: "system", providerSummary },
+			old,
+			{ role: "compactionSummary" },
+			{ role: "user" },
+		];
+		assert.equal(messagesHeldByProviderSummary(messages), 0);
+		const filtered = reminderFilter(messages, ctx, host(), lookup("window-1"));
+		assert.equal(filtered.removable(old, 1), true);
+	}
+});
+
+await test("reminder lookup invalidates incremental cache across a newly appended compaction boundary", () => {
+	const manager = SessionManager.inMemory();
+	const reminders = createReminderLookup();
+	const sessionCtx = { sessionManager: manager };
+	const initialFingerprint = {
+		windowId: "initial",
+		contextWindow: 100_000,
+		reserveTokens: 16_384,
+	};
+	const r1 = manager.appendCustomMessageEntry(
+		"posthorse-reminder",
+		"Checkpoint",
+		true,
+		initialFingerprint,
+	);
+	manager.appendCustomEntry(SUPPRESSED_REMINDER_TYPE, { version: 1, entryIds: [r1] });
+
+	const before = reminders.read(sessionCtx);
+	assert.equal(before.windowId, "initial");
+	assert.equal(before.reminders.length, 1);
+	assert.equal(before.suppressedIds.has(r1), true);
+
+	// Appending a compaction boundary on the same session manager must not reuse the pre-boundary cache.
+	const window2 = manager.appendCompaction("Fresh window", null, 100, {
+		posthorse: 1,
+		reason: "explicit",
+	});
+	manager.appendMessage({ role: "user", content: "after boundary", timestamp: 2 });
+	const after = reminders.read(sessionCtx);
+	assert.equal(after.windowId, window2);
+	assert.deepEqual(after.reminders, []);
+	assert.equal(after.suppressedIds.size, 0);
 });

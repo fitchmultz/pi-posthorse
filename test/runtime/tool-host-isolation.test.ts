@@ -281,6 +281,19 @@ await test("tool-only hosts do not schedule resets, report invented budgets, or 
 		assert.equal(await requireValue(handlers.get(name))({}, ctx), undefined);
 	}
 	assert.equal(
+		requireValue(handlers.get("context_with_system"))(
+			{
+				messages: [
+					{ role: "system", content: "policy", sections: {}, timestamp: 0 },
+					{ role: "user", content: "hello", timestamp: 1 },
+				],
+			},
+			ctx,
+		),
+		undefined,
+		"tool-only hosts never mutate context or journal guidance",
+	);
+	assert.equal(
 		hostProviderSummaryScope(
 			{
 				provider: "openai",

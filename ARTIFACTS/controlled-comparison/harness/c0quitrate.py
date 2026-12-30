@@ -24,7 +24,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("runs_dir")
     args, arms, names = report_arms(parser)
-    pattern = re.compile(rf"^.+-({'|'.join(map(re.escape, arms))})-r\d$")
+    pattern = re.compile(rf"^.+-({'|'.join(map(re.escape, arms))})-r\d+$")
     hours = {arm: [0.0, 0.0] for arm in arms}
     quits = {arm: [0, 0] for arm in arms}
     runs = {arm: [set(), set()] for arm in arms}

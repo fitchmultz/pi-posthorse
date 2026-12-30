@@ -23,6 +23,14 @@ export type CompactionPolicy = {
 	readonly reserveTokens: number;
 	readonly keepRecentTokens?: number | undefined;
 };
+export const PROVIDER_SUMMARY_MODES = ["off", "auto", "prefix", "window"] as const;
+
+export function isProviderSummaryMode(
+	value: unknown,
+): value is (typeof PROVIDER_SUMMARY_MODES)[number] {
+	return PROVIDER_SUMMARY_MODES.some((mode) => mode === value);
+}
+
 export type ContextUsage = {
 	readonly tokens: number | null;
 	readonly contextWindow: number;
@@ -278,13 +286,16 @@ export const HISTORY_SEARCH_DEFAULT_LIMIT = 10;
 export const HISTORY_SEARCH_MAX_LIMIT = 50;
 
 export function prepareHistoryArguments(args: unknown): unknown {
-	if (!isRecord(args) || !Object.hasOwn(args, "operation") || args.operation === undefined) {
-		return args;
-	}
-	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== args.operation) {
+	if (!isRecord(args) || !Object.hasOwn(args, "operation")) {
 		return args;
 	}
 	const { operation, ...rest } = args;
+	if (operation === undefined) {
+		return rest;
+	}
+	if (Object.hasOwn(args, "op") && args.op !== undefined && args.op !== operation) {
+		return args;
+	}
 	return { ...rest, op: operation };
 }
 
@@ -295,14 +306,19 @@ export const DURABLE_SUMMARY_SUFFIX = "\n</summary>";
 export function validateRelativeNotePath(
 	rawPath: string,
 ): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly error: string } {
-	if (rawPath.trim() === "" || /\p{Cc}|\\|^\/|^[A-Za-z]:/u.test(rawPath)) {
+	if (
+		!rawPath.isWellFormed() ||
+		rawPath.trim() === "" ||
+		/\p{Cc}|\\|^\/|^[A-Za-z]:/u.test(rawPath)
+	) {
 		return { ok: false, error: "Use a non-empty relative note path with forward slashes." };
 	}
 	for (const part of rawPath.split("/")) {
 		if (part === "" || part === "." || part === "..") {
 			return { ok: false, error: "Note paths cannot contain empty, '.', or '..' segments." };
 		}
-		if (part === ".forks" || part.startsWith(".posthorse-")) {
+		const normalized = part.toLowerCase();
+		if (normalized === ".forks" || normalized.startsWith(".posthorse-")) {
 			return {
 				ok: false,
 				error: "Note paths cannot use reserved .forks or .posthorse-* names.",
@@ -316,7 +332,11 @@ export function stripDurableSummaryEnvelope(text: string): {
 	readonly wrapped: boolean;
 	readonly body: string;
 } {
-	if (!text.startsWith(DURABLE_SUMMARY_PREFIX) || !text.endsWith(DURABLE_SUMMARY_SUFFIX)) {
+	if (
+		text.length < DURABLE_SUMMARY_PREFIX.length + DURABLE_SUMMARY_SUFFIX.length ||
+		!text.startsWith(DURABLE_SUMMARY_PREFIX) ||
+		!text.endsWith(DURABLE_SUMMARY_SUFFIX)
+	) {
 		return { wrapped: false, body: text };
 	}
 	return {

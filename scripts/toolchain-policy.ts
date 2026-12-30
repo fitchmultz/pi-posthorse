@@ -3,6 +3,29 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readObject } from "./quality-settings.ts";
 
+const REQUIRED_NODE_MAJOR = 26;
+const MIN_NODE_MINOR = 13;
+const MIN_NODE_PATCH = 1;
+
+export function verifyNodeVersion(version: string): void {
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/u.exec(version);
+	const major = match === null ? Number.NaN : Number(match[1]);
+	const minor = match === null ? Number.NaN : Number(match[2]);
+	const patch = match === null ? Number.NaN : Number(match[3]);
+	const prerelease = match?.[4];
+	const meetsFloor =
+		major === REQUIRED_NODE_MAJOR &&
+		(minor > MIN_NODE_MINOR ||
+			(minor === MIN_NODE_MINOR &&
+				(patch > MIN_NODE_PATCH ||
+					(patch === MIN_NODE_PATCH && prerelease === undefined))));
+	if (!meetsFloor) {
+		throw new Error(
+			`Toolchain policy: repository verification requires Node >=26.13.1 (<27), got ${version}.`,
+		);
+	}
+}
+
 function npmIdentity(): string {
 	const cli = process.env.npm_execpath;
 	if (cli === undefined || cli === "") {
@@ -10,7 +33,12 @@ function npmIdentity(): string {
 			"Toolchain policy: npm provenance is missing; invoke acceptance with npm run verify.",
 		);
 	}
-	const file = findPackageJSON(pathToFileURL(cli));
+	let file: string | undefined;
+	try {
+		file = findPackageJSON(pathToFileURL(resolve(cli)));
+	} catch {
+		file = undefined;
+	}
 	if (file === undefined) {
 		throw new Error(`Toolchain policy: cannot resolve the invoking npm package from ${cli}.`);
 	}
@@ -20,7 +48,7 @@ function npmIdentity(): string {
 	}
 	return `npm@${actual.version}`;
 }
-function verifyToolchain(root: string): void {
+export function verifyToolchain(root: string, nodeVersion = process.versions.node): void {
 	const expected = readObject(resolve(root, "package.json")).packageManager;
 	if (typeof expected !== "string") {
 		throw new Error(
@@ -33,14 +61,9 @@ function verifyToolchain(root: string): void {
 			`Toolchain policy: package.json packageManager requires ${expected}, but the invoking CLI is ${actual}. Select the declared npm before npm run verify; do not change global npm for this check.`,
 		);
 	}
-	const nodeMajor = process.versions.node.split(".")[0];
-	if (nodeMajor !== "26") {
-		throw new Error(
-			`Toolchain policy: repository verification requires Node 26, got ${process.versions.node}.`,
-		);
-	}
+	verifyNodeVersion(nodeVersion);
 	console.log(
-		`Toolchain policy: Node ${process.versions.node}, ${actual}; declared verification tools selected.`,
+		`Toolchain policy: Node ${nodeVersion}, ${actual}; declared verification tools selected.`,
 	);
 }
 

@@ -158,3 +158,31 @@ await test("chatgpt-rotate personal sign-in is detected without OAuth metadata",
 		false,
 	);
 });
+
+await test("personal OpenAI OAuth detection normalizes trailing slashes on baseUrl", () => {
+	for (const baseUrl of [
+		undefined,
+		"https://api.openai.com/v1",
+		"https://api.openai.com/v1/",
+		"https://api.openai.com/v1///",
+	]) {
+		assert.equal(
+			isPersonalSignInWithChatGPT(
+				{ provider: "openai", api: "openai-responses", baseUrl },
+				{ isUsingOAuth: true },
+			),
+			true,
+		);
+	}
+	assert.equal(
+		isPersonalSignInWithChatGPT(
+			{
+				provider: "openai",
+				api: "openai-responses",
+				baseUrl: "https://enterprise.example/v1/",
+			},
+			{ isUsingOAuth: true },
+		),
+		false,
+	);
+});

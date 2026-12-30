@@ -4,7 +4,6 @@ import {
 	budgetFor,
 	freshPayloadChars,
 	unsupportedMessage,
-	type Budget,
 	type GuidanceToolAvailability,
 } from "./budget.ts";
 import { activeGuidanceTools } from "./guidance.ts";
@@ -13,29 +12,30 @@ import { EMPTY_HANDOFF, MAX_HANDOFF_CHARS, formatCount, type PolicyContext } fro
 import { toolCards } from "./ui/cards.ts";
 import { textResult, type PosthorseDisplay, type TextResult } from "./ui/display.ts";
 
-function rolloverStatus(budget: Budget | undefined): "disabled" | "enabled" | "unsupported" {
-	return budget?.state ?? "disabled";
-}
 function contextReport(
 	host: PolicyContext,
 	newContextAvailable: GuidanceToolAvailability,
 ): TextResult {
 	const usage = host.getContextUsage();
-	if (usage === undefined || usage.tokens === null) {
+	if (usage === undefined || usage.tokens === null || !Number.isFinite(usage.tokens)) {
 		return textResult("Context usage is not known until the next model response.", [], {
 			kind: "context",
 		});
 	}
 	const budget = budgetFor(host, usage.contextWindow);
-	const rollover = rolloverStatus(budget);
+	if (budget === undefined) {
+		return textResult("Context usage is not known until the next model response.", [], {
+			kind: "context",
+		});
+	}
 	const display: PosthorseDisplay = {
 		kind: "context",
 		usage,
-		rollover,
-		...(budget?.rolloverAt === undefined ? {} : { rolloverAt: budget.rolloverAt }),
+		rollover: budget.state,
+		...(budget.state === "enabled" ? { rolloverAt: budget.rolloverAt } : {}),
 	};
 	const configured = `≈${formatCount(Math.max(0, usage.contextWindow - usage.tokens))} tokens until the configured context limit (${formatCount(usage.tokens)}/${formatCount(usage.contextWindow)} used, ${Math.round(usage.percent ?? 0)}%). Best available native estimate.`;
-	if (budget === undefined || budget.state === "disabled") {
+	if (budget.state === "disabled") {
 		return textResult(
 			`Automatic rollover is disabled in the available settings (Pi compaction.enabled=false). ${configured}`,
 			[],

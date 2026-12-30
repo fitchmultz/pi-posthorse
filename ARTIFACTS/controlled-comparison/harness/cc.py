@@ -31,11 +31,12 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypedDict
+from typing import TextIO, TypedDict
 
-from table import Record, as_list, as_record, as_text, parse_record
+from table import PATCH_ERRORS, Record, as_list, as_record, as_text, parse_record
 
 
 class Issue(TypedDict):
@@ -149,6 +150,7 @@ def sh(
     check: bool = True,
     cwd: Path | None = None,
     stdin: str | None = None,
+    errors: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(a) for a in args],
@@ -156,6 +158,7 @@ def sh(
         cwd=cwd,
         input=stdin,
         text=True,
+        errors=errors,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
     )
@@ -163,6 +166,53 @@ def sh(
 
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def install_signal_handlers() -> None:
+    def interrupted(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+
+
+def kill_process_group(process: subprocess.Popen[bytes]) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def wait_for_pi(
+    command: list[str], deadline: float, out: TextIO, err: TextIO
+) -> tuple[int, bool]:
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=err,
+        start_new_session=True,
+    ) as process:
+        try:
+            return process.wait(timeout=max(1, deadline - time.time())), False
+        except subprocess.TimeoutExpired:
+            kill_process_group(process)
+            return process.wait(), True
+        except BaseException:
+            kill_process_group(process)
+            raise
+
+
+def remove_container(name: str) -> None:
+    sh("docker", "rm", "-f", name, capture=True, check=False)
+
+
+def copy_image_checkout(image: str, repo: Path) -> None:
+    # Know the name before creation so an interrupt cannot lose the container ID.
+    name = f"harness-cache-{os.getpid()}-{time.time_ns()}"
+    try:
+        sh("docker", "create", "--name", name, image, capture=True)
+        sh("docker", "cp", "-q", f"{name}:/testbed", repo)
+    finally:
+        remove_container(name)
 
 
 def dataset_rows() -> dict[str, Record]:
@@ -206,9 +256,12 @@ def script_parts(eval_script: str) -> dict[str, list[str]]:
 
 
 def git(
-    repo: Path, *args: str | Path, capture: bool = False
+    repo: Path,
+    *args: str | Path,
+    capture: bool = False,
+    errors: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return sh("git", "-C", repo, *args, capture=capture)
+    return sh("git", "-C", repo, *args, capture=capture, errors=errors)
 
 
 def cache_dir(instance_id: str) -> Path:
@@ -226,14 +279,8 @@ def ensure_cache(row: Record) -> str:
     cache.mkdir(parents=True)
     image = as_text(row["image"])
     sh("docker", "pull", "-q", image, capture=True)
-    created = (
-        sh("docker", "create", image, capture=True).stdout.strip().splitlines()[-1]
-    )
-    try:
-        sh("docker", "cp", "-q", f"{created}:/testbed", cache / "testbed")
-    finally:
-        sh("docker", "rm", "-f", created, capture=True)
     repo = cache / "testbed"
+    copy_image_checkout(image, repo)
     if git(repo, "status", "--porcelain", capture=True).stdout.strip():
         git(repo, "add", "-A")
         git(
@@ -263,40 +310,45 @@ def start_issue(prefix: str, n: int, row: Record, repo_dir: Path) -> Issue:
         repo_dir,
     )
     name = f"{prefix}-{n}"
-    sh(
-        "docker",
-        "run",
-        "-d",
-        "--name",
-        name,
-        "--network",
-        "none",
-        "-v",
-        f"{repo_dir}:/testbed",
-        "-w",
-        "/testbed",
-        as_text(row["image"]),
-        "sleep",
-        "infinity",
-        capture=True,
-    )
-    parts = script_parts(as_text(row["eval_script"]))
-    setup = [
-        f"echo 'cc:x:{UID}:{GID}::{CONTAINER_HOME}:/bin/bash' >> /etc/passwd",
-        f"mkdir -p {CONTAINER_HOME} && chown {UID}:{GID} {CONTAINER_HOME}",
-        "git config --system --add safe.directory '*'",
-        *parts["root"],
-    ]
-    sh("docker", "exec", name, "bash", "-c", " && ".join(setup), capture=True)
-    return {
-        "n": n,
-        "instance_id": as_text(row["instance_id"]),
-        "image": as_text(row["image"]),
-        "container": name,
-        "baseline": baseline,
-        "exports": parts["exports"],
-        "test": parts["test"],
-    }
+    try:
+        sh(
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            name,
+            "--network",
+            "none",
+            *MEMORY_FLAGS,
+            "-v",
+            f"{repo_dir}:/testbed",
+            "-w",
+            "/testbed",
+            as_text(row["image"]),
+            "sleep",
+            "infinity",
+            capture=True,
+        )
+        parts = script_parts(as_text(row["eval_script"]))
+        setup = [
+            f"echo 'cc:x:{UID}:{GID}::{CONTAINER_HOME}:/bin/bash' >> /etc/passwd",
+            f"mkdir -p {CONTAINER_HOME} && chown {UID}:{GID} {CONTAINER_HOME}",
+            "git config --system --add safe.directory '*'",
+            *parts["root"],
+        ]
+        sh("docker", "exec", name, "bash", "-c", " && ".join(setup), capture=True)
+        return {
+            "n": n,
+            "instance_id": as_text(row["instance_id"]),
+            "image": as_text(row["image"]),
+            "container": name,
+            "baseline": baseline,
+            "exports": parts["exports"],
+            "test": parts["test"],
+        }
+    except BaseException:
+        remove_container(name)
+        raise
 
 
 def build_workspace(
@@ -305,42 +357,59 @@ def build_workspace(
     for sub in ("issues", "repos", "bin", "scratch"):
         (ws / sub).mkdir(parents=True)
     issues = []
-    for n, iid in enumerate(ids, start=1):
-        (ws / "issues" / f"{n}.md").write_text(
-            as_text(rows[iid]["problem_statement"]).rstrip() + "\n"
+    try:
+        for n, iid in enumerate(ids, start=1):
+            (ws / "issues" / f"{n}.md").write_text(
+                as_text(rows[iid]["problem_statement"]).rstrip() + "\n"
+            )
+            issues.append(start_issue(prefix, n, rows[iid], ws / "repos" / str(n)))
+        envrun_cases = "\n".join(
+            f"  {i['n']}) exports={shlex.quote('; '.join(i['exports']) or ':')} ;;"
+            for i in issues
         )
-        issues.append(start_issue(prefix, n, rows[iid], ws / "repos" / str(n)))
-    envrun_cases = "\n".join(
-        f"  {i['n']}) exports={shlex.quote('; '.join(i['exports']) or ':')} ;;"
-        for i in issues
-    )
-    save_cases = "\n".join(f"  {i['n']}) baseline={i['baseline']} ;;" for i in issues)
-    (ws / "bin" / "envrun").write_text(
-        ENVRUN.format(
-            cases=envrun_cases,
-            count=len(issues),
-            uid=UID,
-            gid=GID,
-            home=CONTAINER_HOME,
-            prefix=prefix,
+        save_cases = "\n".join(
+            f"  {i['n']}) baseline={i['baseline']} ;;" for i in issues
         )
-    )
-    (ws / "bin" / "save").write_text(SAVE.format(cases=save_cases, count=len(issues)))
-    for name in ("envrun", "save"):
-        (ws / "bin" / name).chmod(0o755)
-    return issues
+        (ws / "bin" / "envrun").write_text(
+            ENVRUN.format(
+                cases=envrun_cases,
+                count=len(issues),
+                uid=UID,
+                gid=GID,
+                home=CONTAINER_HOME,
+                prefix=prefix,
+            )
+        )
+        (ws / "bin" / "save").write_text(
+            SAVE.format(cases=save_cases, count=len(issues))
+        )
+        for name in ("envrun", "save"):
+            (ws / "bin" / name).chmod(0o755)
+        return issues
+    except BaseException:
+        for issue in issues:
+            remove_container(issue["container"])
+        raise
 
 
 def teardown(ws: Path, issues: list[Issue], out_dir: Path, keep: bool) -> None:
     """Record the final state of each checkout, then remove the containers and checkouts."""
+    for issue in issues:
+        remove_container(issue["container"])
     out_dir.mkdir(parents=True, exist_ok=True)
     for issue in issues:
         repo = ws / "repos" / str(issue["n"])
-        sh("docker", "rm", "-f", issue["container"], capture=True, check=False)
         if repo.exists():
             git(repo, "add", "-A")
-            diff = git(repo, "diff", "--cached", issue["baseline"], capture=True).stdout
-            (out_dir / f"{issue['n']}.diff").write_text(diff)
+            diff = git(
+                repo,
+                "diff",
+                "--cached",
+                issue["baseline"],
+                capture=True,
+                errors=PATCH_ERRORS,
+            ).stdout
+            (out_dir / f"{issue['n']}.diff").write_text(diff, errors=PATCH_ERRORS)
             if not keep:
                 shutil.rmtree(repo)
 
@@ -376,14 +445,15 @@ def cmd_check(args: argparse.Namespace) -> None:
     if run_dir.exists():
         shutil.rmtree(run_dir)
     ws = run_dir / "ws"
-    issues = build_workspace(ws, f"cc-check-{args.queue}", ids, rows)
+    issues: list[Issue] = []
     failed = 0
     try:
+        issues = build_workspace(ws, f"cc-check-{args.queue}", ids, rows)
         for issue in issues:
             row = rows[issue["instance_id"]]
             repo = ws / "repos" / str(issue["n"])
             for patch in (as_text(row["test_patch"]), as_text(row["patch"])):
-                sh("git", "-C", repo, "apply", "-", stdin=patch)
+                sh("git", "-C", repo, "apply", "-", stdin=patch, errors=PATCH_ERRORS)
             started = time.time()
             result = sh(
                 ws / "bin" / "envrun",
@@ -450,8 +520,10 @@ def write_run_auth(
             sys.exit(f"The key command of the {provider} login failed on this machine.")
         credential["key"] = result.stdout.strip()
     path = agent_dir / "auth.json"
-    path.write_text(json.dumps({provider: credential}))
-    path.chmod(0o600)
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump({provider: credential}, handle)
 
 
 def network_files(run_dir: Path, provider: str) -> Path:
@@ -581,67 +653,71 @@ def cmd_run(args: argparse.Namespace) -> None:
     rows = dataset_rows()
 
     ws = run_dir / "ws"
+    issues: list[Issue] = []
+    meta = None
+    stalls, saved, outcome = 0, 0, None
     run_dir.mkdir(parents=True)
-    shutil.copytree(arm_dir, run_dir / "agent", symlinks=True)
-    write_run_auth(run_dir / "agent", provider)
-    (run_dir / "agent" / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    provider: {
-                        "modelOverrides": {model_id: {"contextWindow": args.window}}
+    try:
+        shutil.copytree(arm_dir, run_dir / "agent", symlinks=True)
+        write_run_auth(run_dir / "agent", provider)
+        (run_dir / "agent" / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        provider: {
+                            "modelOverrides": {model_id: {"contextWindow": args.window}}
+                        }
                     }
                 }
-            }
+            )
         )
-    )
-    (run_dir / "session").mkdir()
-    prefix = f"cc-{model_id.replace('.', '-')}-{run_name}"
-    issues = build_workspace(ws, prefix, ids, rows)
-    rules = [
-        rule
-        for index, rule in enumerate(RULES)
-        if not (args.without_test_rule and index == TEST_RULE)
-    ]
-    prompt = PROMPT.format(
-        count=len(ids),
-        repo=queue["repo"],
-        rules="\n".join(f"{i}. {rule}" for i, rule in enumerate(rules, start=1)),
-    )
-    (run_dir / "PROMPT.md").write_text(prompt)
-    posthorse = arm_dir / "npm" / "node_modules" / "pi-posthorse" / "package.json"
-    meta = {
-        "run": run_name,
-        "queue": args.queue,
-        "arm": args.arm,
-        "rep": args.rep,
-        "model": args.model,
-        "thinking": THINKING,
-        "test_rule": not args.without_test_rule,
-        "window": args.window,
-        "repo": queue["repo"],
-        "issues": issues,
-        "pi_version": json.loads((PI_PACKAGE / "package.json").read_text())["version"],
-        "posthorse_version": json.loads(posthorse.read_text())["version"]
-        if posthorse.exists()
-        else None,
-        "arm_settings": json.loads((arm_dir / "settings.json").read_text()),
-        "started": now(),
-        "invocations": [],
-    }
-    base = [
-        "-p",
-        "--model",
-        args.model,
-        "--thinking",
-        THINKING,
-        "--session-dir",
-        str(run_dir / "session"),
-        "--no-context-files",
-    ]
-    deadline = time.time() + RUN_WALL_SECONDS
-    stalls, saved, outcome = 0, 0, None
-    try:
+        (run_dir / "session").mkdir()
+        prefix = f"cc-{model_id.replace('.', '-')}-{run_name}"
+        issues = build_workspace(ws, prefix, ids, rows)
+        rules = [
+            rule
+            for index, rule in enumerate(RULES)
+            if not (args.without_test_rule and index == TEST_RULE)
+        ]
+        prompt = PROMPT.format(
+            count=len(ids),
+            repo=queue["repo"],
+            rules="\n".join(f"{i}. {rule}" for i, rule in enumerate(rules, start=1)),
+        )
+        (run_dir / "PROMPT.md").write_text(prompt)
+        posthorse = arm_dir / "npm" / "node_modules" / "pi-posthorse" / "package.json"
+        meta = {
+            "run": run_name,
+            "queue": args.queue,
+            "arm": args.arm,
+            "rep": args.rep,
+            "model": args.model,
+            "thinking": THINKING,
+            "test_rule": not args.without_test_rule,
+            "window": args.window,
+            "repo": queue["repo"],
+            "issues": issues,
+            "pi_version": json.loads((PI_PACKAGE / "package.json").read_text())[
+                "version"
+            ],
+            "posthorse_version": json.loads(posthorse.read_text())["version"]
+            if posthorse.exists()
+            else None,
+            "arm_settings": json.loads((arm_dir / "settings.json").read_text()),
+            "started": now(),
+            "invocations": [],
+        }
+        base = [
+            "-p",
+            "--model",
+            args.model,
+            "--thinking",
+            THINKING,
+            "--session-dir",
+            str(run_dir / "session"),
+            "--no-context-files",
+        ]
+        deadline = time.time() + RUN_WALL_SECONDS
         while outcome is None:
             index = len(meta["invocations"])
             pi_args = base + (
@@ -652,21 +728,12 @@ def cmd_run(args: argparse.Namespace) -> None:
                 open(run_dir / f"stdout-{index}.txt", "w") as out,
                 open(run_dir / f"stderr-{index}.txt", "w") as err,
             ):
-                process = subprocess.Popen(
+                record["exit"], record["timed_out"] = wait_for_pi(
                     sandbox(run_dir, node, node_prefix, pi_args, provider),
-                    stdin=subprocess.DEVNULL,
-                    stdout=out,
-                    stderr=err,
-                    start_new_session=True,
+                    deadline,
+                    out,
+                    err,
                 )
-                try:
-                    record["exit"] = process.wait(
-                        timeout=max(1, deadline - time.time())
-                    )
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    record["exit"] = process.wait()
-                    record["timed_out"] = True
             after = saved_count(ws, len(ids))
             record.update(ended=now(), saved_after=after)
             meta["invocations"].append(record)
@@ -680,9 +747,17 @@ def cmd_run(args: argparse.Namespace) -> None:
                 outcome = "stalled"
             (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     finally:
-        teardown(ws, issues, run_dir / "final", args.keep)
-        meta.update(ended=now(), outcome=outcome or "harness-error", saved=saved)
-        (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+        try:
+            (run_dir / "agent" / "auth.json").unlink(missing_ok=True)
+        finally:
+            try:
+                teardown(ws, issues, run_dir / "final", args.keep)
+            finally:
+                if meta is not None:
+                    meta.update(
+                        ended=now(), outcome=outcome or "harness-error", saved=saved
+                    )
+                    (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     print(
         f"{run_name} {meta['outcome']} saved={saved}/{len(ids)} invocations={len(meta['invocations'])}",
         flush=True,
@@ -702,7 +777,10 @@ def cmd_predictions(args: argparse.Namespace) -> None:
                 {
                     "instance_id": issue["instance_id"],
                     "model_name_or_path": f"{args.model_tag}-{name}",
-                    "model_patch": patch.read_text() if patch.exists() else "",
+                    # SWE-bench writes prediction patches as strict UTF-8.
+                    "model_patch": patch.read_text(errors="replace")
+                    if patch.exists()
+                    else "",
                 }
             )
     for name, predictions in by_file.items():
@@ -718,6 +796,7 @@ def cmd_predictions(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    install_signal_handlers()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

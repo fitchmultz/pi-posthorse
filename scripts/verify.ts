@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { constants } from "node:os";
 
 const npm = process.env.npm_execpath;
 const gates = process.argv.slice(2);
@@ -16,6 +17,10 @@ for (const gate of gates) {
 	console.log(
 		`Gate ${gate}: ${result.status === null ? (result.signal ?? "spawn failed") : `exit ${result.status}`}`,
 	);
+	if (result.signal === "SIGINT" || result.signal === "SIGTERM") {
+		process.exitCode = 128 + constants.signals[result.signal];
+		break;
+	}
 	if (result.status !== 0 || result.error !== undefined) {
 		process.exitCode = 1;
 	}

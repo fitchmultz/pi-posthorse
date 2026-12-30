@@ -1,4 +1,5 @@
-import { realpathSync, statSync } from "node:fs";
+import { hash } from "node:crypto";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
@@ -161,7 +162,11 @@ function isDisallowedNoteInput(path: string, platform: NodeJS.Platform): boolean
 	}
 	return platform === "win32" && hasWindowsDrivePrefix(path);
 }
-export function noteRelative(path: string, platform: NodeJS.Platform = process.platform): string {
+export function noteRelative(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+	caseInsensitive = platform === "win32",
+): string {
 	if (isDisallowedNoteInput(path, platform)) {
 		throw new Error(`Invalid note path ${JSON.stringify(path)}: use a relative path.`);
 	}
@@ -171,7 +176,7 @@ export function noteRelative(path: string, platform: NodeJS.Platform = process.p
 	if (
 		path.split(/[/\\]/u).includes("..") ||
 		normalized === "" ||
-		isManagedForksPath(normalized, platform)
+		isManagedForksPath(normalized, caseInsensitive ? "win32" : platform)
 	) {
 		throw new Error(
 			`Invalid note path ${JSON.stringify(path)}: must stay outside managed .forks paths and inside its scope.`,
@@ -192,6 +197,7 @@ function ancestorsOf(path: string): string[] {
 	}
 }
 export function scopeNoteRelative(scope: NoteScope, path: string): string {
+	const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
 	if (
 		path !== "" &&
 		isAbsolute(path) &&
@@ -205,10 +211,10 @@ export function scopeNoteRelative(scope: NoteScope, path: string): string {
 			samePath(canonicalPath(ancestor, paths), targetDirectory),
 		);
 		if (matched !== undefined) {
-			return noteRelative(relative(matched, resolved));
+			return noteRelative(relative(matched, resolved), process.platform, caseInsensitive);
 		}
 	}
-	return noteRelative(path);
+	return noteRelative(path, process.platform, caseInsensitive);
 }
 function absoluteSpelling(path: string): string {
 	if (
@@ -245,22 +251,70 @@ export function canonicalPath(path: string, paths?: Map<string, string>): string
 	paths?.set(absolute, canonical);
 	return canonical;
 }
+export class NoteAliasEscape extends Error {}
+
 export function notePath(
 	scope: NoteScope,
 	path: string,
 	paths = new Map<string, string>(),
 ): string {
 	const directory = scopeDirectory(scope);
-	const target = join(directory, noteRelative(path));
+	const target = join(
+		directory,
+		noteRelative(path, process.platform, isCaseInsensitiveNotesRoot(scope.root)),
+	);
 	const canonical = canonicalPath(target, paths);
 	const escapesPrivate =
 		scope.scope !== "" && !inside(canonicalPath(directory, paths), canonical);
 	const entersManaged =
 		scope.scope === "" && inside(canonicalPath(forksDirectory(scope.root), paths), canonical);
 	if (escapesPrivate || entersManaged) {
-		throw new Error(`Note path leaves its scope through a filesystem alias: ${target}`);
+		throw new NoteAliasEscape(
+			`Note path leaves its scope through a filesystem alias: ${target}`,
+		);
 	}
 	return target;
+}
+
+export function noteMutationTarget(
+	scope: NoteScope,
+	relativePath: string,
+): { readonly path: string; readonly canonicalTarget: string; readonly targetHash: string } {
+	// Keep the requested spelling for receipts, but serialize and recover by physical target.
+	const paths = new Map<string, string>();
+	const path = notePath(scope, relativePath, paths);
+	const original = canonicalPath(path, paths);
+	let canonicalTarget = original;
+	// realpath stops at a missing destination. Follow dangling links before creation
+	// so the first mutation uses the same claim as every subsequent mutation.
+	for (
+		let hops = 0;
+		lstatSync(canonicalTarget, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+		hops++
+	) {
+		if (hops >= 16) {
+			throw Object.assign(new Error(`Too many symbolic links: ${path}`), { code: "ELOOP" });
+		}
+		const link = readlinkSync(canonicalTarget);
+		canonicalTarget = canonicalPath(
+			isAbsolute(link) ? link : `${dirname(canonicalTarget)}${sep}${link}`,
+			paths,
+		);
+	}
+	if (canonicalTarget !== original) {
+		// Reapply the scope checks to the destination realpath could not resolve.
+		paths.set(path, canonicalTarget);
+		notePath(scope, relativePath, paths);
+	}
+	const target = relative(canonicalPath(scopeDirectory(scope), paths), canonicalTarget);
+	const key = noteLookupKey(target.replaceAll(sep, "/"));
+	const targetHash = hash(
+		"sha256",
+		process.platform === "darwin" || isCaseInsensitiveNotesRoot(scope.root)
+			? key.toLowerCase()
+			: key,
+	).slice(0, 16);
+	return { path, canonicalTarget, targetHash };
 }
 function validScope(scope: NoteScope): boolean {
 	return isAbsolute(scope.root) && (scope.scope === "" || FORK_SCOPE_PATTERN.test(scope.scope));
@@ -457,8 +511,14 @@ function matchResolvedTarget(
 	const candidate =
 		match === undefined
 			? undefined
-			: resolvedScopes.find((item) => item.canonicalDirectory === match.directory);
+			: resolvedScopes.find((item) => samePath(item.canonicalDirectory, match.directory));
 	if (match !== undefined && candidate !== undefined) {
+		if (
+			isCaseInsensitiveNotesRoot(candidate.scope.root) &&
+			isManagedForksPath(match.path, "win32")
+		) {
+			return null;
+		}
 		return addressIn(candidate.scope, match.path);
 	}
 	if (

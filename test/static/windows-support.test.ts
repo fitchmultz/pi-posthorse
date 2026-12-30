@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { test } from "node:test";
 import { readObject, resolvedLint, settingsProblems } from "../../scripts/quality-settings.ts";
@@ -8,11 +9,13 @@ import { isAbsoluteToolPath, resolveGuardedToolPath } from "../../src/note-guard
 import { shortKey } from "../../src/message-text.ts";
 import {
 	NOTES_BINDING,
+	forkScope,
 	matchNoteDirectory,
 	noteRelative,
 	ownedPaths,
 	type NoteBinding,
 } from "../../src/note-scopes.ts";
+import { ensureManifest, readManifest } from "../../src/note-snapshots.ts";
 import { corePathCandidates, normalizeCoreToolPath } from "../../src/core-tool-paths.ts";
 import {
 	isFullyQualifiedWindowsPath,
@@ -104,6 +107,65 @@ await test("normalizeCoreToolPath expands Windows tildes, shell drive paths, and
 	assert.equal(isFullyQualifiedWindowsPath("C:relative.md"), false);
 	assert.equal(isFullyQualifiedWindowsPath("\\rooted-without-drive.md"), false);
 });
+
+await test("invalid file URLs have no alternate core paths and Windows variants retain URL escaping", () => {
+	for (const platform of ["darwin", "win32"] as const) {
+		for (const url of ["file:///%ZZ", "file://remote/etc/hosts", "file:///C:/a%2Fb.md"]) {
+			assert.equal(normalizeCoreToolPath(url, platform), url);
+			for (const mode of ["legacy", "literal"] as const) {
+				assert.deepEqual(
+					corePathCandidates("read", url, (path) => path, mode, platform),
+					[url],
+				);
+			}
+		}
+	}
+	const url = "file:///c:/Repo/owner's%20%C3%A9%25%23%3F%252F.md";
+	const alternates = corePathCandidates("edit", url, (path) => path, "literal", "win32");
+	assert.deepEqual(alternates, [
+		url,
+		"file:///c:/Repo/owner's%20e%CC%81%25%23%3F%252F.md",
+		"file:///c:/Repo/owner%E2%80%99s%20%C3%A9%25%23%3F%252F.md",
+		"file:///c:/Repo/owner%E2%80%99s%20e%CC%81%25%23%3F%252F.md",
+	]);
+	assert.ok(
+		samePath(
+			normalizeCoreToolPath(alternates[1] ?? "", "win32"),
+			"C:\\repo\\owner's e\u0301%#?%2F.md",
+			"win32",
+		),
+	);
+});
+
+await test(
+	"Windows manifests resolve a selector whose drive letter casing differs from its binding",
+	{ skip: process.platform !== "win32" },
+	async (t) => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-mixed-drive-")));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		if (!/^[A-Za-z]:/u.test(root)) {
+			t.skip("requires a drive-letter temp directory");
+			return;
+		}
+		const owner = { id: "mixed-case", timestamp: "2026-12-29T00:00:00Z" };
+		const scope = forkScope(owner);
+		const binding = {
+			version: 1,
+			kind: "fork",
+			owner,
+			root,
+			scope,
+			source: null,
+			seeds: [],
+			absent: [],
+		} as const;
+		await ensureManifest(binding);
+		const directory = join(root, scope);
+		const drive = directory.charAt(0);
+		const other = drive === drive.toLowerCase() ? drive.toUpperCase() : drive.toLowerCase();
+		assert.deepEqual(await readManifest(other + directory.slice(1)), binding);
+	},
+);
 
 await test("note guards resolve drive-less rooted Windows paths on Pi's process drive across cross-drive tool cwds", () => {
 	const processCwd = "C:\\Users\\proweb\\launch";

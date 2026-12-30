@@ -7,6 +7,7 @@ import { MAX_NOTE_BYTES, MAX_PAGE_CHARS, presentText, type EntryLike } from "./c
 import { ignoreMissingPath, isBinary, isHiddenNoteName } from "./files.ts";
 import { excerptAround } from "./message-text.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
+import { noteLookupKey, pathComparisonKey, samePath } from "./paths.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
 import type { NoteFile } from "./note-inventory.ts";
 import { fileDigest, fileIdentity, mapBatch, readManifest } from "./note-snapshots.ts";
@@ -39,7 +40,10 @@ type DiscoveryOptions = {
 	readonly scope?: string | undefined;
 	readonly signal: AbortSignal | undefined;
 };
-type ComparisonOptions = DiscoveryOptions & { readonly notice: (message: string) => void };
+type ComparisonOptions = DiscoveryOptions & {
+	readonly notice: (message: string) => void;
+	readonly paths: Map<string, string>;
+};
 type DigestCache = {
 	readonly digest: string;
 	readonly revision: number;
@@ -66,7 +70,11 @@ async function projectScopes(
 	}));
 	for (const { entry, manifest } of manifests) {
 		const path = join(directory, entry.name);
-		if (manifest === undefined || manifest.root !== session.binding.root) {
+		if (
+			manifest === undefined ||
+			(!samePath(manifest.root, session.binding.root) &&
+				!samePath(canonicalPath(manifest.root), canonicalPath(session.binding.root)))
+		) {
 			notice(`Not indexed: unmanaged or incomplete notes data at ${path}.`);
 		} else {
 			scopes.push({ scope: manifest, manifest });
@@ -80,8 +88,18 @@ async function projectScopes(
 	}
 	return scopes;
 }
-function noteKey(address: NoteAddress): string {
-	return JSON.stringify([address.root, address.scope, address.path]);
+function noteKey(address: NoteAddress, paths: Map<string, string>): string {
+	const directory = scopeDirectory(address);
+	try {
+		const root = canonicalPath(address.root, paths);
+		return JSON.stringify([
+			pathComparisonKey(canonicalPath(directory, paths)),
+			noteOwnershipKey(address.path, isCaseInsensitiveNotesRoot(root)),
+		]);
+	} catch {
+		// A stale lineage location should not prevent listing the surviving copy.
+		return JSON.stringify([pathComparisonKey(directory), noteLookupKey(address.path)]);
+	}
 }
 export function noteReadTarget(address: NoteAddress): string {
 	return JSON.stringify({ scope: scopeDirectory(address), path: address.path });
@@ -152,6 +170,51 @@ function searchFilter(query: string) {
 	return { lower: query.toLowerCase(), ascii };
 }
 type LineAction = "continue" | "stop";
+function matchingMultiline(
+	name: () => string,
+	text: string,
+	query: string,
+	emit: (row: string) => LineAction,
+): LineAction {
+	const lower = text.toLowerCase();
+	let line = 1;
+	let lineEnd = lower.indexOf("\n");
+	let original = 0;
+	let folded = 0;
+	let label: string | undefined;
+	let match = lower.indexOf(query);
+	while (match !== -1) {
+		while (lineEnd !== -1 && lineEnd < match) {
+			line++;
+			lineEnd = lower.indexOf("\n", lineEnd + 1);
+		}
+		if (lower.length === text.length) {
+			original = match;
+		} else {
+			// Unicode lowercase may expand a code point. Walk forward only once.
+			while (folded < match) {
+				const point = String.fromCodePoint(text.codePointAt(original) ?? 0);
+				const next = folded + point.toLowerCase().length;
+				if (next > match) {
+					break;
+				}
+				folded = next;
+				original += point.length;
+			}
+		}
+		label ??= name();
+		const excerpt = excerptAround(text, original, 50, 200).replaceAll("\n", "\\n");
+		if (emit(`${label}:${line}: ${excerpt}`) === "stop") {
+			return "stop";
+		}
+		// As for single-line searches, emit at most one hit per starting line.
+		if (lineEnd === -1) {
+			break;
+		}
+		match = lower.indexOf(query, lineEnd + 1);
+	}
+	return "continue";
+}
 /** One note's matching lines as `path:line: excerpt` rows. */
 function matchingLines(
 	name: () => string,
@@ -163,6 +226,9 @@ function matchingLines(
 		return "continue";
 	}
 	const query = filter.lower;
+	if (query.includes("\n")) {
+		return matchingMultiline(name, bytes.toString("utf8"), query, emit);
+	}
 	let text: string;
 	if (filter.ascii !== undefined && isAscii(bytes)) {
 		text = bytes.toString("latin1");
@@ -314,12 +380,12 @@ async function readReference(
 	session: SessionNotes,
 	path: string,
 	signal: AbortSignal | undefined,
-	sourceEntries: readonly EntryLike[],
+	reference: NonNullable<ReturnType<SessionNotes["referenceResolver"]>>,
 ): Promise<DiscoveredNote | undefined> {
 	if (isHiddenNoteName(basename(path))) {
 		return;
 	}
-	const target = await session.access(path, { signal, sourceEntries });
+	const target = await session.access(path, { signal, reference });
 	if (target.kind === "own" || isHiddenNoteName(basename(canonicalPath(target.path)))) {
 		return;
 	}
@@ -471,7 +537,7 @@ export class NoteDiscovery {
 			// Only same-lineage, same-size candidates need content comparison.
 			const previous = digest === undefined ? undefined : matches.get(digest);
 			if (previous === undefined || digest === undefined) {
-				matches.set(digest ?? noteKey(file.address), file);
+				matches.set(digest ?? noteKey(file.address, options.paths), file);
 			} else {
 				matches.set(digest, {
 					...previous,
@@ -499,15 +565,16 @@ export class NoteDiscovery {
 		const lineages = new Set<string>();
 		for (const file of files) {
 			if (file.seed !== undefined) {
-				lineages.add(file.lineage.path);
+				lineages.add(noteKey(file.lineage, options.paths));
 			}
 		}
 		if (lineages.size === 0) {
 			return files.slice();
 		}
-		const groups = Map.groupBy(files, (file) =>
-			lineages.has(file.lineage.path) ? `${noteKey(file.lineage)}\0${file.size}` : file,
-		);
+		const groups = Map.groupBy(files, (file) => {
+			const key = noteKey(file.lineage, options.paths);
+			return lineages.has(key) ? `${key}\0${file.size}` : file;
+		});
 		const selected: DiscoveredNote[] = [];
 		for (const group of groups.values()) {
 			const first = group[0];
@@ -566,15 +633,38 @@ export class NoteDiscovery {
 		if (candidates.length === 0) {
 			return [];
 		}
-		const resolved = await mapBatch(candidates, (path) =>
-			readReference(session, path, options.signal, sourceEntries),
-		);
-		return resolved.filter((file): file is DiscoveredNote => file !== undefined);
+		const reference = session.referenceResolver(sourceEntries, entries);
+		if (reference === undefined) {
+			return [];
+		}
+		const resolved = await mapBatch(candidates, async (path) => {
+			try {
+				options.signal?.throwIfAborted();
+				return {
+					file: await readReference(session, path, options.signal, reference),
+					failed: false,
+				};
+			} catch (error) {
+				options.signal?.throwIfAborted();
+				if (error instanceof Error && error.name === "AbortError") {
+					throw error;
+				}
+				return { file: undefined, failed: true };
+			}
+		});
+		const skipped = resolved.filter(({ failed }) => failed).length;
+		if (skipped > 0) {
+			notice(
+				`Not indexed: ${skipped} unavailable ancestor note reference${skipped === 1 ? "" : "s"}.`,
+			);
+		}
+		return resolved.flatMap(({ file }) => (file === undefined ? [] : [file]));
 	}
 	async list(
 		session: SessionNotes,
 		options: DiscoveryOptions,
 	): Promise<{
+		readonly directory: string;
 		readonly files: readonly DiscoveredNote[];
 		readonly notices: readonly string[];
 		readonly labeled: boolean;
@@ -593,6 +683,9 @@ export class NoteDiscovery {
 					})(),
 			this.#references(session, options, notice),
 		]);
+		const selectedScope = requestedScope === undefined ? undefined : scopes[0]?.scope;
+		const directory =
+			selectedScope === undefined ? session.directory : scopeDirectory(selectedScope);
 		const scoped = await mapBatch(scopes, async (inventory) => {
 			const scopeNotices: string[] = [];
 			const files = await session.inventory.under(inventory.scope, options.path, {
@@ -608,17 +701,23 @@ export class NoteDiscovery {
 		const cacheable = () => references.length === 0 && notices.length === 0;
 		const previous = cacheable() ? this.#previous(session, scoped, requestedScope) : undefined;
 		if (previous !== undefined) {
-			return { files: previous, notices, labeled };
+			return { directory, files: previous, notices, labeled };
 		}
 		const files = scoped.flatMap((group) => this.#scopedFiles(group));
-		for (const reference of references) {
-			if (!files.some((file) => noteKey(file.address) === noteKey(reference.address))) {
-				files.push(reference);
+		const paths = new Map<string, string>();
+		if (references.length > 0) {
+			const keys = new Set(files.map((file) => noteKey(file.address, paths)));
+			for (const reference of references) {
+				const key = noteKey(reference.address, paths);
+				if (!keys.has(key)) {
+					files.push(reference);
+					keys.add(key);
+				}
 			}
 		}
 		const selected =
 			options.scope === undefined
-				? await this.#collapse(files, session, { ...options, notice })
+				? await this.#collapse(files, session, { ...options, notice, paths })
 				: files;
 		selected.sort((a, b) => b.mtimeMs - a.mtimeMs);
 		if (cacheable()) {
@@ -629,6 +728,6 @@ export class NoteDiscovery {
 				files: selected,
 			};
 		}
-		return { files: selected, notices, labeled };
+		return { directory, files: selected, notices, labeled };
 	}
 }

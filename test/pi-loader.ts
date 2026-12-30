@@ -9,17 +9,32 @@ const manifest: unknown = JSON.parse(readFileSync(new URL("../package.json", sdk
 assert.ok(typeof manifest === "object" && manifest !== null && "version" in manifest);
 const { version } = manifest;
 assert.ok(typeof version === "string");
+const SEMVER_PATTERN =
+	/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+
 export function versionAtLeast(
 	value: string,
 	major: number,
 	minor: number,
 	patch: number,
 ): boolean {
-	const [actualMajor = 0, actualMinor = 0, actualPatch = 0] = value.split(".").map(Number);
+	const match = SEMVER_PATTERN.exec(value);
+	if (match === null) {
+		return false;
+	}
+	const actualMajor = Number(match[1]);
+	const actualMinor = Number(match[2]);
+	const actualPatch = Number(match[3]);
 	if (actualMajor !== major) {
 		return actualMajor > major;
 	}
-	return actualMinor !== minor ? actualMinor > minor : actualPatch >= patch;
+	if (actualMinor !== minor) {
+		return actualMinor > minor;
+	}
+	if (actualPatch !== patch) {
+		return actualPatch > patch;
+	}
+	return match[4] === undefined;
 }
 export const peerSkipReason = versionAtLeast(version, 1, 12, 0)
 	? undefined

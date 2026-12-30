@@ -26,7 +26,7 @@ import { posthorse } from "./plugin.ts";
 
 const NO_READ = [] as const;
 
-export const NewContextCommand: Command = {
+const NewContextCommand: Command = {
 	id: posthorse.id("new-context"),
 	title: messages.message("newContextCommand"),
 	searchTerms: [
@@ -37,7 +37,7 @@ export const NewContextCommand: Command = {
 	icon: RestartAltIcon,
 };
 
-export const RolloverCommand: Command = {
+const RolloverCommand: Command = {
 	id: posthorse.id("rollover"),
 	title: messages.message("rolloverCommand"),
 	searchTerms: [
@@ -52,7 +52,7 @@ export function registerContextCommands(self: FacetSelf): void {
 	command(self, RolloverCommand);
 }
 
-export function NewContextPage({
+function NewContextPage({
 	canSend,
 	onRun,
 }: {
@@ -76,7 +76,7 @@ export function NewContextPage({
 	);
 }
 
-export function RolloverPage({
+function RolloverPage({
 	canSend,
 	onRun,
 }: {

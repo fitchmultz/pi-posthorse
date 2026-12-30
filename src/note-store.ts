@@ -25,6 +25,7 @@ import {
 	FORKS_DIR,
 	NOTES_BINDING,
 	NOTES_TOUCH,
+	NoteAliasEscape,
 	addressIn,
 	bindingsOf,
 	canonicalPath,
@@ -124,6 +125,10 @@ function hasNotesPathSegment(resolvedPath: string): boolean {
 type NoteAccess =
 	| { readonly kind: "own"; readonly address: NoteAddress; readonly path: string }
 	| { readonly kind: "inherited"; readonly address: NoteAddress; readonly path: string };
+type ResolveReference = (
+	path: string,
+	options?: { readonly includeDirectories?: boolean | undefined },
+) => Promise<NoteAddress | undefined>;
 export class SessionNotes {
 	readonly inventory = new NoteInventory();
 	readonly manifests = new StatCache<ForkBinding>(64);
@@ -206,17 +211,25 @@ export class SessionNotes {
 		if (files.length === 0) {
 			return;
 		}
-		const normalized = files.map((file) => ({ ...file, path: noteRelative(file.path) }));
-		for (const file of normalized) {
-			if (file.kind !== "read" && sameScope(file, this.binding)) {
-				// Includes append (no directory change) and verified edits through other tools.
-				this.inventory.invalidate(this.binding, file.path);
-				this.#owned.add(this.ownershipKey(file.path));
-				const resolved = paths ?? new Map<string, string>();
-				const path = canonicalPath(notePath(file, file.path, resolved), resolved);
-				this.#revisions.set(path, (this.#revisions.get(path) ?? 0) + 1);
+		const normalized = files.map((file) => ({
+			...file,
+			path: noteRelative(file.path, process.platform, isCaseInsensitiveNotesRoot(file.root)),
+		}));
+		const resolved = paths ?? new Map<string, string>();
+		const changes = normalized.flatMap((file) => {
+			if (file.kind === "read" || !sameScope(file, this.binding)) {
+				return [];
 			}
-		}
+			let target: string | undefined;
+			try {
+				target = canonicalPath(notePath(file, file.path, resolved), resolved);
+			} catch (error) {
+				if (!(error instanceof NoteAliasEscape)) {
+					throw error;
+				}
+			}
+			return [{ file, target }];
+		});
 		this.#pi.appendEntry(NOTES_TOUCH, {
 			version: 1,
 			owner: this.binding.owner,
@@ -225,6 +238,13 @@ export class SessionNotes {
 			toolCallId: call.id,
 			files: normalized,
 		} satisfies NoteTouchRecord);
+		for (const { file, target } of changes) {
+			this.inventory.invalidate(this.binding, file.path, file.kind === "delete");
+			this.#owned.add(this.ownershipKey(file.path));
+			if (target !== undefined) {
+				this.#revisions.set(target, (this.#revisions.get(target) ?? 0) + 1);
+			}
+		}
 	}
 	async #scanAncestors(): Promise<AncestorScan> {
 		const file = this.#source.file;
@@ -276,7 +296,8 @@ export class SessionNotes {
 		readonly manifest: ForkBinding | undefined;
 	}> {
 		const directory = canonicalPath(selector);
-		const matchesResolved = (item: ResolvedNoteScope) => item.canonicalDirectory === directory;
+		const matchesResolved = (item: ResolvedNoteScope) =>
+			samePath(item.canonicalDirectory, directory);
 		const known = this.resolvedScopes.find(matchesResolved);
 		if (known !== undefined) {
 			return { scope: known.scope, manifest: undefined };
@@ -284,8 +305,9 @@ export class SessionNotes {
 		const manifest = await readManifest(directory, this.manifests);
 		if (
 			manifest !== undefined &&
-			manifest.root === this.binding.root &&
-			inside(forksDirectory(this.binding.root), directory)
+			(samePath(manifest.root, this.binding.root) ||
+				samePath(canonicalPath(manifest.root), canonicalPath(this.binding.root))) &&
+			inside(canonicalPath(forksDirectory(this.binding.root)), directory)
 		) {
 			return { scope: manifest, manifest };
 		}
@@ -319,26 +341,21 @@ export class SessionNotes {
 			manifest: await readManifest(scopeDirectory(resolved.scope), this.manifests),
 		};
 	}
-	async #reference(
-		path: string,
-		options: {
-			readonly includeDirectories?: boolean | undefined;
-			readonly signal?: AbortSignal | undefined;
-			readonly sourceEntries?: readonly EntryLike[] | undefined;
-		} = {},
-	): Promise<NoteAddress | undefined> {
-		if (this.binding.kind !== "fork" || this.binding.source === null) {
-			return;
+	referenceResolver(
+		ancestorEntries?: readonly EntryLike[],
+		currentEntries?: readonly EntryLike[],
+	): ResolveReference | undefined {
+		const source = this.binding.kind === "fork" ? this.binding.source : null;
+		if (source === null) {
+			return undefined;
 		}
-		const live =
-			options.sourceEntries ?? (await sourceEntries(this.#source.file, options.signal));
+		const live = ancestorEntries ?? [];
 		const entries = [
-			...sessionEntriesMetadata(this.#manager),
+			...(currentEntries ?? this.entries),
 			...(live.length > 0 ? live : this.#source.entries),
 		];
-		return createReferenceResolver(entries).resolve(this.binding.source, path, {
-			includeDirectories: options.includeDirectories,
-		});
+		const resolver = createReferenceResolver(entries);
+		return (path, options) => resolver.resolve(source, path, options);
 	}
 	async ancestorEntries(signal?: AbortSignal): Promise<readonly EntryLike[]> {
 		return this.binding.kind === "fork" && this.binding.source !== null
@@ -351,12 +368,16 @@ export class SessionNotes {
 			readonly scope?: string | undefined;
 			readonly includeDirectories?: boolean | undefined;
 			readonly signal?: AbortSignal | undefined;
-			readonly sourceEntries?: readonly EntryLike[] | undefined;
+			readonly reference?: ResolveReference | undefined;
 		} = {},
 	): Promise<NoteAccess> {
 		if (options.scope !== undefined) {
-			const relative = noteRelative(path);
 			const scope = await this.selectScope(options.scope);
+			const relative = noteRelative(
+				path,
+				process.platform,
+				isCaseInsensitiveNotesRoot(scope.root),
+			);
 			return {
 				kind: sameScope(scope, this.binding) ? "own" : "inherited",
 				address: addressIn(scope, relative),
@@ -371,11 +392,9 @@ export class SessionNotes {
 				path: notePath(this.binding, relative),
 			};
 		}
-		const reference = await this.#reference(relative, {
-			includeDirectories: options.includeDirectories,
-			signal: options.signal,
-			sourceEntries: options.sourceEntries,
-		});
+		const resolver =
+			options.reference ?? this.referenceResolver(await this.ancestorEntries(options.signal));
+		const reference = await resolver?.(relative, options);
 		return reference === undefined
 			? {
 					kind: "own",
@@ -385,15 +404,25 @@ export class SessionNotes {
 			: { kind: "inherited", address: reference, path: notePath(reference, relative) };
 	}
 	async adopt(path: string, call: NoteCall): Promise<Adoption> {
-		const relative = noteRelative(path);
+		const relative = noteRelative(path, process.platform, this.#caseInsensitive);
 		const access = await this.access(relative, { includeDirectories: false });
 		if (access.kind === "own") {
 			return "owned";
 		}
+		const source = access.address;
+		const sourceManifest =
+			source.scope === ""
+				? undefined
+				: await readManifest(scopeDirectory(source), this.manifests);
+		const caseInsensitive = isCaseInsensitiveNotesRoot(source.root);
+		const sourceKey = noteOwnershipKey(source.path, caseInsensitive);
+		const sourceSeed = sourceManifest?.seeds.find(
+			(seed) => noteOwnershipKey(seed.path, caseInsensitive) === sourceKey,
+		);
 		const result = await adoptNote(this.binding, {
 			path: relative,
-			source: access.address,
-			lineage: access.address,
+			source,
+			lineage: sourceSeed?.lineage ?? source,
 			anchors: [],
 		});
 		this.record(
