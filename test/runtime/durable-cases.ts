@@ -6642,11 +6642,15 @@ await test("IMP-123: non-positive peer contextWindow is rejected and measuredUsa
 		new MemoryStorage(),
 		[makeExtension({ peer: peerWithReserveOnly })],
 		models,
+		{ reserveTokens: 2_000 },
 	);
 	try {
 		const root = await harness.root(BACKGROUND_CONTEXT);
 		await root.configure(
-			{ model: { provider: "faux", modelId: "faux-1" } },
+			{
+				model: { provider: "faux", modelId: "faux-1" },
+				compaction: { reserveTokens: 2_000 },
+			},
 			BACKGROUND_CONTEXT,
 		);
 		faux.setResponses([
