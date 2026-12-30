@@ -34,6 +34,7 @@ import {
 import {
 	adoptNote,
 	ensureManifest,
+	mapBatch,
 	readManifest,
 	saveAdoption,
 	snapshot,
@@ -1502,7 +1503,8 @@ await test("the same process can publish again after a failed claim release", as
 
 await test("a live publisher can recover its oldest abandoned claim after 4096 more releases fail", async (t) => {
 	const { cwd } = temporaryNotes(t);
-	const claims = Array.from({ length: 4097 }, (_, index) => join(cwd, `${index}.claim`));
+	const oldest = join(cwd, "oldest.claim");
+	const newerClaims = Array.from({ length: 4096 }, (_, index) => join(cwd, `${index}.claim`));
 	const { rename } = fsPromises;
 	const denied = Object.assign(new Error("claim release failed"), { code: "EIO" });
 	const renames = t.mock.method(
@@ -1519,19 +1521,19 @@ await test("a live publisher can recover its oldest abandoned claim after 4096 m
 	const publish = async () => {};
 	syncBuiltinESMExports();
 	try {
-		for (const claim of claims) {
-			await withPublicationClaim(claim, publish);
-		}
+		await withPublicationClaim(oldest, publish);
+		await mapBatch(newerClaims, (claim) => withPublicationClaim(claim, publish));
 	} finally {
 		renames.mock.restore();
 		syncBuiltinESMExports();
 	}
-	const oldest = requireValue(claims[0]);
 	assert.equal(readdirSync(oldest).length, 1);
-	for (const claim of claims) {
+	assert.equal(await withPublicationClaim(oldest, publish), true);
+	assert.equal(existsSync(oldest), false);
+	await mapBatch(newerClaims, async (claim) => {
 		assert.equal(await withPublicationClaim(claim, publish), true);
 		assert.equal(existsSync(claim), false);
-	}
+	});
 });
 
 await test("a vanished copy source cannot unlink an already published private or checkout note", async (t) => {
