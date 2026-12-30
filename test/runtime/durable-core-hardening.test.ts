@@ -24,6 +24,7 @@ import {
 	resolveContextWindow,
 } from "../../src/durable/host.ts";
 import type {
+	BeforeRequestMessage,
 	ManualRolloverClaim,
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
@@ -183,7 +184,7 @@ if (peerSkipReason !== undefined) {
 		return {
 			faux,
 			root,
-			request: (messages: readonly Message[], api: HookApi) =>
+			request: (messages: readonly BeforeRequestMessage[], api: HookApi) =>
 				handlers.beforeRequest({ messages }, api, ctx),
 			probe: async (task: (api: HookApi) => Promise<void>) => {
 				check = task;
@@ -201,7 +202,7 @@ if (peerSkipReason !== undefined) {
 		};
 	}
 
-	function containsRecovery(message: Message): boolean {
+	function containsRecovery(message: BeforeRequestMessage): boolean {
 		return (
 			message.role === "user" && messageText(message.content).startsWith(AUTO_HANDOFF_PREFIX)
 		);

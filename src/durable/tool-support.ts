@@ -1,4 +1,3 @@
-import type { Message } from "@earendil-works/pi-ai";
 import type {
 	Cursor,
 	EntryId,
@@ -9,7 +8,7 @@ import type {
 import { formatCount, isRecord, optionalString } from "../core-contracts.ts";
 import { codePointBoundary } from "../text-boundaries.ts";
 import type { PageRange } from "../ui/display.ts";
-import type { NoteIndexEntry, PosthorseContext } from "./types.ts";
+import type { BeforeRequestMessage, NoteIndexEntry, PosthorseContext } from "./types.ts";
 
 const SNIPPET_RADIUS_CHARS = 80;
 const MAX_SNIPPET_CHARS = 240;
@@ -167,7 +166,7 @@ function compactHash(text: string): string {
 	return `${text.length.toString(36)}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
-export function requestHeadTag(messages: readonly Message[]): string {
+export function requestHeadTag(messages: readonly BeforeRequestMessage[]): string {
 	const first = messages[0];
 	if (first?.role === "system") {
 		const ps: unknown = Reflect.get(first, "providerSummary");

@@ -18,6 +18,7 @@ import type {
 	DEFAULT_COMPACTION_POLICY,
 	EntryRecord,
 	Extension,
+	GenerationHooks,
 	GenerationTask,
 	ProviderDoc,
 	ResetEntry,
@@ -34,6 +35,10 @@ import type {
 	section,
 } from "@earendil-works/pi-durable";
 import type { PosthorsePeerCapabilitiesV1 } from "../peer-contract.ts";
+
+export type BeforeRequestMessage = Parameters<
+	GenerationHooks["beforeRequest"]
+>[0]["messages"][number];
 
 type InputPart = ToolResultMessage["content"][number];
 

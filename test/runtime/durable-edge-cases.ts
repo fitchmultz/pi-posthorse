@@ -694,7 +694,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 					timestamp: 2_500,
 				},
 			];
-			let result: { readonly messages: readonly Message[] } | undefined;
+			let result: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			onHook = async (liveApi) => {
 				if (result === undefined) {
 					result = await beforeRequestHandler(
@@ -816,7 +816,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 					timestamp: 1_000,
 				},
 			];
-			let quotedResult: { readonly messages: readonly Message[] } | undefined;
+			let quotedResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			onHook = async (liveApi) => {
 				if (quotedResult === undefined) {
 					const pinnedApi = { ...liveApi, policy };
@@ -836,7 +836,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 			);
 
 			// Fix 2: The preceding stopReason:"length" response must have consumed the reminder.
-			let afterLengthResult: { readonly messages: readonly Message[] } | undefined;
+			let afterLengthResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			let checkedLength = false;
 			onHook = async (liveApi) => {
 				if (!checkedLength) {
@@ -882,7 +882,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 					data: { reason: "threshold" },
 				});
 			}, BACKGROUND_CONTEXT);
-			let afterHeadResult: { readonly messages: readonly Message[] } | undefined;
+			let afterHeadResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			let checkedHead = false;
 			onHook = async (liveApi) => {
 				if (!checkedHead) {
@@ -1183,7 +1183,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 			};
 
 			// Step A: Original head IS a Posthorse head -> skips and caches "skip".
-			let stepAResult: { readonly messages: readonly Message[] } | undefined;
+			let stepAResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			let ranA = false;
 			onHook = async (liveApi) => {
 				if (!ranA) {
@@ -1229,7 +1229,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 				BACKGROUND_CONTEXT,
 			);
 			await replaceToNative.wait(BACKGROUND_CONTEXT);
-			let stepBResult: { readonly messages: readonly Message[] } | undefined;
+			let stepBResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			let ranB = false;
 			onHook = async (liveApi) => {
 				if (!ranB) {
@@ -1281,7 +1281,7 @@ await test("adversarial Durable 1.12 runtime edge cases: default reserve alignme
 				BACKGROUND_CONTEXT,
 			);
 			await replaceToPosthorse.wait(BACKGROUND_CONTEXT);
-			let stepCResult: { readonly messages: readonly Message[] } | undefined;
+			let stepCResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 			let ranC = false;
 			onHook = async (liveApi) => {
 				if (!ranC) {

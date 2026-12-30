@@ -805,7 +805,7 @@ await test("beforeRequest companion recovery scans incrementally from lastScanne
 				timestamp: 7_000,
 			},
 		];
-		let spoofedResult: { readonly messages: readonly Message[] } | undefined;
+		let spoofedResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 		onLiveHook = async (liveApi) => {
 			if (spoofedResult === undefined) {
 				spoofedResult = await beforeRequestHandler(
@@ -830,7 +830,7 @@ await test("beforeRequest companion recovery scans incrementally from lastScanne
 
 		// Toggling Notes/History availability mid-window under the same head.id must invalidate
 		// the cached recovery text via compositionFingerprint and re-render tool pointers cleanly.
-		let toggledResult: { readonly messages: readonly Message[] } | undefined;
+		let toggledResult: Awaited<ReturnType<typeof beforeRequestHandler>>;
 		onLiveHook = async (liveApi) => {
 			if (toggledResult === undefined) {
 				const withToolsApi = {
@@ -1015,7 +1015,7 @@ await test("beforeRequest companion recovery reuses already-read edits and drops
 		await editSub.wait(BACKGROUND_CONTEXT);
 
 		let ascendingCalls = 0;
-		let result: { readonly messages: readonly Message[] } | undefined;
+		let result: Awaited<ReturnType<typeof beforeRequestHandler>>;
 		onHook = async (liveApi) => {
 			if (result !== undefined) {
 				return;

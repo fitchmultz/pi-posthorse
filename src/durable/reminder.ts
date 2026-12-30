@@ -1,4 +1,3 @@
-import type { Message } from "@earendil-works/pi-ai";
 import type {
 	ContextEdit,
 	Cursor,
@@ -17,6 +16,7 @@ import {
 	type EntryCheckpoint,
 } from "./tool-support.ts";
 import type {
+	BeforeRequestMessage,
 	PosthorseContext,
 	PosthorseDurablePrimitives,
 	ReminderBand,
@@ -346,7 +346,7 @@ async function loadReminderText(
 }
 
 export async function attachSoftReminder(
-	messages: readonly Message[],
+	messages: readonly BeforeRequestMessage[],
 	primitives: PosthorseDurablePrimitives,
 	api: HookApi,
 	consumedReminders: BoundedCache<string, ConsumedReminderState>,
@@ -355,7 +355,7 @@ export async function attachSoftReminder(
 		readonly loadComposition: () => Promise<ReminderComposition | undefined>;
 	},
 	context: PosthorseContext,
-): Promise<readonly Message[]> {
+): Promise<readonly BeforeRequestMessage[]> {
 	const last = messages.findLast((message) => message.role !== "system");
 	if (last?.role !== "user" && last?.role !== "toolResult") {
 		return messages;
