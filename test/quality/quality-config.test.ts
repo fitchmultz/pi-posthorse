@@ -30,6 +30,10 @@ const LOCKFILE_JQ_RUN =
 	'jq -e \'(.packages | type == "object" and length > 1) and all(.packages | to_entries[] | select(.key != "") | .value; (.resolved | type == "string" and startswith("https://registry.npmjs.org/")) and (.integrity | type == "string" and startswith("sha512-")))\' package-lock.json';
 const OBSERVATION_JQ_RUN =
 	'jq -e \'def names: map(if type == "string" then . else .name end); [.hosts.official.observation, .hosts.fork.observation] | all((["new_context","get_context_remaining","notes","history"] - (.tools | names) == []) and (["new-context","rollover"] - (.commands | names) == []))\' "$RUNNER_TEMP/npm-candidate/release.json"';
+const MACOS_SOURCE_RUN =
+	'test "$(git rev-parse HEAD)" = "$SOURCE_REF"\nprintf \'Qualified source: %s\\n\' "$SOURCE_REF"';
+const MACOS_NPM_RUN =
+	'pm="$(node -p \'require("./package.json").packageManager\')"\n[ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"';
 const QUALIFY_BIND_RUN =
 	'node automation/scripts/npm-release.mjs qualify --artifact "$RUNNER_TEMP/npm-candidate" --fork "$RUNNER_TEMP/fork-package" --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF" --output "$RUNNER_TEMP/npm-release-qualification"';
 
@@ -52,10 +56,8 @@ function configurationFixture() {
 					"timeout-minutes": 30,
 					steps: [
 						{ uses: `actions/checkout@${PINNED_REF}` },
-						{ run: 'test "$(git rev-parse HEAD)" = "$SOURCE_REF"' },
-						{
-							run: 'pm="$(node -p \'require("./package.json").packageManager\')"\n[ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"',
-						},
+						{ run: MACOS_SOURCE_RUN },
+						{ run: MACOS_NPM_RUN },
 						{ run: "npm run check:runtime" },
 					],
 				},
@@ -957,6 +959,12 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 				],
 				[
 					QUALIFICATION,
+					["jobs", "quality", "steps", 1, "run"],
+					"node scripts/release-quality-scope.ts --help",
+					/controls-scope step/u,
+				],
+				[
+					QUALIFICATION,
 					["jobs", "quality", "steps", 2, "run"],
 					`echo "${LOCKFILE_JQ_RUN}"`,
 					/lockfile jq registry and sha512 integrity check step/u,
@@ -1299,10 +1307,24 @@ await test("configuration policy rejects continue-on-error, missing controls-sco
 				);
 
 				change(project.root, CI, ["jobs", "receipt", "timeout-minutes"], 10);
-				change(project.root, CI, ["jobs", "macos", "steps", 2, "run"], "echo no-pm");
+				change(
+					project.root,
+					CI,
+					["jobs", "macos", "steps", 1, "run"],
+					"printf 'Qualified source: %s\\n' \"$(git rev-parse HEAD)\"",
+				);
+				assert.match(checkConfiguration(project.root)[0] ?? "", /candidate source commit/u);
+
+				change(project.root, CI, ["jobs", "macos", "steps", 1, "run"], MACOS_SOURCE_RUN);
+				change(
+					project.root,
+					CI,
+					["jobs", "macos", "steps", 2, "run"],
+					'pm="$(node -p \'require("./package.json").packageManager\')"',
+				);
 				assert.match(checkConfiguration(project.root)[0] ?? "", /packageManager/u);
 
-				change(project.root, CI, ["jobs", "macos", "steps", 2, "run"], "packageManager");
+				change(project.root, CI, ["jobs", "macos", "steps", 2, "run"], MACOS_NPM_RUN);
 				change(project.root, CI, ["concurrency", "queue"], "max");
 				assert.match(
 					checkConfiguration(project.root)[0] ?? "",

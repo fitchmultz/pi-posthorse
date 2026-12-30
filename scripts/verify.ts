@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:os";
+import { reapProcessGroup, terminateChildGroup } from "./process-group.mjs";
 
 const npm = process.env.npm_execpath;
 const gates = process.argv.slice(2);
@@ -25,81 +26,10 @@ function getReceivedSignal(): NodeJS.Signals | undefined {
 	return receivedSignal;
 }
 
-function isProcessGroupAlive(pid: number): boolean {
-	try {
-		process.kill(-pid, 0);
-		return true;
-	} catch (error) {
-		return !(
-			typeof error === "object" &&
-			error !== null &&
-			"code" in error &&
-			error.code === "ESRCH"
-		);
-	}
-}
-
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolveSleep) => {
-		setTimeout(resolveSleep, ms);
-	});
-}
-
-async function reapProcessGroup(pid: number, signal: NodeJS.Signals): Promise<void> {
-	if (process.platform === "win32" || !isProcessGroupAlive(pid)) {
-		return;
-	}
-	try {
-		process.kill(-pid, signal);
-	} catch {
-		// Group may have exited between check and signal.
-	}
-	for (let attempt = 0; attempt < 8 && isProcessGroupAlive(pid); attempt++) {
-		await sleep(25);
-	}
-	if (isProcessGroupAlive(pid)) {
-		try {
-			process.kill(-pid, "SIGKILL");
-		} catch {
-			// Group may have exited just before SIGKILL.
-		}
-		for (let attempt = 0; attempt < 20 && isProcessGroupAlive(pid); attempt++) {
-			await sleep(25);
-		}
-	}
-}
-
-function terminateChild(child: ChildProcess, signal: NodeJS.Signals): void {
-	const pid = child.pid;
-	if (pid !== undefined && process.platform !== "win32") {
-		if (isProcessGroupAlive(pid)) {
-			try {
-				process.kill(-pid, signal);
-			} catch {
-				// Process group may already be gone.
-			}
-			const timer = setTimeout(() => {
-				if (isProcessGroupAlive(pid)) {
-					try {
-						process.kill(-pid, "SIGKILL");
-					} catch {
-						// Already exited.
-					}
-				}
-			}, 150);
-			timer.unref();
-		}
-		return;
-	}
-	if (child.exitCode === null && child.signalCode === null) {
-		child.kill(signal);
-	}
-}
-
 function forwardSignal(signal: NodeJS.Signals): void {
 	receivedSignal = signal;
 	if (activeChild !== undefined) {
-		terminateChild(activeChild, signal);
+		terminateChildGroup(activeChild, signal);
 	}
 }
 
@@ -111,7 +41,7 @@ function runGate(npmCli: string, gate: string): Promise<GateResult> {
 		});
 		activeChild = child;
 		if (receivedSignal !== undefined) {
-			terminateChild(child, receivedSignal);
+			terminateChildGroup(child, receivedSignal);
 		}
 		let settled = false;
 		const finish = (result: GateResult): void => {

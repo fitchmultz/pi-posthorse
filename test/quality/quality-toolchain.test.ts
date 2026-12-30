@@ -1085,6 +1085,64 @@ try {
 			assert.equal(existsSync(prefix), false);
 		},
 	);
+
+	await t.test(
+		"reaps SIGTERM-ignoring install descendant even when npm leader exits immediately",
+		{ skip: process.platform === "win32" },
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-group-reap-"));
+			t.after(() => rmSync(root, { recursive: true, force: true }));
+			const pidFile = join(root, "child.pid");
+			const grandFile = join(root, "grand.pid");
+			const prefixFile = join(root, "prefix.txt");
+			writeFileSync(
+				join(root, "package.json"),
+				JSON.stringify({ name: "npm", version: "12.2.3", bin: { npm: "fake-npm.mjs" } }),
+			);
+			const fakeNpm = join(root, "fake-npm.mjs");
+			writeFileSync(
+				fakeNpm,
+				`import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+writeFileSync(${JSON.stringify(prefixFile)}, args[args.indexOf("--prefix") + 1]);
+const grand = spawn(
+	process.execPath,
+	["-e", "process.on('SIGTERM', () => {}); console.log('ready'); setTimeout(() => {}, 30_000)"],
+	{ stdio: ["ignore", "pipe", "ignore"] },
+);
+writeFileSync(${JSON.stringify(grandFile)}, String(grand.pid));
+grand.stdout.once("data", () => {
+	process.on("SIGTERM", () => {
+		process.exit(143);
+	});
+	process.kill(process.ppid, "SIGTERM");
+});
+setTimeout(() => {}, 30_000);
+`,
+			);
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					`import { prepare, runPrepareCli } from ${JSON.stringify(pathToFileURL(join(repository, "scripts/prepare.mjs")).href)};
+await runPrepareCli(() => prepare({ checkLocal: () => false }));`,
+				],
+				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
+			);
+			assert.equal(result.signal, null, result.stderr);
+			assert.equal(result.status, 143, result.stderr);
+			assert.equal(result.stderr, "");
+			const childPid = Number(readFileSync(pidFile, "utf8"));
+			const grandPid = Number(readFileSync(grandFile, "utf8"));
+			const prefix = readFileSync(prefixFile, "utf8");
+			assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+			assert.throws(() => process.kill(grandPid, 0), { code: "ESRCH" });
+			assert.equal(existsSync(prefix), false);
+		},
+	);
 });
 
 await test("verify stops early on SIGTERM/SIGKILL, forwards direct signals, and continues on normal non-zero gate exit", async (t) => {

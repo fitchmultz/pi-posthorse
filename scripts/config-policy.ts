@@ -18,7 +18,12 @@ const SHARED_REPO = "fitchmultz/.github";
 const ACTION_SHA_REF = /@[a-f0-9]{40}$/u;
 const CONTROLS_GUARD = "steps.controls-scope.outputs.controls-required == 'true'";
 const FLOOR_COMMAND = /^qualify\s+floor\s+1\.9\.0(?:\s|&|;|\||$)/u;
-const SCOPE_COMMAND = /^node\s+scripts\/release-quality-scope\.ts(?:\s|$)/u;
+const EXPECTED_CONTROLS_SCOPE_COMMAND =
+	'node scripts/release-quality-scope.ts --event "$EVENT_NAME" --base "$BASE" --head "$HEAD_SHA" --release-source "$RELEASE_SOURCE"';
+const EXPECTED_MACOS_SOURCE_COMMAND =
+	'test "$(git rev-parse HEAD)" = "$SOURCE_REF" printf \'Qualified source: %s\\n\' "$SOURCE_REF"';
+const EXPECTED_MACOS_NPM_COMMAND =
+	'pm="$(node -p \'require("./package.json").packageManager\')" [ "$(npm --version)" = "${pm#npm@}" ] || npm install --global "$pm"';
 
 const REQUIRED_QUALIFICATION_LANES = [
 	{ os: "ubuntu-26.04", host: "static", node: "26" },
@@ -278,7 +283,7 @@ function controlsScopeStepProblems(qualitySteps: readonly unknown[]): string[] {
 	const scopeSteps = qualitySteps.filter(
 		(step) =>
 			field(step, "id") === "controls-scope" &&
-			runsUncommentedPattern(field(step, "run"), SCOPE_COMMAND),
+			normalizedActiveRun(field(step, "run")) === EXPECTED_CONTROLS_SCOPE_COMMAND,
 	);
 	if (scopeSteps.length === 0) {
 		return [
@@ -609,7 +614,7 @@ function ciMacosProblems(ci: Configuration): string[] {
 	const checksSource = steps.some(
 		(step) =>
 			field(step, "if") === undefined &&
-			runsUncommentedPattern(field(step, "run"), /git rev-parse HEAD/u),
+			normalizedActiveRun(field(step, "run")) === EXPECTED_MACOS_SOURCE_COMMAND,
 	);
 	if (!checksSource) {
 		problems.push(`${path} must unconditionally verify candidate source commit`);
@@ -617,7 +622,7 @@ function ciMacosProblems(ci: Configuration): string[] {
 	const selectsNpm = steps.some(
 		(step) =>
 			field(step, "if") === undefined &&
-			runsUncommentedPattern(field(step, "run"), /packageManager/u),
+			normalizedActiveRun(field(step, "run")) === EXPECTED_MACOS_NPM_COMMAND,
 	);
 	if (!selectsNpm) {
 		problems.push(

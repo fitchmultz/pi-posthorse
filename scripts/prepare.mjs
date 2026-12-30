@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
 import { BuildSignalError, build } from "./build.mjs";
 import { canonicalPath, isMainModule } from "./main-module.mjs";
+import { reapProcessGroup, terminateChildGroup } from "./process-group.mjs";
 
 const RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 const SANITIZED_NPM_ENV_KEYS = new Set([
@@ -276,37 +277,6 @@ async function tryLoadLocalCompiler(expectedVersion, options) {
 }
 
 /**
- * @param {import("node:child_process").ChildProcess} child
- * @param {NodeJS.Signals} signal
- * @returns {void}
- */
-function terminateChild(child, signal) {
-	if (child.exitCode !== null || child.signalCode !== null) {
-		return;
-	}
-	const pid = child.pid;
-	if (pid !== undefined && process.platform !== "win32") {
-		try {
-			process.kill(-pid, signal);
-		} catch {
-			// Process group may already be gone.
-		}
-		const timer = setTimeout(() => {
-			if (child.exitCode === null && child.signalCode === null) {
-				try {
-					process.kill(-pid, "SIGKILL");
-				} catch {
-					// Already exited.
-				}
-			}
-		}, 150);
-		timer.unref();
-		return;
-	}
-	child.kill(signal);
-}
-
-/**
  * @param {NpmInvocation} invocation
  * @param {string} prefix
  * @param {NodeJS.ProcessEnv} env
@@ -314,47 +284,45 @@ function terminateChild(child, signal) {
  * @param {() => NodeJS.Signals | undefined} getInterruptedSignal
  * @returns {Promise<void>}
  */
-function runNpmInstall(invocation, prefix, env, setActiveChild, getInterruptedSignal) {
-	return new Promise((resolveInstall, rejectInstall) => {
-		const child = spawn(invocation.command, invocation.args, {
-			cwd: prefix,
-			stdio: "inherit",
-			env,
-			detached: process.platform !== "win32",
-			...(invocation.windowsVerbatimArguments === true
-				? { windowsVerbatimArguments: true }
-				: {}),
-		});
-		setActiveChild(child);
-		const alreadyInterrupted = getInterruptedSignal();
-		if (alreadyInterrupted !== undefined) {
-			terminateChild(child, alreadyInterrupted);
-		}
+async function runNpmInstall(invocation, prefix, env, setActiveChild, getInterruptedSignal) {
+	const child = spawn(invocation.command, invocation.args, {
+		cwd: prefix,
+		stdio: "inherit",
+		env,
+		detached: process.platform !== "win32",
+		...(invocation.windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
+	});
+	setActiveChild(child);
+	const alreadyInterrupted = getInterruptedSignal();
+	if (alreadyInterrupted !== undefined) {
+		terminateChildGroup(child, alreadyInterrupted);
+	}
+	/** @type {{ status: number | null; signal: NodeJS.Signals | null; error: Error | undefined }} */
+	const outcome = await new Promise((resolveOutcome) => {
 		child.on("error", (error) => {
 			setActiveChild(undefined);
-			const sig = getInterruptedSignal();
-			rejectInstall(sig === undefined ? error : new SignalInterruptError(sig));
+			resolveOutcome({ status: null, signal: null, error });
 		});
 		child.on("close", (status, signal) => {
 			setActiveChild(undefined);
-			const interrupted = getInterruptedSignal();
-			if (interrupted !== undefined) {
-				rejectInstall(new SignalInterruptError(interrupted));
-				return;
-			}
-			if (signal !== null) {
-				rejectInstall(new SignalInterruptError(signal));
-				return;
-			}
-			if (status !== 0) {
-				rejectInstall(
-					new Error(`Temporary esbuild install failed with exit code ${String(status)}`),
-				);
-				return;
-			}
-			resolveInstall();
+			resolveOutcome({ status, signal, error: undefined });
 		});
 	});
+	const fatalSignal = getInterruptedSignal() ?? outcome.signal ?? undefined;
+	if (fatalSignal !== undefined) {
+		if (child.pid !== undefined && process.platform !== "win32") {
+			await reapProcessGroup(child.pid, fatalSignal);
+		}
+		throw new SignalInterruptError(fatalSignal);
+	}
+	if (outcome.error !== undefined) {
+		throw outcome.error;
+	}
+	if (outcome.status !== 0) {
+		throw new Error(
+			`Temporary esbuild install failed with exit code ${String(outcome.status)}`,
+		);
+	}
 }
 
 /**
@@ -426,7 +394,7 @@ export async function prepare(options = {}) {
 		}
 		interruptedSignal = signal;
 		if (activeChild !== undefined) {
-			terminateChild(activeChild, signal);
+			terminateChildGroup(activeChild, signal);
 		}
 		rejectOnSignal?.(new SignalInterruptError(signal));
 	};
