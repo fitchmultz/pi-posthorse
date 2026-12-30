@@ -1176,6 +1176,11 @@ await test("terminal text drops control strings and formats while preserving rea
 	assert.equal(cleanText("a\x1bXsecret"), "a");
 	assert.equal(cleanText("a\x1b^secret"), "a");
 	assert.equal(cleanText("a\x1b]ok\x07b\x1b]secret"), "ab");
+	assert.equal(cleanText("a\x1b]52;c;payload\x18visible"), "avisible");
+	assert.equal(cleanText("a\x1bPpayload\x1avisible"), "avisible");
+	assert.equal(cleanText("a\x1b]52;c;payload\x1b[31mvisible"), "avisible");
+	assert.equal(cleanText("a\x1b]first\x1b]second\x07visible"), "avisible");
+	assert.equal(cleanText("a\x1b]first\x1b]unterminated"), "a");
 	assert.equal(cleanText("a\u200bb\ufeffc\u00add\u2060e\u034ff\u3164g"), "abcdefg");
 	assert.equal(cleanText("👩🏽‍💻 👨‍👩‍👧‍👦 می‌خواهم 漢字 עברית العربية"), "👩🏽‍💻 👨‍👩‍👧‍👦 می‌خواهم 漢字 עברית العربية");
 	const theme = captureTheme();

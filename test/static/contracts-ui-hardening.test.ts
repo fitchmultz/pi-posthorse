@@ -29,6 +29,9 @@ await test("Immutable preserves tuple arity, element positions, labels, and vari
 	type Labeled = Immutable<[label: string, nested: { count: number }]>;
 	type Variadic = Immutable<[head: string, ...items: { flag: boolean }[]]>;
 	type OptionalVariadic = Immutable<[id?: string, ...items: { x: number }[]]>;
+	type HomogeneousOptionalVariadic = Immutable<
+		[head?: string | undefined, ...tail: (string | undefined)[]]
+	>;
 	type TrailingVariadic = Immutable<[...items: { flag: boolean }[], tail: number]>;
 	type MiddleVariadic = Immutable<[first: string, ...mid: { x: number }[], last: boolean]>;
 	type EmptyTuple = Immutable<[]>;
@@ -48,6 +51,12 @@ await test("Immutable preserves tuple arity, element positions, labels, and vari
 			OptionalVariadic,
 			readonly [id?: string, ...items: readonly { readonly x: number }[]]
 		>,
+		AssertSame<
+			HomogeneousOptionalVariadic,
+			readonly [head?: string | undefined, ...tail: readonly (string | undefined)[]]
+		>,
+		"0" extends keyof HomogeneousOptionalVariadic ? true : never,
+		"0" extends keyof PlainArray ? never : true,
 		AssertSame<
 			TrailingVariadic,
 			readonly [...items: readonly { readonly flag: boolean }[], tail: number]
@@ -80,8 +89,11 @@ await test("Immutable preserves tuple arity, element positions, labels, and vari
 		true,
 		true,
 		true,
+		true,
+		true,
+		true,
 	];
-	assert.equal(typeChecks.length, 16);
+	assert.equal(typeChecks.length, 19);
 });
 
 await test("core-tool-paths handles uppercase FILE:// URLs and tries both NFC and NFD candidates", () => {
@@ -142,6 +154,10 @@ await test("recordedTarget and fileTargets normalize consistently, reject NUL/em
 		"\\\\server\\share\\note.md",
 	);
 	assert.equal(
+		recordedTarget({ workingTarget: "//server//share/../note.md" }),
+		"\\\\server\\share\\note.md",
+	);
+	assert.equal(
 		recordedTarget({ workingTarget: "//server/share/sub/../note.md" }),
 		"\\\\server\\share\\note.md",
 	);
@@ -183,6 +199,15 @@ await test("recordedTarget and fileTargets normalize consistently, reject NUL/em
 			customType: FILE_TARGET,
 			data: { version: 1, toolCallId: "slash-unc", path: "//server/share/../note.md" },
 		},
+		{
+			type: "custom",
+			customType: FILE_TARGET,
+			data: {
+				version: 1,
+				toolCallId: "slash-unc-double",
+				path: "//server//share/../note.md",
+			},
+		},
 	];
 	const targets = fileTargets(entries);
 	assert.equal(targets.has(""), false);
@@ -192,6 +217,7 @@ await test("recordedTarget and fileTargets normalize consistently, reject NUL/em
 	assert.equal(targets.get("win-drive"), "C:\\repo\\a.md");
 	assert.equal(targets.get("win-unc"), "\\\\server\\share\\b.md");
 	assert.equal(targets.get("slash-unc"), "\\\\server\\share\\note.md");
+	assert.equal(targets.get("slash-unc-double"), "\\\\server\\share\\note.md");
 });
 
 await test("paths normalizes mixed-separator Git Bash paths and case-folds Windows UNC contexts", () => {
@@ -208,6 +234,7 @@ await test("paths normalizes mixed-separator Git Bash paths and case-folds Windo
 
 	assert.equal(samePlatformText("\\\\server\\Share\\A", "\\\\server\\share\\a", "darwin"), true);
 	assert.equal(samePlatformText("//server/Share/A", "//server/share/a", "darwin"), true);
+	assert.equal(samePlatformText("//server//Share/A", "//server//share/a", "darwin"), true);
 	assert.equal(samePlatformText("/Users/Foo", "/Users/foo", "darwin"), false);
 	assert.equal(samePlatformText("///tmp/Foo", "///tmp/foo", "darwin"), false);
 	assert.equal(samePlatformText("Foo/Bar", "foo/bar", "darwin"), false);

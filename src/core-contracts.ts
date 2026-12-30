@@ -17,9 +17,11 @@ export type Immutable<T> = T extends
 	| ((...args: never[]) => unknown)
 	? T
 	: T extends readonly (infer Item)[]
-		? Item[] extends T
-			? readonly Immutable<Item>[]
-			: ImmutableTuple<T>
+		? "0" extends keyof T
+			? ImmutableTuple<T>
+			: Item[] extends T
+				? readonly Immutable<Item>[]
+				: ImmutableTuple<T>
 		: T extends object
 			? { readonly [Key in keyof T]: Immutable<T[Key]> }
 			: T;

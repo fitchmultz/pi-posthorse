@@ -43,10 +43,12 @@ await test("page ends clamp to the text and advance by a whole code point", () =
 	assert.equal(codePointBoundary("a🚀b", 2.5), 1);
 	assert.equal(codePointBoundary("a🚀b", Number.NaN), 0);
 	assert.equal(codePointBoundary("a🚀b", Number.NEGATIVE_INFINITY), 0);
+	assert.equal(codePointBoundary("a😀", -1), 0);
 	assert.equal(Object.is(codePointBoundary("a🚀b", -0), 0), true);
+	assert.equal("a😀".slice(codePointBoundary("a😀", -1), pageEnd("a😀", -1, 3)), "a😀");
 	// pageEnd always returns an integer code-point boundary >= clamped start and never splits pairs.
 	for (const sample of ["a😀", "a😀🚀"]) {
-		for (const start of [0, 1, 2, 3, 2.5, Number.NaN, sample.length]) {
+		for (const start of [-1, 0, 1, 2, 3, 2.5, Number.NaN, sample.length]) {
 			const clampedStart = Number.isFinite(start)
 				? Math.max(0, Math.min(sample.length, Math.trunc(start)))
 				: 0;

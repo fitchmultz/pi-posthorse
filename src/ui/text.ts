@@ -21,39 +21,83 @@ function isBellTerminatedOpener(token: string): boolean {
 	return token === "\x1b]" || token === "\x1b_" || token === "\x9d" || token === "\x9f";
 }
 
+function closesControlString(token: string, acceptsBell: boolean): boolean {
+	return (
+		token === "\x1b\\" ||
+		token === "\x9c" ||
+		token === "\x18" ||
+		token === "\x1a" ||
+		(acceptsBell && token === "\x07")
+	);
+}
+
+function isControlStringTerminator(token: string): boolean {
+	return (
+		token === "\x1b\\" ||
+		token === "\x9c" ||
+		token === "\x18" ||
+		token === "\x1a" ||
+		token === "\x07"
+	);
+}
+
+function shouldOpenControlString(
+	token: string,
+	index: number,
+	acceptsBell: boolean,
+	lastEnds: { readonly st: number; readonly bell: number; readonly cancel: number },
+): boolean {
+	return (
+		token.startsWith("\x1b") ||
+		index < lastEnds.st ||
+		index < lastEnds.cancel ||
+		(acceptsBell && index < lastEnds.bell)
+	);
+}
+
 function stripControlStrings(value: string): string {
-	// Find the last terminators once so a run of unterminated openers cannot rescan the suffix.
-	const lastST = Math.max(value.lastIndexOf("\x1b\\"), value.lastIndexOf("\x9c"));
-	const lastBell = value.lastIndexOf("\x07");
-	const lastEnd = Math.max(lastST, lastBell);
-	if (lastEnd < 0 && !value.includes("\x1b")) {
+	// Find the last terminators once so a run of unterminated C1 openers cannot rescan the suffix.
+	const lastEnds = {
+		st: Math.max(value.lastIndexOf("\x1b\\"), value.lastIndexOf("\x9c")),
+		bell: value.lastIndexOf("\x07"),
+		cancel: Math.max(value.lastIndexOf("\x18"), value.lastIndexOf("\x1a")),
+	};
+	if (Math.max(lastEnds.st, lastEnds.bell, lastEnds.cancel) < 0 && !value.includes("\x1b")) {
 		return value;
 	}
 	let result = "";
 	let from = 0;
 	let start = -1;
 	let acceptsBell = false;
-	for (const { 0: token, index } of value.matchAll(/\x1b[\]_PX^\\]|[\x07\x90\x98\x9c-\x9f]/g)) {
-		const st = token === "\x1b\\" || token === "\x9c";
-		if (st || token === "\x07") {
-			if (start >= 0 && (st || acceptsBell)) {
+	for (const { 0: token, index } of value.matchAll(
+		/\x1b[\]_PX^\\]|\x1b|[\x07\x18\x1a\x90\x98\x9c-\x9f]/g,
+	)) {
+		if (isControlStringTerminator(token)) {
+			if (start >= 0 && closesControlString(token, acceptsBell)) {
 				result += value.slice(from, start);
 				from = index + token.length;
 				start = -1;
 			}
-		} else if (start < 0) {
-			// In addition to ST, terminals accept BEL for OSC and APC.
-			acceptsBell = isBellTerminatedOpener(token);
-			if (index < lastST || (acceptsBell && index < lastBell)) {
-				start = index;
-			} else if (token.startsWith("\x1b")) {
-				// Drop unterminated 7-bit control strings (OSC/APC/DCS/SOS/PM) through end-of-string
-				// so their payload never becomes visible text.
-				return result + value.slice(from, index);
+			continue;
+		}
+		if (start >= 0) {
+			if (!token.startsWith("\x1b")) {
+				continue;
 			}
+			// A new ESC aborts an in-progress control string and starts the next sequence.
+			result += value.slice(from, start);
+			from = index;
+			start = -1;
+		}
+		if (token === "\x1b") {
+			continue;
+		}
+		acceptsBell = isBellTerminatedOpener(token);
+		if (shouldOpenControlString(token, index, acceptsBell, lastEnds)) {
+			start = index;
 		}
 	}
-	return result + value.slice(from);
+	return start >= 0 ? result + value.slice(from, start) : result + value.slice(from);
 }
 
 const CONTROL_OR_ESCAPE =

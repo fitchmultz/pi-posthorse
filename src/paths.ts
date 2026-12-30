@@ -75,7 +75,7 @@ export function normalizeWindowsShellPath(filePath: string): string {
 
 /** True when `path` starts with a Windows UNC prefix (`\\server\share` or `//server/share`). */
 export function hasWindowsUncPrefix(path: string): boolean {
-	return /^(?:\\\\|\/\/)[^/\\]+[/\\][^/\\]+/u.test(path);
+	return /^(?:\\\\|\/\/)[^/\\]+[/\\]+[^/\\]+/u.test(path);
 }
 
 function hasWindowsPathContext(path: string): boolean {

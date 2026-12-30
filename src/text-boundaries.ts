@@ -2,7 +2,7 @@
 export function codePointBoundary(text: string, offset: number): number {
 	const pos = Number.isFinite(offset) ? Math.trunc(offset) : 0;
 	if (pos <= 0) {
-		return pos === 0 ? 0 : pos;
+		return 0;
 	}
 	return (text.codePointAt(pos - 1) ?? 0) > 0xffff ? pos - 1 : pos;
 }
