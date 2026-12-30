@@ -1,12 +1,15 @@
+import type { Message } from "@earendil-works/pi-ai";
 import type {
 	ConversationId,
 	Cursor,
+	EntryId,
 	EntryRecord,
 	HookApi,
 	TaskId,
 } from "@earendil-works/pi-durable";
+import type { BoundedCache } from "../bounded-cache.ts";
 import { isRecord, optionalString, POSTHORSE_SOFT_REMINDER_TEXT } from "../core-contracts.ts";
-import type { PosthorseContext } from "./types.ts";
+import type { PosthorseContext, PosthorseDurablePrimitives } from "./types.ts";
 
 export const POSTHORSE_REMINDER_ENTRY_KIND = "posthorse.reminder";
 export const POSTHORSE_SOFT_REMINDER_KEY_PREFIX = "posthorse-reminder:";
@@ -158,4 +161,109 @@ export async function pendingSoftReminderText(
 		}
 		cursor = page.next;
 	}
+}
+
+export type ReminderCheckpoint = {
+	readonly id: EntryId;
+	readonly kind: string;
+	readonly head: EntryId | undefined;
+	readonly timestamp: number;
+};
+
+export type ConsumedReminderState = {
+	readonly key: string;
+	readonly requestHeadTag: string;
+	readonly lastScanned: ReminderCheckpoint;
+};
+
+export function reminderStateWeight(state: ConsumedReminderState): number {
+	return state.key.length + state.requestHeadTag.length + state.lastScanned.kind.length + 32;
+}
+
+type ReminderComposition = {
+	readonly notesAvailable: boolean;
+	readonly compaction: { readonly enabled: boolean; readonly softReminder?: unknown };
+	readonly budget: { readonly state: string };
+};
+
+function isSoftReminderDeliverable(composition: ReminderComposition | undefined): boolean {
+	return (
+		composition !== undefined &&
+		composition.notesAvailable &&
+		composition.compaction.enabled &&
+		composition.budget.state === "enabled" &&
+		hostSoftReminderConfigured(composition.compaction)
+	);
+}
+
+export async function attachSoftReminder(
+	messages: readonly Message[],
+	primitives: PosthorseDurablePrimitives,
+	api: HookApi,
+	consumedReminders: BoundedCache<string, ConsumedReminderState>,
+	helpers: {
+		readonly loadConvKey: () => Promise<string | undefined>;
+		readonly loadComposition: () => Promise<ReminderComposition | undefined>;
+		readonly requestHeadTag: (messages: readonly Message[]) => string;
+		readonly entryCheckpoint: (entry: EntryRecord) => ReminderCheckpoint;
+		readonly scanReminderDelta: (
+			api: HookApi,
+			checkpoint: ReminderCheckpoint,
+			context: PosthorseContext,
+		) => Promise<
+			| { readonly kind: "unchanged"; readonly tip: ReminderCheckpoint }
+			| { readonly kind: "rescan" }
+		>;
+	},
+	context: PosthorseContext,
+): Promise<readonly Message[]> {
+	const state = await api.snapshot(primitives.AgentDoc, api.conversationId, context);
+	const key = hostSoftReminderKey(state);
+	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
+		return messages;
+	}
+	const convKey = await helpers.loadConvKey();
+	const reqHeadTag = helpers.requestHeadTag(messages);
+	const consumed = convKey === undefined ? undefined : consumedReminders.get(convKey);
+	if (
+		convKey !== undefined &&
+		consumed !== undefined &&
+		consumed.key === key &&
+		consumed.requestHeadTag === reqHeadTag
+	) {
+		const delta = await helpers.scanReminderDelta(api, consumed.lastScanned, context);
+		if (delta.kind === "unchanged") {
+			consumedReminders.set(convKey, {
+				key,
+				requestHeadTag: reqHeadTag,
+				lastScanned: delta.tip,
+			});
+			return messages;
+		}
+	}
+	if (!isSoftReminderDeliverable(await helpers.loadComposition())) {
+		return messages;
+	}
+	const scan = await pendingSoftReminderText(api, context);
+	if (!scan.pending) {
+		if (convKey !== undefined && scan.tipEntry !== undefined) {
+			consumedReminders.set(convKey, {
+				key,
+				requestHeadTag: reqHeadTag,
+				lastScanned: helpers.entryCheckpoint(scan.tipEntry),
+			});
+		}
+		return messages;
+	}
+	if (convKey !== undefined) {
+		consumedReminders.delete(convKey);
+	}
+	return [
+		...messages,
+		{
+			role: "user",
+			content: [{ type: "text", text: scan.text }],
+			timestamp: api.now(),
+		},
+	];
 }

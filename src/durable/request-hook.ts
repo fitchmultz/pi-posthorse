@@ -13,7 +13,6 @@ import {
 	automaticHandoffCap,
 	isRecord,
 	optionalString,
-	safeJsonStringify,
 	stripDurableSummaryEnvelope,
 } from "../core-contracts.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
@@ -29,10 +28,9 @@ import {
 } from "./recovery.ts";
 import {
 	POSTHORSE_REMINDER_ENTRY_KIND,
-	POSTHORSE_SOFT_REMINDER_KEY_PREFIX,
-	hostSoftReminderConfigured,
-	hostSoftReminderKey,
-	pendingSoftReminderText,
+	attachSoftReminder,
+	reminderStateWeight,
+	type ConsumedReminderState,
 } from "./reminder.ts";
 import { messageText } from "./tool-support.ts";
 import type {
@@ -46,6 +44,8 @@ import type {
 const SCAN_PAGE_SIZE = 128;
 const DELTA_PAGE_SIZE = 16;
 const MAX_CACHED_RECOVERIES = 64;
+const MAX_CACHED_RECOVERY_CHARS = 512 * 1024;
+const MAX_CACHED_REMINDER_CHARS = 32 * 1024;
 const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
 const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
 const STAND_IN_UNAVAILABLE =
@@ -57,62 +57,103 @@ type CachedProviderRecovery = {
 	readonly timestamp: number;
 };
 
-type ConsumedReminderState = {
-	readonly key: string;
-	readonly requestHeadFingerprint: string;
-	readonly lastScannedEntryId: EntryId;
-	readonly lastScannedEntryFingerprint: string;
+type EntryCheckpoint = {
+	readonly id: EntryId;
+	readonly kind: string;
+	readonly head: EntryId | undefined;
+	readonly timestamp: number;
 };
 
 type ConversationRecoveryState =
 	| {
 			readonly kind: "inject";
-			readonly headId: EntryId;
-			readonly headFingerprint: string;
-			readonly requestHeadFingerprint: string;
+			readonly head: EntryCheckpoint;
+			readonly requestHeadTag: string;
 			readonly editFingerprint: string;
 			readonly compositionFingerprint: string;
 			readonly summary: string;
 			readonly retainedNonSystemCount: number;
 			readonly timestamp: number;
-			readonly lastScannedEntryId: EntryId;
-			readonly lastScannedEntryFingerprint: string;
+			readonly lastScanned: EntryCheckpoint;
 	  }
 	| {
 			readonly kind: "skip" | "unsupported";
-			readonly headId: EntryId;
-			readonly headFingerprint: string;
-			readonly requestHeadFingerprint: string;
-			readonly lastScannedEntryId: EntryId;
-			readonly lastScannedEntryFingerprint: string;
+			readonly head: EntryCheckpoint;
+			readonly requestHeadTag: string;
+			readonly lastScanned: EntryCheckpoint;
 	  };
 
-function entryFingerprint(entry: EntryRecord): string {
-	return safeJsonStringify([
-		entry.id,
-		entry.kind,
-		entry.head ?? null,
-		entry.data ?? null,
-		entry.model ?? null,
-		entry.edits ?? null,
-	]);
+function entryCheckpoint(entry: EntryRecord): EntryCheckpoint {
+	return {
+		id: entry.id,
+		kind: entry.kind,
+		head: entry.head,
+		timestamp: entry.model?.[0]?.timestamp ?? 0,
+	};
 }
 
-function requestHeadFingerprint(messages: readonly Message[]): string {
+function matchesCheckpoint(entry: EntryRecord, checkpoint: EntryCheckpoint): boolean {
+	return (
+		entry.id === checkpoint.id &&
+		entry.kind === checkpoint.kind &&
+		entry.head === checkpoint.head &&
+		(entry.model?.[0]?.timestamp ?? 0) === checkpoint.timestamp
+	);
+}
+
+function checkpointsEqual(left: EntryCheckpoint, right: EntryCheckpoint): boolean {
+	return (
+		left.id === right.id &&
+		left.kind === right.kind &&
+		left.head === right.head &&
+		left.timestamp === right.timestamp
+	);
+}
+
+function compactHash(text: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x01000193;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		h1 = Math.imul(h1 ^ code, 0x01000193);
+		h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+	}
+	return `${text.length.toString(36)}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function requestHeadTag(messages: readonly Message[]): string {
 	const first = messages[0];
 	if (first?.role === "system") {
-		const providerSummary: unknown = Reflect.get(first, "providerSummary");
-		if (isRecord(providerSummary)) {
-			return `ps:${safeJsonStringify(providerSummary)}`;
+		const ps: unknown = Reflect.get(first, "providerSummary");
+		if (isRecord(ps)) {
+			const block = isRecord(ps.block) ? ps.block : undefined;
+			const body =
+				optionalString(block?.content) ?? optionalString(block?.encrypted_content) ?? "";
+			const ts = typeof ps.timestamp === "number" ? ps.timestamp : 0;
+			return `ps:${optionalString(ps.scope) ?? ""}:${optionalString(ps.cacheIdentity) ?? ""}:${String(ts)}:${compactHash(body)}`;
 		}
 	}
 	for (const message of messages) {
 		if (message.role === "system") {
 			continue;
 		}
-		return `m:${message.role}:${String(message.timestamp)}:${messageText(message.content)}`;
+		return `m:${message.role}:${String(message.timestamp)}:${compactHash(messageText(message.content))}`;
 	}
 	return "empty";
+}
+
+function recoveryStateWeight(state: ConversationRecoveryState): number {
+	const base =
+		state.requestHeadTag.length + state.head.kind.length + state.lastScanned.kind.length + 64;
+	if (state.kind !== "inject") {
+		return base;
+	}
+	return (
+		base +
+		state.summary.length +
+		state.editFingerprint.length +
+		state.compositionFingerprint.length
+	);
 }
 
 function isStandInOrNativeSummaryMessage(message: DurableMessage | undefined): boolean {
@@ -158,8 +199,7 @@ function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overf
 type LatestHeadScan = {
 	readonly head: EntryRecord;
 	readonly postHeadEditEntries: readonly EntryRecord[];
-	readonly tipId: EntryId;
-	readonly tipFingerprint: string;
+	readonly tip: EntryCheckpoint;
 };
 
 async function findLatestHeadMarker(
@@ -177,8 +217,7 @@ async function findLatestHeadMarker(
 				return {
 					head: entry,
 					postHeadEditEntries: postHeadEditEntries.reverse(),
-					tipId: tipEntry.id,
-					tipFingerprint: entryFingerprint(tipEntry),
+					tip: entryCheckpoint(tipEntry),
 				};
 			}
 			if (entry.edits !== undefined && entry.edits.length > 0) {
@@ -193,7 +232,7 @@ async function findLatestHeadMarker(
 }
 
 type DeltaScanResult =
-	| { readonly kind: "unchanged"; readonly tipId: EntryId; readonly tipFingerprint: string }
+	| { readonly kind: "unchanged"; readonly tip: EntryCheckpoint }
 	| { readonly kind: "rescan" };
 
 function hasHeadAffectingEdit(entry: EntryRecord, headId: EntryId): boolean {
@@ -221,10 +260,7 @@ function latestEditForTarget(
 
 async function scanEntriesDeltaSince(
 	api: HookApi,
-	checkpoint: {
-		readonly lastScannedEntryId: EntryId;
-		readonly lastScannedEntryFingerprint: string;
-	},
+	checkpoint: EntryCheckpoint,
 	invalidates: (entry: EntryRecord) => boolean,
 	context: PosthorseContext,
 ): Promise<DeltaScanResult> {
@@ -238,20 +274,20 @@ async function scanEntriesDeltaSince(
 		for (const entry of page.items) {
 			if (tipEntry === undefined) {
 				tipEntry = entry;
-				if (tipEntry.id < checkpoint.lastScannedEntryId) {
+				if (tipEntry.id < checkpoint.id) {
 					return { kind: "rescan" };
 				}
 			}
-			if (entry.id === checkpoint.lastScannedEntryId) {
-				return entryFingerprint(entry) === checkpoint.lastScannedEntryFingerprint
-					? {
-							kind: "unchanged",
-							tipId: tipEntry.id,
-							tipFingerprint: entryFingerprint(tipEntry),
-						}
-					: { kind: "rescan" };
+			if (entry.id === checkpoint.id) {
+				if (!matchesCheckpoint(entry, checkpoint)) {
+					return { kind: "rescan" };
+				}
+				return {
+					kind: "unchanged",
+					tip: entry === tipEntry ? checkpoint : entryCheckpoint(tipEntry),
+				};
 			}
-			if (entry.id < checkpoint.lastScannedEntryId || invalidates(entry)) {
+			if (entry.id < checkpoint.id || invalidates(entry)) {
 				return { kind: "rescan" };
 			}
 		}
@@ -269,11 +305,11 @@ function scanDeltaSince(
 ): Promise<DeltaScanResult> {
 	return scanEntriesDeltaSince(
 		api,
-		cached,
+		cached.lastScanned,
 		(entry) =>
 			entry.head !== undefined ||
-			(cached.kind === "inject" && hasHeadAffectingEdit(entry, cached.headId)) ||
-			(cached.kind === "skip" && hasExactTargetEdit(entry, cached.headId)),
+			(cached.kind === "inject" && hasHeadAffectingEdit(entry, cached.head.id)) ||
+			(cached.kind === "skip" && hasExactTargetEdit(entry, cached.head.id)),
 		context,
 	);
 }
@@ -614,7 +650,7 @@ async function buildCachedProviderRecovery(
 
 function scanReminderDeltaSince(
 	api: HookApi,
-	checkpoint: ConsumedReminderState,
+	checkpoint: EntryCheckpoint,
 	context: PosthorseContext,
 ): Promise<DeltaScanResult> {
 	return scanEntriesDeltaSince(
@@ -695,14 +731,14 @@ async function resolveIncrementalCacheHit(
 	env: ProviderRecoveryEnv,
 	lookup: {
 		readonly convKey: string;
-		readonly reqHeadFp: string;
+		readonly reqHeadTag: string;
 		readonly cached: ConversationRecoveryState;
 	},
 	loadComposition: () => Promise<RecoveryComposition | undefined>,
 	context: PosthorseContext,
 ): Promise<readonly Message[] | undefined> {
-	const { convKey, reqHeadFp, cached } = lookup;
-	if (cached.requestHeadFingerprint !== reqHeadFp) {
+	const { convKey, reqHeadTag, cached } = lookup;
+	if (cached.requestHeadTag !== reqHeadTag) {
 		return undefined;
 	}
 	const delta = await scanDeltaSince(api, cached, context);
@@ -710,11 +746,7 @@ async function resolveIncrementalCacheHit(
 		return undefined;
 	}
 	const refresh = () => {
-		env.cache.set(convKey, {
-			...cached,
-			lastScannedEntryId: delta.tipId,
-			lastScannedEntryFingerprint: delta.tipFingerprint,
-		});
+		env.cache.set(convKey, { ...cached, lastScanned: delta.tip });
 	};
 	if (cached.kind === "skip") {
 		refresh();
@@ -767,18 +799,16 @@ function isInterceptableCompactionHead(
 function matchesCachedInjection(
 	cached: ConversationRecoveryState | undefined,
 	expected: {
-		readonly headId: EntryId;
-		readonly headFingerprint: string;
-		readonly requestHeadFingerprint: string;
+		readonly head: EntryCheckpoint;
+		readonly requestHeadTag: string;
 		readonly editFingerprint: string;
 		readonly compositionFingerprint: string;
 	},
 ): cached is Extract<ConversationRecoveryState, { readonly kind: "inject" }> {
 	return (
 		cached?.kind === "inject" &&
-		cached.headId === expected.headId &&
-		cached.headFingerprint === expected.headFingerprint &&
-		cached.requestHeadFingerprint === expected.requestHeadFingerprint &&
+		checkpointsEqual(cached.head, expected.head) &&
+		cached.requestHeadTag === expected.requestHeadTag &&
 		cached.editFingerprint === expected.editFingerprint &&
 		cached.compositionFingerprint === expected.compositionFingerprint
 	);
@@ -798,14 +828,14 @@ async function attachCompanionRecovery(
 		return messages;
 	}
 	const convKey = await loaders.loadConvKey();
-	const reqHeadFp = requestHeadFingerprint(messages);
+	const reqHeadTag = requestHeadTag(messages);
 	const cached = convKey === undefined ? undefined : env.cache.get(convKey);
 	if (convKey !== undefined && cached !== undefined) {
 		const hit = await resolveIncrementalCacheHit(
 			messages,
 			api,
 			env,
-			{ convKey, reqHeadFp, cached },
+			{ convKey, reqHeadTag, cached },
 			loaders.loadComposition,
 			context,
 		);
@@ -820,14 +850,12 @@ async function attachCompanionRecovery(
 		}
 		return messages;
 	}
-	const { head, postHeadEditEntries, tipId, tipFingerprint } = latest;
+	const { head, postHeadEditEntries, tip } = latest;
 	const headEdit = latestEditForTarget(postHeadEditEntries, head.id);
 	const base = {
-		headId: head.id,
-		headFingerprint: entryFingerprint(head),
-		requestHeadFingerprint: reqHeadFp,
-		lastScannedEntryId: tipId,
-		lastScannedEntryFingerprint: tipFingerprint,
+		head: entryCheckpoint(head),
+		requestHeadTag: reqHeadTag,
+		lastScanned: tip,
 	};
 	const save = (state: ConversationRecoveryState) => {
 		if (convKey !== undefined) {
@@ -852,7 +880,7 @@ async function attachCompanionRecovery(
 			compositionFingerprint: compFingerprint,
 		})
 	) {
-		save({ ...cached, lastScannedEntryId: tipId, lastScannedEntryFingerprint: tipFingerprint });
+		save({ ...cached, lastScanned: tip });
 		return spliceCompanionRecovery(messages, cached);
 	}
 	const entry = await buildCachedProviderRecovery(
@@ -871,102 +899,6 @@ async function attachCompanionRecovery(
 		...entry,
 	});
 	return spliceCompanionRecovery(messages, entry);
-}
-
-function isSoftReminderDeliverable(composition: RecoveryComposition | undefined): boolean {
-	return (
-		composition !== undefined &&
-		composition.notesAvailable &&
-		composition.compaction.enabled &&
-		composition.budget.state === "enabled" &&
-		hostSoftReminderConfigured(composition.compaction)
-	);
-}
-
-async function isReminderCachedConsumed(
-	api: HookApi,
-	consumedReminders: BoundedCache<string, ConsumedReminderState>,
-	lookup: {
-		readonly convKey: string | undefined;
-		readonly key: string;
-		readonly reqHeadFp: string;
-	},
-	context: PosthorseContext,
-): Promise<boolean> {
-	const { convKey, key, reqHeadFp } = lookup;
-	if (convKey === undefined) {
-		return false;
-	}
-	const consumed = consumedReminders.get(convKey);
-	if (
-		consumed === undefined ||
-		consumed.key !== key ||
-		consumed.requestHeadFingerprint !== reqHeadFp
-	) {
-		return false;
-	}
-	const delta = await scanReminderDeltaSince(api, consumed, context);
-	if (delta.kind !== "unchanged") {
-		return false;
-	}
-	consumedReminders.set(convKey, {
-		key,
-		requestHeadFingerprint: reqHeadFp,
-		lastScannedEntryId: delta.tipId,
-		lastScannedEntryFingerprint: delta.tipFingerprint,
-	});
-	return true;
-}
-
-async function attachSoftReminder(
-	messages: readonly Message[],
-	primitives: PosthorseDurablePrimitives,
-	api: HookApi,
-	consumedReminders: BoundedCache<string, ConsumedReminderState>,
-	loaders: {
-		readonly loadConvKey: () => Promise<string | undefined>;
-		readonly loadComposition: () => Promise<RecoveryComposition | undefined>;
-	},
-	context: PosthorseContext,
-): Promise<readonly Message[]> {
-	const state = await api.snapshot(primitives.AgentDoc, api.conversationId, context);
-	const key = hostSoftReminderKey(state);
-	if (key === undefined || !key.startsWith(POSTHORSE_SOFT_REMINDER_KEY_PREFIX)) {
-		return messages;
-	}
-	const convKey = await loaders.loadConvKey();
-	const reqHeadFp = requestHeadFingerprint(messages);
-	if (
-		await isReminderCachedConsumed(api, consumedReminders, { convKey, key, reqHeadFp }, context)
-	) {
-		return messages;
-	}
-	if (!isSoftReminderDeliverable(await loaders.loadComposition())) {
-		return messages;
-	}
-	const scan = await pendingSoftReminderText(api, context);
-	if (!scan.pending) {
-		if (convKey !== undefined && scan.tipEntry !== undefined) {
-			consumedReminders.set(convKey, {
-				key,
-				requestHeadFingerprint: reqHeadFp,
-				lastScannedEntryId: scan.tipEntry.id,
-				lastScannedEntryFingerprint: entryFingerprint(scan.tipEntry),
-			});
-		}
-		return messages;
-	}
-	if (convKey !== undefined) {
-		consumedReminders.delete(convKey);
-	}
-	return [
-		...messages,
-		{
-			role: "user",
-			content: [{ type: "text", text: scan.text }],
-			timestamp: api.now(),
-		},
-	];
 }
 
 /**
@@ -991,10 +923,14 @@ export function createBeforeRequestHook(
 		roamInputHelpers,
 		cache: new BoundedCache<string, ConversationRecoveryState>({
 			maxEntries: MAX_CACHED_RECOVERIES,
+			maxWeight: MAX_CACHED_RECOVERY_CHARS,
+			weight: recoveryStateWeight,
 			touchOnGet: true,
 		}),
 		consumedReminders: new BoundedCache<string, ConsumedReminderState>({
 			maxEntries: MAX_CACHED_RECOVERIES,
+			maxWeight: MAX_CACHED_REMINDER_CHARS,
+			weight: reminderStateWeight,
 			touchOnGet: true,
 		}),
 	};
@@ -1058,7 +994,12 @@ export function createBeforeRequestHook(
 					primitives,
 					api,
 					recoveryEnv.consumedReminders,
-					loaders,
+					{
+						...loaders,
+						requestHeadTag,
+						entryCheckpoint,
+						scanReminderDelta: scanReminderDeltaSince,
+					},
 					context,
 				);
 			} catch (error) {
