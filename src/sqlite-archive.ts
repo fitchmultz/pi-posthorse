@@ -7,6 +7,7 @@ import type { SessionHeaderInfo, SessionListing } from "./archive-types.ts";
 import { BoundedCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { optionalString } from "./contracts.ts";
 import { shortKey } from "./message-text.ts";
+import { pathComparisonKey } from "./paths.ts";
 
 const SCHEMA_VERSION = 2;
 // Absorb short startup/write races without blocking the JS thread on a long writer.
@@ -214,7 +215,7 @@ export class ArchiveCache {
 			const id = optionalString(row.header_id);
 			return {
 				value:
-					id === undefined
+					id === undefined || id === ""
 						? undefined
 						: {
 								id,
@@ -297,7 +298,7 @@ export class ArchiveCache {
 		}
 		this.writes.push((sql) => {
 			const files = JSON.stringify(listing.files.map((file) => basename(file)));
-			const previous = this.listingRow(path);
+			const previous = sql.getListing.get(path);
 			if (previous !== undefined) {
 				this.prune(sql, path, names(previous.dirs), listing.dirs);
 			}
@@ -337,8 +338,21 @@ export function openArchive(agentDir: string, root: string): ArchiveCache {
 	return new ArchiveCache(agentDir, root);
 }
 
+export function archiveDatabasePath(
+	agentDir: string,
+	root: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	return join(
+		agentDir,
+		"cache",
+		"posthorse",
+		`${hash("sha256", pathComparisonKey(root, platform))}.sqlite`,
+	);
+}
+
 function databasePath(agentDir: string, root: string): string {
-	return join(agentDir, "cache", "posthorse", `${hash("sha256", root)}.sqlite`);
+	return archiveDatabasePath(agentDir, root);
 }
 
 /** A locator is a hint, never evidence of current project membership. */

@@ -8,7 +8,7 @@ import {
 } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
 import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
-import { cursorFor as cursorAt } from "./history-cursor.ts";
+import { cursorFor as cursorAt, MAX_HISTORY_CURSOR_LENGTH } from "./history-cursor.ts";
 import { entrySkills } from "./history-entries.ts";
 import type { HistoryParams } from "./history.ts";
 import type { HistoryMatches } from "./history-search.ts";
@@ -104,6 +104,13 @@ export function searchPage(
 			pages.error(host, "History entry id is too large for pagination.");
 		}
 		const page = searchParts(matches, available);
+		if (
+			(page.parts.length === 0 && matches.hits.length > 0) ||
+			(page.continuation.kind === "more" &&
+				page.continuation.next.length > MAX_HISTORY_CURSOR_LENGTH)
+		) {
+			pages.error(host, "History entry id is too large for pagination.");
+		}
 		const body =
 			page.parts.length > 0
 				? page.parts.join("\n")

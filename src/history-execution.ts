@@ -1,9 +1,10 @@
 import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { searchIndexed } from "./archive-index.ts";
 import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
-import { historyMatches, type HistorySource } from "./history-search.ts";
+import { historyMatches, openArchiveScan, type HistorySource } from "./history-search.ts";
 import type { HistoryParams, HistorySnapshot } from "./history.ts";
 import type { SessionScope } from "./archive-types.ts";
 import { journalImageReader, queryExecutionCwd, resolveAgentDir, type EventHost } from "./host.ts";
@@ -11,6 +12,7 @@ import type { TextResult } from "./ui/display.ts";
 import type { PageAccess } from "./paging.ts";
 import {
 	currentSessionFile,
+	needleLines,
 	scopedSessionFiles,
 	sessionScan,
 	sessionWindowEntries,
@@ -48,11 +50,10 @@ function branchEntry(source: HistorySource, id: string): WindowedEntry | undefin
 }
 async function* entryFiles(
 	source: HistorySource,
-	entryId: string,
 	fileKey: string | undefined,
+	needles: readonly string[] | undefined,
 	signal: AbortSignal | undefined,
 ): AsyncGenerator<ScopedSessionFile> {
-	const scan = sessionScan(signal);
 	let scope: SessionScope | Error;
 	try {
 		scope = source.projectScope();
@@ -61,28 +62,71 @@ async function* entryFiles(
 	}
 	// The open journal can have both launch-relative and detached locators. Check them
 	// before searching peers, even if change_dir selected a different or missing project.
-	if (fileKey !== undefined || scope instanceof Error) {
+	if (scope instanceof Error) {
+		const scan = sessionScan(signal);
 		const file = await currentSessionFile(source.launchScope, fileKey, scan.readHeader);
 		if (file !== undefined) {
 			yield file;
 		}
-	}
-	if (scope instanceof Error) {
 		throw scope;
 	}
-	yield* scopedSessionFiles(
-		{
-			...scope,
-			signal,
-			fileKey,
-			agentDir: source.agentDir(),
-			needles:
-				fileKey === undefined && /^[\w-]+$/.test(entryId)
-					? [`"id":"${entryId}"`]
-					: undefined,
-		},
-		scan,
+	const agentDir = source.agentDir();
+	const { archive, scan, layout } = await openArchiveScan(
+		agentDir,
+		scope,
+		signal,
+		fileKey !== undefined,
 	);
+	try {
+		if (fileKey !== undefined) {
+			const file = await currentSessionFile(
+				source.launchScope,
+				fileKey,
+				scan.readHeader,
+				scope === source.launchScope ? layout : undefined,
+			);
+			if (file !== undefined) {
+				yield file;
+			}
+		}
+		yield* scopedSessionFiles(
+			{
+				...scope,
+				signal,
+				fileKey,
+				agentDir,
+				needles,
+			},
+			scan,
+			layout,
+		);
+	} finally {
+		archive.close();
+	}
+}
+async function indexedEntry(
+	journal: ScopedSessionFile,
+	entryId: string,
+	signal: AbortSignal | undefined,
+): Promise<{ readonly covered: boolean; readonly item: WindowedEntry | undefined }> {
+	if (journal.candidates === undefined) {
+		return { covered: false, item: undefined };
+	}
+	let item: WindowedEntry | undefined;
+	const covered = await searchIndexed(journal.file, journal.candidates, signal, {
+		needed: (id) => {
+			if (item !== undefined) {
+				return "done";
+			}
+			return id === undefined || id === entryId ? "all" : "skip";
+		},
+		match: (candidate) => {
+			if (candidate.entry.id === entryId && item === undefined) {
+				item = candidate;
+			}
+		},
+	});
+	return { covered, item };
 }
 async function findEntry(
 	source: HistorySource,
@@ -94,8 +138,22 @@ async function findEntry(
 	if (current !== undefined) {
 		return { item: current, source: "", subagent: false };
 	}
-	for await (const journal of entryFiles(source, entryId, fileKey, signal)) {
-		const entries = sessionWindowEntries(journal.file, signal, (entry) => entry.id === entryId);
+	const needles = fileKey === undefined && /^[\w-]+$/u.test(entryId) ? [entryId] : undefined;
+	const wanted = needles === undefined ? undefined : needleLines(needles);
+	for await (const journal of entryFiles(source, fileKey, needles, signal)) {
+		const indexed = await indexedEntry(journal, entryId, signal);
+		if (indexed.item !== undefined) {
+			return { ...journal, item: indexed.item };
+		}
+		if (indexed.covered) {
+			continue;
+		}
+		const entries = sessionWindowEntries(
+			journal.file,
+			signal,
+			(entry) => entry.id === entryId,
+			wanted,
+		);
 		for await (const item of entries) {
 			return { ...journal, item };
 		}

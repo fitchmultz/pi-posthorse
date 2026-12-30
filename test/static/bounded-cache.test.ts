@@ -113,3 +113,70 @@ await test("BoundedCache and StatCache enforce weighted capacity", () => {
 	assert.deepEqual(stats.get("a", statA), { value: 2 });
 	assert.deepEqual(stats.get("c", statC), { value: 1 });
 });
+
+await test("BoundedCache purges expired entries before evicting live ones and rejects non-finite weights", () => {
+	let clock = 100;
+	const ttlByCount = new BoundedCache<string, string>({
+		maxEntries: 2,
+		ttlMs: 50,
+		touchOnGet: true,
+		now: () => clock,
+	});
+	ttlByCount.set("first", "v1");
+	clock = 120;
+	ttlByCount.set("second", "v2");
+	// Touch "first" so it is newer in LRU order than "second", yet "first" expires first at t=150.
+	assert.equal(ttlByCount.get("first"), "v1");
+	clock = 160;
+	// At t=160, "first" (expiresAt=150) is expired while "second" (expiresAt=170) is still live.
+	ttlByCount.set("third", "v3");
+	assert.equal(
+		ttlByCount.get("second"),
+		"v2",
+		"live entry must survive when an expired entry can be purged",
+	);
+	assert.equal(ttlByCount.get("third"), "v3");
+	assert.equal(ttlByCount.size, 2);
+
+	clock = 100;
+	const ttlByWeight = new BoundedCache<string, number>({
+		maxEntries: 10,
+		maxWeight: 5,
+		weight: (value) => value,
+		ttlMs: 50,
+		now: () => clock,
+	});
+	ttlByWeight.set("expired", 3);
+	clock = 130;
+	ttlByWeight.set("live", 2);
+	clock = 160;
+	ttlByWeight.set("incoming", 3);
+	assert.equal(ttlByWeight.get("live"), 2);
+	assert.equal(ttlByWeight.get("incoming"), 3);
+	assert.equal(ttlByWeight.size, 2);
+
+	const weighted = new BoundedCache<string, number>({
+		maxEntries: 4,
+		maxWeight: 10,
+		weight: (value) => value,
+	});
+	weighted.set("valid", 3);
+	weighted.set("inf", Number.POSITIVE_INFINITY);
+	weighted.set("ninf", Number.NEGATIVE_INFINITY);
+	weighted.set("nan", Number.NaN);
+	assert.equal(weighted.get("valid"), 3);
+	assert.equal(weighted.get("inf"), undefined);
+	assert.equal(weighted.get("ninf"), undefined);
+	assert.equal(weighted.get("nan"), undefined);
+	assert.equal(weighted.size, 1);
+
+	const unweightedCap = new BoundedCache<string, number>({
+		maxEntries: 4,
+		weight: (value) => value,
+	});
+	unweightedCap.set("nan", Number.NaN);
+	unweightedCap.set("inf", Number.POSITIVE_INFINITY);
+	unweightedCap.set("ok", 0);
+	assert.equal(unweightedCap.size, 1);
+	assert.equal(unweightedCap.get("ok"), 0);
+});

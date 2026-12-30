@@ -162,11 +162,19 @@ function originalMatch(
 		return { mixed: false };
 	}
 	const originals = ownAssistantText(message);
-	const original = originals.find((part) => part.toLowerCase().includes(query));
-	if (original === undefined || original === "") {
-		return { mixed: true };
+	const index = originals.findIndex((part) => part !== "" && lowerCaseIndexOf(part, query) >= 0);
+	const original = index === -1 ? undefined : originals[index];
+	if (original !== undefined) {
+		return {
+			mixed: true,
+			text: index === 0 ? original : `[assistant] ${original}`,
+		};
 	}
-	return { mixed: true, text: original === originals[0] ? original : `[assistant] ${original}` };
+	const firstOwn = originals.find((part) => part !== "");
+	if (firstOwn !== undefined && lowerCaseIndexOf("[assistant] ", query) >= 0) {
+		return { mixed: true, text: `[assistant] ${firstOwn}` };
+	}
+	return { mixed: true };
 }
 function hitPriority(
 	entry: EntryLike,
@@ -227,7 +235,7 @@ export function historyHit(
 		headerLength: header.length,
 	};
 }
-export type EntrySearch = (
+type EntrySearch = (
 	entry: EntryLike,
 	state: HistoryState,
 	label: string,

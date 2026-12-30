@@ -107,14 +107,18 @@ async function* lineRanges(
 	let position = 0;
 	let head = Buffer.alloc(0);
 	let tail = "";
-	let decoder = new StringDecoder(matcher?.encoding);
+	const decoder = matcher?.encoding === "utf8" ? new StringDecoder("utf8") : undefined;
 	let matches = matcher === undefined;
 	for await (const { bytes, end } of lfChunks(file, signal, 1024 * 1024, handle)) {
 		if (head.length < 512) {
 			head = Buffer.concat([head, bytes.subarray(0, 512 - head.length)]);
 		}
 		if (!matches && matcher !== undefined) {
-			const window = tail + decoder.write(bytes) + (end ? decoder.end() : "");
+			const chunk =
+				decoder === undefined
+					? bytes.toString("latin1")
+					: decoder.write(bytes) + (end ? decoder.end() : "");
+			const window = tail + chunk;
 			matches = matcher.test(window);
 			tail = window.slice(-matcher.overlap);
 		}
@@ -131,7 +135,7 @@ async function* lineRanges(
 			start = position;
 			head = Buffer.alloc(0);
 			tail = "";
-			decoder = new StringDecoder(matcher?.encoding);
+			decoder?.end();
 			matches = matcher === undefined;
 		}
 	}

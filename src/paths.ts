@@ -119,6 +119,10 @@ export function ripgrepBinaryName(platform: NodeJS.Platform = process.platform):
 }
 
 /** File-list characters per ripgrep invocation, within Windows' 32,767 `CreateProcess` and POSIX `ARG_MAX` limits. */
-export function ripgrepArgumentBudget(platform: NodeJS.Platform = process.platform): number {
-	return platform === "win32" ? 24_000 : 256 * 1024;
+export function ripgrepArgumentBudget(
+	platform: NodeJS.Platform = process.platform,
+	reservedChars = 0,
+): number {
+	const base = platform === "win32" ? 24_000 : 256 * 1024;
+	return Math.max(1, base - Math.max(0, reservedChars));
 }

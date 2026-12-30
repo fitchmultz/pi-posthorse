@@ -12,6 +12,7 @@ import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
 import { unknownArray } from "../../src/contracts.ts";
@@ -21,7 +22,11 @@ import { NOTES_BINDING, forkScope, resolveNoteScopes } from "../../src/note-scop
 import { createRetainedTailLookup, sameRetainedMessage } from "../../src/retained-tail.ts";
 import { shortKey } from "../../src/message-text.ts";
 import { scopedSessionFiles } from "../../src/session-files.ts";
-import { headerReader, resolveProjectLayout } from "../../src/session-project-scope.ts";
+import {
+	headerReader,
+	resolveProjectLayout,
+	sessionFiles,
+} from "../../src/session-project-scope.ts";
 import { deepFreeze, loadFixture, record, requireValue } from "../harness.ts";
 
 await test("only tracking reuses a resolved notes root for repeated calls on the same cwd", (t) => {
@@ -600,6 +605,64 @@ await test("distinct run owners share sibling listings and header traversal duri
 		}
 	} finally {
 		statSpy.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+await test("sessionFiles and agent-run discovery bound concurrent readdir fan-out", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-dir-batch-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sessionsRoot = join(root, "sessions");
+	const projectDir = join(sessionsRoot, "project");
+	const agentRunsDir = join(sessionsRoot, "agent-runs");
+	mkdirSync(projectDir, { recursive: true });
+	for (let i = 0; i < 40; i++) {
+		const nested = join(projectDir, `nested-${i}`);
+		mkdirSync(nested, { recursive: true });
+		writeFileSync(
+			join(nested, `s-${i}.jsonl`),
+			`${JSON.stringify({ type: "session", version: 3, id: `owner-${i}`, cwd: root })}\n`,
+		);
+		const run = join(agentRunsDir, `owner-${i}`, "run-1");
+		mkdirSync(run, { recursive: true });
+		writeFileSync(
+			join(run, `r-${i}.jsonl`),
+			`${JSON.stringify({ type: "session", version: 3, id: `run-${i}`, cwd: root })}\n`,
+		);
+	}
+
+	let active = 0;
+	let peak = 0;
+	const realReaddir = fsPromises.readdir.bind(fsPromises);
+	const spy = t.mock.method(
+		fsPromises,
+		"readdir",
+		async (...args: Parameters<typeof fsPromises.readdir>) => {
+			active++;
+			peak = Math.max(peak, active);
+			try {
+				await delay(2);
+				return await realReaddir(...args);
+			} finally {
+				active--;
+			}
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		const discovered = await sessionFiles(projectDir);
+		assert.equal(discovered.length, 40);
+		assert.ok(peak <= 16, `sessionFiles peak readdir concurrency was ${peak} (> 16)`);
+
+		peak = 0;
+		const scoped: string[] = [];
+		for await (const item of scopedSessionFiles({ dir: projectDir, cwd: root })) {
+			scoped.push(item.file);
+		}
+		assert.equal(scoped.length, 80);
+		assert.ok(peak <= 16, `scopedSessionFiles peak readdir concurrency was ${peak} (> 16)`);
+	} finally {
+		spy.mock.restore();
 		syncBuiltinESMExports();
 	}
 });

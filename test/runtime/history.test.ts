@@ -17,7 +17,10 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue, record, stringValue } from "../harness.ts";
 import { hostFixture, textOf, toolResults, toolTurn } from "../host-helpers.ts";
+import { decodeCursor, cursorFor } from "../../src/history-cursor.ts";
 import { toWindowedEntry, windowProjection } from "../../src/history-entries.ts";
+import { searchPage } from "../../src/history-pages.ts";
+import { PageReservations } from "../../src/paging.ts";
 import { needleLines, prefilterNeedles } from "../../src/session-files.ts";
 import {
 	historySearchPage,
@@ -2041,4 +2044,220 @@ await test("history normalizes operation to op without exposing operation or rel
 	assert.equal(requireValue(hostUnknownOp).isError, true);
 	assert.match(textOf(hostUnknownOp), /Validation failed for tool "history"/u);
 	assert.match(textOf(hostUnknownOp), /extra/u);
+});
+
+await test("searchPage errors when an oversized entry id cannot fit even one hit and decodeCursor rejects invalid or mismatched cursors", async () => {
+	// With MIN_PAGE_CHARS = 1000, a 500-char id leaves available > 0 (~240 chars) after footer
+	// reservation yet prefix.length (~524) >= available, so searchParts returns 0 parts despite 1 hit.
+	const oversizedId = "x".repeat(500);
+	const key = "scope-key";
+	const hit = {
+		id: oversizedId,
+		priority: 0 as const,
+		text: `[window initial] [${oversizedId}] [user] needle payload`,
+		continuationLabel: " [user]",
+		headerLength: 20 + oversizedId.length,
+	};
+	const host = {
+		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+		getContextUsage: () => ({ tokens: 95_000, contextWindow: 100_000, percent: 95 }),
+		getSystemPrompt: () => "Oversized id pagination",
+	};
+	assert.throws(
+		() =>
+			searchPage(
+				{ hits: [hit], skipped: 0, cursor: undefined, key, limit: 10 },
+				{ op: "search", query: "needle" },
+				host,
+				new PageReservations(() => 0),
+			),
+		/History entry id is too large for pagination\./u,
+	);
+
+	// Direct decodeCursor validation across malformed encodings, bad tuples, invalid fields, and mismatched scopes.
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	assert.equal(decodeCursor(undefined, key), undefined);
+	assert.equal(decodeCursor("", key), undefined);
+	for (const bad of [
+		"   ",
+		"!!!not-json!!!",
+		encode("not-a-tuple"),
+		encode(["e1", 0, 0]),
+		encode(["e1", 0, 0, key, "extra"]),
+		encode(["", 0, 0, key]),
+		encode([123, 0, 0, key]),
+		encode(["e1", 2, 0, key]),
+		encode(["e1", -1, 0, key]),
+		encode(["e1", "0", 0, key]),
+		encode(["e1", 0, -1, key]),
+		encode(["e1", 0, 1.5, key]),
+		encode(["e1", 0, Number.MAX_SAFE_INTEGER + 1, key]),
+		encode(["e1", 0, 0, "other-scope-key"]),
+	]) {
+		assert.throws(() => decodeCursor(bad, key), `must reject malformed cursor: ${bad}`);
+	}
+	const valid = cursorFor(key, { id: "e1", priority: 0 }, 12);
+	assert.deepEqual(decodeCursor(valid, key), ["e1", 0, 12, key]);
+	// Strict base64url rejects non-alphabet characters (e.g. "$") that Buffer.from silently strips.
+	assert.throws(
+		() => decodeCursor(`${valid.slice(0, 4)}$${valid.slice(4)}`, key),
+		/Invalid cursor encoding\./u,
+	);
+
+	// End-to-end tool rejection for cross-query and cross-scope (all: false vs all: true) cursor reuse,
+	// plus verifying a 400-char entry id emits a cursor accepted by the history tool schema.
+	const { tools, context: base } = await setup();
+	const longId = "a".repeat(400);
+	const context = branchContext(base, {
+		branch: [
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: "1",
+				message: { role: "user", content: "cursor-alpha shared" },
+			},
+			{
+				type: "message",
+				id: longId,
+				parentId: "m1",
+				timestamp: "2",
+				message: { role: "user", content: "cursor-alpha shared" },
+			},
+		],
+	});
+	const page = toolText(
+		await run(tools, "history", { op: "search", query: "cursor-alpha", limit: 1 }, context),
+	);
+	const cursor = requireValue(page.match(/continue with cursor "([^"]+)"/u)?.[1]);
+	assert.ok(cursor.length > 512, `expected 400-char id cursor > 512 chars, got ${cursor.length}`);
+	const nextPage = toolText(
+		await run(
+			tools,
+			"history",
+			{ op: "search", query: "cursor-alpha", cursor, limit: 1 },
+			context,
+		),
+	);
+	assert.match(nextPage, /\[m1\] \[user\] cursor-alpha shared/u);
+	await assert.rejects(
+		() => run(tools, "history", { op: "search", query: "shared", cursor, limit: 1 }, context),
+		/Invalid history cursor or changed query\/scope/u,
+	);
+	await assert.rejects(
+		() =>
+			run(
+				tools,
+				"history",
+				{ op: "search", query: "cursor-alpha", all: true, cursor, limit: 1 },
+				context,
+			),
+		/Invalid history cursor or changed query\/scope/u,
+	);
+
+	// Even with generous page capacity, searchPage never emits a cursor exceeding schema maxLength.
+	const hugeId = "z".repeat(2_000);
+	const generousHost = {
+		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+		getContextUsage: () => ({ tokens: 1_000, contextWindow: 200_000, percent: 1 }),
+		getSystemPrompt: () => "Huge id pagination",
+	};
+	assert.throws(
+		() =>
+			searchPage(
+				{
+					hits: [
+						{
+							id: hugeId,
+							priority: 0,
+							text: `[window initial] [${hugeId}] [user] needle 1`,
+							continuationLabel: " [user]",
+							headerLength: 20 + hugeId.length,
+						},
+						{
+							id: "second",
+							priority: 0,
+							text: "[window initial] [second] [user] needle 2",
+							continuationLabel: " [user]",
+							headerLength: 26,
+						},
+					],
+					skipped: 0,
+					cursor: undefined,
+					key,
+					limit: 1,
+				},
+				{ op: "search", query: "needle", limit: 1 },
+				generousHost,
+				new PageReservations(() => 0),
+			),
+		/History entry id is too large for pagination\./u,
+	);
+});
+
+await test("all-session and branch search agree on Unicode 16/17 case folds missed by ripgrep", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-unicode17-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const branch = [
+		{
+			type: "message",
+			id: "latin-ext",
+			parentId: null,
+			timestamp: "1",
+			message: { role: "user", content: "upper \uA7CE\uA7D2\uA7D4 marker" },
+		},
+		{
+			type: "message",
+			id: "beria",
+			parentId: "latin-ext",
+			timestamp: "2",
+			message: { role: "user", content: "upper \u{16EA0}\u{16EB8} marker" },
+		},
+		{
+			type: "message",
+			id: "rams-horn",
+			parentId: "beria",
+			timestamp: "3",
+			message: { role: "user", content: "upper \uA7CB marker" },
+		},
+		{
+			type: "message",
+			id: "lambda-stroke",
+			parentId: "rams-horn",
+			timestamp: "4",
+			message: { role: "user", content: "upper \uA7DC marker" },
+		},
+	];
+	const file = join(dir, "u17.jsonl");
+	writeArchive(
+		file,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "u17", cwd: dir }),
+			...branch.map((entry) => JSON.stringify(entry)),
+		].join("\n") + "\n",
+	);
+	const { tools, context: base } = await setup();
+	const context = branchContext(base, {
+		cwd: dir,
+		sessionDir: dir,
+		sessionFile: file,
+		branch,
+	});
+
+	for (const [query, expectedId] of [
+		["\uA7CF", "latin-ext"],
+		["\u{16EBB}", "beria"],
+		["\u0264", "rams-horn"],
+		["\u019B", "lambda-stroke"],
+	] as const) {
+		assert.equal(prefilterNeedles(query), undefined);
+		const branchResult = toolText(
+			await run(tools, "history", { op: "search", query, all: false }, context),
+		);
+		const allResult = toolText(
+			await run(tools, "history", { op: "search", query, all: true }, context),
+		);
+		assert.match(branchResult, new RegExp(`\\[${expectedId}\\]`, "u"));
+		assert.match(allResult, new RegExp(`\\[${expectedId}@`, "u"));
+	}
 });

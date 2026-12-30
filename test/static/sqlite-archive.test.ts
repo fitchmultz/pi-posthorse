@@ -23,7 +23,7 @@ import { historyMatches, type HistorySource } from "../../src/history-search.ts"
 import { sessionListing } from "../../src/session-project-scope.ts";
 import { scopedSessionFiles, sessionScan } from "../../src/session-files.ts";
 import { shortKey } from "../../src/message-text.ts";
-import { openArchive } from "../../src/sqlite-archive.ts";
+import { archiveDatabasePath, openArchive } from "../../src/sqlite-archive.ts";
 
 function fixture(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-cache-"));
@@ -64,6 +64,7 @@ function fixture(t: TestContext) {
 		}
 		const text = execFileSync(process.execPath, args, {
 			encoding: "utf8",
+			timeout: 30_000,
 			env: { ...process.env, PI_CODING_AGENT_DIR: root },
 		});
 		const output: unknown = JSON.parse(text);
@@ -673,4 +674,123 @@ await test("point lookups validate individual rows and saveListing prunes only i
 	assert.ok(updated);
 	assert.equal(updated.dirs, JSON.stringify(["kept"]));
 	assert.equal(updated.files, JSON.stringify(["new.jsonl"]));
+});
+
+await test("concurrent ArchiveCache writers prune newly committed subtrees under BEGIN IMMEDIATE", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-concurrent-prune-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const fp = (ino: number, mtimeMs: number): FileStatFingerprint => ({
+		dev: 1,
+		ino,
+		size: 16,
+		mtimeMs,
+		ctimeMs: mtimeMs,
+	});
+	const dir = join(root, "sessions", "project");
+	const addedSubdir = join(dir, "ephemeral-run");
+	const addedFile = join(addedSubdir, "child.jsonl");
+
+	// Seed initial empty listing.
+	const seed = openArchive(root, root);
+	seed.saveListing(dir, fp(1, 1_000), { dirs: [], files: [] });
+	seed.close();
+
+	// Handle A caches the old pre-lock listing row in memory.
+	const handleA = openArchive(root, root);
+	assert.deepEqual(handleA.listing(dir, fp(1, 1_000)), { dirs: [], files: [] });
+
+	// Handle B commits a new subdir and header inside it.
+	const handleB = openArchive(root, root);
+	handleB.saveHeader(addedFile, fp(2, 2_000), { id: "child", cwd: root });
+	handleB.saveListing(addedSubdir, fp(3, 2_000), { dirs: [], files: [addedFile] });
+	handleB.saveListing(dir, fp(1, 2_000), { dirs: ["ephemeral-run"], files: [] });
+	handleB.close();
+
+	// Handle A now commits a listing where ephemeral-run is gone; it must read live DB state under lock.
+	handleA.saveListing(dir, fp(1, 3_000), { dirs: [], files: [] });
+	handleA.close();
+
+	const db = new DatabaseSync(archiveDatabasePath(root, root));
+	t.after(() => db.close());
+	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 0);
+	assert.deepEqual(
+		db
+			.prepare("SELECT path FROM listings")
+			.all()
+			.map((row) => String(row.path)),
+		[dir],
+	);
+});
+
+await test("archiveDatabasePath normalizes Windows root casing and ArchiveCache.header rejects empty ids", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "posthorse-win-key-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	assert.equal(
+		archiveDatabasePath(root, "C:\\Users\\Dev\\Sessions", "win32"),
+		archiveDatabasePath(root, "c:\\users\\dev\\sessions", "win32"),
+	);
+	assert.notEqual(
+		archiveDatabasePath(root, "/Users/Dev/Sessions", "linux"),
+		archiveDatabasePath(root, "/users/dev/sessions", "linux"),
+	);
+
+	const fp: FileStatFingerprint = { dev: 1, ino: 42, size: 10, mtimeMs: 1_000, ctimeMs: 1_000 };
+	const file = join(root, "sessions", "project", "empty-id.jsonl");
+	const archive = openArchive(root, root);
+	archive.saveHeader(file, fp, { id: "", cwd: root });
+	archive.close();
+
+	const reopened = openArchive(root, root);
+	try {
+		assert.deepEqual(reopened.header(file, fp), { value: undefined });
+	} finally {
+		reopened.close();
+	}
+});
+
+await test("warm SQLite archivedRun hit for a sibling worktree fork skips agent-runs traversal", async (t) => {
+	const { root, dir, sessions, journal, cold } = fixture(t);
+	const mainFile = join(dir, "main.jsonl");
+	writeFileSync(mainFile, journal("main"));
+	const siblingDir = join(sessions, "worktree-fork");
+	mkdirSync(siblingDir, { recursive: true });
+	const forkFile = join(siblingDir, "fork-owner.jsonl");
+	writeFileSync(forkFile, journal("fork-owner", mainFile));
+	const agentRunsDir = join(sessions, "agent-runs");
+	for (let i = 0; i < 20; i++) {
+		const run = join(agentRunsDir, "fork-owner", `run-${i}`);
+		mkdirSync(run, { recursive: true });
+		writeFileSync(join(run, "child.jsonl"), journal(`sibling-child-${i}`));
+	}
+	const source = "agent-runs/fork-owner/run-11/child.jsonl";
+	const fileKey = shortKey(source);
+	// Warm SQLite in a separate process so in-memory caches start empty here.
+	assert.ok(
+		JSON.stringify(cold("sibling-child-11").result).includes(`sibling-child-11@${fileKey}`),
+	);
+
+	const reads = t.mock.method(fs, "readdir");
+	syncBuiltinESMExports();
+	try {
+		const found: string[] = [];
+		for await (const item of scopedSessionFiles({
+			dir,
+			cwd: root,
+			currentFile: mainFile,
+			currentSessionId: "main",
+			fileKey,
+			agentDir: root,
+		})) {
+			found.push(item.source);
+		}
+		assert.deepEqual(found, [source]);
+		assert.equal(
+			reads.mock.calls.some((call) => String(call.arguments[0]).startsWith(agentRunsDir)),
+			false,
+			"warm sibling-fork archivedRun lookup must not traverse agent-runs/",
+		);
+	} finally {
+		reads.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
