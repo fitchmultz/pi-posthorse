@@ -10,8 +10,9 @@ import {
 } from "./contracts.ts";
 import { textOf, toolCalls } from "./message-text.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
+import { bareToolName } from "./note-tool-effects.ts";
 import { scopeDirectory, touchRecords } from "./note-scopes.ts";
-import { hasWindowsDrivePrefix, samePlatformText, toPosixSlashes } from "./paths.ts";
+import { isFullyQualifiedWindowsPath, samePlatformText, toPosixSlashes } from "./paths.ts";
 import { noteTargetKey, type NoteTarget, type NoteTouch } from "./recovery-note-touches.ts";
 import type { RetainedSpan } from "./retained-tail.ts";
 import { displayOf } from "./ui/display.ts";
@@ -57,10 +58,41 @@ function completeReadHeader(
 
 type ReadEvidence = {
 	readonly branch: readonly EntryLike[];
-	readonly entries: readonly EntryLike[];
 	readonly projected: readonly ProjectedEntry[];
 	readonly retained: ReadonlySet<string>;
+	readonly recordedReads: () => RecordedEffects;
 };
+type RecordedEffects = {
+	readonly entryPositions: ReadonlyMap<string, number>;
+	readonly effects: readonly {
+		readonly index: number;
+		readonly record: ReturnType<typeof touchRecords>[number];
+		readonly file: ReturnType<typeof touchRecords>[number]["files"][number];
+		readonly target: string;
+	}[];
+};
+
+function recordedEffects(entries: readonly EntryLike[]): RecordedEffects {
+	const entryPositions = new Map<string, number>();
+	const positionsByData = new Map<unknown, number>();
+	for (const [position, entry] of entries.entries()) {
+		if (entry.id !== undefined) {
+			entryPositions.set(entry.id, position);
+		}
+		if (entry.data !== undefined) {
+			positionsByData.set(entry.data, position);
+		}
+	}
+	const effects = touchRecords(entries).flatMap((record) =>
+		record.files.map((file) => ({
+			index: positionsByData.get(record) ?? -1,
+			record,
+			file,
+			target: join(scopeDirectory(file), file.path),
+		})),
+	);
+	return { entryPositions, effects };
+}
 
 /** Only live freshness uses filesystem identity. stat follows symlinks and covers hard links;
  * missing files cannot establish that a later mutation touched a different note. */
@@ -74,39 +106,40 @@ function possibleAlias(left: string, right: string): boolean {
 	}
 }
 
-/** Pi publishes parallel results in call order. Demand a single recorded effect on this
- * file since the call was issued, including effects whose messages were later omitted. */
+/** Require proof of the selected read and no mutations (including omitted receipts or an
+ * alias) since it was issued. Extra reads leave the retained text valid. */
 function onlyRecordedRead(
-	entries: readonly EntryLike[],
+	{ entryPositions, effects }: RecordedEffects,
 	callerId: string,
 	toolCallId: string | undefined,
 	path: string,
 ): boolean {
-	const start = entries.findIndex((entry) => entry.id === callerId);
-	if (start < 0) {
+	const start = entryPositions.get(callerId);
+	if (start === undefined || toolCallId === undefined) {
 		return false;
 	}
-	const effects = touchRecords(entries.slice(start + 1)).flatMap((record) =>
-		record.files
-			.map((file) => ({
-				kind: file.kind,
-				record,
-				target: join(scopeDirectory(file), file.path),
-			}))
-			.filter(
-				({ target, kind }) =>
-					sameArchivedNotePath(target, path) ||
-					(kind !== "read" && possibleAlias(target, path)),
-			),
-	);
-	const [effect] = effects;
-	return (
-		effects.length === 1 &&
-		effect?.kind === "read" &&
-		sameArchivedNotePath(effect.target, path) &&
-		effect.record.rootToolCallId === toolCallId &&
-		effect.record.toolCallId === toolCallId
-	);
+	let matched = false;
+	const aliases = new Map<string, boolean>();
+	for (const { index, record, file, target } of effects) {
+		if (index <= start) {
+			continue;
+		}
+		if (file.kind === "read") {
+			matched ||=
+				record.rootToolCallId === toolCallId &&
+				record.toolCallId === toolCallId &&
+				sameArchivedNotePath(target, path);
+		} else {
+			const alias =
+				aliases.get(target) ??
+				(sameArchivedNotePath(target, path) || possibleAlias(target, path));
+			if (alias) {
+				return false;
+			}
+			aliases.set(target, alias);
+		}
+	}
+	return matched;
 }
 
 function matchingReadCall(
@@ -123,7 +156,7 @@ function matchingReadCall(
 					const args = call.executionArguments ?? call.arguments;
 					return (
 						call.id === toolCallId &&
-						call.name === "notes" &&
+						bareToolName(call.name) === "notes" &&
 						call.namespace === undefined &&
 						isRecord(args) &&
 						args.op === "read"
@@ -145,7 +178,7 @@ function matchingReadResult(
 		result !== undefined &&
 		evidence.retained.has(receiptId) &&
 		message?.role === "toolResult" &&
-		message.toolName === "notes" &&
+		bareToolName(message.toolName) === "notes" &&
 		message.toolCallId === callId &&
 		message.namespace === undefined &&
 		message.isError === false &&
@@ -175,8 +208,13 @@ function withRetainedRead(note: WrittenNote, evidence: ReadEvidence): WrittenNot
 	);
 	const callerId = edit?.targetId ?? lastRead.entryId;
 	return matchingReadCall(evidence.projected, callerId, lastRead.toolCallId) &&
-		matchingReadResult(evidence, lastRead.receiptId, lastRead.toolCallId, absPath) &&
-		onlyRecordedRead(evidence.entries, callerId, lastRead.toolCallId, absPath)
+		matchingReadResult(
+			evidence,
+			lastRead.receiptId,
+			lastRead.toolCallId,
+			lastRead.absPath ?? absPath,
+		) &&
+		onlyRecordedRead(evidence.recordedReads(), callerId, lastRead.toolCallId, absPath)
 		? { ...note, proof: { kind: "full-read", entryId: lastRead.receiptId } }
 		: note;
 }
@@ -192,7 +230,14 @@ function applyReadTouch(
 		referenceScope: touch.referenceScope ?? previous?.referenceScope,
 	};
 	return previous?.kind === "written"
-		? { ...previous, ...target, lastRead: touch }
+		? {
+				...previous,
+				...target,
+				lastRead:
+					previous.lastRead?.inRetained === true && !touch.inRetained
+						? previous.lastRead
+						: touch,
+			}
 		: { ...target, kind: "read", entryId: touch.entryId, inRetained: touch.inRetained, order };
 }
 function retainedEdit(previous: TrackedNote | undefined, entryId: string): ContentProof {
@@ -239,6 +284,9 @@ function sameArchivedNotePath(left: string, right: string): boolean {
 	return samePlatformText(
 		posix.normalize(toPosixSlashes(left)),
 		posix.normalize(toPosixSlashes(right)),
+		isFullyQualifiedWindowsPath(left) && isFullyQualifiedWindowsPath(right)
+			? "win32"
+			: process.platform,
 	);
 }
 // Historical callers may have no directory evidence (undefined). An unavailable live
@@ -381,17 +429,25 @@ function formatNotesAction(
 	const how = elsewhere === undefined ? "notes read or read on its path" : "read on its path";
 	return `Read ${target} (${how}) before continuing that task. Keep it current if it matches the active request.`;
 }
-function notePathIdentity(notePath: string): string {
+function notePathIdentity(notePath: string, fold = process.platform === "win32"): string {
 	const normalized = posix.normalize(toPosixSlashes(notePath));
-	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+	return fold ? normalized.toLowerCase() : normalized;
 }
-function uniqueAbsPathsByNotePath(touches: readonly NoteTouch[]): ReadonlyMap<string, string> {
-	const seen = new Map<string, string | null>();
+
+type KnownNotePaths = {
+	readonly exact: ReadonlyMap<string, string | null>;
+	readonly folded: ReadonlyMap<string, string | null>;
+};
+function uniqueAbsPathsByNotePath(touches: readonly NoteTouch[]): KnownNotePaths {
+	const exact = new Map<string, string | null>();
+	const folded = new Map<string, string | null>();
 	for (const touch of touches) {
 		if (touch.referenceScope !== undefined || touch.absPath === undefined) {
 			continue;
 		}
-		const key = notePathIdentity(touch.notePath);
+		const windows = isFullyQualifiedWindowsPath(touch.absPath) || process.platform === "win32";
+		const seen = windows ? folded : exact;
+		const key = notePathIdentity(touch.notePath, windows);
 		const existing = seen.get(key);
 		if (existing === undefined) {
 			seen.set(key, touch.absPath);
@@ -399,35 +455,34 @@ function uniqueAbsPathsByNotePath(touches: readonly NoteTouch[]): ReadonlyMap<st
 			seen.set(key, null);
 		}
 	}
-	const unique = new Map<string, string>();
-	for (const [key, absPath] of seen) {
-		if (absPath !== null) {
-			unique.set(key, absPath);
-		}
-	}
-	return unique;
+	return { exact, folded };
 }
 function resolvedTouchAbsPath(
 	touch: NoteTouch,
 	defaultDir: string | undefined,
-	uniqueAbs: ReadonlyMap<string, string>,
+	uniqueAbs: KnownNotePaths | undefined,
 ): string | undefined {
 	if (touch.absPath !== undefined || touch.referenceScope !== undefined) {
 		return touch.absPath;
 	}
 	if (defaultDir !== undefined) {
-		return hasWindowsDrivePrefix(defaultDir)
+		return isFullyQualifiedWindowsPath(defaultDir)
 			? `${defaultDir}/${touch.notePath}`.replaceAll("/", "\\")
 			: join(defaultDir, touch.notePath);
 	}
-	return uniqueAbs.get(notePathIdentity(touch.notePath));
+	const exact = uniqueAbs?.exact.get(notePathIdentity(touch.notePath, false));
+	const folded = uniqueAbs?.folded.get(notePathIdentity(touch.notePath, true));
+	// A bare legacy path can borrow a known location only when there is one candidate.
+	if (exact !== undefined && folded !== undefined) {
+		return undefined;
+	}
+	return exact ?? folded ?? undefined;
 }
 function trackedNotes(
 	touches: readonly NoteTouch[],
 	defaultDir: string | undefined,
 ): TrackedNote[] {
-	const uniqueAbs =
-		defaultDir === undefined ? uniqueAbsPathsByNotePath(touches) : new Map<string, string>();
+	const uniqueAbs = defaultDir === undefined ? uniqueAbsPathsByNotePath(touches) : undefined;
 	const tracked = new Map<string, TrackedNote>();
 	for (const [order, rawTouch] of touches.entries()) {
 		const absPath = resolvedTouchAbsPath(rawTouch, defaultDir, uniqueAbs);
@@ -496,17 +551,20 @@ export function sessionNotesEvidence(
 } {
 	const { span } = options;
 	const { all, notesDirectory } = sessionNotes(chainEntries, allEntries, projected, options);
+	let recorded: RecordedEffects | undefined;
+	const evidence: ReadEvidence = {
+		branch: chainEntries,
+		projected,
+		retained: options.retained,
+		recordedReads: () => {
+			recorded ??= recordedEffects(options.notes?.entries ?? allEntries);
+			return recorded;
+		},
+	};
 	const written = all
 		.filter((note) => note.kind === "written")
 		.slice(0, MAX_WRITTEN_NOTES)
-		.map((note) =>
-			withRetainedRead(note, {
-				branch: chainEntries,
-				entries: options.notes?.entries ?? allEntries,
-				projected,
-				retained: options.retained,
-			}),
-		);
+		.map((note) => (span === undefined ? note : withRetainedRead(note, evidence)));
 	const primary = written[0];
 	const readOnly = all.filter((note) => note.kind === "read").slice(0, MAX_READ_NOTES);
 	const currentWindowIds = new Set(
@@ -534,9 +592,19 @@ export function sessionNotesEvidence(
 				: (pathElsewhere(primary, notesDirectory) ?? primary.absPath ?? primary.notePath),
 		section: (maxChars) => {
 			const selected: string[] = [];
-			for (const line of lines) {
-				if ([header, ...selected, line, action].join("\n").length <= maxChars) {
+			let used = header.length + action.length + 1;
+			let omittedPrimary = false;
+			for (const [index, line] of lines.entries()) {
+				if (omittedPrimary && index < written.length) {
+					continue;
+				}
+				if (used + line.length + 1 <= maxChars) {
 					selected.push(line);
+					used += line.length + 1;
+				} else if (index === 0 && primary !== undefined) {
+					// The action still names the primary note. Do not give another
+					// written note its place; independent read references may still fit.
+					omittedPrimary = true;
 				}
 			}
 			return selected.length === 0 ? undefined : [header, ...selected, action].join("\n");

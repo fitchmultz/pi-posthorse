@@ -5,7 +5,7 @@ import { buildSessionProjection, parseSessionEntries } from "@earendil-works/pi-
 import { posthorseDetails, type PolicyContext } from "../../src/contracts.ts";
 import { hostTokenEstimates, tokenEstimates } from "../../src/host.ts";
 import { retentionCosts } from "../../src/retention-cost.ts";
-import { automaticRecovery } from "../../src/retention.ts";
+import { automaticRecovery, fitsRecentTail } from "../../src/retention.ts";
 import { requireValue } from "../harness.ts";
 
 function message(id: string, value: unknown) {
@@ -134,6 +134,143 @@ await test("incomplete journal usage keeps finite retention costs and permits ro
 		assert.ok(costs.every(({ content, replay }) => Number.isFinite(content + replay)));
 		assert.ok(recover(rows));
 	}
+});
+
+const videoPrompt = (id: string, length = 0) =>
+	message(id, {
+		role: "user",
+		content: [...clips.slice(0, 1), { type: "text", text: "t".repeat(length) }],
+	});
+
+function modalityReply(id: string, input: number, video: number) {
+	const answer = reply(input, 0, 0);
+	return message(id, { ...answer, usage: { ...answer.usage, inputTokensByModality: { video } } });
+}
+
+await test("explicit modality counts bound uplift independently of total prompt growth", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const before = message("before", reply(10_000, 0, 0));
+	const previous = modalityReply("previous", 10_000, 1_000);
+	for (const [rows, expected] of [
+		[[before, videoPrompt("video"), modalityReply("after", 500_000, 5_000)], 5_000],
+		[[previous, videoPrompt("video", 40_000), modalityReply("after", 60_000, 1_000)], 11_200],
+		[[previous, videoPrompt("video", 40_000), modalityReply("after", 60_000, 800)], 11_200],
+	] as const) {
+		const entries = buildSessionProjection(readBranch(rows)).entries;
+		assert.equal(
+			retentionCosts(entries, undefined).find(({ media }) => media)?.content,
+			expected,
+		);
+	}
+});
+
+await test("fallback measures new media after usage resets and restores checkpoint media after a reset", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const user = message("user", { role: "user", content: "hello" });
+	const model = { type: "model_change", id: "model", provider: "google", modelId: "gemini" };
+	for (const reset of [
+		{ type: "context_edit", id: "edit", targetId: "user", replacement: { content: "hi" } },
+		model,
+	]) {
+		const first = message("before", reply(1_000, 0, 0));
+		const rows = [
+			user,
+			first,
+			reset,
+			videoPrompt("video"),
+			modalityReply("after", 310_000, 300_000),
+		];
+		const entries = buildSessionProjection(readBranch(rows)).entries;
+		assert.equal(
+			retentionCosts(entries, undefined).find(({ media }) => media)?.content,
+			300_000,
+			reset.type,
+		);
+	}
+	const rows = [
+		videoPrompt("video"),
+		modalityReply("before", 210_000, 200_000),
+		model,
+		{
+			type: "compaction",
+			id: "cp",
+			firstKeptEntryId: "video",
+			summary: "Earlier",
+			tokensBefore: 210_000,
+		},
+		modalityReply("after", 510_000, 500_000),
+	];
+	const entries = buildSessionProjection(readBranch(rows)).entries;
+	assert.equal(retentionCosts(entries, undefined).find(({ media }) => media)?.content, 500_000);
+});
+
+await test("post-checkpoint media uplift uses the latest, possibly smaller modality baseline", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const rows = [
+		videoPrompt("video"),
+		modalityReply("first", 201_000, 200_000),
+		modalityReply("smaller", 101_000, 100_000),
+		{
+			type: "compaction",
+			id: "cp",
+			firstKeptEntryId: "video",
+			summary: "Earlier",
+			tokensBefore: 201_000,
+		},
+		modalityReply("after", 151_000, 150_000),
+	];
+	const entries = buildSessionProjection(readBranch(rows)).entries;
+	assert.equal(retentionCosts(entries, undefined).find(({ media }) => media)?.content, 250_000);
+});
+
+await test("a context edit with no target ID does not disqualify an ID-less media span", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const rows = [
+		{ type: "context_edit", id: "edit", replacement: null },
+		videoPrompt("video"),
+		modalityReply("after", 151_000, 150_000),
+	];
+	const { entries } = buildSessionProjection(readBranch(rows));
+	const entry = requireValue(entries.find(({ sourceEntry }) => sourceEntry.id === "video"));
+	Reflect.deleteProperty(entry.sourceEntry, "id");
+	assert.equal(retentionCosts(entries, undefined).find(({ media }) => media)?.content, 150_000);
+});
+
+await test("fallback estimates malformed media neighbors safely and only prices the attachment once", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const measure = t.mock.method(tokenEstimates, "content");
+	const [video, malformed] = buildSessionProjection(
+		readBranch([
+			message("video", { role: "user", content: [null, ...clips.slice(0, 1)] }),
+			message("bad", { role: "user", content: null }),
+		]),
+	).entries;
+	const entry = requireValue(video);
+	const costs = retentionCosts(
+		[{ ...entry, messages: [...entry.messages, ...requireValue(malformed).messages] }],
+		undefined,
+	);
+	assert.equal(costs[0]?.content, 1_200);
+	assert.equal(measure.mock.callCount(), 3);
+});
+
+await test("checking a recent tail never estimates replay, even on the host's weighted path", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", () => [1_200]);
+	const replay = t.mock.method(tokenEstimates, "replay");
+	const entries = buildSessionProjection(readBranch([videoPrompt("video")])).entries;
+	assert.equal(
+		fitsRecentTail(entries, {
+			getCompactionSettings: () => ({
+				enabled: true,
+				keepRecentTokens: 2_000,
+				reserveTokens: 0,
+			}),
+			getSystemPrompt: () => "",
+			getContextUsage: () => undefined,
+		}),
+		true,
+	);
+	assert.equal(replay.mock.callCount(), 0);
 });
 
 await test("preflight protects three unseen clips and scoped instructions, then rollover 18 evicts all three after a 377k prompt jump", () => {

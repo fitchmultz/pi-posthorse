@@ -6,7 +6,6 @@ import {
 	sessionProjection,
 	type SessionHost,
 } from "./host.ts";
-import { isMediaPart } from "./message-text.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
@@ -76,12 +75,20 @@ export function retainedTailEnd(
 	retained: readonly MessageLike[],
 	projected: () => readonly MessageLike[] = () => retained,
 ): number | undefined {
+	return scanRetainedTail(messages, summaryIndex, retained, projectedMessageMatcher(projected));
+}
+
+function scanRetainedTail(
+	messages: readonly MessageLike[],
+	summaryIndex: number,
+	retained: readonly MessageLike[],
+	matches: ProjectedMessageMatcher,
+): number | undefined {
 	if (retained.length === 0) {
 		return summaryIndex + 1;
 	}
 	let expected = 0;
 	let end: number | undefined;
-	const matches = projectedMessageMatcher(projected);
 	for (
 		let index = summaryIndex + 1;
 		index < messages.length && expected < retained.length;
@@ -156,8 +163,7 @@ type CachedJournalTail = {
 	readonly leaf: EntryLike | undefined;
 	readonly staleKey: string;
 	readonly retained: readonly MessageLike[];
-	readonly projection: readonly ProjectedEntry[];
-	projected?: readonly MessageLike[] | undefined;
+	readonly matches: ProjectedMessageMatcher;
 };
 export type RetainedTailLookup = {
 	readonly find: (
@@ -201,16 +207,19 @@ export function createRetainedTailLookup(projectionCache?: ProjectionCache): Ret
 						? sessionProjection(ctx.sessionManager)
 						: projectionCache.read(ctx).entries,
 				);
-				cached = { ...key, retained, projection };
+				cached = {
+					...key,
+					retained,
+					matches: projectedMessageMatcher(() =>
+						projection.flatMap((item) => item.messages),
+					),
+				};
 			}
 			const active = cached;
 			if (active.retained.length === 0) {
 				return;
 			}
-			return retainedTailEnd(messages, summaryIndex, active.retained, () => {
-				active.projected ??= active.projection.flatMap((item) => item.messages);
-				return active.projected;
-			});
+			return scanRetainedTail(messages, summaryIndex, active.retained, active.matches);
 		},
 	};
 }
@@ -230,7 +239,12 @@ function isOpaquePresentation(journal: MessageLike, event: MessageLike): boolean
 		return false;
 	}
 	if (event.role === "system") {
-		return event.content === "" && event.sections !== undefined;
+		if (event.content !== "" || !isRecord(event.sections)) {
+			return false;
+		}
+		return Object.keys(event.sections).some(
+			(key) => key !== "posthorse" && key !== "delegation_role",
+		);
 	}
 	return isUserDirectoryUpdate(journal, event);
 }
@@ -522,20 +536,31 @@ const IMAGE_OMISSIONS = new Set([
 const IMAGE_DIMENSIONS =
 	/^\[Image: original \d+x\d+, displayed at \d+x\d+\. [^[\]\r\n]*to map to original image\.\]$/u;
 
+function isRewrittenImage(part: unknown): boolean {
+	return (
+		isRecord(part) &&
+		(part.type === "image" ||
+			(part.type === "text" &&
+				typeof part.text === "string" &&
+				IMAGE_OMISSIONS.has(part.text)))
+	);
+}
+
 function mediaContentIdentity(content: readonly unknown[]): string {
-	const hasImage = content.some((part) => isMediaPart(part) && part.type === "image");
+	const hasImage = content.some(isRewrittenImage);
 	return JSON.stringify(
 		content.flatMap((part) => {
-			if (isMediaPart(part)) {
-				return [{ type: part.type }];
+			if (isRewrittenImage(part)) {
+				return [{ type: "image" }];
 			}
-			if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
-				if (IMAGE_OMISSIONS.has(part.text)) {
-					return [{ type: "image" }];
-				}
-				if (hasImage && IMAGE_DIMENSIONS.test(part.text)) {
-					return [];
-				}
+			if (
+				hasImage &&
+				isRecord(part) &&
+				part.type === "text" &&
+				typeof part.text === "string" &&
+				IMAGE_DIMENSIONS.test(part.text)
+			) {
+				return [];
 			}
 			return [part];
 		}),
@@ -554,7 +579,7 @@ function sameMessageContent(
 		journal.timestamp !== undefined &&
 		Array.isArray(journal.content) &&
 		Array.isArray(event.content) &&
-		(journal.content.some(isMediaPart) || event.content.some(isMediaPart)) &&
+		(journal.content.some(isRewrittenImage) || event.content.some(isRewrittenImage)) &&
 		!hasCollision() &&
 		mediaContentIdentity(journal.content) === mediaContentIdentity(event.content)
 	) {
