@@ -78,6 +78,7 @@ import {
 	effectiveProviderSummary,
 	hostCompactionPolicy,
 	hostContextPrimitives,
+	resolveContextWindow,
 	storedProviderSummary,
 } from "../../src/durable/host.ts";
 import { createBeforeCompactHook, hostProviderSummaryRequest } from "../../src/durable/recovery.ts";
@@ -6629,9 +6630,52 @@ await test("IMP-123: non-positive peer contextWindow falls back to model window 
 		...createDefaultPeerCapabilities("durable"),
 		contextBudget: { contextWindow: 0, reserveTokens: 2_000 },
 	};
+	// Protocol negotiation rejects invalid non-positive peer contextWindow values upfront.
+	assert.throws(
+		() => makeExtension({ peer: peerWithZeroWindow }),
+		/Invalid Posthorse peer capabilities\./,
+	);
+	// resolveContextWindow still defensively falls back to model.contextWindow on non-positive/NaN peer budgets.
+	assert.equal(resolveContextWindow(peerWithZeroWindow, { contextWindow: 16_000 }), 16_000);
+	assert.equal(
+		resolveContextWindow(
+			{
+				...createDefaultPeerCapabilities("durable"),
+				contextBudget: { contextWindow: -1, reserveTokens: 2_000 },
+			},
+			{ contextWindow: 16_000 },
+		),
+		16_000,
+	);
+	assert.equal(
+		resolveContextWindow(
+			{
+				...createDefaultPeerCapabilities("durable"),
+				contextBudget: { contextWindow: Number.NaN, reserveTokens: 2_000 },
+			},
+			{ contextWindow: 16_000 },
+		),
+		16_000,
+	);
+	assert.equal(resolveContextWindow(peerWithZeroWindow, undefined), undefined);
+	assert.equal(
+		resolveContextWindow(
+			{
+				...createDefaultPeerCapabilities("durable"),
+				contextBudget: { contextWindow: 32_000, reserveTokens: 2_000 },
+			},
+			{ contextWindow: 16_000 },
+		),
+		32_000,
+	);
+
+	const peerWithReserveOnly: PosthorsePeerCapabilitiesV1 = {
+		...createDefaultPeerCapabilities("durable"),
+		contextBudget: { reserveTokens: 2_000 },
+	};
 	const harness = await makeHarness(
 		new MemoryStorage(),
-		[makeExtension({ peer: peerWithZeroWindow })],
+		[makeExtension({ peer: peerWithReserveOnly })],
 		models,
 	);
 	try {
