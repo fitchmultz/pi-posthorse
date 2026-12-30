@@ -311,8 +311,12 @@ function collectUpdateInsertions(
 ): GuidanceInsertion[] {
 	const updateById = buildUpdateMap(plan.updates);
 	const head = messages.findIndex((message) => message.role === "system");
-	const minInsertAt = head >= 0 ? head + 1 : 0;
 	const held = messagesHeldByProviderSummary(messages);
+	const heldFloor =
+		held > 0 && messages[held]?.role === "compactionSummary"
+			? Math.min(messages.length, held + 1)
+			: held;
+	const minInsertAt = Math.max(head >= 0 ? head + 1 : 0, heldFloor);
 	const summaryEntryIndex = projection.findLastIndex(isCompactionSummaryEntry);
 	const carried =
 		held > 0
@@ -341,14 +345,9 @@ function collectUpdateInsertions(
 		}
 	}
 	if (carried !== undefined && !carriedInserted) {
-		const fallbackBase =
-			messages[held]?.role === "compactionSummary"
-				? Math.min(messages.length, held + 1)
-				: held;
-		const insertAt = Math.max(minInsertAt, fallbackBase);
 		return [
-			{ at: insertAt, text: carried },
-			...insertions.map((item) => ({ at: Math.max(insertAt, item.at), text: item.text })),
+			{ at: minInsertAt, text: carried },
+			...insertions.map((item) => ({ at: Math.max(minInsertAt, item.at), text: item.text })),
 		];
 	}
 	return insertions;

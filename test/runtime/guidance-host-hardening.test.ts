@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {
+	fauxAssistantMessage,
+	fauxToolCall,
+	getCurrentSystemPrompt,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { buildGuidance, ALL_GUIDANCE_TOOLS } from "../../src/budget.ts";
 import type { EntryLike, PolicyContext } from "../../src/contracts.ts";
@@ -16,6 +22,7 @@ import {
 import { registerContextTools } from "../../src/context-tools.ts";
 import { observeSessionStart, type ToolInfo } from "../../src/host.ts";
 import { executeFixtureTool, loadFixture, record, requireValue } from "../harness.ts";
+import { hostFixture, textOf, toolTurn } from "../host-helpers.ts";
 
 type Recorded = { readonly type: string; readonly data: unknown };
 
@@ -123,6 +130,83 @@ await test("R2-049: stripSeededSection keeps quoted <posthorse> blocks intact an
 		journal.ctx,
 	);
 	assert.equal(crlfOptions.forceSystemPrompt, "Base prompt.\r\n\r\nTAIL_POLICY");
+
+	// Real Pi prompt structure: <addendum> before <posthorse>, plus trailing newline or second <addendum>.
+	const piPromptBase = [
+		"You are a coding assistant running inside pi.",
+		"<tools>\n- read: Read files\n</tools>",
+		"<addendum>\nFirst addendum content.\n</addendum>",
+		"<cwd>\n/tmp/project\n</cwd>",
+	].join("\n\n");
+	const piPromptWithPosthorse = `${piPromptBase}\n\n${wrapped}`;
+	for (const [suffix, expected] of [
+		["\n", `${piPromptBase}\n`],
+		["\r\n", `${piPromptBase}\r\n`],
+		[
+			"\n\n<addendum>\nSecond addendum appended later.\n</addendum>",
+			`${piPromptBase}\n\n<addendum>\nSecond addendum appended later.\n</addendum>`,
+		],
+	] as const) {
+		const opts: { sections: Record<string, string>; forceSystemPrompt?: string } = {
+			sections: {},
+		};
+		await beforeStart({ systemPromptOptions: opts }, journal.ctx);
+		opts.forceSystemPrompt = `${piPromptWithPosthorse}${suffix}`;
+		await contextWithSystem(
+			{
+				messages: [
+					{ role: "system", content: "sys", timestamp: 0 },
+					{ role: "user", content: "go", timestamp: 1 },
+				],
+			},
+			journal.ctx,
+		);
+		assert.equal(opts.forceSystemPrompt, expected);
+		assert.equal(opts.forceSystemPrompt.includes("<posthorse>"), false);
+	}
+});
+
+await test("R2-049/R2-050 live Official Pi 1.12.0: forced trailing newline and repeated <addendum> strip stale <posthorse>", async (t) => {
+	for (const suffix of ["\n", "\n\n<addendum>\nSecond addendum appended later.\n</addendum>\n"]) {
+		const captured: TranscriptContext[] = [];
+		const h = await hostFixture(t, {
+			models: [{ id: "m1", contextWindow: 100_000, maxTokens: 1_000 }],
+			extension(pi) {
+				pi.on("before_agent_start", (event) => {
+					event.systemPromptOptions.appendSystemPrompt = "First addendum content.";
+				});
+			},
+			afterExtension(pi) {
+				pi.on("before_agent_start", (event) => ({
+					systemPrompt: `${event.systemPrompt}${suffix}`,
+				}));
+			},
+		});
+		h.faux.setResponses([
+			(ctx) => {
+				captured.push(ctx);
+				return fauxAssistantMessage("ok");
+			},
+		]);
+		await h.session.prompt("Check forced prompt stripping.");
+		const sent = requireValue(captured[0]);
+		const systemPrompt = getCurrentSystemPrompt(sent.messages);
+		assert.equal(
+			systemPrompt.includes("<posthorse>"),
+			false,
+			"forced leading system prompt must not retain stale <posthorse> block",
+		);
+		assert.match(systemPrompt, /First addendum content\./u);
+		if (suffix.includes("Second addendum")) {
+			assert.match(systemPrompt, /Second addendum appended later\./u);
+		}
+		const injected = sent.messages.filter(
+			(message) =>
+				message.role !== "system" &&
+				textOf(message).includes("## Automatic context management (Posthorse)"),
+		);
+		assert.equal(injected.length, 1);
+	}
 });
 
 await test("R2-050: pre-forced before_agent_start prompt strips stale top-level <posthorse> block before injecting guidance", async () => {
@@ -176,6 +260,42 @@ await test("R2-050: pre-forced before_agent_start prompt strips stale top-level 
 		journal.ctx,
 	);
 	assert.equal(plainOptions.forceSystemPrompt, "Plain forced prompt.");
+
+	// Pre-forced real Pi prompt structure with trailing newline and repeated <addendum> after <posthorse>.
+	const piBase = [
+		"You are a coding assistant running inside pi.",
+		"<addendum>\nInitial addendum.\n</addendum>",
+		"<cwd>\n/tmp/project\n</cwd>",
+	].join("\n\n");
+	const piStale = `${piBase}\n\n${staleWrapped}`;
+	for (const [suffix, expected] of [
+		["\n", `${piBase}\n`],
+		[
+			"\n\n<addendum>\nAppended addendum.\n</addendum>\n",
+			`${piBase}\n\n<addendum>\nAppended addendum.\n</addendum>\n`,
+		],
+	] as const) {
+		const forcedOpts = { sections: {}, forceSystemPrompt: `${piStale}${suffix}` };
+		await beforeStart({ systemPromptOptions: forcedOpts }, journal.ctx);
+		const forcedResult = record(
+			await contextWithSystem(
+				{
+					messages: [
+						{ role: "system", content: "sys", timestamp: 0 },
+						{ role: "user", content: "go", timestamp: 1 },
+					],
+				},
+				journal.ctx,
+			),
+		);
+		assert.equal(forcedOpts.forceSystemPrompt, expected);
+		assert.equal(forcedOpts.forceSystemPrompt.includes("<posthorse>"), false);
+		assert.ok(Array.isArray(forcedResult.messages));
+		const customGuidance = forcedResult.messages.filter(
+			(m) => record(m).customType === "posthorse-guidance",
+		);
+		assert.equal(customGuidance.length, 1);
+	}
 });
 
 await test("R2-051: promptOptions and seededWrapped clear on session_start/session_tree and bind to sessionManager", async () => {
@@ -241,43 +361,89 @@ await test("R2-051: promptOptions and seededWrapped clear on session_start/sessi
 	}
 });
 
-await test("R2-052: syncLeadingSection updates live host options from ctx.getSystemPromptOptions after mid-run compaction", async () => {
-	const journal = session();
-	const recorded: Recorded[] = [];
-	let activeBudget = host(100_000);
-	const guidance = createWindowGuidance(piStub(recorded, journal));
-	const { extension } = await loadFixture((pi) => {
-		registerGuidance(pi, () => activeBudget, guidance);
-	});
-	const beforeStart = requireValue(extension.handlers.get("before_agent_start")?.[0]);
-	const contextWithSystem = requireValue(extension.handlers.get("context_with_system")?.[0]);
-
-	const step1Options: { sections: Record<string, string> } = { sections: {} };
-	await beforeStart({ systemPromptOptions: step1Options }, journal.ctx);
-	const g100 = step1Options.sections.posthorse;
-	assert.match(requireValue(g100), /100,000 tokens/u);
-
-	// Step 2 compacts into a fresh epoch on a 200k model and Pi clones _runSystemPromptOptions.
-	journal.append({ type: "compaction", id: "c1", summary: "record", firstKeptEntryId: null });
-	activeBudget = host(200_000);
-	const step2LiveOptions: { sections: Record<string, string> } = {
-		sections: { posthorse: requireValue(g100) },
-	};
-	const liveCtx = {
-		...journal.ctx,
-		getSystemPromptOptions: () => step2LiveOptions,
-	};
-	await contextWithSystem(
-		{
-			messages: [
-				{ role: "system", content: "sys", sections: {}, timestamp: 0 },
-				{ role: "user", content: "continue", timestamp: 1 },
-			],
+await test("R2-052: multi-step Official Pi 1.12.0 tool run with mid-run reset keeps fresh leading guidance without reverting", async (t) => {
+	const seenSystemPrompts: string[] = [];
+	const seenPosthorsePatches: string[][] = [];
+	const h = await hostFixture(t, {
+		models: [
+			{ id: "small", contextWindow: 100_000, maxTokens: 1_000 },
+			{ id: "large", contextWindow: 200_000, maxTokens: 1_000 },
+		],
+		afterExtension(pi) {
+			pi.registerTool({
+				name: "switch_to_large",
+				label: "Switch to large",
+				description: "Switch to the 200k model",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					await h.session.setModel(requireValue(h.faux.getModel("large")));
+					return { content: [{ type: "text", text: "switched" }], details: {} };
+				},
+			});
+			pi.registerTool({
+				name: "noop_step",
+				label: "Noop step",
+				description: "Trigger a third turn in the same run",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return { content: [{ type: "text", text: "done" }], details: {} };
+				},
+			});
 		},
-		liveCtx,
+	});
+	const recordTurn = (ctx: TranscriptContext) => {
+		seenSystemPrompts.push(getCurrentSystemPrompt(ctx.messages));
+		const midPatches = ctx.messages
+			.slice(1)
+			.filter(
+				(message) =>
+					message.role === "system" && typeof message.sections?.posthorse === "string",
+			)
+			.map((message) =>
+				message.role === "system" ? (message.sections?.posthorse ?? "") : "",
+			);
+		seenPosthorsePatches.push(midPatches);
+	};
+	h.faux.setResponses([
+		(ctx) => {
+			recordTurn(ctx);
+			return toolTurn(
+				fauxToolCall("switch_to_large", {}),
+				fauxToolCall("new_context", { handoff: "Continue on 200k model." }),
+			);
+		},
+		(ctx) => {
+			recordTurn(ctx);
+			return toolTurn(fauxToolCall("noop_step", {}));
+		},
+		(ctx) => {
+			recordTurn(ctx);
+			return fauxAssistantMessage("Finished on 200k.");
+		},
+	]);
+	await h.session.prompt("Run multi-step reset.");
+	assert.equal(seenSystemPrompts.length, 3);
+	assert.match(
+		requireValue(seenSystemPrompts[0]),
+		/Configured context capacity: 100,000 tokens/u,
 	);
-	assert.match(requireValue(step2LiveOptions.sections.posthorse), /200,000 tokens/u);
-	assert.equal(step2LiveOptions.sections.posthorse, step1Options.sections.posthorse);
+	assert.match(
+		requireValue(seenSystemPrompts[1]),
+		/Configured context capacity: 200,000 tokens/u,
+	);
+	assert.match(
+		requireValue(seenSystemPrompts[2]),
+		/Configured context capacity: 200,000 tokens/u,
+	);
+	assert.doesNotMatch(
+		requireValue(seenSystemPrompts[2]),
+		/Configured context capacity: 100,000 tokens/u,
+	);
+	assert.deepEqual(
+		seenPosthorsePatches[2],
+		[],
+		"step 3 must not emit a mid-conversation revert patch back to 100k",
+	);
 });
 
 await test("R2-053: tool-only hosts skip preview-sections and before_agent_start without reading usage or appending", async () => {
@@ -370,6 +536,46 @@ await test("R2-054: withMemoryEpoch overrides stale collected state when appendE
 	assert.equal(secondB.leading, initial.leading);
 	assert.equal(secondB.current, firstB.current);
 	assert.deepEqual(secondB.updates, [{ entryId: undefined, text: firstB.current }]);
+
+	// Even when the initial budget A append itself was a no-op, an assistant reply still locks A
+	// so switching to B after a rescan keeps leading === A and delivers B as a mid-window update.
+	const unpersistedJournal = session("no-op-session");
+	const unpersistedRecorded: Recorded[] = [];
+	const noopGuidance = createWindowGuidance({
+		appendEntry(type: string, data: unknown) {
+			unpersistedRecorded.push({ type, data });
+		},
+		getAllTools: (): ToolInfo[] => [],
+		getActiveTools: (): string[] => [],
+	});
+	unpersistedJournal.append({
+		type: "message",
+		id: "u1",
+		message: { role: "user", content: "start" },
+	});
+	const lockedA = noopGuidance.plan(unpersistedJournal.ctx, budgetA);
+	assert.equal(unpersistedRecorded.length, 1);
+	unpersistedJournal.append({
+		type: "message",
+		id: "a1",
+		message: { role: "assistant", content: "reply", stopReason: "stop" },
+	});
+	assert.equal(
+		noopGuidance.resolve(unpersistedJournal.ctx, budgetA).locked?.leading,
+		lockedA.leading,
+	);
+	const switchedToB = noopGuidance.plan(unpersistedJournal.ctx, budgetB);
+	assert.equal(unpersistedRecorded.length, 2);
+	assert.equal(switchedToB.leading, lockedA.leading);
+	assert.match(switchedToB.current, /200,000 tokens/u);
+	assert.deepEqual(switchedToB.updates, [{ entryId: undefined, text: switchedToB.current }]);
+	assert.equal(
+		noopGuidance.resolve(unpersistedJournal.ctx, budgetB).locked?.leading,
+		lockedA.leading,
+	);
+	// Repeating plan(B) does not append again.
+	assert.deepEqual(noopGuidance.plan(unpersistedJournal.ctx, budgetB), switchedToB);
+	assert.equal(unpersistedRecorded.length, 2);
 });
 
 await test("R2-055: empty branch_summary entries do not defeat pending guidance deduplication", () => {
@@ -606,6 +812,38 @@ await test("R2-059: carried guidance fallback inserts after compactionSummary wh
 		{ at: 3, text: "guidance B" },
 		{ at: 3, text: "guidance C" },
 	]);
+
+	// Even when projection DOES contain a compactionSummary entry, if an earlier context_with_system
+	// hook edited the compactionSummary text so it no longer matches by content, carried guidance
+	// must still clamp after compactionSummary (index 3), never inside the protected prefix (index 1).
+	const editedSummary = { ...summary, summary: "rewritten recovery record" };
+	const editedMessages = [lead, keptReply, editedSummary, nextUser];
+	const projectionWithUnmatchedSummary = [
+		{ sourceEntry: { type: "compaction", id: "c1" }, messages: [lead, summary] },
+		{ sourceEntry: { type: "message", id: "a1" }, messages: [keptReply] },
+		{ sourceEntry: { type: "message", id: "u2" }, messages: [nextUser] },
+	];
+	const editedPlacement = resolveGuidancePlacement(
+		editedMessages,
+		{
+			sessionManager: {
+				...session().ctx.sessionManager,
+				buildSessionProjection: () => ({
+					entries: projectionWithUnmatchedSummary,
+					messages: editedMessages,
+				}),
+			},
+		},
+		{
+			anchorId: undefined,
+			firstPostAnchorId: "u1",
+			leading: "guidance A",
+			current: "guidance B",
+			updates: [{ entryId: "summarized-switch", text: "guidance B" }],
+		},
+	);
+	assert.equal(editedPlacement.leading, "guidance A");
+	assert.deepEqual(editedPlacement.insertions, [{ at: 3, text: "guidance B" }]);
 });
 
 await test("R2-063: get_context_remaining omits null/non-finite percentages and sanitizes display.usage.percent", async () => {

@@ -71,12 +71,16 @@ type GuidanceTimeline = {
 	readonly hasMessageSinceLastUpdate: boolean;
 	readonly updates: readonly GuidanceUpdate[];
 };
+type PendingMemoryRecord = {
+	readonly afterLeafId: string | null;
+	readonly record: WindowGuidanceRecord;
+};
 type MemoryEpoch = {
 	readonly byBudget: Map<string, string>;
 	tools: GuidanceTools | undefined;
 	leadingText: string | undefined;
 	activeText: string | undefined;
-	readonly pending: WindowGuidanceRecord[];
+	readonly pending: PendingMemoryRecord[];
 };
 type GuidanceEpoch = GuidanceTimeline & {
 	readonly anchorKey: string;
@@ -209,20 +213,73 @@ function emptyTimeline(): GuidanceTimeline {
  * a completed assistant reply follows the initial delivery, later text changes become mid-window
  * updates anchored to their journal entries so the leading system message stays immutable.
  */
+function stepGuidanceEntry(state: GuidanceTimeline, entry: EntryLike): GuidanceTimeline {
+	if (
+		entry.type === "custom" &&
+		entry.customType === WINDOW_GUIDANCE_TYPE &&
+		Check(guidanceRecordSchema, entry.data)
+	) {
+		return applyGuidanceRecord(state, entry.id, entry.data);
+	}
+	return stepNonGuidanceEntry(state, entry);
+}
+function applyPendingList(
+	state: GuidanceTimeline,
+	records: readonly WindowGuidanceRecord[] | undefined,
+): GuidanceTimeline {
+	if (records === undefined) {
+		return state;
+	}
+	let next = state;
+	for (const record of records) {
+		next = applyGuidanceRecord(next, undefined, record);
+	}
+	return next;
+}
+function indexPendingMemory(
+	memory: MemoryEpoch | undefined,
+): Map<string | null, WindowGuidanceRecord[]> | undefined {
+	if (memory === undefined || memory.pending.length === 0) {
+		return undefined;
+	}
+	const byLeaf = new Map<string | null, WindowGuidanceRecord[]>();
+	for (const item of memory.pending) {
+		const bucket = byLeaf.get(item.afterLeafId);
+		if (bucket === undefined) {
+			byLeaf.set(item.afterLeafId, [item.record]);
+		} else {
+			bucket.push(item.record);
+		}
+	}
+	return byLeaf;
+}
+/**
+ * Replay oldest first: the last text per budget wins, the first record fixes epoch tools, and once
+ * a completed assistant reply follows the initial delivery, later text changes become mid-window
+ * updates anchored to their journal entries so the leading system message stays immutable.
+ */
 function collectGuidanceEntries(
 	entries: readonly EntryLike[],
 	base?: GuidanceTimeline,
+	pendingByLeaf?: Map<string | null, WindowGuidanceRecord[]>,
+	anchorLeafId?: string | null,
 ): GuidanceTimeline {
 	let state = base ?? emptyTimeline();
+	if (pendingByLeaf !== undefined) {
+		const initialKey = anchorLeafId ?? null;
+		state = applyPendingList(state, pendingByLeaf.get(initialKey));
+		pendingByLeaf.delete(initialKey);
+	}
 	for (const entry of entries) {
-		if (
-			entry.type === "custom" &&
-			entry.customType === WINDOW_GUIDANCE_TYPE &&
-			Check(guidanceRecordSchema, entry.data)
-		) {
-			state = applyGuidanceRecord(state, entry.id, entry.data);
-		} else {
-			state = stepNonGuidanceEntry(state, entry);
+		state = stepGuidanceEntry(state, entry);
+		if (pendingByLeaf !== undefined && entry.id !== undefined) {
+			state = applyPendingList(state, pendingByLeaf.get(entry.id));
+			pendingByLeaf.delete(entry.id);
+		}
+	}
+	if (pendingByLeaf !== undefined) {
+		for (const records of pendingByLeaf.values()) {
+			state = applyPendingList(state, records);
 		}
 	}
 	return state;
@@ -234,22 +291,18 @@ function withMemoryEpoch(
 	if (memory === undefined) {
 		return collected;
 	}
-	let state = collected;
-	for (const record of memory.pending) {
-		state = applyGuidanceRecord(state, undefined, record);
-	}
-	const merged = new Map(state.byBudget);
+	const merged = new Map(collected.byBudget);
 	for (const [key, text] of memory.byBudget) {
 		if (!merged.has(key)) {
 			merged.set(key, text);
 		}
 	}
 	return {
-		...state,
+		...collected,
 		byBudget: merged,
-		tools: state.tools ?? memory.tools,
-		leadingText: state.leadingText ?? memory.leadingText,
-		activeText: state.activeText ?? memory.activeText,
+		tools: collected.tools ?? memory.tools,
+		leadingText: collected.leadingText ?? memory.leadingText,
+		activeText: collected.activeText ?? memory.activeText,
 	};
 }
 function extendPreviousEpoch(previous: GuidanceEpoch, tail: readonly EntryLike[]): GuidanceEpoch {
@@ -288,12 +341,18 @@ function scanGuidanceEpoch(
 		anchor === undefined
 			? `${identity.sessionId}:root`
 			: `${identity.sessionId}:${anchor.id ?? "boundary"}`;
-	const collected = collectGuidanceEntries(ordered);
+	const memory = memoryByEpoch?.get(anchorKey);
+	const collected = collectGuidanceEntries(
+		ordered,
+		undefined,
+		indexPendingMemory(memory),
+		anchor?.id ?? null,
+	);
 	return {
 		anchorKey,
 		anchorId: anchor?.id,
 		firstPostAnchorId: ordered[0]?.id,
-		...withMemoryEpoch(collected, memoryByEpoch?.get(anchorKey)),
+		...withMemoryEpoch(collected, memory),
 	};
 }
 /**
@@ -321,6 +380,7 @@ function recordMemoryEpoch(
 	anchorKey: string,
 	record: WindowGuidanceRecord,
 	persisted: boolean,
+	afterLeafId: string | null,
 ): void {
 	let byEpoch = memoryByManager.get(manager);
 	if (byEpoch === undefined) {
@@ -342,10 +402,15 @@ function recordMemoryEpoch(
 	memory.tools ??= record.tools;
 	memory.leadingText ??= record.text;
 	memory.activeText = record.text;
-	if (persisted) {
-		memory.pending.length = 0;
-	} else if (memory.pending.at(-1)?.text !== record.text) {
-		memory.pending.push(record);
+	if (!persisted) {
+		const last = memory.pending.at(-1);
+		if (
+			last === undefined ||
+			last.afterLeafId !== afterLeafId ||
+			last.record.text !== record.text
+		) {
+			memory.pending.push({ afterLeafId, record });
+		}
 	}
 }
 /** The journal and tool-registry members guidance borrows; the host's full API satisfies these. */
@@ -398,6 +463,7 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 				epoch.anchorKey,
 				record,
 				persisted,
+				leafBefore,
 			);
 			if (!persisted) {
 				epochs.reset();
@@ -496,20 +562,37 @@ function blankSeparatorAfter(text: string, index: number): number {
 	}
 	return text.startsWith("\n\n", index) ? 2 : 0;
 }
-function isTopLevelSectionEnd(text: string, index: number): boolean {
-	return index === text.length || blankSeparatorAfter(text, index) > 0;
+function trailingNewlineAtEnd(text: string, index: number): number {
+	const rest = text.slice(index);
+	return rest === "\n" || rest === "\r\n" ? rest.length : 0;
 }
-function findSectionClose(text: string, tag: string, from: number, last: boolean): number {
-	const needle = `\n</${tag}>`;
-	let pos = last ? text.lastIndexOf(needle) : text.indexOf(needle, from);
-	while (pos >= from) {
-		const end = pos + needle.length;
-		if (isTopLevelSectionEnd(text, end)) {
-			return end;
-		}
-		pos = last ? text.lastIndexOf(needle, pos - 1) : text.indexOf(needle, pos + 1);
+function isTopLevelSectionEnd(text: string, index: number): boolean {
+	return (
+		index === text.length ||
+		blankSeparatorAfter(text, index) > 0 ||
+		trailingNewlineAtEnd(text, index) > 0
+	);
+}
+function nextLineBreak(
+	text: string,
+	cursor: number,
+): {
+	readonly line: string;
+	readonly lineEnd: number;
+	readonly next: number;
+	readonly hasNewline: boolean;
+} {
+	const nl = text.indexOf("\n", cursor);
+	if (nl === -1) {
+		return {
+			line: text.slice(cursor),
+			lineEnd: text.length,
+			next: text.length,
+			hasNewline: false,
+		};
 	}
-	return -1;
+	const lineEnd = nl > cursor && text[nl - 1] === "\r" ? nl - 1 : nl;
+	return { line: text.slice(cursor, lineEnd), lineEnd, next: nl + 1, hasNewline: true };
 }
 function isClosingFence(line: string, ch: string, minLen: number): boolean {
 	let start = 0;
@@ -525,21 +608,6 @@ function isClosingFence(line: string, ch: string, minLen: number): boolean {
 		}
 	}
 	return true;
-}
-function nextLineBreak(
-	text: string,
-	cursor: number,
-): {
-	readonly line: string;
-	readonly next: number;
-	readonly hasNewline: boolean;
-} {
-	const nl = text.indexOf("\n", cursor);
-	if (nl === -1) {
-		return { line: text.slice(cursor), next: text.length, hasNewline: false };
-	}
-	const lineEnd = nl > cursor && text[nl - 1] === "\r" ? nl - 1 : nl;
-	return { line: text.slice(cursor, lineEnd), next: nl + 1, hasNewline: true };
 }
 function findFenceClose(text: string, marker: string, from: number): number {
 	let cursor = from;
@@ -557,18 +625,51 @@ function findFenceClose(text: string, marker: string, from: number): number {
 	}
 	return -1;
 }
+function findSectionClose(text: string, tag: string, from: number): number {
+	const openLine = `<${tag}>`;
+	const closeLine = `</${tag}>`;
+	let depth = 1;
+	let cursor = from;
+	while (cursor < text.length) {
+		const { line, lineEnd, next, hasNewline } = nextLineBreak(text, cursor);
+		const fence = FENCE_OPEN.exec(line)?.[1];
+		const fenceClose =
+			fence === undefined || !hasNewline ? -1 : findFenceClose(text, fence, next);
+		if (fenceClose !== -1) {
+			cursor = fenceClose;
+			continue;
+		}
+		if (line === openLine) {
+			depth += 1;
+		} else if (line === closeLine) {
+			depth -= 1;
+			if (depth === 0) {
+				if (isTopLevelSectionEnd(text, lineEnd)) {
+					return lineEnd;
+				}
+				depth = 1;
+			}
+		}
+		if (!hasNewline) {
+			break;
+		}
+		cursor = next;
+	}
+	return -1;
+}
 function matchPosthorseBlock(
 	text: string,
 	cursor: number,
 	bodyStart: number,
 	expectedNormalized: string | undefined,
 ): { readonly next: number; readonly match?: TopLevelSectionMatch } | undefined {
-	const closeEnd = findSectionClose(text, "posthorse", bodyStart, false);
+	const closeEnd = findSectionClose(text, "posthorse", bodyStart);
 	if (closeEnd === -1) {
 		return undefined;
 	}
 	const afterSep = blankSeparatorAfter(text, closeEnd);
-	const next = closeEnd + afterSep;
+	const trailingEof = afterSep > 0 ? 0 : trailingNewlineAtEnd(text, closeEnd);
+	const next = closeEnd + afterSep + trailingEof;
 	const section = text.slice(cursor, closeEnd);
 	const matches =
 		expectedNormalized !== undefined
@@ -609,9 +710,12 @@ function findTopLevelPosthorseSection(
 				continue;
 			}
 		} else if (tag !== undefined) {
-			const closeEnd = findSectionClose(text, tag, next, true);
+			const closeEnd = findSectionClose(text, tag, next);
 			if (closeEnd !== -1) {
-				cursor = closeEnd + blankSeparatorAfter(text, closeEnd);
+				cursor =
+					closeEnd +
+					blankSeparatorAfter(text, closeEnd) +
+					trailingNewlineAtEnd(text, closeEnd);
 				continue;
 			}
 		}
@@ -703,38 +807,9 @@ function unsetPreviewSections(value: unknown): Readonly<Record<string, unknown>>
 	const prototype: unknown = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null ? value : undefined;
 }
-function isSystemPromptOptionsLike(value: unknown): value is SystemPromptOptionsLike {
-	if (!isRecord(value)) {
-		return false;
-	}
-	const { forceSystemPrompt, sections } = value;
-	return (
-		(forceSystemPrompt === undefined || typeof forceSystemPrompt === "string") &&
-		(sections === undefined || isRecord(sections))
-	);
-}
-function liveSystemPromptOptions(ctx: ExtensionContext): SystemPromptOptionsLike | undefined {
-	const getter: unknown = Reflect.get(ctx, "getSystemPromptOptions");
-	if (typeof getter !== "function") {
-		return undefined;
-	}
-	const value: unknown = Reflect.apply(getter, ctx, []);
-	return isSystemPromptOptionsLike(value) ? value : undefined;
-}
-function syncLeadingOptions(options: SystemPromptOptionsLike | undefined, leading: string): void {
+function syncLeadingSection(options: SystemPromptOptionsLike | undefined, leading: string): void {
 	if (options !== undefined && options.sections?.posthorse !== leading) {
 		Reflect.set(options, "sections", { ...options.sections, posthorse: leading });
-	}
-}
-function syncLeadingSection(
-	ctx: ExtensionContext,
-	options: SystemPromptOptionsLike | undefined,
-	leading: string,
-): void {
-	syncLeadingOptions(options, leading);
-	const live = liveSystemPromptOptions(ctx);
-	if (live !== undefined && live !== options) {
-		syncLeadingOptions(live, leading);
 	}
 }
 function applyGuidancePlacement(
@@ -877,7 +952,7 @@ export function registerGuidance(
 		}
 		const pruned = pruneReplayedGuidancePatches(event.messages, system, plan);
 		const placement = resolveGuidancePlacement(pruned ?? event.messages, ctx, plan, projection);
-		syncLeadingSection(ctx, activePromptOptions, placement.leading);
+		syncLeadingSection(activePromptOptions, placement.leading);
 		return applyGuidancePlacement(event.messages, head, pruned, placement);
 	});
 }
