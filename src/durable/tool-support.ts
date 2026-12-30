@@ -1,5 +1,5 @@
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
-import { formatCount } from "../core-contracts.ts";
+import { formatCount, isRecord } from "../core-contracts.ts";
 import { codePointBoundary } from "../text-boundaries.ts";
 import type { PageRange } from "../ui/display.ts";
 import type { NoteIndexEntry } from "./types.ts";
@@ -83,11 +83,27 @@ export function buildSnippet(content: string, matchIndex: number, queryLength: n
 	return `${prefix}${content.slice(start, end).replaceAll("\n", " ")}${suffix}`;
 }
 
+export function messageText(content: string | readonly unknown[]): string {
+	if (typeof content === "string") {
+		return content;
+	}
+	return content
+		.flatMap((part) =>
+			isRecord(part) && part.type === "text" && typeof part.text === "string"
+				? [part.text]
+				: [],
+		)
+		.join("\n");
+}
+
 export function compareNoteIndexEntries(left: NoteIndexEntry, right: NoteIndexEntry): number {
 	if (right.updatedAt !== left.updatedAt) {
 		return right.updatedAt - left.updatedAt;
 	}
-	return left.path.localeCompare(right.path);
+	if (left.path < right.path) {
+		return -1;
+	}
+	return left.path > right.path ? 1 : 0;
 }
 
 export function formatBytes(bytes: number): string {

@@ -37,6 +37,7 @@ import {
 	formatDurableToolReference,
 	resolveAgentCompaction,
 	resolveAgentModel,
+	resolveContextWindow,
 	resolveDurableModels,
 	storedProviderSummary,
 	withDefaultCompactionReserve,
@@ -168,7 +169,7 @@ function createResetTool(
 				negotiated,
 				options.compaction,
 			);
-			const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+			const contextWindow = resolveContextWindow(peer, model);
 			const limit = resetHandoffLimit(compaction, contextWindow);
 			if (args.handoff !== undefined && args.handoff.length > limit) {
 				throw new Error(handoffLimitMessage(args.handoff.length, limit));
@@ -215,13 +216,38 @@ function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): vo
 	}
 }
 
+type AssistantBlock = Extract<Message, { role: "assistant" }>["content"][number];
+
+function stripAssistantReplaySignature(block: AssistantBlock): AssistantBlock {
+	switch (block.type) {
+		case "thinking":
+			return { type: "thinking", thinking: block.thinking };
+		case "text":
+			return { type: "text", text: block.text };
+		case "toolCall":
+			return {
+				type: "toolCall",
+				id: block.id,
+				name: block.name,
+				arguments: block.arguments,
+				...(block.namespace === undefined ? {} : { namespace: block.namespace }),
+			};
+	}
+}
+
+function contentOnlyMessage(message: Message): Message {
+	return message.role === "assistant"
+		? { ...message, content: message.content.map(stripAssistantReplaySignature) }
+		: message;
+}
+
 function usageEstimate(primitives: TokenEstimates, model?: Model<Api>) {
 	const replay = primitives.calculateReplayContextTokens;
 	const options = model === undefined ? undefined : { model };
 	const tail: Message[] = [];
 	let head: readonly Message[] = [];
 	let summary: ReturnType<typeof storedProviderSummary>;
-	let estimated: number | undefined;
+	let estimated = 0;
 
 	function include(messages: readonly Message[], canMeasure: boolean): number | undefined {
 		for (const message of messages.toReversed()) {
@@ -240,7 +266,7 @@ function usageEstimate(primitives: TokenEstimates, model?: Model<Api>) {
 				}
 			}
 			if (replay === undefined) {
-				estimated = (estimated ?? 0) + primitives.estimateMessageTokens(message, model);
+				estimated += primitives.estimateMessageTokens(message, model);
 			} else {
 				tail.push(message);
 			}
@@ -250,33 +276,44 @@ function usageEstimate(primitives: TokenEstimates, model?: Model<Api>) {
 
 	function measuredUsage(measured: number, message: Message): number {
 		if (replay === undefined) {
-			return measured + (estimated ?? 0);
+			return measured + estimated;
 		}
 		// Provider usage includes visible output but not its replay signatures.
-		const content = primitives.estimateContentTokens?.(message, model);
-		if (content !== undefined) {
-			tail.push(message);
-		}
-		return measured + replay(tail.reverse(), options) - (content ?? 0);
+		const content =
+			primitives.estimateContentTokens?.(message, model) ??
+			replay([contentOnlyMessage(message)], options);
+		return measured + replay([...tail, message].toReversed(), options) - content;
 	}
 
 	return {
 		add(entry: EntryRecord, edit: ContextEdit | undefined, canMeasure: boolean) {
 			const messages =
 				(edit === undefined ? entry.model : edit.messages)?.map(forEstimate) ?? [];
-			if (replay !== undefined && entry.head !== undefined) {
+			if (entry.head !== undefined) {
 				summary = storedProviderSummary(entry);
-				head = summary?.messages ?? messages;
-				return;
+				if (replay !== undefined) {
+					head = summary?.messages ?? messages;
+					return;
+				}
+				if (summary !== undefined) {
+					for (const message of summary.messages) {
+						estimated += primitives.estimateMessageTokens(message, model);
+					}
+					return;
+				}
 			}
 			if (summary !== undefined && entry.id === summary.boundaryEntry) {
-				tail.push(summary.boundary);
+				if (replay === undefined) {
+					estimated += primitives.estimateMessageTokens(summary.boundary, model);
+				} else {
+					tail.push(summary.boundary);
+				}
 			}
 			return include(messages, canMeasure);
 		},
 		total() {
 			return replay !== undefined && head.length + tail.length > 0
-				? replay([...head, ...tail.reverse()], options)
+				? replay([...head, ...tail.toReversed()], options)
 				: estimated;
 		},
 	};
@@ -300,8 +337,6 @@ export async function activeContextUsage(
 			if (firstKept !== undefined && entry.id < firstKept) {
 				return usage.total();
 			}
-			// Only measurements before a pending edit's target remain valid.
-			const unedited = edits.size === 0;
 			const edit = edits.get(entry.id);
 			edits.delete(entry.id);
 			rememberEdits(entry, edits);
@@ -311,7 +346,7 @@ export async function activeContextUsage(
 				}
 				firstKept = entry.head;
 			}
-			const measured = usage.add(entry, edit, firstKept === undefined && unedited);
+			const measured = usage.add(entry, edit, firstKept === undefined);
 			if (measured !== undefined) {
 				return measured;
 			}
@@ -439,7 +474,7 @@ async function buildContextRemainingLines(
 		negotiated,
 		compactionOption,
 	);
-	const window = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const window = resolveContextWindow(peer, model);
 	const budget = durableBudget(compaction, window);
 	const lines: string[] = [];
 	const { UsageDoc: usageDoc } = primitives;
@@ -662,7 +697,7 @@ async function renderGuidanceSection(
 		options.compaction,
 	);
 	const model = promptModel(input, options.models);
-	const contextWindow = peer.contextBudget?.contextWindow ?? model?.contextWindow;
+	const contextWindow = resolveContextWindow(peer, model);
 	const budget = durableBudget(compaction, contextWindow);
 	const providerSummary =
 		budget.state === "enabled"

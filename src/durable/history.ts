@@ -230,9 +230,11 @@ function extractSearchableEntryText(entry: EntryRecord, historyToolName: string)
 		lines.push(...messageText(message, historyToolName));
 	}
 	for (const edit of entry.edits ?? []) {
-		if (edit.action !== "replace") {
+		if (edit.action === "omit") {
+			lines.push(`[edit omit #${edit.target}]`);
 			continue;
 		}
+		lines.push(`[edit replace #${edit.target}]`);
 		for (const message of edit.messages) {
 			lines.push(...messageText(message, historyToolName));
 		}
