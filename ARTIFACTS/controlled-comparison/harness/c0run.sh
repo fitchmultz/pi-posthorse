@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Usage: c0run.sh LIB ARM REP [c0.py run options]   (model: openai-codex/gpt-6.1-sol unless MODEL is set)
-# c0.py holds the run lock and exits 75 if another process owns it.
+# c0.py holds the run lock. Its exit 75 is an expected skip.
 if (( $# < 3 )); then
   echo "Usage: c0run.sh LIB ARM REP [c0.py run options]" >&2
   exit 2
@@ -38,4 +38,4 @@ child=$!
 status=0
 wait "$child" || status=$?
 child=
-if (( status != 0 )); then exit "$status"; fi
+if (( status != 0 && status != 75 )); then exit "$status"; fi
