@@ -344,13 +344,28 @@ function collectUpdateInsertions(
 			insertions.push({ at: Math.max(minInsertAt, cursor), text: updateText });
 		}
 	}
-	if (carried !== undefined && !carriedInserted) {
-		return [
-			{ at: minInsertAt, text: carried },
-			...insertions.map((item) => ({ at: Math.max(minInsertAt, item.at), text: item.text })),
-		];
+	const resolved =
+		carried !== undefined && !carriedInserted
+			? [
+					{ at: minInsertAt, text: carried },
+					...insertions.map((item) => ({
+						at: Math.max(minInsertAt, item.at),
+						text: item.text,
+					})),
+				]
+			: insertions;
+	return appendUnanchoredCurrent(resolved, minInsertAt, messages.length, plan.current);
+}
+function appendUnanchoredCurrent(
+	insertions: readonly GuidanceInsertion[],
+	minInsertAt: number,
+	messageCount: number,
+	current: string,
+): GuidanceInsertion[] {
+	if (insertions.length === 0 || insertions.at(-1)?.text === current) {
+		return [...insertions];
 	}
-	return insertions;
+	return [...insertions, { at: Math.max(minInsertAt, messageCount), text: current }];
 }
 /**
  * Computes the immutable leading guidance text and anchored mid-conversation section updates.

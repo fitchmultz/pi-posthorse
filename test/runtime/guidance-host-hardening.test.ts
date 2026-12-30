@@ -576,6 +576,96 @@ await test("R2-054: withMemoryEpoch overrides stale collected state when appendE
 	// Repeating plan(B) does not append again.
 	assert.deepEqual(noopGuidance.plan(unpersistedJournal.ctx, budgetB), switchedToB);
 	assert.equal(unpersistedRecorded.length, 2);
+
+	// When A (100k) and B (200k) are persisted and anchored, and a later switch to C (300k)
+	// fails to persist (appendEntry no-op), resolveGuidancePlacement must still deliver C (300k)
+	// after anchored B rather than dropping C and leaving stale 200k active.
+	const mixedJournal = session("mixed-persist");
+	const mixedRecorded: Recorded[] = [];
+	let persistMixed = true;
+	const mixedGuidance = createWindowGuidance({
+		appendEntry(type: string, data: unknown) {
+			mixedRecorded.push({ type, data });
+			if (persistMixed) {
+				mixedJournal.append({
+					type: "custom",
+					id: `e${mixedJournal.entries.length + 1}`,
+					customType: type,
+					data,
+				});
+			}
+		},
+		getAllTools: (): ToolInfo[] => [],
+		getActiveTools: (): string[] => [],
+	});
+	const lead = { role: "system" as const, content: "policy", sections: {}, timestamp: 0 };
+	const u1 = { role: "user" as const, content: "one", timestamp: 1 };
+	const a1 = {
+		role: "assistant" as const,
+		content: [{ type: "text" as const, text: "reply 1" }],
+		api: "faux",
+		provider: "faux",
+		model: "faux-1",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop" as const,
+		timestamp: 2,
+	};
+	const u2 = { role: "user" as const, content: "two", timestamp: 3 };
+	const a2 = { ...a1, content: [{ type: "text" as const, text: "reply 2" }], timestamp: 4 };
+	const u3 = { role: "user" as const, content: "three", timestamp: 5 };
+
+	mixedJournal.append({ type: "message", id: "u1", message: u1 });
+	const planA = mixedGuidance.plan(mixedJournal.ctx, host(100_000));
+	mixedJournal.append({ type: "message", id: "a1", message: a1 });
+	mixedJournal.append({ type: "message", id: "u2", message: u2 });
+	const planB = mixedGuidance.plan(mixedJournal.ctx, host(200_000));
+	const anchoredBId = requireValue(planB.updates[0]?.entryId);
+	mixedJournal.append({ type: "message", id: "a2", message: a2 });
+	mixedJournal.append({ type: "message", id: "u3", message: u3 });
+
+	persistMixed = false;
+	const planC = mixedGuidance.plan(mixedJournal.ctx, host(300_000));
+	assert.equal(planC.leading, planA.leading);
+	assert.match(planC.current, /300,000 tokens/u);
+	assert.equal(planC.updates.length, 2);
+	assert.equal(planC.updates[0]?.entryId, anchoredBId);
+	assert.equal(planC.updates[1]?.entryId, undefined);
+
+	const placedMessages = [lead, u1, a1, u2, a2, u3];
+	const mixedProjection = [
+		{ sourceEntry: { type: "message", id: "s0" }, messages: [lead] },
+		{ sourceEntry: { type: "message", id: "u1" }, messages: [u1] },
+		{ sourceEntry: { type: "message", id: "a1" }, messages: [a1] },
+		{ sourceEntry: { type: "message", id: "u2" }, messages: [u2] },
+		{ sourceEntry: { type: "custom", id: anchoredBId }, messages: [] },
+		{ sourceEntry: { type: "message", id: "a2" }, messages: [a2] },
+		{ sourceEntry: { type: "message", id: "u3" }, messages: [u3] },
+	];
+	const placementC = resolveGuidancePlacement(
+		placedMessages,
+		{
+			sessionManager: {
+				...mixedJournal.ctx.sessionManager,
+				buildSessionProjection: () => ({
+					entries: mixedProjection,
+					messages: placedMessages,
+				}),
+			},
+		},
+		planC,
+	);
+	assert.equal(placementC.leading, planA.leading);
+	assert.deepEqual(placementC.insertions, [
+		{ at: 4, text: planB.current },
+		{ at: placedMessages.length, text: planC.current },
+	]);
 });
 
 await test("R2-055: empty branch_summary entries do not defeat pending guidance deduplication", () => {
