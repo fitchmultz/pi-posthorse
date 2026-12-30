@@ -53,7 +53,35 @@ status=0
   echo "batch $list_arg started $(date -u +%FT%TZ) with $parallel side by side"
   if [[ -s "$jobs_file" ]]; then
     xargs -0 -P "$parallel" -n 1 python3 -c '
-import os, re, sys
+import os, sys
+
+def _quotes_balanced(s: str) -> bool:
+    quote = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if quote == "\x27":
+            if c == "\x27":
+                quote = ""
+            i += 1
+        elif quote == "\"":
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == "\"":
+                quote = ""
+                i += 1
+            else:
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c in ("\"", "\x27"):
+                quote = c
+                i += 1
+            else:
+                i += 1
+    return quote == ""
 
 def split_manifest_line(line: str) -> list[str]:
     args: list[str] = []
@@ -109,7 +137,7 @@ def split_manifest_line(line: str) -> list[str]:
             literal_apostrophe = mid_word and (
                 end == -1
                 or not any(c.isspace() for c in inner)
-                or re.search(r"\s--[A-Za-z]", inner) is not None
+                or not _quotes_balanced(line[end + 1 :])
             )
             if literal_apostrophe or end == -1:
                 buf.append(ch)

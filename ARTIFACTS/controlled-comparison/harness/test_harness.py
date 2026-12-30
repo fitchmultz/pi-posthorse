@@ -538,6 +538,7 @@ class HarnessTests(unittest.TestCase):
                 "lib12 A 11 --label O'Brien --thinking='high'   \n"
                 "lib13 B 12 --label prefix'joined 'suffix   \n"
                 "lib14 A 13 --label prefix'joined - value'suffix   \n"
+                "lib15 B 14 --label trial'with --thinking high's   \n"
             )
             ok = subprocess.run(
                 ["bash", str(batch), "jobs.txt", "1"],
@@ -565,6 +566,7 @@ class HarnessTests(unittest.TestCase):
                     "lib12|A|11|--label|O'Brien|--thinking=high|",
                     "lib13|B|12|--label|prefixjoined suffix|",
                     "lib14|A|13|--label|prefixjoined - valuesuffix|",
+                    "lib15|B|14|--label|trialwith --thinking highs|",
                 ],
             )
             log_text = (root / "logs" / "c0batch.log").read_text()
@@ -758,6 +760,48 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(
                 stop_labels.read_text(), "run\tstop\tlabel\nlib-A-r0\t0\tdone\n"
             )
+
+            # SIGKILL of report.sh while its background generator subshell is still running must NOT pin the flock!
+            orig_c0table = (hdir / "c0table.py").read_text()
+            gen_pid_file = root / "gen.pid"
+            (hdir / "c0table.py").write_text(
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(gen_pid_file)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
+            orphan_pid: int | None = None
+            try:
+                with subprocess.Popen(
+                    ["bash", str(report), "model-x", "A"],
+                    cwd=root,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as killed_pub:
+                    deadline = time.monotonic() + 10.0
+                    while not gen_pid_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(gen_pid_file.exists())
+                    orphan_pid = int(gen_pid_file.read_text().strip())
+                    killed_pub.kill()
+                    killed_pub.wait()
+                # Restore c0table.py while the orphaned generator from the killed run is STILL alive.
+                (hdir / "c0table.py").write_text(orig_c0table)
+                os.kill(orphan_pid, 0)
+                res_unblocked = subprocess.run(
+                    ["bash", str(report), "model-x", "A"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(res_unblocked.returncode, 0, res_unblocked.stderr)
+            finally:
+                (hdir / "c0table.py").write_text(orig_c0table)
+                if orphan_pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(orphan_pid, signal.SIGKILL)
 
             # SIGKILL of a process holding the kernel flock immediately releases the lock for the next publisher.
             lock_file = root / "results" / ".report-model-x.lock"

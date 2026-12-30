@@ -136,7 +136,7 @@ fi
   else
     python3 "$here/c0endcond.py" "c0runs/$tag" --lines > "$out/end-condition.txt"
   fi
-) &
+) 9>&- &
 child=$!
 status=0
 wait "$child" || status=$?
