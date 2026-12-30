@@ -27,7 +27,7 @@ export function verifyNodeVersion(version: string): void {
 }
 
 function npmIdentity(): string {
-	const cli = process.env.npm_execpath;
+	const cli = process.env["npm_execpath"];
 	if (cli === undefined || cli === "") {
 		throw new Error(
 			"Toolchain policy: npm provenance is missing; invoke acceptance with npm run verify.",
@@ -43,13 +43,13 @@ function npmIdentity(): string {
 		throw new Error(`Toolchain policy: cannot resolve the invoking npm package from ${cli}.`);
 	}
 	const actual = readObject(file);
-	if (actual.name !== "npm" || typeof actual.version !== "string") {
+	if (actual["name"] !== "npm" || typeof actual["version"] !== "string") {
 		throw new Error(`Toolchain policy: ${file} is not an identifiable npm installation.`);
 	}
-	return `npm@${actual.version}`;
+	return `npm@${actual["version"]}`;
 }
 export function verifyToolchain(root: string, nodeVersion = process.versions.node): void {
-	const expected = readObject(resolve(root, "package.json")).packageManager;
+	const expected = readObject(resolve(root, "package.json"))["packageManager"];
 	if (typeof expected !== "string") {
 		throw new Error(
 			"Toolchain policy: package.json packageManager must declare the repository's npm version.",

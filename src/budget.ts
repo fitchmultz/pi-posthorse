@@ -12,17 +12,15 @@ import {
 	type ContextUsage,
 	type GuidanceToolAvailability,
 	type GuidanceTools,
-	type GuidanceUpdates,
 	type MessageLike,
-	type PolicyContext,
-	type PolicyReader,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { GuidanceUpdates, PolicyContext, PolicyReader } from "./contracts.ts";
 import { tokenEstimates } from "./host.ts";
 import { guidanceUpdateMessage, wrapGuidanceSection } from "./guidance-placement.ts";
 import { journalMedia, textOf } from "./message-text.ts";
 
-export type { GuidanceToolAvailability, GuidanceTools } from "./contracts.ts";
-export type { BudgetState } from "./contracts.ts";
+export type { GuidanceToolAvailability, GuidanceTools } from "./core-contracts.ts";
+export type { BudgetState } from "./core-contracts.ts";
 
 const TOP_LEVEL_SECTION_OPEN = /^<([a-z][a-z0-9_-]*)>$/u;
 const FENCE_OPEN = /^ {0,3}(`{3,})(?=[^`]*$)|^ {0,3}(~{3,})/u;

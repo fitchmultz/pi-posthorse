@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from cc import kill_process_group, now
+from cc import kill_process_group, now, sandbox_argv
 from table import Record, is_record, parse_record
 
 QUIET_SECONDS = 5  # a finished job or child reaches the session within about a second; this is the margin
@@ -42,8 +42,8 @@ class Session:
 
 def alive(pattern: str) -> bool:
     return (
-        subprocess.run(
-            ["pgrep", "-f", pattern], capture_output=True, check=False
+        subprocess.run(  # noqa: S603 -- fixed pgrep -f; -- keeps the escaped pattern an operand
+            ["pgrep", "-f", "--", pattern], capture_output=True, check=False
         ).returncode
         == 0
     )
@@ -115,8 +115,8 @@ def invocation(
     mode exits), timed_out, turns_ended (times the agent ended a turn), waited_seconds (idle time spent
     waiting for background work), dialogs_dismissed.
     """
-    process = subprocess.Popen(
-        command,
+    process = subprocess.Popen(  # noqa: S603 -- the harness builds the argv and sandbox_argv requires bwrap
+        sandbox_argv(command),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=err,

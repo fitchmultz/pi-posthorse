@@ -124,9 +124,9 @@ export function pairToolResults(
 function isStoredMedia(part: unknown): part is DeferredPayload {
 	return (
 		isRecord(part) &&
-		part.data === undefined &&
-		part.source === undefined &&
-		typeof part.blobRef === "string"
+		part["data"] === undefined &&
+		part["source"] === undefined &&
+		typeof part["blobRef"] === "string"
 	);
 }
 
@@ -154,14 +154,14 @@ type ResolvedPolicy = {
 function isPolicy(value: unknown): value is ResolvedPolicy {
 	return (
 		isRecord(value) &&
-		typeof value.enabled === "boolean" &&
-		typeof value.reserveTokens === "number" &&
-		Number.isFinite(value.reserveTokens) &&
-		value.reserveTokens >= 0 &&
-		(value.providerSummary === "off" ||
-			value.providerSummary === "auto" ||
-			value.providerSummary === "prefix" ||
-			value.providerSummary === "window")
+		typeof value["enabled"] === "boolean" &&
+		typeof value["reserveTokens"] === "number" &&
+		Number.isFinite(value["reserveTokens"]) &&
+		value["reserveTokens"] >= 0 &&
+		(value["providerSummary"] === "off" ||
+			value["providerSummary"] === "auto" ||
+			value["providerSummary"] === "prefix" ||
+			value["providerSummary"] === "window")
 	);
 }
 
@@ -178,7 +178,7 @@ export function hostCompactionPolicy(
 	}
 	const raw: unknown = Reflect.get(holder, "policy");
 	const policy =
-		isRecord(raw) && raw.providerSummary === undefined
+		isRecord(raw) && raw["providerSummary"] === undefined
 			? { ...raw, providerSummary: "off" }
 			: raw;
 	if (!isPolicy(policy)) {
@@ -520,11 +520,12 @@ export function hostContextPrimitives(
 function isDeclaration(value: unknown): value is SystemMessage {
 	return (
 		isRecord(value) &&
-		value.role === "system" &&
-		typeof value.timestamp === "number" &&
-		(typeof value.content === "string" ||
-			unknownArray(value.content)?.every(
-				(part) => isRecord(part) && part.type === "text" && typeof part.text === "string",
+		value["role"] === "system" &&
+		typeof value["timestamp"] === "number" &&
+		(typeof value["content"] === "string" ||
+			unknownArray(value["content"])?.every(
+				(part) =>
+					isRecord(part) && part["type"] === "text" && typeof part["text"] === "string",
 			) === true)
 	);
 }
@@ -536,8 +537,8 @@ export type ProviderSummaryRequest =
 export function isProviderSummaryRequest(value: unknown): value is ProviderSummaryRequest {
 	return (
 		isRecord(value) &&
-		((value.provider === "anthropic" && value.mode === "prefix") ||
-			(value.provider === "openai-responses" && value.mode === "window"))
+		((value["provider"] === "anthropic" && value["mode"] === "prefix") ||
+			(value["provider"] === "openai-responses" && value["mode"] === "window"))
 	);
 }
 
@@ -563,35 +564,36 @@ function optionalNumber(value: unknown): boolean {
 }
 
 function isSummaryPayload(value: unknown, mode: SummaryPayload["scope"]): value is SummaryPayload {
-	if (!isRecord(value) || !isRecord(value.block)) {
+	if (!isRecord(value) || !isRecord(value["block"])) {
 		return false;
 	}
-	const content = mode === "prefix" ? value.block.content : value.block.encrypted_content;
+	const content =
+		mode === "prefix" ? value["block"]["content"] : value["block"]["encrypted_content"];
 	return (
-		value.scope === mode &&
-		typeof value.provider === "string" &&
-		typeof value.api === "string" &&
-		typeof value.model === "string" &&
-		value.block.type === "compaction" &&
+		value["scope"] === mode &&
+		typeof value["provider"] === "string" &&
+		typeof value["api"] === "string" &&
+		typeof value["model"] === "string" &&
+		value["block"]["type"] === "compaction" &&
 		typeof content === "string" &&
 		content.length > 0 &&
-		(value.cacheIdentity === undefined || typeof value.cacheIdentity === "string") &&
-		optionalNumber(value.outputTokens) &&
-		optionalNumber(value.timestamp)
+		(value["cacheIdentity"] === undefined || typeof value["cacheIdentity"] === "string") &&
+		optionalNumber(value["outputTokens"]) &&
+		optionalNumber(value["timestamp"])
 	);
 }
 
 function summaryBlock(entry: unknown) {
-	if (!isRecord(entry) || entry.kind !== "pi.compaction" || !isRecord(entry.data)) {
+	if (!isRecord(entry) || entry["kind"] !== "pi.compaction" || !isRecord(entry["data"])) {
 		return;
 	}
-	const blocks = unknownArray(entry.data.providerSummary);
+	const blocks = unknownArray(entry["data"]["providerSummary"]);
 	const block = blocks?.length === 1 ? blocks[0] : undefined;
 	if (
 		!isJsonObject(block) ||
-		block.type !== "providerSummary" ||
-		typeof block.boundaryEntry !== "number" ||
-		!Number.isSafeInteger(block.boundaryEntry)
+		block["type"] !== "providerSummary" ||
+		typeof block["boundaryEntry"] !== "number" ||
+		!Number.isSafeInteger(block["boundaryEntry"])
 	) {
 		return;
 	}
@@ -639,8 +641,8 @@ export function storedProviderSummary(entry: EntryRecord):
 	} as const;
 	const boundaryEntry = mode === "window" ? block.boundaryEntry : undefined;
 	const content =
-		mode === "prefix" && typeof payload.block.content === "string"
-			? payload.block.content
+		mode === "prefix" && typeof payload.block["content"] === "string"
+			? payload.block["content"]
 			: undefined;
 	return { mode, messages: [firstMessage, ...rest], boundary, boundaryEntry, content };
 }

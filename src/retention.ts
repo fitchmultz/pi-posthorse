@@ -15,8 +15,8 @@ import {
 	automaticHandoffCap,
 	type EntryLike,
 	type MessageLike,
-	type PolicyContext,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import type { RecoveryEvidenceCollector } from "./host.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 import {

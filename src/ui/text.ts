@@ -1,6 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
-import { isRecord } from "../contracts.ts";
+import { isRecord } from "../core-contracts.ts";
 import { graphemes } from "../message-text.ts";
 
 export type OutputColor =
@@ -136,8 +136,8 @@ export function textOf(content: unknown): string {
 	}
 	return content
 		.flatMap((part: unknown) => {
-			return isRecord(part) && part.type === "text" && typeof part.text === "string"
-				? [part.text]
+			return isRecord(part) && part["type"] === "text" && typeof part["text"] === "string"
+				? [part["text"]]
 				: [];
 		})
 		.join("\n");

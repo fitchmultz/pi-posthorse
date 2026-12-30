@@ -86,8 +86,8 @@ function clipOutcomeLine(line: string, maxChars: number): string {
 function resultText(content: readonly unknown[]): string {
 	return content
 		.flatMap((part) =>
-			isRecord(part) && part.type === "text" && typeof part.text === "string"
-				? [part.text]
+			isRecord(part) && part["type"] === "text" && typeof part["text"] === "string"
+				? [part["text"]]
 				: [],
 		)
 		.join("\n")
@@ -160,20 +160,20 @@ function recordTouch(
 }
 
 function parseNestedCallArgs(entry: Readonly<Record<string, unknown>>): unknown {
-	if (entry.arguments !== undefined) {
-		return entry.arguments;
+	if (entry["arguments"] !== undefined) {
+		return entry["arguments"];
 	}
-	if (typeof entry.args === "string") {
-		if (entry.args.trim() === "") {
+	if (typeof entry["args"] === "string") {
+		if (entry["args"].trim() === "") {
 			return undefined;
 		}
 		try {
-			return JSON.parse(entry.args);
+			return JSON.parse(entry["args"]);
 		} catch {
 			return undefined;
 		}
 	}
-	return isRecord(entry.args) ? entry.args : undefined;
+	return isRecord(entry["args"]) ? entry["args"] : undefined;
 }
 
 function recordNestedFileTouches(
@@ -181,7 +181,7 @@ function recordNestedFileTouches(
 	files: Map<string, FileTouch>,
 	clock: { next: number },
 ): void {
-	const nestedCalls = isRecord(details) ? unknownArray(details.calls) : undefined;
+	const nestedCalls = isRecord(details) ? unknownArray(details["calls"]) : undefined;
 	if (nestedCalls === undefined) {
 		return;
 	}
@@ -190,19 +190,19 @@ function recordNestedFileTouches(
 			continue;
 		}
 		if (
-			entry.status === "error" ||
-			entry.status === "cancelled" ||
-			entry.status === "running" ||
-			typeof entry.error === "string"
+			entry["status"] === "error" ||
+			entry["status"] === "cancelled" ||
+			entry["status"] === "running" ||
+			typeof entry["error"] === "string"
 		) {
 			continue;
 		}
-		const tool = bareToolName(optionalString(entry.name));
+		const tool = bareToolName(optionalString(entry["name"]));
 		if (!FILE_TOOLS.has(tool)) {
 			continue;
 		}
-		const subjectPath = isRecord(entry.subject)
-			? optionalString(entry.subject.path)
+		const subjectPath = isRecord(entry["subject"])
+			? optionalString(entry["subject"]["path"])
 			: undefined;
 		if (subjectPath !== undefined && subjectPath !== "") {
 			recordTouch(files, subjectPath, tool !== "read", clock.next++);
@@ -210,7 +210,7 @@ function recordNestedFileTouches(
 		}
 		for (const op of verifiedNoteOperations(tool, parseNestedCallArgs(entry), {
 			isError: false,
-			details: entry.details,
+			details: entry["details"],
 		})) {
 			recordTouch(files, op.path, op.action !== "read", clock.next++);
 		}
@@ -308,7 +308,7 @@ function collectNestedErrors(
 	candidates: OutcomeCandidate[],
 	clock: { next: number },
 ): number {
-	const nestedCalls = isRecord(details) ? unknownArray(details.calls) : undefined;
+	const nestedCalls = isRecord(details) ? unknownArray(details["calls"]) : undefined;
 	if (nestedCalls === undefined) {
 		return 0;
 	}
@@ -317,13 +317,13 @@ function collectNestedErrors(
 		if (!isRecord(entry)) {
 			continue;
 		}
-		const errorText = optionalString(entry.error);
-		if (entry.status !== "error" && errorText === undefined) {
+		const errorText = optionalString(entry["error"]);
+		if (entry["status"] !== "error" && errorText === undefined) {
 			continue;
 		}
 		errors += 1;
-		const name = optionalString(entry.name) ?? "tool";
-		const target = callTargetHint(parseNestedCallArgs(entry), entry.subject);
+		const name = optionalString(entry["name"]) ?? "tool";
+		const target = callTargetHint(parseNestedCallArgs(entry), entry["subject"]);
 		const summary =
 			errorText !== undefined && errorText.trim() !== ""
 				? clipInline(errorText, MAX_EXCERPT_CHARS)

@@ -22,7 +22,11 @@
 		"exactOptionalPropertyTypes": true,
 		"noUncheckedSideEffectImports": true,
 		"forceConsistentCasingInFileNames": true,
-		"noCheck": false
+		"noCheck": false,
+		"noPropertyAccessFromIndexSignature": true,
+		"allowUnusedLabels": false,
+		"allowUnreachableCode": false,
+		"isolatedDeclarations": false
 	},
 	"include": [
 		"index.ts",
@@ -31,6 +35,9 @@
 		"roam/**/*.tsx",
 		"src/**/*.ts",
 		"test/**/*.ts",
+		"test/**/*.tsx",
+		"test/**/*.mts",
+		"test/**/*.cts",
 		"test/**/*.mjs",
 		"scripts/**/*.mjs",
 		"scripts/**/*.ts"

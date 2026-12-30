@@ -74,12 +74,13 @@ function validHistory(history: unknown): history is PosthorsePeerHistoryCapabili
 	}
 	if (
 		!isRecord(history) ||
-		(history.owner !== "host" && history.owner !== "roam-context") ||
-		(history.codeModeNamespace !== undefined && !nonEmptyString(history.codeModeNamespace))
+		(history["owner"] !== "host" && history["owner"] !== "roam-context") ||
+		(history["codeModeNamespace"] !== undefined &&
+			!nonEmptyString(history["codeModeNamespace"]))
 	) {
 		return false;
 	}
-	const toolNames = unknownArray(history.toolNames);
+	const toolNames = unknownArray(history["toolNames"]);
 	if (toolNames === undefined || toolNames.length === 0) {
 		return false;
 	}
@@ -95,8 +96,8 @@ function validNotes(notes: unknown): notes is PosthorsePeerNotesCapability | und
 	return (
 		notes === undefined ||
 		(isRecord(notes) &&
-			(notes.owner === "host" || notes.owner === "posthorse-docs") &&
-			(notes.toolName === undefined || nonEmptyString(notes.toolName)))
+			(notes["owner"] === "host" || notes["owner"] === "posthorse-docs") &&
+			(notes["toolName"] === undefined || nonEmptyString(notes["toolName"])))
 	);
 }
 
@@ -104,10 +105,10 @@ function validHandoff(handoff: unknown): handoff is PosthorsePeerHandoffCapabili
 	return (
 		handoff === undefined ||
 		(isRecord(handoff) &&
-			(handoff.owner === "host" || handoff.owner === "roam-context") &&
-			nonEmptyString(handoff.toolName) &&
-			(handoff.mode === "direct" || handoff.mode === "codemode") &&
-			(handoff.respectsSwitch === undefined || handoff.respectsSwitch === true))
+			(handoff["owner"] === "host" || handoff["owner"] === "roam-context") &&
+			nonEmptyString(handoff["toolName"]) &&
+			(handoff["mode"] === "direct" || handoff["mode"] === "codemode") &&
+			(handoff["respectsSwitch"] === undefined || handoff["respectsSwitch"] === true))
 	);
 }
 
@@ -115,13 +116,13 @@ function validCompaction(value: unknown): boolean {
 	return (
 		value === undefined ||
 		(isRecord(value) &&
-			(value.mode === undefined ||
-				value.mode === "automatic" ||
-				value.mode === "all" ||
-				value.mode === "off") &&
-			(value.providerSummary === undefined ||
-				value.providerSummary === "persist-block" ||
-				value.providerSummary === "unsupported"))
+			(value["mode"] === undefined ||
+				value["mode"] === "automatic" ||
+				value["mode"] === "all" ||
+				value["mode"] === "off") &&
+			(value["providerSummary"] === undefined ||
+				value["providerSummary"] === "persist-block" ||
+				value["providerSummary"] === "unsupported"))
 	);
 }
 
@@ -178,7 +179,7 @@ function hasActiveToolNameCollision(
 export function assertSupportedPeerProtocol(
 	peer: unknown,
 ): asserts peer is PosthorsePeerCapabilitiesV1 {
-	if (!isRecord(peer) || peer.protocol !== POSTHORSE_PEER_PROTOCOL) {
+	if (!isRecord(peer) || peer["protocol"] !== POSTHORSE_PEER_PROTOCOL) {
 		throw new Error(
 			`Unsupported Posthorse peer protocol. Expected ${POSTHORSE_PEER_PROTOCOL}.`,
 		);
@@ -188,18 +189,18 @@ export function assertSupportedPeerProtocol(
 		throw new Error("Unsupported Posthorse peer hostKind.");
 	}
 	if (
-		!validHistory(peer.history) ||
-		!validNotes(peer.notes) ||
-		!validHandoff(peer.handoff) ||
-		!validCompaction(peer.compaction) ||
-		!validBudget(peer.contextBudget) ||
+		!validHistory(peer["history"]) ||
+		!validNotes(peer["notes"]) ||
+		!validHandoff(peer["handoff"]) ||
+		!validCompaction(peer["compaction"]) ||
+		!validBudget(peer["contextBudget"]) ||
 		(toolHostOnly !== undefined && typeof toolHostOnly !== "boolean") ||
 		(sectionKey !== undefined && !nonEmptyString(sectionKey))
 	) {
 		throw new Error("Invalid Posthorse peer capabilities.");
 	}
 	const toolHost = toolHostOnly === true || hostKind === "coding-agent-tool-host";
-	if (hasActiveToolNameCollision(toolHost, peer.notes, peer.history, peer.handoff)) {
+	if (hasActiveToolNameCollision(toolHost, peer["notes"], peer["history"], peer["handoff"])) {
 		throw new Error("Invalid Posthorse peer capabilities.");
 	}
 }

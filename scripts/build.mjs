@@ -50,24 +50,24 @@ function parseExportEntry(root, exportKey, target) {
 		return;
 	}
 	const unsupported = distTargets.find((entry) => entry.path !== "import");
-	if (!isRecord(target) || unsupported !== undefined || typeof target.import !== "string") {
+	if (!isRecord(target) || unsupported !== undefined || typeof target["import"] !== "string") {
 		const detail =
 			unsupported === undefined
 				? "must declare an object with types and import entries"
 				: `uses unsupported dist export condition ${unsupported.path === "" ? "(string)" : unsupported.path} (${unsupported.target}); only top-level import is built`;
 		throw new Error(`Export ${exportKey} ${detail}`);
 	}
-	const match = /^\.\/dist\/([^/]+)\.js$/u.exec(target.import);
+	const match = /^\.\/dist\/([^/]+)\.js$/u.exec(target["import"]);
 	const entryName = match?.[1];
 	if (entryName === undefined) {
 		throw new Error(
-			`Export ${exportKey} (${target.import}) uses unsupported dist entry path; expected ./dist/<name>.js`,
+			`Export ${exportKey} (${target["import"]}) uses unsupported dist entry path; expected ./dist/<name>.js`,
 		);
 	}
-	const sourceEntry = target.types;
+	const sourceEntry = target["types"];
 	if (typeof sourceEntry !== "string" || !sourceEntry.startsWith("./")) {
 		throw new Error(
-			`Export ${exportKey} (${target.import}) must declare a local types source entry`,
+			`Export ${exportKey} (${target["import"]}) must declare a local types source entry`,
 		);
 	}
 	if (!existsSync(join(root, sourceEntry))) {
@@ -83,14 +83,14 @@ function parseExportEntry(root, exportKey, target) {
 function readExportEntries(root) {
 	/** @type {unknown} */
 	const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-	if (!isRecord(manifest) || !isRecord(manifest.exports)) {
+	if (!isRecord(manifest) || !isRecord(manifest["exports"])) {
 		throw new Error("package.json must declare exports for the build");
 	}
 	/** @type {Record<string, string>} */
 	const entryPoints = {};
 	/** @type {string[]} */
 	const expectedOutputs = [];
-	for (const [exportKey, target] of Object.entries(manifest.exports)) {
+	for (const [exportKey, target] of Object.entries(manifest["exports"])) {
 		const parsed = parseExportEntry(root, exportKey, target);
 		if (parsed === undefined) {
 			continue;

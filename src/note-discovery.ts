@@ -3,7 +3,7 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesStat } from "./bounded-cache.ts";
-import { MAX_NOTE_BYTES, MAX_PAGE_CHARS, presentText, type EntryLike } from "./contracts.ts";
+import { MAX_NOTE_BYTES, MAX_PAGE_CHARS, presentText, type EntryLike } from "./core-contracts.ts";
 import { ignoreMissingPath, isBinary, isHiddenNoteName } from "./files.ts";
 import { excerptAround } from "./message-text.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";

@@ -13,6 +13,8 @@ import { dirname, relative, resolve } from "node:path";
 export interface SourceComment {
 	readonly text: string;
 	readonly line: number;
+	readonly standalone: boolean;
+	readonly nextLine: string;
 }
 export interface SourcePolicy {
 	readonly file: string;
@@ -30,6 +32,7 @@ const required = [
 	"noFallthroughCasesInSwitch",
 	"noImplicitOverride",
 	"noUncheckedIndexedAccess",
+	"noPropertyAccessFromIndexSignature",
 	"exactOptionalPropertyTypes",
 	"noUncheckedSideEffectImports",
 	"forceConsistentCasingInFileNames",
@@ -68,6 +71,15 @@ function compilerProblems(project: Project, source: SourceFile): readonly string
 	if (effectiveModuleResolution !== ModuleResolutionKind.NodeNext) {
 		problems.push("moduleResolution must be NodeNext");
 	}
+	for (const name of [
+		"allowUnusedLabels",
+		"allowUnreachableCode",
+		"isolatedDeclarations",
+	] as const) {
+		if (options[name] !== false) {
+			problems.push(`${name} must be false`);
+		}
+	}
 	if (options.noCheck === true) {
 		problems.push("noCheck must be false");
 	}
@@ -85,10 +97,16 @@ function parsedComments(file: string, source: SourceFile): readonly SourceCommen
 			`Could not parse ${file}: ${parsed.errors.map((error) => error.message).join("; ")}`,
 		);
 	}
-	return parsed.comments.map((comment) => ({
-		text: source.text.slice(comment.start, comment.end),
-		line: source.getLineAndCharacterOfPosition(comment.start).line,
-	}));
+	const lines = source.text.split(/\r\n|[\n\r\u2028\u2029]/u);
+	return parsed.comments.map((comment) => {
+		const { line, character } = source.getLineAndCharacterOfPosition(comment.start);
+		return {
+			text: source.text.slice(comment.start, comment.end),
+			line,
+			standalone: lines[line]?.slice(0, character).trim() === "",
+			nextLine: lines[line + 1]?.trimStart() ?? "",
+		};
+	});
 }
 
 function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy {

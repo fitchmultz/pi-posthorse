@@ -1,23 +1,41 @@
-import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
 import { posix, relative, resolve } from "node:path";
 import { sourcePolicies } from "./quality-source.ts";
 import { inspectSuppressions } from "./quality-directives.ts";
 import { resolvedLint, settingsProblems, testProfileFiles } from "./quality-settings.ts";
 
-/** Exclude Git internals, dependencies and the generated root bundle. */
-function inventory(root: string, dir = ""): string[] {
+/** Disposable policy probes also run outside Git. */
+function filesystemInventory(root: string, dir = ""): string[] {
 	return readdirSync(resolve(root, dir), { withFileTypes: true }).flatMap((entry) => {
 		if (
 			entry.name === ".git" ||
 			entry.name === "node_modules" ||
+			entry.name === ".ruff_cache" ||
 			(dir === "" && entry.name === "dist")
 		) {
 			return [];
 		}
 		const file = dir === "" ? entry.name : `${dir}/${entry.name}`;
-		return entry.isDirectory() ? inventory(root, file) : [file];
+		return entry.isDirectory() ? filesystemInventory(root, file) : [file];
 	});
+}
+
+function inventory(root: string): readonly string[] {
+	const worktree = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+		cwd: root,
+		encoding: "utf8",
+	});
+	if (worktree.status !== 0 || worktree.stdout.trim() !== "true") {
+		return filesystemInventory(root);
+	}
+	return execFileSync(
+		"git",
+		["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"],
+		{ cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+	)
+		.split("\0")
+		.filter((file) => file !== "" && existsSync(resolve(root, file)));
 }
 
 export function checkPolicy(root: string): readonly string[] {

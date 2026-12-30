@@ -15,7 +15,7 @@ import {
 	EMPTY_HANDOFF,
 	RETAINED_MARKER_PREFIX,
 	posthorseDetails,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { observeSessionStart } from "../../src/host.ts";
 import { loadFixture, record, requireValue, stringValue } from "../harness.ts";
 
@@ -88,13 +88,13 @@ async function commandFixture(
 	}
 	async function draft(): Promise<CompactionResult> {
 		const result = record(await prepare(requireValue(compactions.at(-1)?.customInstructions)));
-		const value = record(result.compaction);
+		const value = record(result["compaction"]);
 		assert.equal("providerSummary" in value, false);
 		return {
-			summary: stringValue(value.summary),
-			firstKeptEntryId: stringValue(value.firstKeptEntryId),
+			summary: stringValue(value["summary"]),
+			firstKeptEntryId: stringValue(value["firstKeptEntryId"]),
 			tokensBefore: 30_000,
-			details: value.details,
+			details: value["details"],
 		};
 	}
 	return {
@@ -505,7 +505,7 @@ await test("/rollover is local with zero retention and automatic compaction disa
 	f.seed();
 	const running = f.run("rollover");
 	const value = await f.draft();
-	assert.equal(record(f.manager.getEntry(value.firstKeptEntryId)).customType, BOUNDARY_TYPE);
+	assert.equal(record(f.manager.getEntry(value.firstKeptEntryId))["customType"], BOUNDARY_TYPE);
 	assert.ok(value.summary.startsWith(AUTO_HANDOFF_PREFIX));
 	assert.ok(!value.summary.includes(RETAINED_MARKER_PREFIX));
 	f.complete(value);

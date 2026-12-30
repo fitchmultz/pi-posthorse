@@ -454,7 +454,7 @@ await test("mixed search/list/read outputs and no-match results share one reserv
 			const text = results.map((result) =>
 				result.status === "fulfilled"
 					? toolText(result.value)
-					: stringValue(record(result.reason).message),
+					: stringValue(record(result.reason)["message"]),
 			);
 			assert.ok(
 				results.every((result) => result.status === "fulfilled"),
@@ -981,7 +981,7 @@ await test("notes, history, and new_context tool schemas disallow unknown extra 
 	] as const;
 	for (const { name, valid, invalid } of cases) {
 		const schema = requireValue(byName.get(name)?.parameters, `${name} schema`);
-		assert.equal(record(schema).additionalProperties, false, `${name} additionalProperties`);
+		assert.equal(record(schema)["additionalProperties"], false, `${name} additionalProperties`);
 		assert.equal(Check(schema, valid), true, `${name} accepts valid input`);
 		assert.equal(Check(schema, invalid), false, `${name} rejects extra properties`);
 	}

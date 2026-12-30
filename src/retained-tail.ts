@@ -1,4 +1,9 @@
-import { isRecord, type EntryLike, type MessageLike, type ProjectedEntry } from "./contracts.ts";
+import {
+	isRecord,
+	type EntryLike,
+	type MessageLike,
+	type ProjectedEntry,
+} from "./core-contracts.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
 import {
 	sessionBranchMetadata,
@@ -539,10 +544,10 @@ const IMAGE_DIMENSIONS =
 function isRewrittenImage(part: unknown): boolean {
 	return (
 		isRecord(part) &&
-		(part.type === "image" ||
-			(part.type === "text" &&
-				typeof part.text === "string" &&
-				IMAGE_OMISSIONS.has(part.text)))
+		(part["type"] === "image" ||
+			(part["type"] === "text" &&
+				typeof part["text"] === "string" &&
+				IMAGE_OMISSIONS.has(part["text"])))
 	);
 }
 
@@ -556,9 +561,9 @@ function mediaContentIdentity(content: readonly unknown[]): string {
 			if (
 				hasImage &&
 				isRecord(part) &&
-				part.type === "text" &&
-				typeof part.text === "string" &&
-				IMAGE_DIMENSIONS.test(part.text)
+				part["type"] === "text" &&
+				typeof part["text"] === "string" &&
+				IMAGE_DIMENSIONS.test(part["text"])
 			) {
 				return [];
 			}

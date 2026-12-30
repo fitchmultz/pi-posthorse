@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { test } from "node:test";
 import { readObject, resolvedLint, settingsProblems } from "../../scripts/quality-settings.ts";
-import { isRecord, type EntryLike, type ProjectedEntry } from "../../src/contracts.ts";
+import { isRecord, type EntryLike, type ProjectedEntry } from "../../src/core-contracts.ts";
 import { isAbsoluteToolPath, resolveGuardedToolPath } from "../../src/note-guards.ts";
 import { shortKey } from "../../src/message-text.ts";
 import {
@@ -36,12 +36,12 @@ import { fixture, repository } from "../quality-support.ts";
 await test("package manifests omit os allowlists so Windows and other Node platforms install without EBADPLATFORM", () => {
 	const pkg = readObject(join(repository, "package.json"));
 	const lock = readObject(join(repository, "package-lock.json"));
-	const packages = lock.packages;
+	const packages = lock["packages"];
 	assert.ok(isRecord(packages), "expected packages map in package-lock.json");
 	const rootLock = packages[""];
 	assert.ok(isRecord(rootLock), "expected root package entry in package-lock.json");
-	assert.equal(pkg.os, undefined);
-	assert.equal(rootLock.os, undefined);
+	assert.equal(pkg["os"], undefined);
+	assert.equal(rootLock["os"], undefined);
 });
 
 await test("noteRelative normalizes Windows backslashes to forward slashes and rejects Windows absolute or drive-relative paths", () => {

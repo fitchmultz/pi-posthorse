@@ -4,7 +4,7 @@ import {
 	unknownArray,
 	type MessageLike,
 	type ProjectedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import type { ProjectionCache, SessionContext } from "./epoch-cache.ts";
 import { sessionProjection, type BorrowedMessage } from "./host.ts";
 import { messagesHeldByProviderSummary } from "./provider-summary.ts";
@@ -112,12 +112,12 @@ export function pruneReplayedGuidancePatches(
 		if (message?.role !== "system" || message === leading) {
 			continue;
 		}
-		if (!replaysGuidance(message.sections?.posthorse, plan)) {
+		if (!replaysGuidance(message.sections?.["posthorse"], plan)) {
 			continue;
 		}
 		edited ??= messages.slice();
 		const sections = { ...message.sections };
-		delete sections.posthorse;
+		delete sections["posthorse"];
 		const patch = { ...message, sections };
 		if (hasSystemPatch(patch)) {
 			edited[index] = patch;
@@ -140,7 +140,7 @@ function nonPosthorseSections(message: MessageLike): readonly [string, unknown][
 		.sort(([left], [right]) => left.localeCompare(right));
 }
 function hasPosthorseSection(message: MessageLike): boolean {
-	return isRecord(message.sections) && message.sections.posthorse !== undefined;
+	return isRecord(message.sections) && message.sections["posthorse"] !== undefined;
 }
 function sameSerialized(left: unknown, right: unknown): boolean {
 	return left === right || safeJsonStringify(left) === safeJsonStringify(right);

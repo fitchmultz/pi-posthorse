@@ -9,7 +9,7 @@ import {
 	type EntryLike,
 	type MessageLike,
 	type ToolCallLike,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { backgroundCodemodeCalls, nestedResultCalls, toolCalls } from "./message-text.ts";
 import { isCoreFileTool, legacyCorePath, replayTarget } from "./core-tool-paths.ts";
 import { bareToolName, noteOperationKind, verifiedNoteOperations } from "./note-tool-effects.ts";
@@ -147,8 +147,8 @@ function leadingResultLine(message: MessageLike): string {
 		return leadingLine(message.content);
 	}
 	for (const part of unknownArray(message.content) ?? []) {
-		if (isRecord(part) && part.type === "text") {
-			const text = optionalString(part.text);
+		if (isRecord(part) && part["type"] === "text") {
+			const text = optionalString(part["text"]);
 			if (text !== undefined && text !== "") {
 				return leadingLine(text);
 			}
@@ -255,8 +255,8 @@ type ResultTarget = {
 function liveReference(header: string): ResultTarget | undefined {
 	const raw = leadingReceipt(header, LIVE_REFERENCE);
 	const target = raw === undefined ? undefined : parsedArgs(raw);
-	const scope = presentText(target?.scope);
-	const path = presentText(target?.path);
+	const scope = presentText(target?.["scope"]);
+	const path = presentText(target?.["path"]);
 	if (scope === undefined || !absoluteSlashPath(toPosixSlashes(scope)) || path === undefined) {
 		return undefined;
 	}
@@ -284,7 +284,7 @@ function notesResultTarget(
 		return liveReference(text);
 	}
 	for (const [prefix, kind] of receipts) {
-		if (args.op === "read" && kind !== "read") {
+		if (args["op"] === "read" && kind !== "read") {
 			continue;
 		}
 		const rawPath = leadingReceipt(text, prefix);
@@ -297,9 +297,10 @@ function notesResultTarget(
 
 function nonContentResult(args: Readonly<Record<string, unknown>>, details: unknown): boolean {
 	return (
-		args.op === "list" ||
-		args.op === "search" ||
-		(isRecord(details) && (details.kind === "notes-list" || details.kind === "notes-search"))
+		args["op"] === "list" ||
+		args["op"] === "search" ||
+		(isRecord(details) &&
+			(details["kind"] === "notes-list" || details["kind"] === "notes-search"))
 	);
 }
 
@@ -351,7 +352,7 @@ function inferDirFromCall(
 	res: ToolResultInfo,
 ): string | undefined {
 	const parsed = notesResultTarget(callArgs, res.header, res.details);
-	const rawCallPath = optionalString(callArgs.path);
+	const rawCallPath = optionalString(callArgs["path"]);
 	const callPath = rawCallPath === undefined ? "" : normalizeRelPath(rawCallPath);
 	return parsed === undefined || parsed.reference !== undefined || callPath === ""
 		? undefined
@@ -380,7 +381,7 @@ function learnNotesDirs(
 		if (
 			info.isError ||
 			!info.notesTool ||
-			presentText(args.scope) !== undefined ||
+			presentText(args["scope"]) !== undefined ||
 			(caller !== undefined && !actualNotesTool(caller.name, caller.namespace))
 		) {
 			continue;
@@ -430,13 +431,13 @@ function fileToolTouches(
 }
 
 function notesCallKind(args: Readonly<Record<string, unknown>>): ContentTouchKind | undefined {
-	if (args.op === "write") {
-		return args.content === "" ? "clear" : "full-write";
+	if (args["op"] === "write") {
+		return args["content"] === "" ? "clear" : "full-write";
 	}
-	if (args.op === "append") {
+	if (args["op"] === "append") {
 		return "partial-write";
 	}
-	return args.op === "read" ? "read" : undefined;
+	return args["op"] === "read" ? "read" : undefined;
 }
 
 function preferredNotePath(
@@ -475,11 +476,11 @@ function skipNoteInference(
 ): boolean {
 	// Pi records nested arguments without receipts. Only a recorded effect can
 	// distinguish a keyed mutation from a successful replay in that case.
-	if (text === undefined && args.idempotencyKey !== undefined) {
-		return args.op === "write" || args.op === "append";
+	if (text === undefined && args["idempotencyKey"] !== undefined) {
+		return args["op"] === "write" || args["op"] === "append";
 	}
 	return (
-		(isRecord(details) && details.replayed === true) ||
+		(isRecord(details) && details["replayed"] === true) ||
 		(text?.startsWith("No note at ") === true && text.endsWith("; nothing to clear."))
 	);
 }
@@ -488,8 +489,8 @@ function notesCallTarget(
 	args: Readonly<Record<string, unknown>>,
 	dirs: ReadonlySet<string>,
 ): NoteTarget | undefined {
-	const path = optionalString(args.path);
-	const scope = presentText(args.scope);
+	const path = optionalString(args["path"]);
+	const scope = presentText(args["scope"]);
 	return resolveNoteTarget(
 		scope !== undefined && path !== undefined ? `${scope}/${path}` : path,
 		dirs,
@@ -536,17 +537,19 @@ function parsedArgs(value: unknown): Readonly<Record<string, unknown>> | undefin
 export function nestedArgs(
 	raw: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
-	if (raw.executionArguments !== undefined && raw.executionArguments !== null) {
-		return parsedArgs(raw.executionArguments) ?? {};
+	if (raw["executionArguments"] !== undefined && raw["executionArguments"] !== null) {
+		return parsedArgs(raw["executionArguments"]) ?? {};
 	}
-	return parsedArgs(raw.arguments) ?? parsedArgs(raw.args) ?? parsedArgs(raw.input) ?? {};
+	return (
+		parsedArgs(raw["arguments"]) ?? parsedArgs(raw["args"]) ?? parsedArgs(raw["input"]) ?? {}
+	);
 }
 
 export function nestedCallFailed(raw: Readonly<Record<string, unknown>>): boolean {
 	return (
-		raw.isError === true ||
-		(raw.status !== undefined && raw.status !== "ok") ||
-		(typeof raw.error === "string" && raw.error !== "")
+		raw["isError"] === true ||
+		(raw["status"] !== undefined && raw["status"] !== "ok") ||
+		(typeof raw["error"] === "string" && raw["error"] !== "")
 	);
 }
 
@@ -555,24 +558,24 @@ function touchesFromNested(
 	context: TouchContext,
 ): NoteTouch[] {
 	return (calls ?? []).flatMap((raw) => {
-		if (!isRecord(raw) || raw.namespace !== undefined || nestedCallFailed(raw)) {
+		if (!isRecord(raw) || raw["namespace"] !== undefined || nestedCallFailed(raw)) {
 			return [];
 		}
-		const rawName = optionalString(raw.name) ?? optionalString(raw.toolName);
+		const rawName = optionalString(raw["name"]) ?? optionalString(raw["toolName"]);
 		const name = bareToolName(rawName);
 		const args = nestedArgs(raw);
-		if (name === "notes" && !actualNotesTool(rawName, raw.namespace)) {
+		if (name === "notes" && !actualNotesTool(rawName, raw["namespace"])) {
 			return [];
 		}
-		const touches = actualNotesTool(rawName, raw.namespace)
-			? notesToolTouches(args, optionalString(raw.result), raw.details, context)
+		const touches = actualNotesTool(rawName, raw["namespace"])
+			? notesToolTouches(args, optionalString(raw["result"]), raw["details"], context)
 			: fileToolTouches(
 					name,
 					args,
 					{
-						details: raw.details ?? raw.result,
+						details: raw["details"] ?? raw["result"],
 						isError: false,
-						callId: optionalString(raw.id),
+						callId: optionalString(raw["id"]),
 					},
 					context,
 				);
@@ -582,7 +585,7 @@ function touchesFromNested(
 					touch.kind === "read" || touch.kind === "clear" ? touch.kind : "observed-write",
 				inRetained: false,
 				receiptId: context.sourceId,
-				toolCallId: optionalString(raw.id),
+				toolCallId: optionalString(raw["id"]),
 			} satisfies Pick<NoteTouch, "kind" | "inRetained" | "receiptId" | "toolCallId">),
 		);
 	});
@@ -712,7 +715,7 @@ export function collectTouches(
 		if (entry.type === "message" && msg !== undefined) {
 			touches.push(...touchesFromToolResult(msg, callers, context));
 		} else if (entry.type === "custom_message" && isRecord(entry.details)) {
-			const runId = optionalString(entry.details.runId) ?? "";
+			const runId = optionalString(entry.details["runId"]) ?? "";
 			if (callers.get(runId)?.namespace === undefined) {
 				touches.push(...touchesFromNested(backgroundCodemodeCalls(entry), context));
 			}

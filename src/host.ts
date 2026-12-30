@@ -20,7 +20,7 @@ import {
 	type MessageLike,
 	type ProjectedEntry,
 	type ReplyBlock,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { journalMedia } from "./message-text.ts";
 
 type Model = ExtensionContext["model"];
@@ -57,7 +57,7 @@ type TokenHost = {
 function isTokenHost(host: unknown): host is TokenHost {
 	return (
 		isRecord(host) &&
-		typeof host.estimateTokens === "function" &&
+		typeof host["estimateTokens"] === "function" &&
 		["estimateContentTokens", "computeEntryTokenWeights", "findPendingTurnStart"].every(
 			(key) => host[key] === undefined || typeof host[key] === "function",
 		)
@@ -148,7 +148,7 @@ const toolHosts = new WeakSet<object>();
 const sessionStartAgentDirs = new WeakMap<object, string>();
 
 function sessionManager(ctx: unknown): object | undefined {
-	return isRecord(ctx) && isRecord(ctx.sessionManager) ? ctx.sessionManager : undefined;
+	return isRecord(ctx) && isRecord(ctx["sessionManager"]) ? ctx["sessionManager"] : undefined;
 }
 export function observeSessionStart(event: unknown, ctx: unknown): void {
 	const manager = sessionManager(ctx);
@@ -173,7 +173,7 @@ export function isToolOnlyHost(ctx: unknown): boolean {
 }
 /** A tool host can use project-local storage without authorizing any agent directory. */
 export function availableAgentDir(ctx?: unknown): string | null {
-	const direct = isRecord(ctx) ? presentText(ctx.agentDir) : undefined;
+	const direct = isRecord(ctx) ? presentText(ctx["agentDir"]) : undefined;
 	if (direct !== undefined) {
 		return direct;
 	}
@@ -209,7 +209,7 @@ type BlobHost = {
 	) => unknown;
 };
 function hasBlobReader(host: unknown): host is BlobHost {
-	return isRecord(host) && typeof host.readJournalImageBlob === "function";
+	return isRecord(host) && typeof host["readJournalImageBlob"] === "function";
 }
 /** Only the loaded host knows the blob store layout and integrity checks. Never open the journal. */
 export function journalImageReader(
@@ -333,17 +333,21 @@ function parseExecutionCwdReply(result: unknown): string {
 	if (!isRecord(result)) {
 		throw new Error(INVALID_EXECUTION_CWD);
 	}
-	if (result.error !== undefined) {
+	if (result["error"] !== undefined) {
 		throw new Error(
-			typeof result.error === "string" && result.error !== ""
-				? result.error
+			typeof result["error"] === "string" && result["error"] !== ""
+				? result["error"]
 				: INVALID_EXECUTION_CWD,
 		);
 	}
-	if (typeof result.cwd !== "string" || !isAbsolute(result.cwd) || result.cwd.includes("\0")) {
+	if (
+		typeof result["cwd"] !== "string" ||
+		!isAbsolute(result["cwd"]) ||
+		result["cwd"].includes("\0")
+	) {
 		throw new Error(INVALID_EXECUTION_CWD);
 	}
-	return result.cwd;
+	return result["cwd"];
 }
 export function queryExecutionCwd(
 	events: EventHost | undefined,

@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import { isRecord, optionalString, type EntryLike, type ProjectedEntry } from "./contracts.ts";
+import { isRecord, optionalString, type EntryLike, type ProjectedEntry } from "./core-contracts.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import {
@@ -69,7 +69,7 @@ function receiptKey(entry: EntryLike): string | undefined {
 		return entry.message.toolCallId;
 	}
 	return entry.type === "custom_message" && isRecord(entry.details)
-		? optionalString(entry.details.runId)
+		? optionalString(entry.details["runId"])
 		: undefined;
 }
 function effectReceipts(branch: readonly EntryLike[]): ReadonlyMap<string, EntryLike> {

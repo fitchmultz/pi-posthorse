@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import type { EntryLike, PolicyContext } from "../../src/contracts.ts";
+import type { PolicyContext } from "../../src/contracts.ts";
+import type { EntryLike } from "../../src/core-contracts.ts";
 import {
 	SUPPRESSED_REMINDER_TYPE,
 	createReminderLookup,

@@ -1,6 +1,6 @@
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
-import { formatCount, isRecord } from "../contracts.ts";
+import { formatCount, isRecord } from "../core-contracts.ts";
 import {
 	displayOf,
 	displaySummary,
@@ -35,31 +35,36 @@ const titles: Readonly<Record<ToolName, string>> = {
 const COMPACT_ROWS = 6;
 
 function callTarget(name: ToolName, args: Readonly<Record<string, unknown>>): string {
-	if (args.op === "search") {
-		return ` · “${argument(args.query, "query")}”`;
+	if (args["op"] === "search") {
+		return ` · “${argument(args["query"], "query")}”`;
 	}
 	if (name === "notes") {
 		if (
-			args.op === "list" &&
-			(args.path === undefined ||
-				(typeof args.path === "string" && args.path.trim().length === 0))
+			args["op"] === "list" &&
+			(args["path"] === undefined ||
+				(typeof args["path"] === "string" && args["path"].trim().length === 0))
 		) {
 			return "";
 		}
-		return ` · ${argument(args.path, "path")}`;
+		return ` · ${argument(args["path"], "path")}`;
 	}
-	return name === "history" && args.op === "read" ? ` · ${argument(args.id, "id")}` : "";
+	return name === "history" && args["op"] === "read" ? ` · ${argument(args["id"], "id")}` : "";
 }
 
 function notesScopeDetail(name: ToolName, args: Readonly<Record<string, unknown>>): string {
-	if (name !== "notes" || (args.op !== "read" && args.op !== "list" && args.op !== "search")) {
+	if (
+		name !== "notes" ||
+		(args["op"] !== "read" && args["op"] !== "list" && args["op"] !== "search")
+	) {
 		return "";
 	}
-	if (args.scope === undefined || args.scope === null) {
+	if (args["scope"] === undefined || args["scope"] === null) {
 		return "";
 	}
 	const scope =
-		typeof args.scope === "string" ? clean(args.scope).trim() : argument(args.scope, "scope");
+		typeof args["scope"] === "string"
+			? clean(args["scope"]).trim()
+			: argument(args["scope"], "scope");
 	return scope.length > 0 ? `Scope: ${scope}` : "";
 }
 
@@ -75,8 +80,8 @@ function validCountArg(key: string, value: unknown): value is number {
 
 function callDetails(name: ToolName, args: Readonly<Record<string, unknown>>): string {
 	const scope =
-		name === "history" && args.op === "search"
-			? `Scope: ${args.all === true ? "all project sessions" : "current branch"}`
+		name === "history" && args["op"] === "search"
+			? `Scope: ${args["all"] === true ? "all project sessions" : "current branch"}`
 			: notesScopeDetail(name, args);
 	const labels: readonly (readonly [string, string])[] = [
 		["offset", "Offset"],
@@ -144,7 +149,7 @@ function callComponent(
 ): Component {
 	let action = "";
 	if (name === "notes" || name === "history") {
-		action = ` · ${argument(args.op, "op")}`;
+		action = ` · ${argument(args["op"], "op")}`;
 	} else if (name === "new_context") {
 		action = " · request";
 	}
@@ -175,15 +180,15 @@ interface ResultFacts {
 function submittedText(facts: ResultFacts): string {
 	const { name, args } = facts;
 	if (name === "new_context") {
-		const handoff = typeof args.handoff === "string" ? args.handoff.trim() : "";
+		const handoff = typeof args["handoff"] === "string" ? args["handoff"].trim() : "";
 		return handoff.length > 0 ? `Handoff supplied:\n${handoff}` : "No handoff supplied";
 	}
 	if (
 		name === "notes" &&
-		(args.op === "write" || args.op === "append") &&
-		typeof args.content === "string"
+		(args["op"] === "write" || args["op"] === "append") &&
+		typeof args["content"] === "string"
 	) {
-		return `Submitted content:\n${args.content.length > 0 ? args.content : "(empty)"}`;
+		return `Submitted content:\n${args["content"].length > 0 ? args["content"] : "(empty)"}`;
 	}
 	return "";
 }
@@ -230,7 +235,7 @@ function resultBody(facts: ResultFacts): string {
 		return facts.isError ? "No error details returned." : "Running…";
 	}
 	const note = display?.kind === "note-read" ? display : undefined;
-	if (note !== undefined || (facts.name === "notes" && facts.args.op === "read")) {
+	if (note !== undefined || (facts.name === "notes" && facts.args["op"] === "read")) {
 		return fullNoteRead(raw, note);
 	}
 	return raw.trim().length > 0 ? raw : "No text returned.";
@@ -255,7 +260,7 @@ function previewBody(
 		return body;
 	}
 	const prefix =
-		facts.args.op === "read"
+		facts.args["op"] === "read"
 			? /^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\] (?:(?:\[[^\]\n]+\] )?\[chars \d+-\d+ of \d+\] )?/u
 			: /^[^\n]*?\[window [^\]\n]+\] \[[^\]\n]+\] (?:(?:\[[^\]\n]+\] )?\[chars \d+-\d+ of \d+\] )?/gmu;
 	return body.replace(prefix, "");
@@ -496,8 +501,9 @@ export function toolCards(
 					isPartial,
 					expanded,
 					imageCount: Array.isArray(content)
-						? content.filter((part: unknown) => isRecord(part) && part.type === "image")
-								.length
+						? content.filter(
+								(part: unknown) => isRecord(part) && part["type"] === "image",
+							).length
 						: 0,
 					showImages: context.showImages,
 					expandHint: context.keyHint("app.tools.expand", "to expand"),

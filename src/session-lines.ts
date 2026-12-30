@@ -1,6 +1,6 @@
 import { open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
-import { isRecord, optionalString, type EntryLike, type MessageLike } from "./contracts.ts";
+import { isRecord, optionalString, type EntryLike, type MessageLike } from "./core-contracts.ts";
 import { lfChunks } from "./files.ts";
 
 export function withoutJournalBom(line: string, start: number): string {
@@ -39,21 +39,21 @@ function messageFrom(value: unknown): MessageLike | undefined {
 		return undefined;
 	}
 	return {
-		role: optionalString(value.role),
-		stopReason: optionalString(value.stopReason),
-		errorMessage: optionalString(value.errorMessage),
-		content: value.content,
-		sections: value.sections,
-		summary: optionalString(value.summary),
-		toolName: optionalString(value.toolName),
-		namespace: optionalString(value.namespace),
-		toolCallId: optionalString(value.toolCallId),
-		details: value.details,
-		nestedCalls: value.nestedCalls,
-		isError: value.isError === true,
-		command: optionalString(value.command),
-		output: optionalString(value.output),
-		excludeFromContext: value.excludeFromContext === true,
+		role: optionalString(value["role"]),
+		stopReason: optionalString(value["stopReason"]),
+		errorMessage: optionalString(value["errorMessage"]),
+		content: value["content"],
+		sections: value["sections"],
+		summary: optionalString(value["summary"]),
+		toolName: optionalString(value["toolName"]),
+		namespace: optionalString(value["namespace"]),
+		toolCallId: optionalString(value["toolCallId"]),
+		details: value["details"],
+		nestedCalls: value["nestedCalls"],
+		isError: value["isError"] === true,
+		command: optionalString(value["command"]),
+		output: optionalString(value["output"]),
+		excludeFromContext: value["excludeFromContext"] === true,
 	};
 }
 export function parseSessionLine(line: string): EntryLike | undefined {
@@ -62,31 +62,31 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		if (!isRecord(value)) {
 			return undefined;
 		}
-		const replacement = isRecord(value.replacement)
-			? { content: value.replacement.content }
+		const replacement = isRecord(value["replacement"])
+			? { content: value["replacement"]["content"] }
 			: undefined;
-		const type = optionalString(value.type);
+		const type = optionalString(value["type"]);
 		return {
 			type,
-			id: optionalString(value.id),
-			parentId: value.parentId === null ? null : optionalString(value.parentId),
-			timestamp: optionalString(value.timestamp),
-			message: messageFrom(value.message),
-			summary: optionalString(value.summary),
-			customType: optionalString(value.customType),
-			content: value.content,
-			details: value.details,
-			data: value.data,
-			cwd: optionalString(value.cwd),
-			parentSession: optionalString(value.parentSession),
-			display: value.display === true,
-			firstKeptEntryId: optionalString(value.firstKeptEntryId),
+			id: optionalString(value["id"]),
+			parentId: value["parentId"] === null ? null : optionalString(value["parentId"]),
+			timestamp: optionalString(value["timestamp"]),
+			message: messageFrom(value["message"]),
+			summary: optionalString(value["summary"]),
+			customType: optionalString(value["customType"]),
+			content: value["content"],
+			details: value["details"],
+			data: value["data"],
+			cwd: optionalString(value["cwd"]),
+			parentSession: optionalString(value["parentSession"]),
+			display: value["display"] === true,
+			firstKeptEntryId: optionalString(value["firstKeptEntryId"]),
 			providerSummary:
 				type === "compaction" || type === "branch_summary"
-					? value.providerSummary
+					? value["providerSummary"]
 					: undefined,
-			targetId: optionalString(value.targetId),
-			replacement: value.replacement === null ? null : replacement,
+			targetId: optionalString(value["targetId"]),
+			replacement: value["replacement"] === null ? null : replacement,
 		};
 	} catch {
 		return undefined;

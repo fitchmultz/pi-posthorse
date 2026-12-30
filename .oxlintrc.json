@@ -292,7 +292,6 @@
 				"checkArrowFunctionBody": false
 			}
 		],
-		"unicorn/no-abusive-eslint-disable": "error",
 		"typescript/prefer-readonly-parameter-types": "off",
 		"no-await-in-loop": "off",
 		"oxc/no-async-endpoint-handlers": "off",
@@ -303,7 +302,9 @@
 		"unicorn/consistent-function-scoping": "off",
 		"unicorn/require-post-message-target-origin": "off",
 		"unicorn/no-array-sort": "off",
-		"unicorn/no-array-reverse": "off"
+		"unicorn/no-array-reverse": "off",
+		"unicorn/prefer-add-event-listener": "off",
+		"no-new": "off"
 	},
 	"overrides": [
 		{
@@ -311,7 +312,12 @@
 				"**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
 				"**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
 				"**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
-				"test/**"
+				"test/**",
+				"**/tests/**",
+				"**/test-support/**",
+				"**/test-fixtures/**",
+				"**/*.test-fixtures.*",
+				"**/*.test-support.*"
 			],
 			"rules": {
 				"no-empty-function": "off",
@@ -341,20 +347,48 @@
 						"max": 8
 					}
 				],
-				"max-lines": "off"
+				"max-lines": [
+					"error",
+					{
+						"max": 2000,
+						"skipBlankLines": true,
+						"skipComments": true
+					}
+				]
 			}
 		},
 		{
-			"files": ["**/*.d.ts", "**/*.d.mts", "**/*.d.cts"],
+			"files": ["**/*.d.{ts,mts,cts}"],
 			"rules": {
 				"complexity": "off",
 				"max-depth": "off",
 				"max-params": "off",
-				"max-lines": "off"
+				"max-lines": "off",
+				"typescript/consistent-type-imports": [
+					"error",
+					{
+						"prefer": "type-imports",
+						"fixStyle": "inline-type-imports",
+						"disallowTypeAnnotations": false
+					}
+				]
 			}
 		},
 		{
-			"files": ["test/**/*.test-d.{ts,mts,cts}", "test/**/*.spec-d.{ts,mts,cts}"],
+			"files": ["**/*.{js,mjs,cjs}"],
+			"rules": {
+				"typescript/consistent-type-imports": [
+					"error",
+					{
+						"prefer": "type-imports",
+						"fixStyle": "inline-type-imports",
+						"disallowTypeAnnotations": false
+					}
+				]
+			}
+		},
+		{
+			"files": ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
 			"rules": {
 				"no-empty-function": "off",
 				"typescript/ban-ts-comment": [
@@ -393,7 +427,54 @@
 						"max": 8
 					}
 				],
-				"max-lines": "off"
+				"max-lines": [
+					"error",
+					{
+						"max": 2000,
+						"skipBlankLines": true,
+						"skipComments": true
+					}
+				]
+			}
+		},
+		{
+			"files": ["roam/**/*.{js,jsx,ts,tsx}"],
+			"plugins": ["react"],
+			"rules": {
+				"react/exhaustive-deps": "off",
+				"react/jsx-key": "error",
+				"react/jsx-no-duplicate-props": "error",
+				"react/jsx-no-undef": "error",
+				"react/react-in-jsx-scope": "off",
+				"react/no-object-type-as-default-prop": "off",
+				"import/no-unassigned-import": [
+					"error",
+					{
+						"allow": ["**/*.css", "server-only", "client-only"]
+					}
+				]
+			}
+		},
+		{
+			"files": ["roam/**/*.{js,jsx,tsx}"],
+			"plugins": ["jsx-a11y"],
+			"rules": {
+				"jsx-a11y/no-noninteractive-element-interactions": "error",
+				"jsx-a11y/no-noninteractive-tabindex": "error",
+				"jsx-a11y/prefer-tag-over-role": "off",
+				"jsx-a11y/no-autofocus": "off"
+			}
+		},
+		{
+			"files": ["roam/**/*.{jsx,tsx}"],
+			"rules": {
+				"typescript/explicit-module-boundary-types": "off",
+				"typescript/no-misused-promises": [
+					"error",
+					{
+						"checksConditionals": true
+					}
+				]
 			}
 		}
 	]

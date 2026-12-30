@@ -7,7 +7,7 @@ import {
 	posthorseDetails,
 	type EntryLike,
 	type ProjectedEntry,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { parseReplyBlock } from "../../src/host.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
 

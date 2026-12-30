@@ -7,7 +7,7 @@ import {
 	type Text,
 } from "@earendil-works/pi-tui";
 import { PREVIEW_ROWS, caret, clean, hint, leadingRows, textBlock, textOf } from "./src/ui/text.ts";
-import { REMINDER_TYPE } from "./src/contracts.ts";
+import { REMINDER_TYPE } from "./src/core-contracts.ts";
 
 export type { PosthorseDisplay } from "./src/ui/display.ts";
 export { toolCards } from "./src/ui/cards.ts";

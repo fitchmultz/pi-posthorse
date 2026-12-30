@@ -46,7 +46,7 @@ function project(rows: readonly Record<string, unknown>[]) {
 		.map((row, index) =>
 			JSON.stringify({
 				...row,
-				parentId: rows[index - 1]?.id ?? null,
+				parentId: rows[index - 1]?.["id"] ?? null,
 				timestamp: "2026-12-25T10:00:00Z",
 			}),
 		)
@@ -66,9 +66,9 @@ function assistant(usage: Readonly<Record<string, unknown>>) {
 			...reply.usage,
 			...usage,
 			totalTokens:
-				Number(usage.input ?? 0) +
-				Number(usage.cacheRead ?? 0) +
-				Number(usage.cacheWrite ?? 0),
+				Number(usage["input"] ?? 0) +
+				Number(usage["cacheRead"] ?? 0) +
+				Number(usage["cacheWrite"] ?? 0),
 		},
 	};
 }

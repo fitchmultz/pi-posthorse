@@ -7,10 +7,10 @@ import {
 	isReminderType,
 	presentText,
 	type EntryLike,
-	type PolicyContext,
 	type ProjectedEntry,
 	type ReminderFingerprint,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { contextStart, isWindow } from "./boundary.ts";
 import {
 	createEpochCache,
@@ -85,16 +85,16 @@ export function endsBeforeJournalAssistant(
 }
 
 function reminderWindowMatches(details: unknown, windowId: string): boolean {
-	return isRecord(details) && details.windowId === windowId;
+	return isRecord(details) && details["windowId"] === windowId;
 }
 function reminderMatches(details: unknown, fingerprint: ReminderFingerprint): boolean {
 	if (!isRecord(details)) {
 		return false;
 	}
 	return (
-		details.windowId === fingerprint.windowId &&
-		details.contextWindow === fingerprint.contextWindow &&
-		details.reserveTokens === fingerprint.reserveTokens
+		details["windowId"] === fingerprint.windowId &&
+		details["contextWindow"] === fingerprint.contextWindow &&
+		details["reserveTokens"] === fingerprint.reserveTokens
 	);
 }
 function hasReminder(entries: readonly EntryLike[], fingerprint: ReminderFingerprint): boolean {
@@ -116,9 +116,9 @@ function reminderContentKey(message: {
 	// Live CustomMessage timestamps (Date.now) and persisted entry ISO timestamps can differ by 1ms,
 	// so match reminders by type, text, and the fields that make up their fingerprint.
 	const details = isRecord(message.details) ? message.details : undefined;
-	const windowId = details?.windowId;
-	const contextWindow = details?.contextWindow;
-	const reserveTokens = details?.reserveTokens;
+	const windowId = details?.["windowId"];
+	const contextWindow = details?.["contextWindow"];
+	const reserveTokens = details?.["reserveTokens"];
 	return JSON.stringify([
 		message.customType,
 		contentText(message.content),

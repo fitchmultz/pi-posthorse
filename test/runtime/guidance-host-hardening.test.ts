@@ -8,7 +8,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { buildGuidance, ALL_GUIDANCE_TOOLS } from "../../src/budget.ts";
-import type { EntryLike, PolicyContext } from "../../src/contracts.ts";
+import type { PolicyContext } from "../../src/contracts.ts";
+import type { EntryLike } from "../../src/core-contracts.ts";
 import {
 	createWindowGuidance,
 	registerGuidance,
@@ -92,7 +93,7 @@ await test("R2-049: stripSeededSection keeps quoted <posthorse> blocks intact an
 		sections: {},
 	};
 	await beforeStart({ systemPromptOptions: options }, journal.ctx);
-	assert.equal(options.sections.posthorse, body);
+	assert.equal(options.sections["posthorse"], body);
 	// A later before_agent_start handler forces the rendered prompt (including the quoted copies + live section).
 	options.forceSystemPrompt = `${quotedPrefix}\n\n${wrapped}\n\nOTHER_POLICY`;
 	const result = record(
@@ -107,9 +108,9 @@ await test("R2-049: stripSeededSection keeps quoted <posthorse> blocks intact an
 		),
 	);
 	assert.equal(options.forceSystemPrompt, `${quotedPrefix}\n\nOTHER_POLICY`);
-	assert.ok(Array.isArray(result.messages));
+	assert.ok(Array.isArray(result["messages"]));
 	assert.equal(
-		result.messages.filter((m) => record(m).customType === "posthorse-guidance").length,
+		result["messages"].filter((m) => record(m)["customType"] === "posthorse-guidance").length,
 		1,
 	);
 
@@ -240,12 +241,15 @@ await test("R2-050: pre-forced before_agent_start prompt strips stale top-level 
 		),
 	);
 	assert.equal(options.forceSystemPrompt, "Custom system prompt.\n\nOTHER_POLICY");
-	assert.ok(Array.isArray(result.messages));
-	const injected: unknown = result.messages.find(
-		(m) => record(m).customType === "posthorse-guidance",
+	assert.ok(Array.isArray(result["messages"]));
+	const injected: unknown = result["messages"].find(
+		(m) => record(m)["customType"] === "posthorse-guidance",
 	);
 	assert.ok(injected !== undefined);
-	assert.match(String(record(injected).content), /Configured context capacity: 272,000 tokens/u);
+	assert.match(
+		String(record(injected)["content"]),
+		/Configured context capacity: 272,000 tokens/u,
+	);
 
 	// Prompts without a top-level <posthorse> section stay untouched.
 	const plainOptions = { sections: {}, forceSystemPrompt: "Plain forced prompt." };
@@ -290,9 +294,9 @@ await test("R2-050: pre-forced before_agent_start prompt strips stale top-level 
 		);
 		assert.equal(forcedOpts.forceSystemPrompt, expected);
 		assert.equal(forcedOpts.forceSystemPrompt.includes("<posthorse>"), false);
-		assert.ok(Array.isArray(forcedResult.messages));
-		const customGuidance = forcedResult.messages.filter(
-			(m) => record(m).customType === "posthorse-guidance",
+		assert.ok(Array.isArray(forcedResult["messages"]));
+		const customGuidance = forcedResult["messages"].filter(
+			(m) => record(m)["customType"] === "posthorse-guidance",
 		);
 		assert.equal(customGuidance.length, 1);
 	}
@@ -330,13 +334,13 @@ await test("R2-050: pre-forced before_agent_start prompt strips stale top-level 
 		multiStaleOptions.forceSystemPrompt,
 		[nestedQuote, fencedQuote, unrelatedPosthorse, "OTHER_POLICY"].join("\n\n"),
 	);
-	assert.ok(Array.isArray(multiResult.messages));
-	const injectedMulti = multiResult.messages.filter(
-		(m) => record(m).customType === "posthorse-guidance",
+	assert.ok(Array.isArray(multiResult["messages"]));
+	const injectedMulti = multiResult["messages"].filter(
+		(m) => record(m)["customType"] === "posthorse-guidance",
 	);
 	assert.equal(injectedMulti.length, 1);
 	assert.match(
-		String(record(injectedMulti[0]).content),
+		String(record(injectedMulti[0])["content"]),
 		/Configured context capacity: 272,000 tokens/u,
 	);
 });
@@ -373,13 +377,13 @@ await test("R2-051: promptOptions and seededWrapped clear on session_start/sessi
 		),
 	);
 	assert.equal(optionsA.forceSystemPrompt, "Session A forced prompt");
-	assert.ok(Array.isArray(resB1.messages));
+	assert.ok(Array.isArray(resB1["messages"]));
 	assert.equal(
-		resB1.messages.some((m) => record(m).customType === "posthorse-guidance"),
+		resB1["messages"].some((m) => record(m)["customType"] === "posthorse-guidance"),
 		false,
 	);
-	const headSections = record(record(resB1.messages[0]).sections);
-	assert.match(String(headSections.posthorse), /Configured context capacity: 100,000 tokens/u);
+	const headSections = record(record(resB1["messages"][0])["sections"]);
+	assert.match(String(headSections["posthorse"]), /Configured context capacity: 100,000 tokens/u);
 
 	// session_start and session_tree also clear leaked options for the same sessionManager.
 	for (const lifecycle of [sessionStart, sessionTree]) {
@@ -396,9 +400,9 @@ await test("R2-051: promptOptions and seededWrapped clear on session_start/sessi
 				sessionA.ctx,
 			),
 		);
-		assert.ok(Array.isArray(resA.messages));
+		assert.ok(Array.isArray(resA["messages"]));
 		assert.equal(
-			resA.messages.some((m) => record(m).customType === "posthorse-guidance"),
+			resA["messages"].some((m) => record(m)["customType"] === "posthorse-guidance"),
 			false,
 		);
 	}
@@ -440,10 +444,11 @@ await test("R2-052: multi-step Official Pi 1.12.0 tool run with mid-run reset ke
 			.slice(1)
 			.filter(
 				(message) =>
-					message.role === "system" && typeof message.sections?.posthorse === "string",
+					message.role === "system" &&
+					typeof message.sections?.["posthorse"] === "string",
 			)
 			.map((message) =>
-				message.role === "system" ? (message.sections?.posthorse ?? "") : "",
+				message.role === "system" ? (message.sections?.["posthorse"] ?? "") : "",
 			);
 		seenPosthorsePatches.push(midPatches);
 	};
@@ -1011,6 +1016,6 @@ await test("R2-063: get_context_remaining omits null/non-finite percentages and 
 		assert.match(text, /\(80,000\/100,000 used\)\./u);
 		assert.doesNotMatch(text, /0%|NaN%|Infinity%/u);
 		const details = record(result.details);
-		assert.equal(record(details.usage).percent, null);
+		assert.equal(record(details["usage"])["percent"], null);
 	}
 });

@@ -8,21 +8,25 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 version="${1:?usage: setup_arms.sh POSTHORSE_VERSION}"
 pi="$root/pi-official/node_modules/.bin/pi"
 mkdir -p "$root/agents"
-staging=$(mktemp -d "$root/agents/.setup.XXXXXXXX")
+staging=
 child=
 cleanup() {
+  trap - EXIT
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  rm -rf -- "$staging"
+  if [[ -n "$staging" ]]; then
+    rm -rf -- "$staging"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
 
+staging=$(mktemp -d "$root/agents/.setup.XXXXXXXX")
 for arm in A B; do
   mkdir "$staging/$arm"
   printf '%s\n' '{ "compaction": { "enabled": true, "reserveTokens": 16384, "keepRecentTokens": 20000 } }' > "$staging/$arm/settings.json"
@@ -33,8 +37,10 @@ done
   "$pi" list
 ) &
 child=$!
-wait "$child"
+status=0
+wait "$child" || status=$?
 child=
+if (( status != 0 )); then exit "$status"; fi
 
 for arm in A B; do
   rm -rf -- "$root/agents/$arm"

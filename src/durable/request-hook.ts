@@ -137,7 +137,7 @@ function compactionReasonOf(entry: EntryRecord): "manual" | "threshold" | "overf
 	if (!isRecord(entry.data)) {
 		return undefined;
 	}
-	const reason = entry.data.reason;
+	const reason = entry.data["reason"];
 	return reason === "manual" || reason === "threshold" || reason === "overflow"
 		? reason
 		: undefined;

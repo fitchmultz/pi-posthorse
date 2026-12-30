@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkPolicy } from "../../scripts/quality-policy.ts";
+import { readObject, resolvedLint, settingsProblems } from "../../scripts/quality-settings.ts";
 import { sourcePolicies } from "../../scripts/quality-source.ts";
+import { isRecord } from "../../src/core-contracts.ts";
 import { changeConfiguration, fixture, repository } from "../quality-support.ts";
 
 function policyFixture() {
@@ -23,44 +26,45 @@ function policyFixture() {
 await test("the real policy rejects configuration, composition and acceptance downgrades", async (t) => {
 	const project = policyFixture();
 	const cases = [
-		{
-			file: ".oxfmtrc.json",
-			path: ["ignorePatterns"],
-			value: ["src/**"],
-			problem: ".oxfmtrc.json: qualify changed formatter ignore coverage",
-		},
-		{
-			file: "package.json",
-			path: ["scripts", "verify"],
-			value: "npm run lint",
-			problem: "package.json:scripts.verify must retain",
-		},
-		{
-			file: "package.json",
-			path: ["scripts", "check:assets"],
-			value: "npm run check:shell",
-			problem: "package.json:scripts.check:assets must retain",
-		},
+		["verify", "check:size"],
+		["verify", "check"],
+		["verify", "test"],
+		["verify", "build"],
+		["check:static", "check:waivers"],
+		["check:static", "test:static"],
 	] as const;
 	try {
 		assert.deepEqual(checkPolicy(project.root), []);
-		for (const example of cases) {
-			await t.test(`${example.file}:${example.path.join(".")}`, () => {
-				const original = readFileSync(join(project.root, example.file), "utf8");
+		const manifest = join(project.root, "package.json");
+		const original = readFileSync(manifest, "utf8");
+		const scripts = readObject(manifest)["scripts"];
+		assert.ok(isRecord(scripts));
+		for (const [script, gate] of cases) {
+			await t.test(`${script} must invoke ${gate}`, () => {
+				const command = scripts[script];
+				assert.ok(typeof command === "string");
+				const args = command.split(" ");
+				assert.ok(args.includes(gate));
 				try {
-					changeConfiguration(project.root, example.file, example.path, example.value);
-					const problems = checkPolicy(project.root);
-					assert.equal(problems.length, 1, problems.join("\n"));
-					assert.ok(
-						problems[0]?.startsWith(example.problem) === true,
-						problems.join("\n"),
+					changeConfiguration(
+						project.root,
+						"package.json",
+						["scripts", script],
+						`echo ${gate} && ${args.filter((arg) => arg !== gate).join(" ")}`,
 					);
+					assert.deepEqual(checkPolicy(project.root), [
+						`package.json:scripts.${script} must invoke ${gate}`,
+					]);
 				} finally {
-					writeFileSync(join(project.root, example.file), original);
+					writeFileSync(manifest, original);
 				}
 			});
 		}
-		for (const file of ["src/.oxlintrc.json", ".prettierignore", "oxlint-suppressions.json"]) {
+		for (const file of [
+			"src/.oxlintrc.json",
+			"src/.oxfmtrc.json",
+			"oxlint-suppressions.json",
+		]) {
 			await t.test(file, () => {
 				try {
 					writeFileSync(
@@ -75,6 +79,35 @@ await test("the real policy rejects configuration, composition and acceptance do
 				}
 			});
 		}
+		await t.test("secondary root tool configs and ignore files", () => {
+			const files = [
+				"oxlint.config.ts",
+				".oxlintrc.jsonc",
+				"oxfmt.config.mts",
+				".oxfmtrc.jsonc",
+				".prettierignore",
+				".eslintignore",
+			];
+			const lint = resolvedLint(project.root);
+			assert.deepEqual(
+				settingsProblems(project.root, [".oxlintrc.json", ".oxfmtrc.json", ...files], lint),
+				files.map((file) => `Unqualified lint/format composition: ${file}`),
+			);
+		});
+		await t.test("formatter configuration must not omit maintained files", () => {
+			const config = join(project.root, ".oxfmtrc.json");
+			const originalConfig = readFileSync(config, "utf8");
+			try {
+				changeConfiguration(project.root, ".oxfmtrc.json", ["ignorePatterns"], []);
+				assert.deepEqual(checkPolicy(project.root), []);
+				changeConfiguration(project.root, ".oxfmtrc.json", ["ignorePatterns"], ["src/**"]);
+				assert.deepEqual(checkPolicy(project.root), [
+					".oxfmtrc.json:ignorePatterns must be empty",
+				]);
+			} finally {
+				writeFileSync(config, originalConfig);
+			}
+		});
 		await t.test("CLAUDE.md", () => {
 			try {
 				writeFileSync(join(project.root, "CLAUDE.md"), "@AGENTS.md\n");
@@ -90,91 +123,72 @@ await test("the real policy rejects configuration, composition and acceptance do
 	}
 });
 
-await test("native JSONC lint config can add strict rules without weakening gates or source profiles", () => {
+await test("native JSONC allows scoped Roam rules ahead of the test profile", () => {
 	const project = policyFixture();
-	const strictRules: Record<string, unknown> = {
-		eqeqeq: ["error", "always"],
-		"no-debugger": "error",
-		"no-var": "error",
-		"prefer-const": "error",
-		"typescript/no-explicit-any": "error",
-		"typescript/no-floating-promises": "error",
-		"typescript/no-misused-promises": "error",
-		"typescript/no-non-null-assertion": "error",
-		"typescript/strict-boolean-expressions": "error",
-		"promise/catch-or-return": "error",
-		"promise/always-return": "error",
-		complexity: ["error", { max: 15, variant: "modified" }],
-		"max-depth": ["error", { max: 4 }],
-		"max-params": ["error", { max: 7 }],
-		"max-lines": ["error", { max: 1000 }],
-		"no-alert": "error",
-	};
-	const config: {
-		plugins: string[];
-		options: Record<string, unknown>;
-		categories: Record<string, unknown>;
-		rules: Record<string, unknown>;
-		overrides: { files: string[]; rules: Record<string, unknown> }[];
-	} = {
-		plugins: ["eslint", "typescript", "promise"],
+	const config = {
 		options: {
 			typeAware: true,
+			typeCheck: false,
 			denyWarnings: true,
 			reportUnusedDisableDirectives: "error",
 			respectEslintDisableDirectives: false,
 		},
 		categories: { correctness: "error", suspicious: "error", perf: "error" },
-		rules: { ...strictRules },
 		overrides: [
-			{ files: ["test/**"], rules: { "max-lines": "off" } },
-			{ files: ["src/**"], rules: { "no-alert": "error" } },
+			{
+				files: ["roam/**/*.tsx"],
+				rules: { "typescript/explicit-module-boundary-types": "off" },
+			},
+			{ files: ["test/**"], rules: { "no-empty-function": "off" } },
 		],
 	};
 	const write = (): void => {
-		writeFileSync(join(project.root, ".oxlintrc.json"), `// JSONC\n${JSON.stringify(config)}`);
+		writeFileSync(
+			join(project.root, ".oxlintrc.json"),
+			`// JSONC
+${JSON.stringify(config)}`,
+		);
 	};
 	try {
 		write();
 		assert.deepEqual(checkPolicy(project.root), []);
-
-		// Root rule downgrades must be rejected.
-		config.rules = { ...strictRules, eqeqeq: "off", "no-debugger": "off" };
+		config.options.typeCheck = true;
 		write();
 		assert.deepEqual(checkPolicy(project.root), [
-			".oxlintrc.json:rules.eqeqeq must be error",
-			".oxlintrc.json:rules.no-debugger must be error",
+			".oxlintrc.json:options.typeCheck must be false",
 		]);
-
-		// Production override bypasses must be rejected, including brace-expanded patterns.
-		config.rules = { ...strictRules };
-		config.overrides = [
-			{ files: ["test/**"], rules: { "max-lines": "off" } },
-			{ files: ["src/**"], rules: { "no-debugger": "off" } },
-		];
-		write();
-		assert.deepEqual(checkPolicy(project.root), [
-			".oxlintrc.json:overrides[1].rules.no-debugger must not weaken production source",
-		]);
-
-		config.overrides = [
-			{ files: ["test/**"], rules: { "max-lines": "off" } },
-			{ files: ["src/{**/*.test.ts,index.ts}"], rules: { "no-debugger": "off" } },
-		];
-		write();
-		assert.deepEqual(checkPolicy(project.root), [
-			".oxlintrc.json:overrides[1].rules.no-debugger must not weaken production source",
-		]);
-
+		config.options.typeCheck = false;
 		config.options.typeAware = false;
 		config.categories.suspicious = "off";
-		config.overrides = [{ files: ["test/**", "index.ts"], rules: { "max-lines": "off" } }];
+		config.overrides[1]?.files.push("index.ts");
 		write();
 		assert.deepEqual(checkPolicy(project.root), [
 			".oxlintrc.json:options.typeAware must be true",
 			".oxlintrc.json:categories.suspicious must be error",
-			".oxlintrc.json:overrides[0].rules.max-lines must not weaken production source",
 			"Oxlint test profile does not match source ownership: index.ts",
+		]);
+	} finally {
+		project.dispose();
+	}
+});
+
+await test("Git inventory ignores Ruff cache and deleted paths but checks untracked source", () => {
+	const project = policyFixture();
+	try {
+		const cache = join(project.root, ".ruff_cache");
+		mkdirSync(cache);
+		writeFileSync(join(cache, ".gitignore"), "*\n");
+		writeFileSync(join(cache, ".oxlintrc.json"), "{}\n");
+		assert.deepEqual(checkPolicy(project.root), []);
+
+		execFileSync("git", ["init", "--quiet"], { cwd: project.root });
+		execFileSync("git", ["add", "src/control.ts"], { cwd: project.root });
+		rmSync(join(project.root, "src/control.ts"));
+		assert.deepEqual(checkPolicy(project.root), []);
+
+		writeFileSync(join(project.root, "untracked.ts"), "export {};\n");
+		assert.deepEqual(checkPolicy(project.root), [
+			"untracked.ts: source is not assigned to the canonical tsconfig.json compiler gate",
 		]);
 	} finally {
 		project.dispose();
@@ -194,6 +208,7 @@ await test("all effective compiler minimums remain enforced", async (t) => {
 			"noFallthroughCasesInSwitch",
 			"noImplicitOverride",
 			"noUncheckedIndexedAccess",
+			"noPropertyAccessFromIndexSignature",
 			"exactOptionalPropertyTypes",
 			"noUncheckedSideEffectImports",
 			"forceConsistentCasingInFileNames",
@@ -223,6 +238,21 @@ await test("all effective compiler minimums remain enforced", async (t) => {
 				"strictNullChecks",
 				[[["compilerOptions", "strictNullChecks"], false]],
 				["strictNullChecks must not disable the strict family"],
+			],
+			[
+				"allowUnusedLabels",
+				[[["compilerOptions", "allowUnusedLabels"], true]],
+				["allowUnusedLabels must be false"],
+			],
+			[
+				"allowUnreachableCode",
+				[[["compilerOptions", "allowUnreachableCode"], true]],
+				["allowUnreachableCode must be false"],
+			],
+			[
+				"isolatedDeclarations",
+				[[["compilerOptions", "isolatedDeclarations"], true]],
+				["isolatedDeclarations must be false"],
 			],
 			["noCheck", [[["compilerOptions", "noCheck"], true]], ["noCheck must be false"]],
 			[

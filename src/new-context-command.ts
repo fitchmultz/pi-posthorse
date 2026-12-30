@@ -24,9 +24,8 @@ import {
 	isRecord,
 	safeJsonStringify,
 	type MessageLike,
-	type PolicyContext,
-	type SnapshotReader,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext, SnapshotReader } from "./contracts.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
 import { activeGuidanceTools } from "./guidance.ts";
 import { isToolOnlyHost, sessionBranchMetadata, tokenEstimates } from "./host.ts";
@@ -146,12 +145,12 @@ function projectedConversationTokens(window: WindowSnapshot): number {
 			} else if (first) {
 				// Pi's prompt and tool costs exclude any opaque provider block on the head.
 				const summary = "providerSummary" in message ? message.providerSummary : undefined;
-				if (isRecord(summary) && isRecord(summary.block)) {
-					const measured = summary.outputTokens;
+				if (isRecord(summary) && isRecord(summary["block"])) {
+					const measured = summary["outputTokens"];
 					tokens +=
 						typeof measured === "number" && Number.isFinite(measured) && measured > 0
 							? measured
-							: Math.ceil(safeJsonStringify(summary.block).length / 4);
+							: Math.ceil(safeJsonStringify(summary["block"]).length / 4);
 				}
 			} else {
 				// Active tool declarations and Posthorse's anchored guidance are counted separately.
@@ -288,8 +287,8 @@ function matchesDraft(request: PendingCommand, result: CompactionResult): boolea
 		result.firstKeptEntryId === draft.firstKeptEntryId &&
 		result.summary === draft.summary &&
 		isRecord(result.details) &&
-		result.details.posthorse === POSTHORSE_COMPACTION &&
-		result.details.reason === request.plan.reason
+		result.details["posthorse"] === POSTHORSE_COMPACTION &&
+		result.details["reason"] === request.plan.reason
 	);
 }
 

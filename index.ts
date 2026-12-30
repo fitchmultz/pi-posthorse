@@ -14,7 +14,8 @@ import {
 import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import { registerPosthorseMessages } from "./ui.ts";
 import { policySnapshot } from "./src/budget.ts";
-import { isRecord, type CompactionPolicy, type PolicyReader } from "./src/contracts.ts";
+import { isRecord, type CompactionPolicy } from "./src/core-contracts.ts";
+import type { PolicyReader } from "./src/contracts.ts";
 import { createProjectionCache, type ProjectionCache } from "./src/epoch-cache.ts";
 import { activeGuidanceTools, createWindowGuidance } from "./src/guidance.ts";
 import { registerHistory } from "./src/history.ts";
@@ -215,7 +216,7 @@ function registerCapabilities(
 	});
 	pi.events.on(POSTHORSE_CAPABILITIES_REQUEST, (payload) => {
 		const request = isRecord(payload)
-			? { requestId: payload.requestId, reply: payload.reply ?? payload.callback }
+			? { requestId: payload["requestId"], reply: payload["reply"] ?? payload["callback"] }
 			: { requestId: undefined, reply: payload };
 		if (session !== undefined) {
 			respond(request, liveCapabilities(session, projection));
@@ -274,7 +275,7 @@ export function createPosthorse(
 			const hidden = promptOptions?.hiddenTools ?? [];
 			const sections: unknown =
 				promptOptions === undefined ? undefined : Reflect.get(promptOptions, "sections");
-			const hasCodemodeSection = isRecord(sections) && sections.codemode !== undefined;
+			const hasCodemodeSection = isRecord(sections) && sections["codemode"] !== undefined;
 			if (hasCodemodeSection) {
 				const declared = new Set(tools.map((tool) => tool.name));
 				if (active.some((name) => !declared.has(name) && !hidden.includes(name))) {

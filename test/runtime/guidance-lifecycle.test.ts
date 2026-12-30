@@ -12,7 +12,8 @@ import {
 	pendingMessageTokens,
 	ALL_GUIDANCE_TOOLS,
 } from "../../src/budget.ts";
-import type { EntryLike, MessageLike, PolicyContext } from "../../src/contracts.ts";
+import type { PolicyContext } from "../../src/contracts.ts";
+import type { EntryLike, MessageLike } from "../../src/core-contracts.ts";
 import { hostTokenEstimates, type ToolInfo } from "../../src/host.ts";
 import {
 	WINDOW_GUIDANCE_TYPE,
@@ -493,7 +494,10 @@ await test("Pi usage absorbs a model-switch guidance patch only after the next r
 		fauxAssistantMessage("First."),
 		(ctx) => {
 			for (const message of ctx.messages.slice(1)) {
-				if (message.role === "system" && typeof message.sections?.posthorse === "string") {
+				if (
+					message.role === "system" &&
+					typeof message.sections?.["posthorse"] === "string"
+				) {
 					patchTokens += estimateTokens(message);
 				}
 			}

@@ -10,7 +10,9 @@ BASH_ENV=/dev/null npm exec --yes --package="$(node -p 'require("./package.json"
 npm run check:compat
 ```
 
-- `npm run verify` verifies the invoking Node (26) and exact `packageManager` npm binary via `scripts/toolchain-policy.ts`, then runs `quality:policy`, `quality:config`, `lint:oxlint`, `format:check`, `check` (`tsc --noEmit`), `test`, and `build` without stopping early on the first failure.
+- `npm run verify` verifies the invoking Node (26) and exact `packageManager` npm binary via `scripts/toolchain-policy.ts`, then runs `quality:policy`, `quality:config`, `check:size`, `check:waivers` (validating [`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json)), `lint:oxlint`, `format:check`, `check` (`tsc --noEmit` across both the root `tsconfig.json` and `roam/tsconfig.json`), `test`, and `build` without stopping early on the first failure.
+- `npm run check:audit` runs the dependency audit gate executed in CI.
+- Set `PI_ROAM_BROWSER_TESTS=1` when running tests to include the Chromium Roam UI browser tests.
 - `npm run build` bundles `dist/index.js`, `dist/durable.js`, and `dist/contract.js` with shared and lazy-loaded chunks, then checks the tarball with `npm pack --dry-run --ignore-scripts`. Rebuild before loading a source checkout in Pi. Git installs run `prepare`: if local esbuild is absent, it installs only the pinned compiler and its platform binary in a temporary directory. npm releases already contain the bundle.
 - Put `*.test.ts` files in `test/static/` for host-independent tests, `test/quality/` for quality probes, `test/runtime/` for SDK or platform tests, or `test/native/` for real-host tests. `test:static` includes quality probes and `test:runtime` includes native tests. The runner discovers tests recursively and starts larger files first. Shared helpers stay in `test/`.
 - `test:native` exercises real-SDK loading, prompt composition, automatic and explicit no-summary rollover, owner-provenance safety, notes, and history against the selected host graph (`PI_COMPAT_HOST`, `PI_HOST_INDEX`, `PI_COMPAT_EXPECTED_PACKAGE_DIR`, `PI_COMPAT_EXPECTED_VERSION`). Native fixtures must run offline in an isolated `HOME`/agent directory and short `TMPDIR` outside real-home ancestry without provider credentials.
@@ -18,7 +20,7 @@ npm run check:compat
 
 ## Host qualification and automatic npm releases
 
-CI runs `npm run check:static` once on the locked cohort for policy, config, lint, formatting and host-independent tests. Changes to quality machinery exercise the actual verification commands against a small disposable project. On Apple Silicon macOS, `npm run check:runtime` runs the compiler and SDK/platform tests on the locked cohort. Ubuntu runs `qualify.mjs --runtime-only` for the [Pi 1.9.0 coding-agent floor](reference.md#install), the latest official Pi release, and Fitch Pi `main`. The full local commands still run both sets of tests.
+CI runs `npm run check:static` once on the locked cohort for policy, config, file-size and waiver checks (`.fitchhub/standards-record.json`), lint, formatting, and host-independent tests, alongside `npm run check:audit`. Changes to quality machinery exercise the actual verification commands against a small disposable project. On Apple Silicon macOS, `npm run check:runtime` runs the compiler and SDK/platform tests on the locked cohort. Ubuntu runs `qualify.mjs --runtime-only` for the [Pi 1.9.0 coding-agent floor](reference.md#install), the latest official Pi release, and Fitch Pi `main`. The full local commands still run both sets of tests.
 
 The Durable and Roam compatibility suites require Pi 1.12.0 or later. Roam also requires Node.js 26.15.1 or later. CI tracks current Node.js 26.x releases rather than pinning the 26.13.1 coding-agent floor. The package allows Node.js 24 installs without qualifying that runtime or guaranteeing support.
 

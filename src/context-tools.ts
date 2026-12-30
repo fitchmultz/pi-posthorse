@@ -8,7 +8,8 @@ import {
 } from "./budget.ts";
 import { activeGuidanceTools } from "./guidance.ts";
 import { isToolOnlyHost } from "./host.ts";
-import { EMPTY_HANDOFF, MAX_HANDOFF_CHARS, formatCount, type PolicyContext } from "./contracts.ts";
+import { EMPTY_HANDOFF, MAX_HANDOFF_CHARS, formatCount } from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { toolCards } from "./ui/cards.ts";
 import { textResult, type PosthorseDisplay, type TextResult } from "./ui/display.ts";
 
@@ -82,7 +83,7 @@ export function registerContextTools(
 			},
 			{ additionalProperties: false },
 		),
-		async execute(...[id, { handoff }, , , ctx]) {
+		async execute(id, { handoff }, _signal, _onUpdate, ctx) {
 			if (isToolOnlyHost(ctx)) {
 				throw new Error(
 					"new_context is unavailable in a tool-only host without an active model loop.",
@@ -113,7 +114,7 @@ export function registerContextTools(
 		promptSnippet:
 			"verify remaining context before reporting a token count or changing plans because of context limits",
 		parameters: Type.Object({}, { additionalProperties: false }),
-		async execute(...[, , , , ctx]) {
+		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			if (isToolOnlyHost(ctx)) {
 				return textResult(
 					"Context usage is unavailable in a tool-only host without an active model loop.",

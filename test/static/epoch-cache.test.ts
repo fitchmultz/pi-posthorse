@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEpochCache } from "../../src/epoch-cache.ts";
-import type { EntryLike } from "../../src/contracts.ts";
+import type { EntryLike } from "../../src/core-contracts.ts";
 import type { SessionHost } from "../../src/host.ts";
 
 /** A session whose leaf moves when a caller appends, without reusing entry objects. */

@@ -33,13 +33,13 @@ function validThreshold(threshold: unknown): boolean {
 
 function parseBand(band: unknown): ReminderBand | undefined {
 	return isRecord(band) &&
-		typeof band.maxTokens === "number" &&
-		Number.isSafeInteger(band.maxTokens) &&
-		band.maxTokens > 0 &&
-		typeof band.fraction === "number" &&
-		band.fraction > 0 &&
-		band.fraction <= 1
-		? { maxTokens: band.maxTokens, fraction: band.fraction }
+		typeof band["maxTokens"] === "number" &&
+		Number.isSafeInteger(band["maxTokens"]) &&
+		band["maxTokens"] > 0 &&
+		typeof band["fraction"] === "number" &&
+		band["fraction"] > 0 &&
+		band["fraction"] <= 1
+		? { maxTokens: band["maxTokens"], fraction: band["fraction"] }
 		: undefined;
 }
 
@@ -82,10 +82,10 @@ export function hostSoftReminderConfigured(policy: { readonly softReminder?: unk
 	const reminder = policy.softReminder;
 	return (
 		isRecord(reminder) &&
-		(reminder.band !== undefined || reminder.threshold !== undefined) &&
-		(reminder.band === undefined || parseBand(reminder.band) !== undefined) &&
-		(reminder.threshold === undefined || validThreshold(reminder.threshold)) &&
-		typeof reminder.hook === "function"
+		(reminder["band"] !== undefined || reminder["threshold"] !== undefined) &&
+		(reminder["band"] === undefined || parseBand(reminder["band"]) !== undefined) &&
+		(reminder["threshold"] === undefined || validThreshold(reminder["threshold"])) &&
+		typeof reminder["hook"] === "function"
 	);
 }
 
@@ -105,7 +105,7 @@ function reminderEntryText(entry: EntryRecord, edit: ContextEdit | undefined): s
 		const text = user === undefined ? "" : messageText(user.content);
 		return text.trim() === "" ? undefined : text;
 	}
-	const text = isRecord(entry.data) ? optionalString(entry.data.text) : undefined;
+	const text = isRecord(entry.data) ? optionalString(entry.data["text"]) : undefined;
 	return text !== undefined && text.trim() !== "" ? text : POSTHORSE_SOFT_REMINDER_TEXT;
 }
 
@@ -225,14 +225,14 @@ function matchesReminderBudget(key: string, composition: ReminderComposition): b
 		return false;
 	}
 	const { threshold } = parsed;
-	const band = parseBand(reminder.band);
+	const band = parseBand(reminder["band"]);
 	if (band !== undefined) {
 		return usable === undefined
 			? Number.isSafeInteger(threshold)
 			: threshold ===
 					usable + 1 - Math.min(band.maxTokens, Math.floor(usable * band.fraction));
 	}
-	const fraction = reminder.threshold;
+	const fraction = reminder["threshold"];
 	return (
 		typeof fraction === "number" &&
 		// Earlier checkpoints could carry the configured fraction rather than its resolved token line.

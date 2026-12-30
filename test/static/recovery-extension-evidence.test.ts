@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
-import type { MessageLike } from "../../src/contracts.ts";
+import type { MessageLike } from "../../src/core-contracts.ts";
 import {
 	RECOVERY_EVIDENCE_EVENT,
 	recoveryEvidenceCollector,
@@ -53,7 +53,7 @@ function listener(receive: (add: (section: unknown) => void) => void, cwd?: stri
 		emit(event, data) {
 			const request = record(data);
 			if (event === "pi-change-working-dir:resolve-execution-cwd") {
-				request.result = { cwd };
+				request["result"] = { cwd };
 			} else if (event === RECOVERY_EVIDENCE_EVENT) {
 				requests.push(request);
 				const { addSection } = request;
@@ -111,7 +111,7 @@ await test("only whole synchronous sections fit, once each in listener order, in
 		maxChars: 1200,
 		branchLeafId: "owner",
 		chainStartId: "write-call",
-		addSection: requests[0]?.addSection,
+		addSection: requests[0]?.["addSection"],
 	});
 });
 
@@ -130,7 +130,7 @@ await test("asynchronous additions are ignored even with room; an invalid execut
 	});
 	await Promise.resolve();
 	assert.equal(late, true);
-	assert.equal(requests[0]?.cwd, ctx.cwd);
+	assert.equal(requests[0]?.["cwd"], ctx.cwd);
 	assert.deepEqual(recovery, baseline);
 });
 
@@ -188,7 +188,7 @@ await test("the header and evidence use only slack after notes, working set and 
 		collectEvidence,
 	});
 	assert.equal(requests.length, 1);
-	assert.equal(requests[0]?.maxChars, 100);
+	assert.equal(requests[0]?.["maxChars"], 100);
 	assert.equal(handoff, baseline.handoff + prefix + "y".repeat(100));
 });
 

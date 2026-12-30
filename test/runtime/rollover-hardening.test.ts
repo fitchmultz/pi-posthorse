@@ -4,6 +4,7 @@ import { createEventBus, estimateTokens, SessionManager } from "@earendil-works/
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { createPosthorse } from "../../index.ts";
 import { buildGuidance, fitsActiveWindow, pageCapacity } from "../../src/budget.ts";
+import type { PolicyContext } from "../../src/contracts.ts";
 import {
 	BOUNDARY_TYPE,
 	AUTO_HANDOFF_PREFIX,
@@ -13,8 +14,7 @@ import {
 	RETAINED_TAIL_TYPE,
 	posthorseDetails,
 	unknownArray,
-	type PolicyContext,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import { wrapGuidanceSection } from "../../src/guidance-placement.ts";
 import { RECOVERY_EVIDENCE_EVENT, observeSessionStart } from "../../src/host.ts";
 import {
@@ -136,7 +136,7 @@ await test("abort during fallback recovery discards a valid draft and silences a
 	seedFresh(f);
 	const event = boundary(f);
 	assert.ok(
-		Array.isArray(record(await f.turn(event, f.context)).entries),
+		Array.isArray(record(await f.turn(event, f.context))["entries"]),
 		"its fresh window can draft rollover",
 	);
 	const controller = new AbortController();
@@ -182,11 +182,11 @@ await test("prepareRollover delegates disabled events and reads deferred branch 
 		},
 		f.context,
 	);
-	assert.notEqual(record(result).compaction, undefined);
+	assert.notEqual(record(result)["compaction"], undefined);
 	assert.ok(
 		readBranch.mock.calls.some(({ arguments: args }) => {
 			const options = Array.from<unknown>(args)[1];
-			return options !== undefined && record(options).images === "defer";
+			return options !== undefined && record(options)["images"] === "defer";
 		}),
 	);
 });
@@ -262,7 +262,7 @@ await test("automatic compaction uses the event snapshot when there is no branch
 	f.manager.appendMessage(user(1));
 	const event = prepareEvent(f);
 	Object.defineProperty(f.manager, "getBranch", { value: undefined });
-	assert.notEqual(record(await f.prepare(event, f.context)).compaction, undefined);
+	assert.notEqual(record(await f.prepare(event, f.context))["compaction"], undefined);
 });
 
 await test("new_context rejects a request after an independent foreground tool failed", async () => {
@@ -288,10 +288,10 @@ await test("explicit reset deferral preserves continuation and avoids disabled-r
 	const result = record(
 		await f.turn(event, { ...ctx, getSystemPrompt: () => "s".repeat(420_000) }),
 	);
-	assert.equal(result.continue, true);
-	const [entry] = requireValue(unknownArray(result.entries));
-	assert.equal(record(entry).customType, RESET_DEFERRED_TYPE);
-	assert.doesNotMatch(String(record(entry).content), /reserveTokens/u);
+	assert.equal(result["continue"], true);
+	const [entry] = requireValue(unknownArray(result["entries"]));
+	assert.equal(record(entry)["customType"], RESET_DEFERRED_TYPE);
+	assert.doesNotMatch(String(record(entry)["content"]), /reserveTokens/u);
 });
 
 await test("reminder projection leaves flagged and legacy summary prefixes intact", async () => {
@@ -365,7 +365,7 @@ await test("journal duplicate matching ignores sent, suppressed and dropped copi
 			},
 		),
 	);
-	assert.deepEqual(filtered.messages, messages.slice(0, 2));
+	assert.deepEqual(filtered["messages"], messages.slice(0, 2));
 });
 
 await test("retained Responses reasoning is stripped after a prepended notice without losing redaction or adding a dangling marker", async () => {
@@ -404,14 +404,14 @@ await test("retained Responses reasoning is stripped after a prepended notice wi
 				f.context,
 			),
 		);
-		const replayed = requireValue(unknownArray(result.messages)).map(record);
-		assert.equal(replayed[1]?.customType, "banner");
+		const replayed = requireValue(unknownArray(result["messages"])).map(record);
+		assert.equal(replayed[1]?.["customType"], "banner");
 		assert.equal(
-			replayed.some((message) => message.customType === RETAINED_TAIL_TYPE),
+			replayed.some((message) => message["customType"] === RETAINED_TAIL_TYPE),
 			visible,
 		);
 		assert.deepEqual(
-			replayed.find((message) => message.role === "assistant")?.content,
+			replayed.find((message) => message["role"] === "assistant")?.["content"],
 			visible ? [{ type: "thinking", thinking: "reasoning", redacted: true }] : undefined,
 		);
 	}

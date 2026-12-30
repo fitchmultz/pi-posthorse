@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { noteReadHeader, type EntryLike } from "../../src/contracts.ts";
+import { noteReadHeader, type EntryLike } from "../../src/core-contracts.ts";
 import { NOTES_TOUCH } from "../../src/note-scopes.ts";
 import { collectTouches, noteTargetKey } from "../../src/recovery-note-touches.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";

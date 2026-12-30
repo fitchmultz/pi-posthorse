@@ -26,7 +26,7 @@ import {
 	BOUNDARY_TYPE,
 	POSTHORSE_SOFT_REMINDER_TEXT,
 	type EntryLike,
-} from "../../src/contracts.ts";
+} from "../../src/core-contracts.ts";
 import {
 	createPosthorseDurableExtension,
 	createPosthorseSoftReminder,
@@ -176,7 +176,7 @@ await test("native isolation uses disposable home, agent, and temp paths and res
 			tmpdir(),
 			tmpdir(),
 			tmpdir(),
-			process.env.PI_CODING_AGENT_DIR,
+			process.env["PI_CODING_AGENT_DIR"],
 		]);
 		assert.equal(new Set(isolated).size, 3);
 		for (const [index, path] of isolated.entries()) {

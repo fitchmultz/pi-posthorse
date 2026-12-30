@@ -97,8 +97,8 @@ export function messageText(content: string | readonly unknown[]): string {
 	}
 	return content
 		.flatMap((part) =>
-			isRecord(part) && part.type === "text" && typeof part.text === "string"
-				? [part.text]
+			isRecord(part) && part["type"] === "text" && typeof part["text"] === "string"
+				? [part["text"]]
 				: [],
 		)
 		.join("\n");
@@ -172,11 +172,13 @@ export function requestHeadTag(messages: readonly Message[]): string {
 	if (first?.role === "system") {
 		const ps: unknown = Reflect.get(first, "providerSummary");
 		if (isRecord(ps)) {
-			const block = isRecord(ps.block) ? ps.block : undefined;
+			const block = isRecord(ps["block"]) ? ps["block"] : undefined;
 			const body =
-				optionalString(block?.content) ?? optionalString(block?.encrypted_content) ?? "";
-			const ts = typeof ps.timestamp === "number" ? ps.timestamp : 0;
-			return `ps:${optionalString(ps.scope) ?? ""}:${optionalString(ps.cacheIdentity) ?? ""}:${String(ts)}:${compactHash(body)}`;
+				optionalString(block?.["content"]) ??
+				optionalString(block?.["encrypted_content"]) ??
+				"";
+			const ts = typeof ps["timestamp"] === "number" ? ps["timestamp"] : 0;
+			return `ps:${optionalString(ps["scope"]) ?? ""}:${optionalString(ps["cacheIdentity"]) ?? ""}:${String(ts)}:${compactHash(body)}`;
 		}
 	}
 	for (const message of messages) {

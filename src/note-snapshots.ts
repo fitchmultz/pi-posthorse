@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash, hash, randomUUID, type Hash } from "node:crypto";
 import {
 	appendFileSync,
@@ -17,7 +16,6 @@ import {
 	mkdtemp,
 	open,
 	readdir,
-	readFile,
 	rename,
 	rm,
 	stat,
@@ -28,16 +26,16 @@ import {
 import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout } from "node:timers/promises";
-import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { matchesStat, type StatCache } from "./bounded-cache.ts";
-import { errorCode, isRecord } from "./contracts.ts";
+import { BoundedCache, matchesStat, type StatCache } from "./bounded-cache.ts";
+import { errorCode, isRecord } from "./core-contracts.ts";
 import {
 	APPEND_METADATA_PREFIX,
 	ignoreMissingPath,
 	publicationTemporaryPath,
 	unsupportedNoteLink,
 } from "./files.ts";
+import { processStart, publisherStart } from "./note-publisher-identity.ts";
 import { samePath } from "./paths.ts";
 import {
 	addressIn,
@@ -566,86 +564,7 @@ export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promi
 function remainingMs(deadline: number): number {
 	return Math.max(0, Math.ceil(deadline - performance.now()));
 }
-let ownStart: string | undefined;
-let pendingStart: { deadline: number; promise: Promise<string> } | undefined;
-async function waitForStart(promise: Promise<string>, deadline: number): Promise<string> {
-	const remaining = Math.max(0, deadline - performance.now());
-	if (remaining === 0) {
-		return "";
-	}
-	const timer = new AbortController();
-	try {
-		return await Promise.race([promise, setTimeout(remaining, "", { signal: timer.signal })]);
-	} finally {
-		timer.abort();
-	}
-}
-async function publisherStart(deadline: number): Promise<string> {
-	if (ownStart !== undefined) {
-		return ownStart;
-	}
-	// Equal relative timeouts can expire at different instants across concurrent forks.
-	if (pendingStart !== undefined && pendingStart.deadline >= deadline) {
-		return pendingStart.deadline === deadline
-			? pendingStart.promise
-			: waitForStart(pendingStart.promise, deadline);
-	}
-	const probe = { deadline, promise: processStart(process.pid, deadline) };
-	pendingStart = probe;
-	const start = await probe.promise;
-	if (pendingStart === probe) {
-		pendingStart = undefined;
-	}
-	if (start !== "") {
-		ownStart = start;
-	}
-	return start;
-}
 type ClaimAttempt = { readonly start: string; readonly deadline: number };
-function parseProcStartTime(statLine: string): string {
-	const close = statLine.lastIndexOf(")");
-	if (close === -1) {
-		return "";
-	}
-	const fields = statLine
-		.slice(close + 1)
-		.trimStart()
-		.split(/\s+/u);
-	return fields[19] ?? "";
-}
-async function processStart(pid: number, deadline: number): Promise<string> {
-	try {
-		if (process.platform === "linux" || process.platform === "android") {
-			const statLine = await readFile(`/proc/${pid}/stat`, "utf8");
-			return parseProcStartTime(statLine);
-		}
-		// Check at spawn time: execFile treats a zero timeout as unlimited.
-		const now = performance.now();
-		if (deadline <= now) {
-			return "";
-		}
-		const options = { timeout: Math.ceil(deadline - now), killSignal: "SIGKILL" } as const;
-		const { stdout } =
-			process.platform === "win32"
-				? await promisify(execFile)(
-						"powershell.exe",
-						[
-							"-NoProfile",
-							"-Command",
-							`(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Ticks`,
-						],
-						options,
-					)
-				: await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
-						...options,
-						env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-					});
-		return stdout.trim();
-	} catch {
-		// A restricted host may allow a liveness probe but not access to process metadata.
-		return "";
-	}
-}
 async function deadPublisher(
 	claim: string,
 	marker: string,
@@ -698,7 +617,10 @@ async function isUnmarkedClaim(claim: string): Promise<boolean> {
 	}
 }
 
-const abandonedOwnerTokens = new Set<string>();
+const abandonedOwnerTokens = new BoundedCache<string, true>({
+	maxEntries: 4096,
+	touchOnGet: true,
+});
 
 async function recoverClaim(
 	claim: string,
@@ -709,7 +631,8 @@ async function recoverClaim(
 	if (
 		marker === undefined ||
 		other.length !== 0 ||
-		(!abandonedOwnerTokens.has(marker) && !(await deadPublisher(claim, marker, attempt)))
+		(abandonedOwnerTokens.get(marker) !== true &&
+			!(await deadPublisher(claim, marker, attempt)))
 	) {
 		return;
 	}
@@ -819,7 +742,7 @@ async function releaseMutationClaim(claim: string, marker: string): Promise<void
 				// Leave the marker on disk for other processes. This process can
 				// take over this exact token now that its publisher has finished.
 				if (code !== "ENOENT" && code !== "ENOTDIR") {
-					abandonedOwnerTokens.add(basename(marker));
+					abandonedOwnerTokens.set(basename(marker), true);
 				}
 				return;
 			}

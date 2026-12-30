@@ -1,8 +1,23 @@
 {
 	"extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
 	"compilerOptions": {
+		"target": "es2025",
+		"lib": ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+		"types": [],
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noImplicitReturns": true,
+		"noFallthroughCasesInSwitch": true,
+		"noImplicitOverride": true,
 		"noUncheckedIndexedAccess": true,
-		"exactOptionalPropertyTypes": true
+		"exactOptionalPropertyTypes": true,
+		"allowUnusedLabels": false,
+		"allowUnreachableCode": false,
+		"noUncheckedSideEffectImports": true,
+		"forceConsistentCasingInFileNames": true,
+		"isolatedDeclarations": false,
+		"noCheck": false,
+		"noPropertyAccessFromIndexSignature": true
 	},
 	"include": ["*.ts", "*.tsx"]
 }

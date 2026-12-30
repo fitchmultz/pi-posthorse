@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { withFileMutationQueue, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BoundedCache } from "./bounded-cache.ts";
 import { queryExecutionCwd } from "./host.ts";
-import { isRecord } from "./contracts.ts";
+import { isRecord } from "./core-contracts.ts";
 import { ignoreMissingPath } from "./files.ts";
 import {
 	FILE_TARGET,
@@ -338,8 +338,8 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 	});
 	pi.on("tool_execution_start", (event) => {
 		const args: unknown = event.args;
-		if (isCoreFileTool(event.toolName) && isRecord(args) && typeof args.path === "string") {
-			originalPaths.set(event.toolCallId, args.path);
+		if (isCoreFileTool(event.toolName) && isRecord(args) && typeof args["path"] === "string") {
+			originalPaths.set(event.toolCallId, args["path"]);
 		}
 	});
 	pi.on("tool_call", async (event, ctx) => {

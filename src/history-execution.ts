@@ -2,7 +2,8 @@ import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { searchIndexed } from "./archive-index.ts";
 import { ripgrepFilter } from "./archive-filter.ts";
-import { requireValue, type PolicyContext, type WindowedEntry } from "./contracts.ts";
+import { requireValue, type WindowedEntry } from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { toWindowedEntry, windowProjection } from "./history-entries.ts";
 import { historyReadPage, searchPage } from "./history-pages.ts";
 import { historyMatches, openArchiveScan, type HistorySource } from "./history-search.ts";
@@ -20,7 +21,8 @@ import {
 	sessionWindowEntries,
 	type ScopedSessionFile,
 } from "./session-files.ts";
-import { destinationHistoryDir, encodedCwd, historyProjectCwd } from "./session-project-scope.ts";
+import { destinationHistoryDir } from "./session-project-scope.ts";
+import { encodedCwd, historyProjectCwd } from "./session-discovery.ts";
 
 type LocatedEntry = {
 	readonly file?: string;

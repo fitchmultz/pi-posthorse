@@ -1,6 +1,6 @@
 import * as host from "@earendil-works/pi-ai";
 import { hasProviderSummaryBlock } from "./boundary.ts";
-import { isRecord, optionalString } from "./contracts.ts";
+import { isRecord, optionalString } from "./core-contracts.ts";
 
 /** Pi requests a provider block at automatic rollover and chooses its position in the next window. */
 export type ProviderSummaryRequest = { readonly instructions: string };
@@ -47,8 +47,8 @@ export function isPersonalSignInWithChatGPT(
 	if (!isRecord(model)) {
 		return false;
 	}
-	const provider = optionalString(model.provider);
-	const api = optionalString(model.api);
+	const provider = optionalString(model["provider"]);
+	const api = optionalString(model["api"]);
 	// ChatGPT rotation accounts can report personal sign-in through the last assistant API even
 	// when the model registry does not mark the routed model as OAuth.
 	if (provider === "chatgpt-rotate" && options?.lastAssistantApi === "openai-responses") {
@@ -58,7 +58,7 @@ export function isPersonalSignInWithChatGPT(
 		return false;
 	}
 	if (provider === "openai" && api === "openai-responses") {
-		return isPublicOpenAiBaseUrl(model.baseUrl);
+		return isPublicOpenAiBaseUrl(model["baseUrl"]);
 	}
 	if (
 		provider === "chatgpt-rotate" &&

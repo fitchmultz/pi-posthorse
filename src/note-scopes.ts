@@ -5,7 +5,7 @@ import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { BoundedCache } from "./bounded-cache.ts";
-import { errorCode, type EntryLike, type Immutable } from "./contracts.ts";
+import { errorCode, type EntryLike, type Immutable } from "./core-contracts.ts";
 import {
 	hasWindowsDrivePrefix,
 	isFullyQualifiedWindowsPath,

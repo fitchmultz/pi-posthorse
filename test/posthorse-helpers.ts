@@ -74,11 +74,11 @@ function sessionIdentity() {
 		getSessionId: () => manager.getSessionId(),
 		getLeafId(this: Pick<TestContext["sessionManager"], "getBranch">): string | null {
 			const leaf = this.getBranch().at(-1);
-			const id = leaf === undefined ? undefined : record(leaf).id;
+			const id = leaf === undefined ? undefined : record(leaf)["id"];
 			return typeof id === "string" ? id : null;
 		},
 		getEntry(this: Pick<TestContext["sessionManager"], "getBranch">, id: string): unknown {
-			return this.getBranch().find((entry) => record(entry).id === id);
+			return this.getBranch().find((entry) => record(entry)["id"] === id);
 		},
 		getEntries(this: Pick<TestContext["sessionManager"], "getBranch">): readonly unknown[] {
 			return this.getBranch();
@@ -100,10 +100,12 @@ export function indexedBranch(
 				normalized.set(entry, owned);
 			}
 			const defaultParentId =
-				index > 0 ? (requireValue(branch[index - 1]).id ?? `fixture-${index - 1}`) : null;
+				index > 0
+					? (requireValue(branch[index - 1])["id"] ?? `fixture-${index - 1}`)
+					: null;
 			Object.assign(owned, entry, {
-				id: entry.id ?? `fixture-${index}`,
-				parentId: entry.parentId !== undefined ? entry.parentId : defaultParentId,
+				id: entry["id"] ?? `fixture-${index}`,
+				parentId: entry["parentId"] !== undefined ? entry["parentId"] : defaultParentId,
 			});
 			return owned;
 		});
@@ -111,10 +113,10 @@ export function indexedBranch(
 		...sessionIdentity(),
 		getBranch: () => link(),
 		getLeafId: () => {
-			const id = link().at(-1)?.id;
+			const id = link().at(-1)?.["id"];
 			return id === undefined ? null : stringValue(id);
 		},
-		getEntry: (id: string) => link().find((entry) => entry.id === id),
+		getEntry: (id: string) => link().find((entry) => entry["id"] === id),
 		getSessionFile: (): string | undefined => undefined,
 	};
 }
@@ -220,7 +222,7 @@ export async function setup(): Promise<Fixture> {
 	const messages: Fixture["messages"] = [];
 	loaded.runtime.sendMessage = (message) => {
 		const details = message.details === undefined ? undefined : record(message.details);
-		const windowId = details?.windowId;
+		const windowId = details?.["windowId"];
 		assert.ok(windowId === undefined || typeof windowId === "string");
 		messages.push({
 			...message,
@@ -275,7 +277,7 @@ export function projectContext(
 	if (result === undefined) {
 		return messages;
 	}
-	const projected = record(result).messages;
+	const projected = record(result)["messages"];
 	assert.ok(Array.isArray(projected));
 	return projected.map(record);
 }
@@ -287,7 +289,7 @@ export function guidanceFor(
 	const projected = projectContext(handlers, context, [
 		{ role: "system", content: "", sections: {}, timestamp: 0 },
 	]);
-	return stringValue(record(requireValue(projected[0]).sections).posthorse);
+	return stringValue(record(requireValue(projected[0])["sections"])["posthorse"]);
 }
 
 /** Calibrate fake native usage so an exact page boundary includes the delivered guidance. */
@@ -414,8 +416,8 @@ export function automaticResult(
 	const entries =
 		projected ??
 		branchEntries
-			.filter((entry) => entry.type === "message")
-			.map((entry) => ({ sourceEntry: entry, messages: [entry.message] }));
+			.filter((entry) => entry["type"] === "message")
+			.map((entry) => ({ sourceEntry: entry, messages: [entry["message"]] }));
 	const result = requireValue(handlers.get("session_before_compact"))(
 		{
 			reason: "threshold",
@@ -431,7 +433,7 @@ export function automaticResult(
 			sessionManager: {
 				...context.sessionManager,
 				getLeafId: () => "boundary",
-				getEntry: (id: string) => branchEntries.find((entry) => entry.id === id),
+				getEntry: (id: string) => branchEntries.find((entry) => entry["id"] === id),
 				// Notes scan journal metadata independently of Pi's compaction branch.
 				getEntries: () => branchEntries,
 				getBranch: () => branchEntries,
@@ -447,5 +449,5 @@ export function automaticHandoff(
 	branchEntries: readonly Readonly<Record<string, unknown>>[],
 ): string {
 	const result = record(automaticResult(handlers, context, branchEntries));
-	return stringValue(record(result.compaction).summary);
+	return stringValue(record(result["compaction"])["summary"]);
 }

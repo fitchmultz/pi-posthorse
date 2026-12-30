@@ -7,7 +7,7 @@ import {
 	type EntryLike,
 	type ProjectedEntry,
 	type ToolCallLike,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { contextEdits } from "./history-entries.ts";
 import { backgroundCodemodeCalls, nestedResultCalls, toolCalls } from "./message-text.ts";
 import { nestedArgs, nestedCallFailed } from "./recovery-note-touches.ts";
@@ -65,13 +65,13 @@ function backgroundCompleteJobIds(entry: EntryLike): readonly string[] {
 		return [];
 	}
 	const ids = new Set<string>();
-	for (const item of unknownArray(entry.details.jobs) ?? []) {
-		const id = isRecord(item) ? presentText(item.id) : undefined;
+	for (const item of unknownArray(entry.details["jobs"]) ?? []) {
+		const id = isRecord(item) ? presentText(item["id"]) : undefined;
 		if (id !== undefined) {
 			ids.add(id);
 		}
 	}
-	for (const item of unknownArray(entry.details.jobIds) ?? []) {
+	for (const item of unknownArray(entry.details["jobIds"]) ?? []) {
 		const id = presentText(item);
 		if (id !== undefined) {
 			ids.add(id);
@@ -84,11 +84,11 @@ function singleJobAction(
 	args: Readonly<Record<string, unknown>> | undefined,
 	details: Readonly<Record<string, unknown>>,
 ): string | undefined {
-	const callAction = optionalString(args?.action);
-	if (callAction === "status" && presentText(args?.id) === undefined) {
+	const callAction = optionalString(args?.["action"]);
+	if (callAction === "status" && presentText(args?.["id"]) === undefined) {
 		return undefined;
 	}
-	return callAction ?? optionalString(details.action);
+	return callAction ?? optionalString(details["action"]);
 }
 
 function singleJobSupersederId(
@@ -96,7 +96,7 @@ function singleJobSupersederId(
 	calls: ReadonlyMap<string, ToolCallLike>,
 ): string | undefined {
 	const details = entry.message?.details;
-	if (!isRecord(details) || Array.isArray(details.jobs)) {
+	if (!isRecord(details) || Array.isArray(details["jobs"])) {
 		return undefined;
 	}
 	const args = callArgs(entry, calls);
@@ -104,8 +104,8 @@ function singleJobSupersederId(
 	if (action !== "status" && action !== "cancel") {
 		return undefined;
 	}
-	const id = presentText(details.id);
-	const status = optionalString(details.status);
+	const id = presentText(details["id"]);
+	const status = optionalString(details["status"]);
 	return id !== undefined && status !== undefined && TERMINAL_JOB_STATUSES.has(status)
 		? id
 		: undefined;
@@ -117,7 +117,7 @@ function agentRunKeys(
 	knownRuns: ReadonlySet<string>,
 ): string[] {
 	if (isRecord(details)) {
-		const ids = [presentText(details.id), presentText(details.predecessor)].filter(
+		const ids = [presentText(details["id"]), presentText(details["predecessor"])].filter(
 			(id) => id !== undefined,
 		);
 		if (ids.length > 0) {
@@ -145,15 +145,15 @@ function recordAgentRunsOutcome(
 	knownRuns: ReadonlySet<string>,
 	index: SupersederIndex,
 ): void {
-	const action = optionalString(args?.action);
+	const action = optionalString(args?.["action"]);
 	if (action === undefined || !ESCALATION_ACTIONS.has(action)) {
 		return;
 	}
-	for (const id of agentRunKeys(details, presentText(args?.id), knownRuns)) {
+	for (const id of agentRunKeys(details, presentText(args?.["id"]), knownRuns)) {
 		index.escalationLatest.set(id, item);
 		if (
 			action === "continue" ||
-			(action === "review" && args?.verdict === "changes_requested")
+			(action === "review" && args?.["verdict"] === "changes_requested")
 		) {
 			index.completionLatest.set(id, item);
 		}
@@ -169,7 +169,7 @@ function knownAgentRunIds(active: readonly ActiveEntry[]): ReadonlySet<string> {
 		) {
 			continue;
 		}
-		const id = presentText(entry.details.id);
+		const id = presentText(entry.details["id"]);
 		if (id !== undefined) {
 			ids.add(id);
 		}
@@ -181,17 +181,17 @@ function nestedJobSupersederId(
 	args: Readonly<Record<string, unknown>>,
 	details: unknown,
 ): string | undefined {
-	const action = optionalString(args.action);
-	const id = presentText(args.id);
+	const action = optionalString(args["action"]);
+	const id = presentText(args["id"]);
 	if ((action !== "status" && action !== "cancel") || id === undefined || id === "null") {
 		return undefined;
 	}
 	if (
 		isRecord(details) &&
-		(Array.isArray(details.jobs) ||
-			(details.id !== undefined && details.id !== id) ||
-			(details.status !== undefined &&
-				!TERMINAL_JOB_STATUSES.has(optionalString(details.status) ?? "")))
+		(Array.isArray(details["jobs"]) ||
+			(details["id"] !== undefined && details["id"] !== id) ||
+			(details["status"] !== undefined &&
+				!TERMINAL_JOB_STATUSES.has(optionalString(details["status"]) ?? "")))
 	) {
 		return undefined;
 	}
@@ -205,16 +205,18 @@ function recordNestedSuperseders(
 	knownRuns: ReadonlySet<string>,
 ): void {
 	for (const call of calls ?? []) {
-		if (!isRecord(call) || call.namespace !== undefined || nestedCallFailed(call)) {
+		if (!isRecord(call) || call["namespace"] !== undefined || nestedCallFailed(call)) {
 			continue;
 		}
 		const args = nestedArgs(call);
 		const details =
-			call.details ??
-			(isRecord(call.result) ? (call.result.details ?? call.result) : call.result);
-		if (call.name === "agent_runs") {
+			call["details"] ??
+			(isRecord(call["result"])
+				? (call["result"]["details"] ?? call["result"])
+				: call["result"]);
+		if (call["name"] === "agent_runs") {
 			recordAgentRunsOutcome(item, args, details, knownRuns, index);
-		} else if (call.name === "background_command") {
+		} else if (call["name"] === "background_command") {
 			const jobId = nestedJobSupersederId(args, details);
 			if (jobId !== undefined) {
 				index.jobLatest.set(jobId, item);
@@ -236,7 +238,7 @@ function recordCustomSuperseder(item: ActiveEntry, index: SupersederIndex): void
 		}
 		return;
 	}
-	const runId = isRecord(entry.details) ? presentText(entry.details.id) : undefined;
+	const runId = isRecord(entry.details) ? presentText(entry.details["id"]) : undefined;
 	if (runId === undefined) {
 		return;
 	}
@@ -270,7 +272,7 @@ function latestSupersederForJobs(
 }
 
 function latestRunSuperseder(entry: EntryLike, index: SupersederIndex): ActiveEntry | undefined {
-	const runId = isRecord(entry.details) ? presentText(entry.details.id) : undefined;
+	const runId = isRecord(entry.details) ? presentText(entry.details["id"]) : undefined;
 	if (runId === undefined) {
 		return undefined;
 	}
@@ -335,7 +337,7 @@ function indexActive(active: readonly ActiveEntry[], catalog: CallCatalog): Supe
 		if (item.entry.type === "custom_message") {
 			recordCustomSuperseder(item, index);
 			const runId = isRecord(item.entry.details)
-				? optionalString(item.entry.details.runId)
+				? optionalString(item.entry.details["runId"])
 				: undefined;
 			if (
 				item.entry.display === true &&

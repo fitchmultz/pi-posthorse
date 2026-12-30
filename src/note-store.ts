@@ -2,7 +2,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { join, relative as pathRelative } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BoundedCache, StatCache } from "./bounded-cache.ts";
-import { errorCode, type EntryLike, type ProjectedEntry } from "./contracts.ts";
+import { errorCode, type EntryLike, type ProjectedEntry } from "./core-contracts.ts";
 import { notesDir } from "./files.ts";
 import {
 	availableAgentDir,

@@ -18,7 +18,7 @@ import {
 	type HistoryHit,
 	type ProjectedEntry,
 	type WindowedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
 import { decodeCursor, historySearchKey, type HistoryCursor } from "./history-cursor.ts";
 import {
 	contextEdits,

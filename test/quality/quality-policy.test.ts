@@ -116,20 +116,22 @@ await test("used formatter suppressions cannot hide maintained source from accep
 	}
 });
 
-await test("used next-line directives cannot borrow an old exception in any file", () => {
+await test("only documented preceding-line Oxlint directives for one rule are accepted", () => {
+	const operation = "export const value = 1;";
+	const valid =
+		"// oxlint-disable-next-line eqeqeq -- This comparison accepts a host compatibility value.";
 	const files = {
-		"original.ts": [
-			"export function original(value: number): boolean {",
-			"// oxlint-disable-next-line eqeqeq -- QX-002: An old identifier grants no suppression.",
-			"return value == 1;",
-			"}",
-		].join("\n"),
-		"copied.ts": [
-			"export function another(value: number): boolean {",
-			"// oxlint-disable-next-line eqeqeq -- QX-002: An old identifier grants no suppression.",
-			"return value == 2;",
-			"}",
-		].join("\n"),
+		"valid.ts": [valid, operation].join("\n"),
+		"blanket.ts": ["// oxlint-disable-next-line", operation].join("\n"),
+		"same-line.ts": [`${operation} ${valid}`, operation.replace("value", "other")].join("\n"),
+		"same-line-form.ts": `${operation} // oxlint-disable-line eqeqeq -- This reason is long enough.`,
+		"multiple.ts": [valid.replace("eqeqeq", "eqeqeq, no-console"), operation].join("\n"),
+		"invalid-rule.ts": [valid.replace("eqeqeq", "eqeqeq!"), operation].join("\n"),
+		"short.ts": ["// oxlint-disable-next-line eqeqeq -- Short", operation].join("\n"),
+		"gap.ts": [valid, "", operation].join("\n"),
+		"block.ts": [valid.replace("// ", "/* ") + " */", operation].join("\n"),
+		"eslint.ts": [valid.replace("oxlint", "eslint"), operation].join("\n"),
+		"range.ts": ["// oxlint-disable eqeqeq", operation, "// oxlint-enable eqeqeq"].join("\n"),
 	};
 	const project = fixture({ files });
 	try {
@@ -138,8 +140,10 @@ await test("used next-line directives cannot borrow an old exception in any file
 				(source) => inspectSuppressions(source).problems,
 			),
 			[
-				"original.ts:2: lint suppressions are not permitted",
-				"copied.ts:2: lint suppressions are not permitted",
+				...Object.keys(files)
+					.slice(1)
+					.map((file) => `${file}:1: lint suppressions are not permitted`),
+				"range.ts:3: lint suppressions are not permitted",
 			],
 		);
 	} finally {
@@ -151,6 +155,7 @@ await test("compiler-recognized JavaScript suppressions cannot bypass the policy
 	const files = {
 		"unchecked.mjs": "// @TS-NOCHECK\nmissing();\n",
 		"ignored.js": "// @ts-ignoreReason\nmissing();\n",
+		"upper-ignore.js": "// @TS-IGNORE\nexport {};\n",
 		"multiline.cjs": "/* reason\n * @ts-expect-error */\nmissing();\n",
 	};
 	const project = fixture({ files });
@@ -168,6 +173,7 @@ await test("compiler-recognized JavaScript suppressions cannot bypass the policy
 			[
 				"unchecked.mjs:1: compiler suppression is forbidden",
 				"ignored.js:1: compiler suppression is forbidden",
+				"upper-ignore.js:1: compiler suppression is forbidden",
 				"multiline.cjs:1: expected compiler errors belong in described dedicated type tests",
 			],
 		);
@@ -179,7 +185,9 @@ await test("compiler-recognized JavaScript suppressions cannot bypass the policy
 await test("only described dedicated negative type tests may use expect-error", () => {
 	const files = {
 		"production.ts":
-			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
+			"// @TS-EXPECT-ERROR: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
+		"test/types.test-d.tsx":
+			"// @ts-expect-error: The component prop requires a number.\nexport const view = <component value={'wrong'} />;\n",
 		"test/types.test-d.ts":
 			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
 		"test/types.spec-d.mts":

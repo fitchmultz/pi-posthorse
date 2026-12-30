@@ -1,4 +1,4 @@
-import { presentText, unknownArray } from "./contracts.ts";
+import { presentText, unknownArray } from "./core-contracts.ts";
 import { shortKey } from "./message-text.ts";
 import { pathComparisonKey } from "./paths.ts";
 

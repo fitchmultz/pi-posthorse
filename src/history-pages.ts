@@ -3,9 +3,9 @@ import {
 	ESTIMATED_IMAGE_CHARS,
 	type HistoryHit,
 	type ImageLike,
-	type PolicyContext,
 	type WindowedEntry,
-} from "./contracts.ts";
+} from "./core-contracts.ts";
+import type { PolicyContext } from "./contracts.ts";
 import { textResult, type TextResult } from "./ui/display.ts";
 import { codePointBoundary, excerpt, pageEnd, shortKey, sourceTag } from "./message-text.ts";
 import { cursorFor as cursorAt, MAX_HISTORY_CURSOR_LENGTH } from "./history-cursor.ts";

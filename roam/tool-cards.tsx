@@ -24,15 +24,14 @@ function argument(call: CardCall, name: string): string | undefined {
 }
 
 function noteConversation({ details, subject }: ToolCall) {
-	if (
-		typeof details === "object" &&
-		details !== null &&
-		"conversation" in details &&
-		isConversationKey(details.conversation)
-	) {
-		return details.conversation;
+	if (typeof details === "object" && details !== null && "conversation" in details) {
+		const conversation = details["conversation"];
+		if (isConversationKey(conversation)) {
+			return conversation;
+		}
 	}
-	return isConversationKey(subject?.conversation) ? subject.conversation : undefined;
+	const subjectConversation = subject?.["conversation"];
+	return isConversationKey(subjectConversation) ? subjectConversation : undefined;
 }
 
 function noteLabel(call: CardCall, running: boolean): Label {
@@ -79,7 +78,7 @@ function PlainOutput({ call }: { call: ToolCall }) {
 		return null;
 	}
 	return (
-		<div className={styles.plain} data-selectable="" role={failed ? "alert" : undefined}>
+		<div className={styles["plain"]} data-selectable="" role={failed ? "alert" : undefined}>
 			{output === "" ? t("unknownError") : output}
 		</div>
 	);
@@ -125,16 +124,22 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 		? /^No notes match "[\s\S]*"\.$/u.test(call.output)
 		: call.output === "No notes.";
 	if (emptyReceipt || call.output.trim() === "") {
-		return <span className={styles.meta}>{t(search ? "noMatches" : "noNotes")}</span>;
+		return <span className={styles["meta"]}>{t(search ? "noMatches" : "noNotes")}</span>;
 	}
 	const conversation = noteConversation(call);
 	const lines = call.output.split("\n");
-	const rows = lines.map((line, index) => {
+	const seenKeys = new Map<string, number>();
+	const nextKey = (base: string): string => {
+		const occurrence = seenKeys.get(base) ?? 0;
+		seenKeys.set(base, occurrence + 1);
+		return `${occurrence}:${base}`;
+	};
+	const rows = lines.map((line) => {
 		if (!line.startsWith("- ")) {
 			return null;
 		}
-		const plain = (
-			<li key={index} className={styles.plain}>
+		const plain = () => (
+			<li key={nextKey(`plain:${line}`)} className={styles["plain"]}>
 				{line.slice(2)}
 			</li>
 		);
@@ -147,21 +152,21 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 				!validateRelativeNotePath(path).ok ||
 				/ \(v\d+\): /u.test(path)
 			) {
-				return plain;
+				return plain();
 			}
 			return (
-				<li key={index}>
+				<li key={nextKey(`search:${path}:${excerpt ?? ""}`)}>
 					<NotePath path={path} conversation={conversation} />
-					<div className={styles.excerpt}>{excerpt}</div>
+					<div className={styles["excerpt"]}>{excerpt}</div>
 				</li>
 			);
 		}
 		const row = revision(line.slice(2));
 		if (!row || !validateRelativeNotePath(row.path).ok) {
-			return plain;
+			return plain();
 		}
 		return (
-			<li key={index}>
+			<li key={nextKey(`list:${row.path}:${row.version}:${row.bytes}`)}>
 				<NotePath
 					path={row.path}
 					conversation={conversation}
@@ -175,19 +180,19 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	}
 	return (
 		<div data-selectable="">
-			<ul className={styles.rows}>{rows}</ul>
+			<ul className={styles["rows"]}>{rows}</ul>
 			{lines.at(-1)?.startsWith("[") === true && (
-				<span className={styles.meta}>{t("more")}</span>
+				<span className={styles["meta"]}>{t("more")}</span>
 			)}
 		</div>
 	);
 }
 
 function readPage(body: string, details: ToolCall["details"]) {
-	if (!isRecord(details) || !isRecord(details.page)) {
+	if (!isRecord(details) || !isRecord(details["page"])) {
 		return;
 	}
-	const { offset, end, total } = details.page;
+	const { offset, end, total } = details["page"];
 	if (
 		typeof offset !== "number" ||
 		typeof end !== "number" ||
@@ -215,7 +220,7 @@ function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 	if (page !== undefined && text !== "" && (page.start > 1 || page.end < page.total)) {
 		caption = t("pageRange", page.start, page.end, page.total);
 	} else if (page === undefined && text !== "") {
-		const offset = call.args.kind === "object" ? call.args.value.offset : undefined;
+		const offset = call.args.kind === "object" ? call.args.value["offset"] : undefined;
 		const legacyContinuation =
 			/(?:^|\n)\[Showing chars [\d,]+-[\d,]+ of [\d,]+\. Pass offset=\d+ to continue\.\]$/u;
 		if (isTailOffset(offset, text.length) && !legacyContinuation.test(body)) {
@@ -225,7 +230,7 @@ function NoteReadPage({ call, path }: { call: ToolCall; path: string }) {
 	return (
 		<>
 			<NoteText text={text} path={path} />
-			{caption !== undefined && <footer className={styles.meta}>{caption}</footer>}
+			{caption !== undefined && <footer className={styles["meta"]}>{caption}</footer>}
 		</>
 	);
 }
@@ -269,10 +274,10 @@ function ScriptNoteInputs({ call }: { call: ToolCall }) {
 	const content = argument(call, "content");
 	return (
 		<>
-			{label !== null && <div className={styles.meta}>{t(label)}</div>}
-			{query !== undefined && <div className={styles.meta}>{t("queryInput", query)}</div>}
+			{label !== null && <div className={styles["meta"]}>{t(label)}</div>}
+			{query !== undefined && <div className={styles["meta"]}>{t("queryInput", query)}</div>}
 			{path !== undefined && (
-				<div className={styles.receipt}>
+				<div className={styles["receipt"]}>
 					<NotePath
 						path={path}
 						conversation={noteConversation(call)}
@@ -288,13 +293,13 @@ function ScriptNoteInputs({ call }: { call: ToolCall }) {
 function CutNoteDetail({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
 	return (
-		<div className={styles.detail} data-selectable="">
+		<div className={styles["detail"]} data-selectable="">
 			<ScriptNoteInputs call={call} />
-			<p className={styles.meta} role="status">
+			<p className={styles["meta"]} role="status">
 				{t("cutArguments")}
 			</p>
 			{call.status === "done" && call.output === "" && (
-				<p className={styles.meta} role="status">
+				<p className={styles["meta"]} role="status">
 					{t("resultNotKept")}
 				</p>
 			)}
@@ -306,9 +311,9 @@ function CutNoteDetail({ call }: { call: ToolCall }) {
 function EmptyNoteDetail({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
 	return (
-		<div className={styles.detail} data-selectable="">
+		<div className={styles["detail"]} data-selectable="">
 			<ScriptNoteInputs call={call} />
-			<p className={styles.meta} role="status">
+			<p className={styles["meta"]} role="status">
 				{t("resultNotKept")}
 			</p>
 		</div>
@@ -334,10 +339,10 @@ function SavedNoteDetail({ call, op }: { call: ToolCall; op: "read" | "write" | 
 		action = t(actionKey);
 	}
 	return (
-		<div className={styles.detail} data-selectable="">
-			<div className={styles.receipt}>
+		<div className={styles["detail"]} data-selectable="">
+			<div className={styles["receipt"]}>
 				<NotePath path={path} conversation={noteConversation(call)} link={!cleared} />
-				<span className={styles.meta}>
+				<span className={styles["meta"]}>
 					{[action, header && t("revision", header.version, header.bytes)]
 						.filter(Boolean)
 						.join(" · ")}
@@ -400,7 +405,7 @@ function NewContextDetail({ call }: { call: ToolCall }) {
 			<FileCard.Title>{t("handoffHeading")}</FileCard.Title>
 			{handoff !== "" ? (
 				<FileCard.Media showMoreLabel={t("showMore")} showLessLabel={t("showLess")}>
-					<div className={styles.plain}>{handoff}</div>
+					<div className={styles["plain"]}>{handoff}</div>
 				</FileCard.Media>
 			) : (
 				<FileCard.Description>{t("noHandoff")}</FileCard.Description>
@@ -497,7 +502,7 @@ function HistoryFileCard({ title, children }: { title: string; children: ReactNo
 			</FileCard.Icon>
 			<FileCard.Title>{title}</FileCard.Title>
 			<FileCard.Media showMoreLabel={t("showMore")} showLessLabel={t("showLess")}>
-				<div className={styles.detail}>{children}</div>
+				<div className={styles["detail"]}>{children}</div>
 			</FileCard.Media>
 		</FileCard.Root>
 	);
@@ -512,26 +517,28 @@ function HistorySearchDetail({ call }: { call: ToolCall }) {
 	return (
 		<HistoryFileCard title={t("historyResults")}>
 			{page.hits.length === 0 ? (
-				<p className={styles.meta}>
+				<p className={styles["meta"]}>
 					{page.total === undefined
 						? t("noHistoryMatches")
 						: t("noHistoryMatchesOnPage", page.total)}
 				</p>
 			) : (
-				<ul className={styles.rows}>
+				<ul className={styles["rows"]}>
 					{page.hits.map(({ id, role, excerpt }) => (
 						<li key={id}>
-							<div className={styles.receipt}>
-								<span className={styles.path}>{id}</span>
-								<span className={styles.meta}>{t("historyRole", role)}</span>
+							<div className={styles["receipt"]}>
+								<span className={styles["path"]}>{id}</span>
+								<span className={styles["meta"]}>{t("historyRole", role)}</span>
 							</div>
-							<div className={styles.excerpt}>{excerpt}</div>
+							<div className={styles["excerpt"]}>{excerpt}</div>
 						</li>
 					))}
 				</ul>
 			)}
 			{page.nextOffset !== undefined && (
-				<footer className={styles.meta}>{t("moreHistoryMatches", page.nextOffset)}</footer>
+				<footer className={styles["meta"]}>
+					{t("moreHistoryMatches", page.nextOffset)}
+				</footer>
 			)}
 		</HistoryFileCard>
 	);
@@ -547,12 +554,12 @@ function HistoryReadDetail({ call }: { call: ToolCall }) {
 	return (
 		<HistoryFileCard title={t("historyEntryTitle", id, t("historyRole", role))}>
 			{text === "" ? (
-				<p className={styles.meta}>{t("emptyHistoryEntry")}</p>
+				<p className={styles["meta"]}>{t("emptyHistoryEntry")}</p>
 			) : (
-				<div className={styles.plain}>{text}</div>
+				<div className={styles["plain"]}>{text}</div>
 			)}
 			{page !== undefined && text !== "" && (page.start > 1 || page.end < page.total) && (
-				<footer className={styles.meta}>
+				<footer className={styles["meta"]}>
 					{t("pageRange", page.start, page.end, page.total)}
 				</footer>
 			)}
@@ -584,17 +591,17 @@ function HistoryCallDetail({ call }: { call: NestedCall }) {
 		return detail;
 	}
 	return (
-		<div className={styles.detail} data-selectable="">
-			<p className={styles.meta}>
+		<div className={styles["detail"]} data-selectable="">
+			<p className={styles["meta"]}>
 				{text(historyLabel(call, call.status === "running").verb)}
 			</p>
 			{cut && (
-				<p className={styles.meta} role="status">
+				<p className={styles["meta"]} role="status">
 					{t("cutArguments")}
 				</p>
 			)}
 			{resultNotKept ? (
-				<p className={styles.meta} role="status">
+				<p className={styles["meta"]} role="status">
 					{t("resultNotKept")}
 				</p>
 			) : (
@@ -721,7 +728,7 @@ function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 							render={({ className }) => (
 								<svg
 									aria-hidden="true"
-									className={[className, styles.fill].join(" ")}
+									className={[className, styles["fill"]].join(" ")}
 									width={`${progress * 100}%`}
 									height="100%"
 								/>
@@ -741,12 +748,12 @@ function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
 		value === undefined ? t("unknown") : t("tokens", value);
 	const metric = (label: string, value: string) => (
 		<div>
-			<dt className={styles.meta}>{label}</dt>
+			<dt className={styles["meta"]}>{label}</dt>
 			<dd>{value}</dd>
 		</div>
 	);
 	return (
-		<dl className={styles.metrics}>
+		<dl className={styles["metrics"]}>
 			{automatic === "enabled" &&
 				usableBudget !== undefined &&
 				metric(t("usableBudget"), tokens(usableBudget))}
@@ -774,8 +781,8 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 	}
 	if (call.output === "") {
 		return (
-			<div className={styles.detail} data-selectable="">
-				<p className={styles.meta} role="status">
+			<div className={styles["detail"]} data-selectable="">
+				<p className={styles["meta"]} role="status">
 					{t("resultNotKept")}
 				</p>
 			</div>
@@ -786,7 +793,7 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 		return <PlainOutput call={call} />;
 	}
 	return (
-		<div className={styles.detail} data-selectable="">
+		<div className={styles["detail"]} data-selectable="">
 			<BudgetMeter parsed={parsed} />
 			<BudgetMetrics parsed={parsed} />
 		</div>

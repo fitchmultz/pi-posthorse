@@ -40,6 +40,9 @@ const matchesAny =
 
 const product = matchesAny(["src/**", "test/**", "index.ts", "ui.ts"]);
 const controlsOwned = new Set([
+	".fitchhub/standards-record.json",
+	"scripts/check-size.sh",
+	"scripts/check-waivers.mjs",
 	"src/core-contracts.ts",
 	"src/contracts.ts",
 	"src/boundary.ts",
@@ -131,11 +134,11 @@ export function scopeReleaseQualityControls(
 }
 
 function writeWorkflowOutputs(plan: ScopePlan): void {
-	const output = process.env.GITHUB_OUTPUT;
+	const output = process.env["GITHUB_OUTPUT"];
 	if (output !== undefined && output !== "") {
 		appendFileSync(output, `controls-required=${plan.controlsRequired}\n`);
 	}
-	const summary = process.env.GITHUB_STEP_SUMMARY;
+	const summary = process.env["GITHUB_STEP_SUMMARY"];
 	if (summary !== undefined && summary !== "") {
 		appendFileSync(
 			summary,

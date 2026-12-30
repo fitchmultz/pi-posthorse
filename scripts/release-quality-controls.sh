@@ -3,15 +3,18 @@ set -euo pipefail
 
 source_root="$(git rev-parse --show-toplevel)"
 source_sha="$(git rev-parse --verify 'HEAD^{commit}')"
-scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-release-quality.XXXXXX")"
+scratch=
 child=
 cleanup() {
+  trap - EXIT
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
   fi
-  rm -rf -- "$scratch"
+  if [[ -n "$scratch" ]]; then
+    rm -rf -- "$scratch"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -28,6 +31,7 @@ run_npm() {
   return "$status"
 }
 
+scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/posthorse-release-quality.XXXXXX")"
 worktree="$scratch/checkout"
 evidence="${PI_RELEASE_QUALITY_EVIDENCE:-$scratch/evidence}"
 mkdir -p "$evidence"
@@ -35,7 +39,7 @@ evidence="$(cd "$evidence" && pwd -P)"
 
 # Use the candidate's real verify pipeline, with one product module and one test.
 # A failed gate must not hide failures (or successes) from the remaining gates.
-mkdir -p "$worktree/src" "$worktree/test/static" "$worktree/.github"
+mkdir -p "$worktree/src" "$worktree/test/static" "$worktree/.github" "$worktree/roam"
 cp .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json "$worktree/"
 node --input-type=module - "$worktree/package.json" <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
@@ -49,6 +53,9 @@ writeFileSync(path, `${JSON.stringify(manifest, null, "\t")}\n`);
 NODE
 cp -R scripts "$worktree/"
 cp -R .github/workflows "$worktree/.github/"
+cp -R .fitchhub "$worktree/"
+cp roam/tsconfig.json "$worktree/roam/"
+printf '%s\n' 'export const fixture = true;' > "$worktree/roam/index.ts"
 cp src/core-contracts.ts src/contracts.ts src/boundary.ts "$worktree/src/"
 printf '%s\n' 'export * from "./src/boundary.ts";' > "$worktree/index.ts"
 cp test/pi-loader.ts "$worktree/test/"
@@ -60,7 +67,8 @@ if [[ -n "$(git -C "$source_root" status --porcelain --untracked-files=normal)" 
 fi
 cd "$worktree"
 git init --quiet
-git add -- .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json index.ts scripts .github/workflows src test
+git add -- .gitignore .oxlintrc.json .oxfmtrc.json package.json tsconfig.json index.ts \
+  scripts .github/workflows .fitchhub/standards-record.json roam src test
 ln -s "$source_root/node_modules" node_modules
 {
   printf 'source=%s\ntree=%s\ndirty=%s\n' "$source_sha" "$source_tree" "$source_dirty"
@@ -121,7 +129,7 @@ expect_rejection() {
 
 expect_gates() {
   local name=$1 failed=$2 gate status
-  for gate in quality:policy quality:config lint:oxlint format:check check test build; do
+  for gate in check:size check:waivers quality:policy quality:config lint:oxlint format:check check test build; do
     status=0
     if [[ ",$failed," == *",$gate,"* ]]; then
       # TypeScript 7.1 reports a failed type check with exit 2.

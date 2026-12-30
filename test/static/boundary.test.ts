@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AUTO_HANDOFF_PREFIX } from "../../src/contracts.ts";
+import { AUTO_HANDOFF_PREFIX } from "../../src/core-contracts.ts";
 import {
 	activeBoundaryIndex,
 	chainsAncestry,

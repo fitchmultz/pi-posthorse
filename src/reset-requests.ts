@@ -4,7 +4,7 @@ import type {
 	ToolExecutionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "./contracts.ts";
+import { isRecord } from "./core-contracts.ts";
 
 type RequestState =
 	| { readonly kind: "pending"; readonly handoff?: string }
@@ -72,7 +72,7 @@ export class ResetRequests {
 		}
 		if (event.toolCallId === root.id) {
 			const result: unknown = event.result;
-			root.terminate = isRecord(result) && result.terminate === true;
+			root.terminate = isRecord(result) && result["terminate"] === true;
 		}
 		if (root.state.kind !== "pending") {
 			return;

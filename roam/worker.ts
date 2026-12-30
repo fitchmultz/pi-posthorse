@@ -87,14 +87,14 @@ function positiveHint(value: unknown): number | undefined {
 function videoChars(duration: unknown, options: Readonly<Record<string, unknown>>): number {
 	const end = Math.min(
 		positiveHint(duration) ?? Infinity,
-		nonNegativeHint(options.endSec) ?? Infinity,
+		nonNegativeHint(options["endSec"]) ?? Infinity,
 	);
-	const seconds = end - (positiveHint(options.startSec) ?? 0);
+	const seconds = end - (positiveHint(options["startSec"]) ?? 0);
 	if (!Number.isFinite(seconds) || seconds <= 0) {
 		return ESTIMATED_IMAGE_CHARS;
 	}
-	const layers = unknownArray(options.layers);
-	const fps = Math.min(positiveHint(options.fps) ?? 1, 24);
+	const layers = unknownArray(options["layers"]);
+	const fps = Math.min(positiveHint(options["fps"]) ?? 1, 24);
 	const frames = layers === undefined || layers.includes("frames") ? Math.ceil(seconds * fps) : 0;
 	const audio =
 		layers === undefined || layers.includes("audio")
@@ -104,7 +104,7 @@ function videoChars(duration: unknown, options: Readonly<Record<string, unknown>
 	if (frames + audio + transcript === 0) {
 		return ESTIMATED_IMAGE_CHARS;
 	}
-	const frameTokens = options.resolution === "low" ? 66 : 258;
+	const frameTokens = options["resolution"] === "low" ? 66 : 258;
 	return (frames * frameTokens + audio + transcript) * CHARS_PER_TOKEN;
 }
 
@@ -113,29 +113,31 @@ function mediaChars(part: unknown, unrecognized = ESTIMATED_IMAGE_CHARS): number
 	if (!isRecord(part)) {
 		return unrecognized;
 	}
-	const options = isRecord(part.options) ? part.options : {};
-	switch (part.type) {
+	const rawOptions = part["options"];
+	const options = isRecord(rawOptions) ? rawOptions : {};
+	switch (part["type"]) {
 		case "image":
 			return ESTIMATED_IMAGE_CHARS;
 		case "audio": {
-			const seconds = positiveHint(part.durationSec);
+			const seconds = positiveHint(part["durationSec"]);
 			return seconds === undefined
 				? ESTIMATED_IMAGE_CHARS
 				: Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND) * CHARS_PER_TOKEN;
 		}
 		case "video":
-			return videoChars(part.durationSec, options);
+			return videoChars(part["durationSec"], options);
 		case "document": {
 			const end = Math.min(
-				positiveHint(part.pageCount) ?? Infinity,
-				positiveHint(options.endPage) ?? Infinity,
+				positiveHint(part["pageCount"]) ?? Infinity,
+				positiveHint(options["endPage"]) ?? Infinity,
 			);
-			const pages = end - (positiveHint(options.startPage) ?? 1) + 1;
+			const pages = end - (positiveHint(options["startPage"]) ?? 1) + 1;
 			if (Number.isFinite(pages) && pages > 0) {
 				return pages * DOCUMENT_TOKENS_PER_PAGE * CHARS_PER_TOKEN;
 			}
-			const isText = typeof part.mimeType === "string" && /^text\//iu.test(part.mimeType);
-			return (isText ? positiveHint(part.size) : undefined) ?? ESTIMATED_IMAGE_CHARS;
+			const mimeType = part["mimeType"];
+			const isText = typeof mimeType === "string" && /^text\//iu.test(mimeType);
+			return (isText ? positiveHint(part["size"]) : undefined) ?? ESTIMATED_IMAGE_CHARS;
 		}
 		default:
 			return unrecognized;

@@ -12,6 +12,7 @@ exec 9> locks/memguard.lock
 flock -n -E 75 9 || { status=$?; if (( status == 75 )); then exit 0; fi; exit "$status"; }
 child=
 cleanup() {
+  trap - EXIT
   trap '' INT TERM
   if [[ -n "$child" ]]; then
     kill -TERM -- "-$child" 2>/dev/null || true
@@ -65,5 +66,7 @@ set -m
   done
 ) &
 child=$!
-wait "$child"
+status=0
+wait "$child" || status=$?
 child=
+if (( status != 0 )); then exit "$status"; fi
