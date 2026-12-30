@@ -67,10 +67,9 @@ const loaded = await host.load(
 	ctx,
 );
 assert.deepEqual(loaded.failed, []);
-const language = api.createLanguage(
-	"en",
-	(await host.registry(api.Translations, ctx)).value,
-	(error) => assert.fail(JSON.stringify(error)),
+const translations = (await host.registry(api.Translations, ctx)).value;
+const language = api.createLanguage("en", translations, (error) =>
+	assert.fail(JSON.stringify(error)),
 );
 api.hostLanguage(host).set(language);
 
@@ -207,6 +206,28 @@ check("R2-187: notes list preserves legacy rows and unrecognized output", () => 
 	}
 });
 
+check("R2-187: canonical empty notes receipts are localized in German", () => {
+	const activeLanguage = api.hostLanguage(host);
+	const german = api.createLanguage("de", translations, (error) =>
+		assert.fail(JSON.stringify(error)),
+	);
+	const detail = (op: "list" | "search", output: string) =>
+		render(createElement(noteDetail, { call: call("notes", output, { op }) }));
+	activeLanguage.set(german);
+	try {
+		assert.match(detail("list", "No notes."), /Noch keine Aufgabennotizen/u);
+		assert.match(detail("search", 'No notes match "foo".'), /Keine passenden Notizen/u);
+		assert.match(detail("search", 'No notes match "foo\n- bar".'), /Keine passenden Notizen/u);
+		assert.match(detail("list", "No notes under project."), /No notes under project\./u);
+		assert.match(
+			detail("search", "No matches at offset 15 (3 total)."),
+			/No matches at offset 15 \(3 total\)\./u,
+		);
+	} finally {
+		activeLanguage.set(language);
+	}
+});
+
 check("R2-188: script history inputs and otherwise empty failures are visible", () => {
 	for (const args of [
 		{ op: "search", query: "deploy" },
@@ -237,6 +258,19 @@ check("R2-188: script history inputs and otherwise empty failures are visible", 
 	);
 });
 
+check("R2-188: a settled history call keeps its subject when arguments are cut", () => {
+	const nested: NestedCall = {
+		...call("history", ""),
+		depth: 1,
+		args: { kind: "cut", text: '{"op":"search","query":' },
+		subject: { op: "search", query: "deploy logs" },
+	};
+	const html = render(createElement(historyCallDetail, { call: nested }));
+	assert.match(html, /Searched history for deploy logs/u);
+	assert.match(html, /role="status">Arguments were truncated\./u);
+	assert.match(html, /role="status">Result isn’t kept for script calls/u);
+});
+
 check("R2-189: meters expose their denominator, including an exhausted zero budget", () => {
 	const detail = (output: string) =>
 		render(createElement(budgetDetail, { call: call("get_context_remaining", output) }));
@@ -252,6 +286,20 @@ check("R2-189: meters expose their denominator, including an exhausted zero budg
 		detail("Active context usage: 0 tokens\nRollover line: 1 tokens"),
 		/aria-label="0% of usable budget used"/u,
 	);
+});
+
+check("R2-189: a known rollover line stays structured with unknown usage", () => {
+	const detail = (output: string) =>
+		render(createElement(budgetDetail, { call: call("get_context_remaining", output) }));
+	const html = detail(
+		"Context capacity: 200,000 tokens\nActive context usage: unknown\nRollover line: 183,617 tokens",
+	);
+	assert.match(html, /<dt[^>]*>Used<\/dt><dd>Unknown<\/dd>/u);
+	assert.match(html, /<dt[^>]*>Usable budget<\/dt><dd>183,616 tokens<\/dd>/u);
+	assert.match(html, /<dt[^>]*>Automatic rollover<\/dt><dd>Enabled<\/dd>/u);
+	const partial = detail("Remaining tokens: 6,000");
+	assert.match(partial, />Remaining tokens: 6,000</u);
+	assert.doesNotMatch(partial, /<dl\b/u);
 });
 
 check(

@@ -121,6 +121,12 @@ function revision(line: string) {
 
 function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	const { t } = useMessages(messages);
+	const emptyReceipt = search
+		? /^No notes match "[\s\S]*"\.$/u.test(call.output)
+		: call.output === "No notes.";
+	if (emptyReceipt || call.output.trim() === "") {
+		return <span className={styles.meta}>{t(search ? "noMatches" : "noNotes")}</span>;
+	}
 	const conversation = noteConversation(call);
 	const lines = call.output.split("\n");
 	const rows = lines.map((line, index) => {
@@ -165,9 +171,6 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 		);
 	});
 	if (!rows.some(Boolean)) {
-		if (call.output.trim() === "") {
-			return <span className={styles.meta}>{t(search ? "noMatches" : "noNotes")}</span>;
-		}
 		return <PlainOutput call={call} />;
 	}
 	return (
@@ -574,15 +577,29 @@ function HistoryCallDetail({ call }: { call: NestedCall }) {
 	const { t } = useMessages(messages);
 	const text = useMessageText();
 	const output = call.error ?? call.output ?? "";
-	if (call.status !== "done" || output !== "" || call.args.kind !== "object") {
-		return <HistoryDetail call={{ ...call, output, images: [], diagnostics: [] }} />;
+	const cut = call.args.kind === "cut";
+	const resultNotKept = call.status === "done" && output === "";
+	const detail = <HistoryDetail call={{ ...call, output, images: [], diagnostics: [] }} />;
+	if (!cut && !resultNotKept) {
+		return detail;
 	}
 	return (
 		<div className={styles.detail} data-selectable="">
-			<p className={styles.meta}>{text(historyLabel(call, false).verb)}</p>
-			<p className={styles.meta} role="status">
-				{t("resultNotKept")}
+			<p className={styles.meta}>
+				{text(historyLabel(call, call.status === "running").verb)}
 			</p>
+			{cut && (
+				<p className={styles.meta} role="status">
+					{t("cutArguments")}
+				</p>
+			)}
+			{resultNotKept ? (
+				<p className={styles.meta} role="status">
+					{t("resultNotKept")}
+				</p>
+			) : (
+				detail
+			)}
 		</div>
 	);
 }
@@ -640,7 +657,6 @@ function budget(output: string) {
 			: undefined;
 	return {
 		used,
-		capacity,
 		usableBudget,
 		remainingBudget,
 		share,
@@ -649,9 +665,7 @@ function budget(output: string) {
 		remainingCapacity,
 		automatic,
 		providerSummary,
-		recognized: [used, capacity, remainingCapacity, status, providerSummary].some(
-			(value) => value !== undefined,
-		),
+		recognized: [used, status, providerSummary].some((value) => value !== undefined),
 	} as const;
 }
 
@@ -768,11 +782,7 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 		);
 	}
 	const parsed = budget(call.output);
-	if (
-		!parsed.recognized ||
-		(parsed.used === undefined &&
-			(parsed.capacity !== undefined || parsed.remainingCapacity !== undefined))
-	) {
+	if (!parsed.recognized) {
 		return <PlainOutput call={call} />;
 	}
 	return (
