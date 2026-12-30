@@ -6,7 +6,7 @@ import { BoundedCache, matchesStat, StatCache, type FileStatFingerprint } from "
 import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
 import { gitWorktreeRoot, ignoreMissingPath } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
-import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
+import { pathComparisonKey, samePath, samePlatformText, uniquePaths } from "./paths.ts";
 import type { ArchiveCache, CachedHeader } from "./sqlite-archive.ts";
 import type {
 	SessionScope,
@@ -38,7 +38,7 @@ export type HeaderReader = ((file: string) => Promise<SessionHeaderInfo | undefi
 	readonly archive?: ArchiveCache | undefined;
 };
 
-function isIgnorableDiscoveryError(error: unknown): boolean {
+export function isIgnorableDiscoveryError(error: unknown): boolean {
 	const code = errorCode(error);
 	return (
 		code === "ENOENT" ||
@@ -108,9 +108,10 @@ export async function sessionFiles(
 	for (let index = 0; index < queue.length;) {
 		const batch = queue.slice(index, match === undefined ? queue.length : index + 1);
 		index += batch.length;
-		const entries = await Promise.all(
-			batch.map(async (path) => ({ path, listing: await readDirEntries(path, archive) })),
-		);
+		const entries = await mapBatch(batch, async (path) => ({
+			path,
+			listing: await readDirEntries(path, archive),
+		}));
 		for (const { path, listing } of entries) {
 			const found = match === undefined ? undefined : listing.files.find(match);
 			if (found !== undefined) {
@@ -150,6 +151,13 @@ async function journalStat(
 	return info;
 }
 
+function compareCodeUnits(left: string, right: string): number {
+	if (left < right) {
+		return -1;
+	}
+	return left > right ? 1 : 0;
+}
+
 export async function newestFirst(
 	files: readonly string[],
 	known?: JournalStats,
@@ -167,7 +175,7 @@ export async function newestFirst(
 		.filter((item): item is SessionFile => item !== undefined)
 		.sort((a, b) =>
 			a.info.mtimeMs === b.info.mtimeMs
-				? a.file.localeCompare(b.file)
+				? compareCodeUnits(a.file, b.file)
 				: b.info.mtimeMs - a.info.mtimeMs,
 		);
 }
@@ -206,7 +214,10 @@ function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
 		if (value === null) {
 			return null;
 		}
-		return isRecord(value) && value.type === "session" && typeof value.id === "string"
+		return isRecord(value) &&
+			value.type === "session" &&
+			typeof value.id === "string" &&
+			value.id !== ""
 			? {
 					id: value.id,
 					cwd: optionalString(value.cwd),
@@ -357,17 +368,25 @@ type AgentRunContext = {
 };
 
 function agentRunContext(dir: string): AgentRunContext | undefined {
-	let current = resolve(dir);
+	const resolvedDir = resolve(dir);
+	let current = resolvedDir;
 	while (true) {
+		const name = basename(current);
+		if (isEncodedSessionDir(name) || name === "sessions") {
+			return undefined;
+		}
 		const parent = dirname(current);
 		if (parent === current) {
 			return undefined;
 		}
 		if (basename(parent) === "agent-runs") {
+			if (current === resolvedDir) {
+				return undefined;
+			}
 			return {
 				sessionsRoot: dirname(parent),
 				agentRunsDir: parent,
-				ownerId: basename(current),
+				ownerId: name,
 			};
 		}
 		current = parent;
@@ -394,11 +413,15 @@ export function destinationHistoryDir(
 		: launch.dir;
 }
 
-function isInsideSubagentTree(file: string): boolean {
+function isInsideSubagentTree(file: string, sessionsRoot: string): boolean {
 	let current = dirname(resolve(file));
 	while (true) {
+		const name = basename(current);
+		if (samePath(current, sessionsRoot) || isEncodedSessionDir(name) || name === "sessions") {
+			return false;
+		}
 		const parent = dirname(current);
-		if (parent === current) {
+		if (parent === current || samePath(parent, sessionsRoot)) {
 			return false;
 		}
 		if (isSubagentRunsDir(basename(parent))) {
@@ -446,9 +469,11 @@ type DiscoveredLayout = {
 	readonly localCwd?: string | undefined;
 	readonly ancestorFiles: readonly string[];
 };
+type FingerprintedPath = readonly [file: string, info: FileStatFingerprint | undefined];
 type CachedSiblingLayout = {
 	readonly anchorFile?: string | undefined;
-	readonly anchorInfo?: FileStatFingerprint | undefined;
+	readonly traversedFiles?: readonly string[] | undefined;
+	readonly watchedFiles?: readonly FingerprintedPath[] | undefined;
 	readonly projectInfo?: FileStatFingerprint | undefined;
 	readonly localInfo?: FileStatFingerprint | undefined;
 	readonly sessionsRootInfo?: FileStatFingerprint | undefined;
@@ -483,28 +508,33 @@ function withLayoutFingerprints(
 	cached: CachedSiblingLayout,
 	sessionsRoot: string,
 ): CachedSiblingLayout {
+	const files = uniquePaths([
+		...(cached.anchorFile === undefined ? [] : [cached.anchorFile]),
+		...cached.layout.ancestorFiles,
+		...(cached.traversedFiles ?? []),
+	]);
 	return {
 		...cached,
-		anchorInfo: pathFingerprint(cached.anchorFile),
+		watchedFiles: files.map((file) => [file, pathFingerprint(file)] as const),
 		projectInfo: pathFingerprint(cached.layout.projectDir),
 		localInfo: pathFingerprint(cached.layout.localDir),
 		sessionsRootInfo: pathFingerprint(sessionsRoot),
 	};
 }
-function validAnchorFile(cached: CachedSiblingLayout): boolean {
-	if (cached.anchorFile === undefined) {
-		return true;
-	}
-	const current = pathFingerprint(cached.anchorFile);
+function validWatchedFiles(files: readonly FingerprintedPath[] | undefined): boolean {
 	return (
-		current !== undefined &&
-		cached.anchorInfo !== undefined &&
-		matchesStat(cached.anchorInfo, current)
+		files === undefined ||
+		files.every(([file, expected]) => {
+			const current = pathFingerprint(file);
+			return (
+				current !== undefined && expected !== undefined && matchesStat(expected, current)
+			);
+		})
 	);
 }
 function isValidCachedLayout(cached: CachedSiblingLayout, sessionsRoot: string): boolean {
 	return (
-		validAnchorFile(cached) &&
+		validWatchedFiles(cached.watchedFiles) &&
 		unchangedPath(cached.layout.projectDir, cached.projectInfo) &&
 		unchangedPath(cached.layout.localDir, cached.localInfo) &&
 		unchangedPath(sessionsRoot, cached.sessionsRootInfo)
@@ -524,7 +554,7 @@ function siblingProjectDirOf(file: string, sessionsRoot: string): string | undef
 
 export function isSubagentFile(file: string, layout: ProjectLayout): boolean {
 	const resolved = resolve(file);
-	if (isInsideSubagentTree(resolved)) {
+	if (isInsideSubagentTree(resolved, layout.sessionsRoot)) {
 		return true;
 	}
 	for (const dir of [layout.projectDir, layout.localDir]) {
@@ -550,8 +580,10 @@ async function listSiblingSessionFiles(
 			.filter((dir) => excludedKey === undefined || pathComparisonKey(dir) !== excludedKey);
 		return (await mapBatch(siblingDirs, (dir) => sessionFiles(dir, archive))).flat();
 	} catch (error) {
-		ignoreMissingPath(error);
-		return [];
+		if (isIgnorableDiscoveryError(error)) {
+			return [];
+		}
+		throw error;
 	}
 }
 
@@ -590,6 +622,7 @@ async function toCachedOwnerLayout(
 	}
 	return {
 		anchorFile: resolvedFile,
+		traversedFiles: chain.map((item) => item.file),
 		layout: {
 			projectDir: localDir,
 			projectCwd: resolvedOwnerCwd,

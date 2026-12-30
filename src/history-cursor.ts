@@ -2,6 +2,9 @@ import { presentText, unknownArray } from "./contracts.ts";
 
 /** Where a search page stopped: the anchor entry, its rank, its offset, and the search it belongs to. */
 export type HistoryCursor = readonly [id: string, priority: 0 | 1, offset: number, key: string];
+/** Upper bound shared by emitted cursors, decodeCursor, and the history tool schema. */
+export const MAX_HISTORY_CURSOR_LENGTH = 2_048;
+const BASE64URL = /^[A-Za-z0-9_-]+$/u;
 
 function encodeCursor(cursor: HistoryCursor): string {
 	return Buffer.from(JSON.stringify(cursor)).toString("base64url");
@@ -30,6 +33,9 @@ export function decodeCursor(encoded: string | undefined, key: string): HistoryC
 	if (cursor === undefined) {
 		return undefined;
 	}
+	if (cursor.length > MAX_HISTORY_CURSOR_LENGTH || !BASE64URL.test(cursor)) {
+		throw new Error("Invalid cursor encoding.");
+	}
 	const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString());
 	const parts = unknownArray(value);
 	if (parts === undefined || parts.length !== 4) {
@@ -39,5 +45,9 @@ export function decodeCursor(encoded: string | undefined, key: string): HistoryC
 	if (typeof id !== "string" || id === "" || (priority !== 0 && priority !== 1)) {
 		throw new Error("Invalid cursor anchor.");
 	}
-	return [id, priority, cursorOffset(offset, storedKey, key), key];
+	const decoded: HistoryCursor = [id, priority, cursorOffset(offset, storedKey, key), key];
+	if (encodeCursor(decoded) !== cursor) {
+		throw new Error("Invalid cursor encoding.");
+	}
+	return decoded;
 }

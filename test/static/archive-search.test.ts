@@ -1,19 +1,32 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { commandGroups, MAX_INDEX_ROWS, ripgrepFilter } from "../../src/archive-filter.ts";
 import { searchIndexed } from "../../src/archive-index.ts";
 import type { HistoryHit, ProjectedEntry } from "../../src/contracts.ts";
 import { cursorFor } from "../../src/history-cursor.ts";
 import { historyHit } from "../../src/history-entries.ts";
 import { searchPage } from "../../src/history-pages.ts";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
+import { shortKey } from "../../src/message-text.ts";
 import { PageReservations } from "../../src/paging.ts";
-import { sessionWindowEntries } from "../../src/session-files.ts";
+import { ripgrepArgumentBudget } from "../../src/paths.ts";
+import { needleLines, prefilterNeedles, sessionWindowEntries } from "../../src/session-files.ts";
+import { branchContext, run, setup, toolText } from "../posthorse-helpers.ts";
+
+const hasRipgrep = spawnSync("rg", ["--version"], { timeout: 5_000 }).status === 0;
 
 function fixture(t: TestContext) {
 	const dir = mkdtempSync(join(tmpdir(), "posthorse-offsets-"));
@@ -255,7 +268,7 @@ function journalReads(t: TestContext) {
 
 await test(
 	"dense hits parse only ranked lookahead and a warm page reads only the tail",
-	{ skip: spawnSync("rg", ["--version"]).status !== 0 },
+	{ skip: !hasRipgrep },
 	async (t) => {
 		const { file, write, search } = fixture(t);
 		const content = `beacon ${"x".repeat(8192)}`;
@@ -352,7 +365,7 @@ await test("searchIndexed rejects a journal replaced between stat and open so st
 
 await test(
 	"repeating a search across many small journals reuses their indexes",
-	{ skip: spawnSync("rg", ["--version"]).status !== 0 },
+	{ skip: !hasRipgrep },
 	async (t) => {
 		const { dir, write, search } = fixture(t);
 		write([user("current", null, "beacon warm current")]);
@@ -381,7 +394,7 @@ await test(
 
 await test(
 	"seeking an original skips newer originals but keeps recovery hits",
-	{ skip: spawnSync("rg", ["--version"]).status !== 0 },
+	{ skip: !hasRipgrep },
 	async (t) => {
 		const { file, write, search } = fixture(t);
 		write([
@@ -402,3 +415,254 @@ await test(
 		assert.ok(bytes > 0 && bytes < 256 * 1024, `cursor read ${bytes} bytes`);
 	},
 );
+
+await test(
+	"warm indexed search skips unrelated context_edits, skips unused skipped counts on cursor pages, and stops early for priority-1 cursors",
+	{ skip: !hasRipgrep },
+	async (t) => {
+		const { write, search } = fixture(t);
+		const visibleUser = user("vis-1", null, "beacon visible");
+		const unrelatedEdits = Array.from({ length: 40 }, (_, i) => ({
+			type: "context_edit",
+			id: `edit-${i}`,
+			parentId: i === 0 ? "vis-1" : `edit-${i - 1}`,
+			targetId: `other-target-${i}`,
+			replacement: { content: `beacon unrelated edit ${i}` },
+		}));
+		const echoes = Array.from({ length: 10 }, (_, i) =>
+			echo(`echo-${i}`, i === 0 ? "edit-39" : `echo-${i - 1}`, `beacon echo ${i}`),
+		);
+		write([
+			visibleUser,
+			...unrelatedEdits,
+			user("orig-1", "edit-39", "beacon original 1"),
+			user("orig-2", "orig-1", "beacon original 2"),
+			...echoes,
+		]);
+		const active: readonly ProjectedEntry[] = [
+			{ sourceEntry: visibleUser, messages: [visibleUser.message] },
+		];
+		// Warm the archive index once.
+		const first = await search("beacon", undefined, active, 1);
+		assert.equal(first.skipped, 1);
+
+		const origParse = JSON.parse;
+		let parsedEdits = 0;
+		let parsedVisible = 0;
+		let parsedEchoes = 0;
+		const spy = t.mock.method(JSON, "parse", (line: string): unknown => {
+			if (line.includes('"type":"context_edit"')) {
+				parsedEdits++;
+			}
+			if (line.includes('"id":"vis-1"')) {
+				parsedVisible++;
+			}
+			if (line.includes('"id":"echo-')) {
+				parsedEchoes++;
+			}
+			return origParse(line);
+		});
+		try {
+			// Warm page 1 with visible.size > 0 must NOT re-parse the 40 unrelated context_edits.
+			await search("beacon", undefined, active, 1);
+			assert.equal(
+				parsedEdits,
+				0,
+				"unrelated context_edits must not be parsed when visible.size > 0",
+			);
+			assert.equal(parsedVisible, 1, "visible entry is parsed once to count skipped");
+
+			// Priority-1 cursor continuation page must NOT parse vis-1 or echoes newer than the anchor.
+			parsedEdits = 0;
+			parsedVisible = 0;
+			parsedEchoes = 0;
+			const allEchoes = (await search("beacon", undefined, active, 50)).hits.filter(
+				(hit) => hit.priority === 1,
+			);
+			const anchor = allEchoes[5];
+			assert.ok(anchor);
+			parsedEdits = 0;
+			parsedVisible = 0;
+			parsedEchoes = 0;
+			const echoCursor = cursorFor(first.key, anchor, anchor.text.length);
+			const page = await search("beacon", echoCursor, active, 1);
+			assert.equal(page.hits.length, 2);
+			assert.equal(
+				parsedVisible,
+				0,
+				"cursor continuation page must not parse visible entries solely for skipped",
+			);
+			assert.equal(parsedEdits, 0);
+			assert.equal(
+				parsedEchoes,
+				3,
+				"priority-1 cursor parses only anchor + limit + 1 older echoes (skipping newer echoes)",
+			);
+		} finally {
+			spy.mock.restore();
+		}
+	},
+);
+
+await test("streaming and indexed search agree on ancestry across a malformed matching line", async (t) => {
+	const { file, search } = fixture(t);
+	const header = JSON.stringify({
+		type: "session",
+		version: 3,
+		id: "malformed-parity",
+		cwd: file.slice(0, file.lastIndexOf("/")),
+		timestamp: "2026-01-01T00:00:00Z",
+	});
+	const lines = [
+		header,
+		JSON.stringify({
+			type: "compaction",
+			id: "win-1",
+			parentId: null,
+			details: { posthorse: 1, reason: "explicit" },
+			summary: "window boundary",
+		}),
+		// Valid entryHead prefix, matching query "beacon", but truncated malformed JSON!
+		'{"type":"message","id":"broken","parentId":"win-1","message":{"role":"user","content":"beacon truncated',
+		JSON.stringify(user("child", "broken", "beacon child survives")),
+	];
+	writeFileSync(file, `${lines.join("\n")}\n`);
+
+	const streamed: HistoryHit[] = [];
+	const needles = prefilterNeedles("beacon");
+	const matcher = needles === undefined ? undefined : needleLines(needles);
+	for await (const item of sessionWindowEntries(file, undefined, undefined, matcher)) {
+		const hit = historyHit(item, "beacon", { source: "archive.jsonl" });
+		if (hit !== undefined) {
+			streamed.push(hit);
+		}
+	}
+	const indexed = (await search("beacon", undefined, [], 10)).hits;
+	assert.equal(streamed.length, 1);
+	assert.match(streamed[0]?.text ?? "", /\[window win-1\] \[child@/u);
+	assert.deepEqual(indexed, streamed);
+});
+
+await test(
+	"ripgrepFilter caches 65,536 rows and falls back uncached on 65,537 rows; commandGroups accounts for quoting headroom",
+	{ skip: !hasRipgrep },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "posthorse-max-rows-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const exactFile = join(dir, "exact.jsonl");
+		const overFile = join(dir, "over.jsonl");
+		writeFileSync(exactFile, "m\n".repeat(MAX_INDEX_ROWS));
+		writeFileSync(overFile, "m\n".repeat(MAX_INDEX_ROWS + 1));
+		const exactInfo = await fs.stat(exactFile);
+		const overInfo = await fs.stat(overFile);
+
+		const filter = ripgrepFilter(dir, ["m"], undefined, dir);
+		const first = await filter([
+			{ file: exactFile, info: exactInfo },
+			{ file: overFile, info: overInfo },
+		]);
+		assert.equal(first.get(exactFile)?.starts.length, MAX_INDEX_ROWS);
+		assert.equal(first.has(overFile), true);
+		assert.equal(first.get(overFile), undefined);
+
+		// Calling again with exactFile only hits cache without spawning rg; overFile stays uncached (returns undefined).
+		const second = await filter([
+			{ file: exactFile, info: exactInfo },
+			{ file: overFile, info: overInfo },
+		]);
+		assert.equal(second.get(exactFile)?.starts.length, MAX_INDEX_ROWS);
+		assert.equal(second.get(overFile), undefined);
+
+		// commandGroups accounts for per-path quoting headroom (+2) + separator (+1).
+		const groups = commandGroups(["aaaa", "bbbb"], 10);
+		assert.deepEqual(groups, [["aaaa"], ["bbbb"]]);
+		assert.ok(ripgrepArgumentBudget("win32", 4_000) < ripgrepArgumentBudget("win32", 0));
+	},
+);
+
+await test("history read finds space-formatted JSONL ids and JSON-escaped qualified ids", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-spaced-id-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "spaced.jsonl");
+	writeFileSync(
+		file,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "s1", cwd: dir }),
+			'{ "type": "message", "id": "spaced-id-42", "parentId": null, "message": { "role": "user", "content": "pretty formatted entry" } }',
+			'{"type":"message","id":"esca\\u0070ed","parentId":"spaced-id-42","message":{"role":"user","content":"escaped id entry"}}',
+		].join("\n") + "\n",
+	);
+	const { tools, context: base } = await setup();
+	const rawContext = branchContext(base, {
+		cwd: dir,
+		sessionDir: dir,
+		sessionFile: undefined,
+		branch: [],
+	});
+	const context = {
+		...rawContext,
+		sessionManager: {
+			...rawContext.sessionManager,
+			getHeader: () => ({
+				type: "session" as const,
+				version: 3,
+				id: "current",
+				timestamp: "2026-01-01T00:00:00Z",
+				cwd: dir,
+			}),
+		},
+	};
+	const result = toolText(
+		await run(tools, "history", { op: "read", id: "spaced-id-42" }, context),
+	);
+	assert.match(result, /pretty formatted entry/u);
+	const fileKey = shortKey("spaced.jsonl");
+	const qualified = toolText(
+		await run(tools, "history", { op: "read", id: `spaced-id-42@${fileKey}` }, context),
+	);
+	assert.match(qualified, /pretty formatted entry/u);
+	const escaped = toolText(
+		await run(tools, "history", { op: "read", id: `escaped@${fileKey}` }, context),
+	);
+	assert.match(escaped, /escaped id entry/u);
+});
+
+await test("sessionWindowEntries reuses UTF-8 StringDecoder cleanly across split multi-byte chunk boundaries", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-utf8-split-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "split.jsonl");
+	const boundary = 1024 * 1024;
+	const header = JSON.stringify({ type: "session", version: 3, id: "split", cwd: dir }) + "\n";
+
+	// Line 1 has NO earlier match; the 2-byte UTF-8 "É" (0xC3 0x89) of "Éclair" physically
+	// straddles the 1 MiB chunk boundary so chunk 0 ends with 0xC3 and chunk 1 starts with 0x89.
+	const line1Prefix =
+		'{"type":"message","id":"line1","parentId":null,"message":{"role":"user","content":"';
+	const pad1 = boundary - 1 - Buffer.byteLength(header) - Buffer.byteLength(line1Prefix);
+	const line1 = `${line1Prefix}${"a".repeat(pad1)}Éclair"}}\n`;
+
+	// Line 2 matches early AND splits a 4-byte emoji across the 2 MiB chunk boundary so decoder
+	// retains buffered bytes when matches is already true; line 3 then starts with "Éclair".
+	const line2Prefix =
+		'{"type":"message","id":"line2","parentId":"line1","message":{"role":"user","content":"éclair ';
+	const line2Offset = Buffer.byteLength(header + line1);
+	const pad2 = 2 * boundary - 2 - line2Offset - Buffer.byteLength(line2Prefix);
+	const line2 = `${line2Prefix}${"b".repeat(pad2)}🐴 tail"}}\n`;
+	const line3 =
+		'{"type":"message","id":"line3","parentId":"line2","message":{"role":"user","content":"Éclair third line"}}\n';
+	writeFileSync(file, header + line1 + line2 + line3, "utf8");
+
+	const raw = readFileSync(file);
+	assert.equal(raw[boundary - 1], 0xc3);
+	assert.equal(raw[boundary], 0x89);
+	assert.equal(raw[2 * boundary - 2], 0xf0);
+	assert.equal(raw[2 * boundary - 1], 0x9f);
+
+	const matcher = needleLines(["éclair"]);
+	assert.equal(matcher.encoding, "utf8");
+	const ids: string[] = [];
+	for await (const item of sessionWindowEntries(file, undefined, undefined, matcher)) {
+		ids.push(item.entry.id ?? "");
+	}
+	assert.deepEqual(ids, ["line1", "line2", "line3"]);
+});

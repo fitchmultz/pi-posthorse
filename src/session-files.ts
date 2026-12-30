@@ -29,6 +29,7 @@ import {
 	fileSource,
 	headerReader,
 	isEncodedSessionDir,
+	isIgnorableDiscoveryError,
 	isSubagentFile,
 	isSubagentRunsDir,
 	newestFirst,
@@ -78,6 +79,11 @@ function mediaLabelNeedles(fragment: string): readonly string[] {
 	}
 	return /^\d+$/u.test(fragment) ? MEDIA_NEEDLES : [];
 }
+// Ripgrep's bundled Unicode tables can lag Node's on Unicode 16/17 case folds (including
+// lowercase targets U+019B ƛ / U+0264 ɤ, U+1C89..U+1C8A, U+A7CB..U+A7DF, Garay U+10D50..U+10D8F,
+// and Beria Erfe U+16EA0..U+16EDF).
+const UNSAFE_RG_CASE_FOLD =
+	/[\u019B\u0264\u1C89\u1C8A\uA7CB-\uA7DF\u{10D50}-\u{10D8F}\u{16EA0}-\u{16EDF}]/u;
 /**
  * Raw JSONL needles, one of which every line rendering the lowercase query contains; undefined
  * means every line must be scanned.
@@ -88,7 +94,7 @@ export function prefilterNeedles(query: string): string[] | undefined {
 		.split(/["\\[\](){}:$\p{Cc}\p{Cs}]/u)
 		.map((part) => part.trim())
 		.sort((a, b) => b.length - a.length);
-	if (fragment === "") {
+	if (fragment === "" || UNSAFE_RG_CASE_FOLD.test(fragment)) {
 		return undefined;
 	}
 	return [
@@ -145,12 +151,13 @@ async function readEntry(
 		return { entry: head, selected: false };
 	}
 	const entry = parseSessionLine(await line.text());
-	return entry === undefined
-		? undefined
-		: {
-				entry,
-				selected: head !== undefined || (line.matches && wanted(entry)),
-			};
+	if (entry === undefined) {
+		return head === undefined ? undefined : { entry: head, selected: false };
+	}
+	return {
+		entry,
+		selected: head !== undefined || (line.matches && wanted(entry)),
+	};
 }
 export async function* sessionWindowEntries(
 	file: string,
@@ -238,6 +245,7 @@ export async function currentSessionFile(
 	scope: SessionScope,
 	fileKey: string | undefined,
 	readHeader: HeaderReader,
+	resolvedLayout?: ProjectLayout,
 ): Promise<ScopedSessionFile | undefined> {
 	const file = presentText(scope.currentFile);
 	if (file === undefined) {
@@ -246,7 +254,7 @@ export async function currentSessionFile(
 	if ((await readHeader(file)) === undefined) {
 		return undefined;
 	}
-	const layout = await resolveProjectLayout(scope, readHeader);
+	const layout = resolvedLayout ?? (await resolveProjectLayout(scope, readHeader));
 	// A detached journal can be tagged relative to the sessions root or a shared custom directory.
 	const sessionsRoot = dirname(destinationHistoryDir(scope, scope.cwd));
 	const source = [
@@ -277,8 +285,10 @@ async function agentRunOwnerDirs(
 	try {
 		return new Set((await sessionListing(agentRunsDir, archive)).dirs);
 	} catch (error) {
-		ignoreMissingPath(error);
-		return new Set();
+		if (isIgnorableDiscoveryError(error)) {
+			return new Set();
+		}
+		throw error;
 	}
 }
 
@@ -347,8 +357,7 @@ async function discoverAgentRunFiles(input: AgentRunDiscovery): Promise<string[]
 	const targets = await eligibleOwnerTargets(input, ownerDirs);
 	const filesFor = (target: AgentRunTarget) =>
 		sessionFiles(join(agentRunsDir, target.id), input.readHeader.archive, input.fileKeyMatch);
-	const groups =
-		input.fileKeyMatch === undefined ? await Promise.all(targets.map(filesFor)) : undefined;
+	const groups = input.fileKeyMatch === undefined ? await mapBatch(targets, filesFor) : undefined;
 	const discovered: string[] = [];
 	for (const [index, target] of targets.entries()) {
 		const files = groups?.[index] ?? (await filesFor(target));
@@ -403,8 +412,10 @@ async function siblingSessionDirs(
 			.map((name) => join(layout.sessionsRoot, name))
 			.filter((dir) => !excluded.has(pathComparisonKey(dir)));
 	} catch (error) {
-		ignoreMissingPath(error);
-		return [];
+		if (isIgnorableDiscoveryError(error)) {
+			return [];
+		}
+		throw error;
 	}
 }
 
@@ -566,14 +577,21 @@ function agentRunOwnerId(file: string, layout: ProjectLayout): string | undefine
 async function directRun(
 	input: ProjectFileDiscovery,
 	run: ReturnType<typeof indexedRun>,
-	baseFiles: readonly string[],
+	candidateFiles: readonly string[],
 ): Promise<string[]> {
 	if (run === undefined) {
 		// For a pre-index ID try the active owners before walking sibling projects.
 		return discoverAgentRunFiles({ ...input, projectFiles: [] });
 	}
-	const hinted = baseFiles.filter((file) => basename(file).includes(run.owner));
-	for (const candidates of [hinted, baseFiles]) {
+	const hinted: string[] = [];
+	const remaining: string[] = [];
+	for (const file of candidateFiles) {
+		(basename(file).includes(run.owner) ? hinted : remaining).push(file);
+	}
+	for (const candidates of [hinted, remaining]) {
+		if (candidates.length === 0) {
+			continue;
+		}
 		const owners = await matchingProjectOwners(
 			candidates,
 			new Set([run.owner]),
@@ -616,6 +634,12 @@ async function discoverProjectSessionFiles(
 		const direct = [...baseFiles, ...siblingFiles].filter(input.fileKeyMatch);
 		if (await hasEligibleCandidate(direct, input.belongs)) {
 			return uniquePaths(direct);
+		}
+		if (run !== undefined) {
+			const siblingRun = await directRun(input, run, siblingFiles);
+			if (siblingRun.length > 0) {
+				return siblingRun;
+			}
 		}
 	}
 	const childrenByParent =

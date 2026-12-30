@@ -16,6 +16,7 @@ import {
 	type PolicyContext,
 	type ProjectedEntry,
 } from "./contracts.ts";
+import { MAX_HISTORY_CURSOR_LENGTH } from "./history-cursor.ts";
 import { sessionBranchMetadata } from "./host.ts";
 import type { PageAccess } from "./paging.ts";
 import { toolCards } from "./ui/cards.ts";
@@ -47,7 +48,7 @@ const historyParameters = Type.Object(
 			Type.String({
 				description:
 					"Continuation from the previous search page; keep query and all unchanged",
-				maxLength: 512,
+				maxLength: MAX_HISTORY_CURSOR_LENGTH,
 			}),
 		),
 		offset: Type.Optional(
