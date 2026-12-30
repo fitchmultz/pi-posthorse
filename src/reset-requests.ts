@@ -25,6 +25,7 @@ export type ResetOutcome =
 export class ResetRequests {
 	readonly #active = new Map<string, ForegroundCall>();
 	readonly #roots = new Map<string, ForegroundCall>();
+	#nestedFailed = false;
 	constructor(pi: ExtensionAPI) {
 		pi.on("tool_execution_start", (event) => {
 			this.#start(event);
@@ -36,6 +37,7 @@ export class ResetRequests {
 	clear(): void {
 		this.#active.clear();
 		this.#roots.clear();
+		this.#nestedFailed = false;
 	}
 	#start(event: ToolExecutionStartEvent): void {
 		const parent = event.parentToolCallId;
@@ -75,7 +77,10 @@ export class ResetRequests {
 		if (root.state.kind !== "pending") {
 			return;
 		}
-		if (event.isError) {
+		if (event.isError && event.toolCallId !== root.id) {
+			// A caught nested error vetoes the reset without failing its foreground call.
+			this.#nestedFailed = true;
+		} else if (event.isError) {
 			root.state = { kind: "failed" };
 		} else if (event.toolCallId === root.id) {
 			root.state = { ...root.state, kind: "settled" };
@@ -87,13 +92,7 @@ export class ResetRequests {
 		if (root === undefined || this.#active.get(root.id) !== root) {
 			throw new Error("Request new_context from the current foreground tool batch.");
 		}
-		// A composed tool can catch a nested failure and keep running. Its own request
-		// still succeeds as a conditional receipt; the failed root cannot commit the reset.
-		// An ambiguous ID or an already failed independent foreground call is rejected.
-		if (
-			root.ambiguous === true ||
-			this.#roots.values().some((call) => call !== root && call.state.kind === "failed")
-		) {
+		if (this.#roots.values().some((call) => call.state.kind === "failed")) {
 			throw new Error(
 				"A tool failure or duplicate call in the current foreground batch cancelled the new_context request. Try again in the next turn.",
 			);
@@ -120,15 +119,17 @@ export class ResetRequests {
 				? { kind: "failed" as const }
 				: this.#roots.get(result.toolCallId)?.state,
 		);
+		const reset = resetOutcome(states, options.aborted, this.#nestedFailed);
 		this.clear();
-		return { reset: resetOutcome(states, options.aborted), terminates };
+		return { reset, terminates };
 	}
 }
 function resetOutcome(
 	states: readonly (RequestState | undefined)[],
 	aborted: boolean,
+	nestedFailed: boolean,
 ): ResetOutcome {
-	if (states.some((state) => state?.kind === "failed")) {
+	if (nestedFailed || states.some((state) => state?.kind === "failed")) {
 		return { kind: "no-reset", reason: "failed" };
 	}
 	const settled = states.find(

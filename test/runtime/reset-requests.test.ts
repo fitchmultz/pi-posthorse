@@ -224,3 +224,18 @@ await test("a request after an independent foreground call failed reports that t
 		{ kind: "no-reset", reason: "failed" },
 	);
 });
+
+await test("a caught nested failure is not a failed foreground receipt but still prevents settlement", async () => {
+	const h = await createHarness();
+	await h.start({ toolCallId: "root-a" });
+	await h.start({ toolCallId: "root-b" });
+	await h.start({ toolCallId: "child", parentToolCallId: "root-a" });
+	await h.end({ toolCallId: "child", isError: true, result: {} });
+	await h.end({ toolCallId: "root-a", isError: false, result: {} });
+	assert.doesNotThrow(() => h.requests.request("root-b", "conditional handoff"));
+	await h.end({ toolCallId: "root-b", isError: false, result: {} });
+	assert.deepEqual(
+		h.requests.settle([h.result("root-a"), h.result("root-b")], { aborted: false }).reset,
+		{ kind: "no-reset", reason: "failed" },
+	);
+});

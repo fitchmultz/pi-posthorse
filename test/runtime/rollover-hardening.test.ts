@@ -228,6 +228,56 @@ await test("a missing boundary leaf after append cancels compaction even when di
 	}
 });
 
+await test("automatic compaction cancels on a branch read failure even with a usable event snapshot", async (t) => {
+	const f = await fixture();
+	f.manager.appendMessage(user(1));
+	const event = prepareEvent(f);
+	const projected = f.manager.buildSessionProjection();
+	t.mock.method(f.manager, "buildSessionProjection", () => projected);
+	t.mock.method(f.manager, "getBranch", () => {
+		throw new Error("journal branch unavailable");
+	});
+	const append = t.mock.method(f.runtime, "appendEntry");
+	let fallbackReads = 0;
+	const result = await f.prepare(
+		{
+			...event,
+			get branchEntries() {
+				fallbackReads++;
+				return event.branchEntries;
+			},
+		},
+		f.context,
+	);
+	assert.deepEqual(result, { cancel: true });
+	assert.equal(fallbackReads, 0);
+	assert.equal(append.mock.callCount(), 0);
+	assert.deepEqual(f.notices, [
+		"Posthorse automatic rollover cancelled: journal branch unavailable",
+	]);
+});
+
+await test("automatic compaction uses the event snapshot when there is no branch accessor", async () => {
+	const f = await fixture();
+	f.manager.appendMessage(user(1));
+	const event = prepareEvent(f);
+	Object.defineProperty(f.manager, "getBranch", { value: undefined });
+	assert.notEqual(record(await f.prepare(event, f.context)).compaction, undefined);
+});
+
+await test("new_context rejects a request after an independent foreground tool failed", async () => {
+	const f = await fixture();
+	const ctx = { ...f.context, getSystemPrompt: () => "s".repeat(420_000) };
+	await assert.rejects(
+		executeFixtureTool(f.extension, "new_context", { handoff: "too large" }, ctx, { id: "a" }),
+		/limit 0/u,
+	);
+	await assert.rejects(
+		executeFixtureTool(f.extension, "new_context", {}, ctx, { id: "b" }),
+		/cancelled the new_context request/u,
+	);
+});
+
 await test("explicit reset deferral preserves continuation and avoids disabled-reserve advice", async () => {
 	const f = await fixture();
 	const ctx = { ...f.context, getCompactionSettings: () => ({ ...policy, enabled: false }) };

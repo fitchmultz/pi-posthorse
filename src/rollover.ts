@@ -447,12 +447,10 @@ function projectedEntries(ctx: ExtensionContext, projection: ProjectionCache | u
 		: projection.read(ctx).entries;
 }
 function compactionBranch(ctx: ExtensionContext, event: SessionBeforeCompactEvent) {
-	try {
-		return sessionBranchMetadata(ctx.sessionManager);
-	} catch {
-		// SDK hosts can supply the prepared snapshot even when they do not expose branch reads.
-		return event.branchEntries;
-	}
+	// SDK hosts without a branch accessor can still supply a prepared snapshot.
+	return typeof ctx.sessionManager.getBranch === "function"
+		? sessionBranchMetadata(ctx.sessionManager)
+		: event.branchEntries;
 }
 function prepareRollover(
 	pi: ExtensionAPI,
