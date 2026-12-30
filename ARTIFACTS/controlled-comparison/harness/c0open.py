@@ -11,8 +11,8 @@ Nobody is at the keyboard: a dialog an extension opens is answered as dismissed.
 
 import json
 import os
+import re
 import select
-import signal
 import subprocess
 import threading
 import time
@@ -22,13 +22,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from cc import now
-from table import Record, as_record, parse_record
+from cc import kill_process_group, now
+from table import Record, is_record, parse_record
 
 QUIET_SECONDS = 5  # a finished job or child reaches the session within about a second; this is the margin
 SHUTDOWN_SECONDS = 60
 DIALOGS = {"select", "confirm", "input", "editor"}
-UNFINISHED_JOB = {"starting", "running"}
+UNFINISHED_JOB = ("starting", "running")
 
 
 @dataclass
@@ -86,15 +86,16 @@ def unfinished_work(run_dir: Path) -> list[str]:
     waiting = []
     for job in (run_dir / "session").glob("background-commands/*/*"):
         state = read_json(job / "state.json") or {"status": "starting"}
-        if state.get("status") in UNFINISHED_JOB and alive(f"{job}$"):
+        if state.get("status") in UNFINISHED_JOB and alive(f"{re.escape(str(job))}$"):
             waiting.append(f"job {job.name[:8]}")
     for launch_path in (run_dir / "agent" / "sessions" / "agent-runs").glob(
         "*/*/launch.json"
     ):
         if (launch_path.parent / "result.json").exists():
             continue
-        launch = read_json(launch_path)
-        if launch and alive(f" {launch['rootId']} "):
+        launch = read_json(launch_path) or {}
+        root_id = launch.get("rootId")
+        if isinstance(root_id, str) and root_id and alive(f" {re.escape(root_id)} "):
             waiting.append(f"child {launch_path.parent.name[:8]}")
     return waiting
 
@@ -122,71 +123,78 @@ def invocation(
         start_new_session=True,
     )
     stdin, stdout = process.stdin, process.stdout
-    if stdin is None or stdout is None:
-        process.kill()
-        process.wait()
-        raise RuntimeError("Pi RPC requires bidirectional pipes")
-    writing = threading.Lock()
-    seen = Session()
+    reader = None
     exited = threading.Event()
-
-    def send(record: Record) -> None:
-        with writing:
-            try:
-                stdin.write(json.dumps(record).encode() + b"\n")
-                stdin.flush()
-            except (OSError, ValueError):
-                pass  # Pi has gone; the main loop sees the exit
-
-    def note(record: Record) -> None:
-        out.write(json.dumps({"at": now(), **record}) + "\n")
-        out.flush()
-
-    def read() -> None:
-        for line in rpc_lines(stdout.fileno(), exited):
-            try:
-                event = parse_record(line)
-            except ValueError:
-                continue
-            kind = event.get("type")
-            if kind == "agent_start":
-                seen.active = True
-                note({"type": kind})
-            elif kind == "agent_settled":
-                seen.active = False
-                seen.settled += 1
-                note({"type": kind, "aborted": event.get("aborted")})
-            elif (
-                kind == "message_end"
-                and as_record(event.get("message", {})).get("role") == "assistant"
-            ):
-                reason = as_record(event["message"]).get("stopReason")
-                seen.stop_reason = reason if isinstance(reason, str) else None
-            elif kind == "response":
-                note(event)
-                if event.get("command") == "prompt" and (
-                    not event.get("success")
-                    or as_record(event.get("data") or {}).get("disposition")
-                    == "handled"
-                ):
-                    seen.refused = True
-            elif kind == "extension_ui_request" and event.get("method") in DIALOGS:
-                seen.dialogs += 1
-                note(event)
-                send(
-                    {
-                        "type": "extension_ui_response",
-                        "id": event["id"],
-                        "cancelled": True,
-                    }
-                )
-            elif kind in ("extension_error", "auto_retry_start", "auto_retry_end"):
-                note(event)
-
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
     timed_out = False
     try:
+        if stdin is None or stdout is None:
+            raise RuntimeError("Pi RPC requires bidirectional pipes")
+        writing = threading.Lock()
+        noting = threading.Lock()
+        seen = Session()
+
+        def send(record: Record) -> None:
+            with writing:
+                try:
+                    stdin.write(json.dumps(record).encode() + b"\n")
+                    stdin.flush()
+                except (OSError, ValueError):
+                    pass  # Pi has gone; the main loop sees the exit
+
+        def note(record: Record) -> None:
+            with noting:
+                out.write(json.dumps({"at": now(), **record}) + "\n")
+                out.flush()
+
+        def read() -> None:
+            for line in rpc_lines(stdout.fileno(), exited):
+                try:
+                    event = parse_record(line)
+                except ValueError:
+                    continue
+                kind = event.get("type")
+                if kind == "agent_start":
+                    seen.active = True
+                    note({"type": kind})
+                elif kind == "agent_settled":
+                    seen.active = False
+                    seen.settled += 1
+                    note({"type": kind, "aborted": event.get("aborted")})
+                elif kind == "message_end":
+                    reply = event.get("message")
+                    if is_record(reply) and reply.get("role") == "assistant":
+                        reason = reply.get("stopReason")
+                        seen.stop_reason = reason if isinstance(reason, str) else None
+                elif kind == "response":
+                    note(event)
+                    data = event.get("data")
+                    if event.get("command") == "prompt" and (
+                        event.get("success") is not True
+                        or (is_record(data) and data.get("disposition") == "handled")
+                    ):
+                        seen.refused = True
+                elif kind == "extension_ui_request":
+                    method, request_id = event.get("method"), event.get("id")
+                    if (
+                        not isinstance(method, str)
+                        or method not in DIALOGS
+                        or not isinstance(request_id, str)
+                    ):
+                        continue
+                    seen.dialogs += 1
+                    note(event)
+                    send(
+                        {
+                            "type": "extension_ui_response",
+                            "id": request_id,
+                            "cancelled": True,
+                        }
+                    )
+                elif kind in ("extension_error", "auto_retry_start", "auto_retry_end"):
+                    note(event)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
         send({"id": "message", "type": "prompt", "message": message})
         quiet_since = None
         waited = 0.0
@@ -210,22 +218,28 @@ def invocation(
                 quiet_since = None
                 waited += 1 if idle else 0
             time.sleep(1)
-    finally:
         if timed_out:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            kill_process_group(process)
         with writing, suppress(OSError):
             stdin.close()  # asks Pi for an orderly shutdown
         try:
             code = process.wait(timeout=SHUTDOWN_SECONDS)
         except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            kill_process_group(process)
             code = process.wait()
+    except BaseException:
+        kill_process_group(process)
+        process.wait()
+        raise
+    finally:
         exited.set()
-        reader.join(timeout=10)
-        if not reader.is_alive():
+        if reader is not None and reader.ident is not None:
+            reader.join(timeout=10)
+        if stdout is not None and (reader is None or not reader.is_alive()):
             stdout.close()
+        if stdin is not None:
+            with suppress(OSError):
+                stdin.close()
     failed = (
         seen.refused or seen.stop_reason in ("error", "aborted") or seen.settled == 0
     )

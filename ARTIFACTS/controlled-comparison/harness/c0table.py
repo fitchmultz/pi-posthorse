@@ -13,6 +13,7 @@ from table import (
     Record,
     as_record,
     as_text,
+    boundary_wait,
     child_journals,
     content,
     journal_entries,
@@ -118,12 +119,7 @@ def run_row(run_dir: Path) -> Record:
         if not isinstance(details, dict):
             details = {}
         kinds.append("posthorse" if details.get("posthorse") == 1 else "stock")
-        waits.append(
-            (
-                parse_time(entry["timestamp"])
-                - parse_time(entries[index - 1]["timestamp"])
-            ).total_seconds()
-        )
+        waits.append(boundary_wait(entries, index))
         summary_usage = usage_of(entry)
         summary_cost += summary_usage["cost"]
         summary_input += (

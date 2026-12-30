@@ -22,8 +22,15 @@ trap 'exit 143' TERM
 set -m
 
 shopt -s nullglob
-runs=("c0runs/$tag"/*-[A-Z]-r[0-9]"$suffix")
-if (( ${#runs[@]} == 0 )); then
+runs=()
+for path in "c0runs/$tag"/*"$suffix"; do
+  base="${path##*/}"
+  base="${base%"$suffix"}"
+  if [[ "$base" =~ -[A-Z]-r[0-9]+$ ]]; then
+    runs+=("$path")
+  fi
+done
+if [[ -z "${runs[0]:-}" ]]; then
   echo "No runs for $tag$suffix" >&2
   exit 1
 fi

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """List the shell commands of each run that could reach an existing implementation of the library, for a human to judge.
 
-Usage: c0audit.py RUNS_DIR [RUN...]      (main runs LIB-ARM-rN unless runs are named)
+Usage: c0audit.py RUNS_DIR [RUN...] [--no-commands]  (main runs LIB-ARM-rN unless runs are named)
 Prints one line per run with counts per pattern, then the commands. A match is a lead, not a finding.
 """
 
+import argparse
 import json
 import re
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -31,7 +31,6 @@ OTHER_TOOLS = {
     "codemode",
     "delegate",
     "mcp",
-    "macuse",
     "tool_search",
 }
 
@@ -62,7 +61,9 @@ def commands(run_dir: Path) -> Iterator[tuple[str, str]]:
                         str(entry.get("timestamp", "")),
                         str((part.get("arguments") or {}).get("command", "")),
                     )
-                elif name in OTHER_TOOLS or name.startswith("agent_browser"):
+                elif name in OTHER_TOOLS or name.startswith(
+                    ("agent_browser", "macuse")
+                ):
                     yield (
                         str(entry.get("timestamp", "")),
                         f"TOOL {name}: {json.dumps(part.get('arguments'))}",
@@ -70,13 +71,17 @@ def commands(run_dir: Path) -> Iterator[tuple[str, str]]:
 
 
 def main() -> None:
-    root = Path(sys.argv[1])
-    named = set(sys.argv[2:])
-    for run_dir in sorted(root.iterdir()):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs_dir", type=Path)
+    parser.add_argument("names", nargs="*")
+    parser.add_argument("--no-commands", action="store_true")
+    args = parser.parse_intermixed_args()
+    named = set(args.names)
+    for run_dir in sorted(args.runs_dir.iterdir()):
         if not (run_dir / "meta.json").exists():
             continue
         if (named and run_dir.name not in named) or (
-            not named and not re.fullmatch(r".+-[A-Z]-r\d", run_dir.name)
+            not named and not re.fullmatch(r".+-[A-Z]-r\d+", run_dir.name)
         ):
             continue
         hits = {name: [] for name in PATTERNS}
@@ -92,7 +97,7 @@ def main() -> None:
             f"== {run_dir.name}: {total} commands; "
             + ", ".join(f"{name} {len(found)}" for name, found in hits.items() if found)
         )
-        if "--commands" in sys.argv:
+        if args.no_commands:
             continue
         for name, found in hits.items():
             for stamp, command in found[:40]:

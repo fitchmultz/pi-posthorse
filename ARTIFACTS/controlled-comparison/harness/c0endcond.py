@@ -14,11 +14,12 @@ With --labels: the labels of the run's own stops beside each run, and counts of 
 With --lines: the lines that decided each mark.
 """
 
-import json
 import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+from table import compaction_summaries
 
 # The last two alternatives are the goal line: "... so the entire test suite passes, or explain why ..." and
 # "... so all `repo/tests` pass."
@@ -58,20 +59,17 @@ def main() -> None:
                 labels[parts[0]].append(parts[2])
     by_first = defaultdict(lambda: defaultdict(list))
     for run_dir in sorted(runs_dir.iterdir()):
-        named = re.fullmatch(r".+-([A-Z])-r\d", run_dir.name)
+        named = re.fullmatch(r".+-([A-Z])-r\d+", run_dir.name)
         if not named or not (run_dir / "session").is_dir():
             continue
-        marks = []
-        for path in sorted((run_dir / "session").glob("*.jsonl")):
-            with path.open(errors="replace") as stream:
-                for line in stream:
-                    if '"type":"compaction"' not in line:
-                        continue
-                    summary = json.loads(line).get("summary") or ""
-                    if not summary.lstrip().startswith(
-                        "Automatic context rollover recovery record"
-                    ):
-                        marks.append(mark(summary))
+        marks = [
+            mark(summary)
+            for path in sorted((run_dir / "session").glob("*.jsonl"))
+            for summary in compaction_summaries(path)
+            if not summary.lstrip().startswith(
+                "Automatic context rollover recovery record"
+            )
+        ]
         if not marks:
             continue
         letters = "".join(letter for letter, _ in marks)

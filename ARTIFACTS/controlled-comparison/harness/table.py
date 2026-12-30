@@ -9,6 +9,7 @@ Writes one JSON object per run to stdout, then a short text table to stderr.
 """
 
 import argparse
+import codecs
 import json
 import re
 import sys
@@ -22,7 +23,14 @@ from typing import TypeGuard
 TEST_PATH = re.compile(
     r"(^|/)tests/|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$"
 )
+DIFF_SOURCE = r'(?:"(?:[^"\\]|\\.)*"|a/.*?)'
+DIFF_PATHS = re.compile(
+    rf'diff --git (?:{DIFF_SOURCE} "b/((?:[^"\\]|\\[abfnrtv"\\]|\\[0-3][0-7]{{2}})*)"|{DIFF_SOURCE} b/(.*))'
+)
 LOG_LINE = re.compile(r"^(\d+) \| (fixed|not fixed) \| \S.*$")
+PATCH_ERRORS = (
+    "surrogateescape"  # preserve non-UTF-8 bytes when reading and writing patches
+)
 
 
 # The benchmark exchanges heterogeneous JSON objects, including arbitrary tool payloads.
@@ -108,34 +116,66 @@ def parse_time(value: object) -> datetime:
     return datetime.fromisoformat(as_text(value))
 
 
+def boundary_wait(entries: list[Record], index: int) -> float:
+    if index > 0 and "timestamp" in entries[index - 1]:
+        return (
+            parse_time(entries[index]["timestamp"])
+            - parse_time(entries[index - 1]["timestamp"])
+        ).total_seconds()
+    return 0.0
+
+
+def read_journal(path: Path) -> Iterator[Record]:
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if line.strip():
+                with suppress(ValueError):
+                    yield parse_record(line)
+
+
+def compaction_summaries(path: Path) -> Iterator[str]:
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if '"compaction"' not in line:
+                continue
+            try:
+                entry = parse_record(line)
+            except ValueError:
+                continue
+            summary = entry.get("summary")
+            if entry.get("type") == "compaction" and isinstance(summary, str):
+                yield summary
+
+
 def journal_entries(run_dir: Path) -> list[Record]:
     entries = []
     for path in sorted((run_dir / "session").glob("*.jsonl")):
-        entries.extend(records(path))
+        entries.extend(read_journal(path))
     return entries
 
 
 def child_journals(run_dir: Path) -> list[list[Record]]:
     """Journals of the child agents a run started (pi-subagents keeps them in the run's own agent directory)."""
-    journals = []
-    for path in sorted(
-        (run_dir / "agent" / "sessions" / "agent-runs").glob("**/*.jsonl")
-    ):
-        entries = []
-        for line in path.read_text(errors="replace").splitlines():
-            if line.strip():
-                with suppress(json.JSONDecodeError):
-                    entries.append(parse_record(line))
-        journals.append(entries)
-    return journals
+    return [
+        list(read_journal(path))
+        for path in sorted(
+            (run_dir / "agent" / "sessions" / "agent-runs").glob("**/*.jsonl")
+        )
+    ]
 
 
 def patch_paths(text: str) -> list[str]:
-    return [
-        line.split(" b/", 1)[1]
-        for line in text.splitlines()
-        if line.startswith("diff --git ") and " b/" in line
-    ]
+    paths: list[str] = []
+    for line in text.split("\n"):
+        match = DIFF_PATHS.fullmatch(line)
+        if match:
+            quoted, plain = match.groups()
+            if quoted is None:
+                paths.append(plain)
+            else:
+                raw, _ = codecs.escape_decode(quoted.encode(errors=PATCH_ERRORS))
+                paths.append(raw.decode(errors=PATCH_ERRORS))
+    return paths
 
 
 def resolved_ids(reports_dir: Path | None, model_name: str) -> set[str] | None:
@@ -168,12 +208,7 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
         if not isinstance(details, dict):
             details = {}
         kinds.append("posthorse" if details.get("posthorse") == 1 else "stock")
-        waits.append(
-            (
-                parse_time(entry["timestamp"])
-                - parse_time(entries[index - 1]["timestamp"])
-            ).total_seconds()
-        )
+        waits.append(boundary_wait(entries, index))
         entry_usage = usage_of(entry)
         summary_cost += entry_usage["cost"]
         summary_in += (entry_usage.get("input") or 0) + (
@@ -192,7 +227,10 @@ def run_row(run_dir: Path, reports_dir: Path | None) -> Record:
     for n in range(1, total + 1):
         final = run_dir / "final" / f"{n}.diff"
         test_touch += (
-            any(TEST_PATH.search(p) for p in patch_paths(final.read_text()))
+            any(
+                TEST_PATH.search(p)
+                for p in patch_paths(final.read_text(errors=PATCH_ERRORS))
+            )
             if final.exists()
             else 0
         )

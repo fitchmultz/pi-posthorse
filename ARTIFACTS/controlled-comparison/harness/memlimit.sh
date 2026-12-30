@@ -31,44 +31,55 @@ set -m
 (
   log() { echo "$(date -u +%FT%TZ) $*" >> logs/memguard.log; }
   log "memlimit started, $limit per container, squeeze below $low MB available"
-  squeezed=""
+  squeezed_id=""
+  squeeze_bytes=$((2 * 1024 * 1024 * 1024))
   while true; do
     if ! ids=$(docker ps -q --no-trunc --filter name=^c0-); then
       sleep 10
       continue
     fi
-    while IFS= read -r id; do
-      [[ -n "$id" ]] || continue
-      line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
-      read -r name memory <<< "$line"
-      name="${name#/}"
-      if [[ "$memory" != "$bytes" && "$name" != "$squeezed" ]]; then
-        docker update --memory "$limit" --memory-swap "$limit" "$id" >/dev/null 2>&1 || log "could not set $limit on $name"
-      fi
-    done <<< "$ids"
-    squeezed=""
+    peak_id=""
     available=$(awk '$1=="MemAvailable:"{print int($2/1024)}' /proc/meminfo)
-    if (( available < low )); then
-      peak=$((2 * 1024 * 1024 * 1024))
+    if [[ "$available" =~ ^[0-9]+$ ]] && (( 10#$available < low )); then
+      peak=$squeeze_bytes
       while IFS= read -r id; do
         [[ -n "$id" ]] || continue
         usage="/sys/fs/cgroup/system.slice/docker-$id.scope/memory.current"
         [[ -r "$usage" ]] || continue
         read -r current < "$usage" || continue
-        if (( current > peak )); then
-          peak=$current
-          squeezed="$id"
+        [[ "$current" =~ ^[0-9]+$ ]] || continue
+        if (( 10#$current > peak )); then
+          peak=$((10#$current))
+          peak_id="$id"
         fi
       done <<< "$ids"
-      if [[ -n "$squeezed" ]]; then
-        if name=$(docker inspect --format '{{.Name}}' "$squeezed") &&
-          docker update --memory 2g --memory-swap 2g "$squeezed" >/dev/null; then
-          squeezed="${name#/}"
-          log "machine short of memory ($available MB available): $squeezed uses $((peak / 1048576)) MB and gets a 2g limit for one round"
-        else
-          log "could not set 2g on $squeezed"
-          squeezed=""
-        fi
+    fi
+    if [[ -n "$squeezed_id" && "$squeezed_id" != "$peak_id" ]]; then
+      if ! grep -Fxq -- "$squeezed_id" <<< "$ids" ||
+        docker update --memory "$limit" --memory-swap "$limit" "$squeezed_id" >/dev/null 2>&1; then
+        squeezed_id=""
+      else
+        log "could not restore $limit on $squeezed_id"
+      fi
+    fi
+    can_squeeze=true
+    while IFS= read -r id; do
+      [[ -n "$id" && "$id" != "$squeezed_id" ]] || continue
+      line=$(docker inspect --format '{{.Name}} {{.HostConfig.Memory}}' "$id" 2>/dev/null) || continue
+      read -r name memory <<< "$line"
+      if [[ "$memory" != "$bytes" ]] &&
+        ! docker update --memory "$limit" --memory-swap "$limit" "$id" >/dev/null 2>&1; then
+        log "could not set $limit on ${name#/}"
+        if [[ "$memory" == "$squeeze_bytes" ]]; then can_squeeze=false; fi
+      fi
+    done <<< "$ids"
+    if [[ -z "$squeezed_id" && -n "$peak_id" && "$can_squeeze" == true ]]; then
+      if name=$(docker inspect --format '{{.Name}}' "$peak_id") &&
+        docker update --memory 2g --memory-swap 2g "$peak_id" >/dev/null; then
+        squeezed_id="$peak_id"
+        log "machine short of memory ($available MB available): ${name#/} uses $((peak / 1048576)) MB and gets a 2g limit for one round"
+      else
+        log "could not set 2g on $peak_id"
       fi
     fi
     sleep 10
