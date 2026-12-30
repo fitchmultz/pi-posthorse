@@ -152,6 +152,7 @@ export interface HostFixtureOptions {
 	readonly enabled?: boolean;
 	readonly reserveTokens?: number;
 	readonly keepRecentTokens?: number;
+	readonly settingsFile?: string;
 	readonly systemPrompt?: string | undefined;
 	readonly extension?: ExtensionFactory;
 	readonly afterExtension?: ExtensionFactory;
@@ -172,10 +173,27 @@ export interface HostFixture {
 	readonly resourceLoader: DefaultResourceLoader;
 }
 
+const agentDirRestorations = new WeakMap<TestContext, Array<() => void>>();
+
 export function isolateAgentDir(t: TestContext, agentDir: string): void {
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	t.after(() => {
+	let stack = agentDirRestorations.get(t);
+	if (stack === undefined) {
+		stack = [];
+		agentDirRestorations.set(t, stack);
+		t.after(() => {
+			const restores = agentDirRestorations.get(t);
+			if (restores === undefined) {
+				return;
+			}
+			agentDirRestorations.delete(t);
+			for (let index = restores.length - 1; index >= 0; index -= 1) {
+				restores[index]?.();
+			}
+		});
+	}
+	stack.push(() => {
 		if (previous === undefined) {
 			delete process.env.PI_CODING_AGENT_DIR;
 		} else {
@@ -194,18 +212,24 @@ function createHostFaux(options: HostFixtureOptions): ReturnType<typeof fauxProv
 			},
 		],
 	});
+	let lastTimestamp = 0;
 	const setResponses = faux.setResponses;
 	faux.setResponses = (steps) =>
 		setResponses(
 			steps.map((step): FauxResponseFactory => async (ctx, opts, state, model) => {
-				// Constructed fixtures must not look older than a compaction committed during this run.
-				await new Promise((resolve) => {
-					setTimeout(resolve, 2);
-				});
 				const response = await (typeof step === "function"
 					? step(ctx, opts, state, model)
 					: step);
-				return { ...response, timestamp: Date.now() };
+				// Keep each response strictly newer than prior transcript messages and responses.
+				let floor = lastTimestamp;
+				for (const message of ctx.messages) {
+					if (message.timestamp > floor) {
+						floor = message.timestamp;
+					}
+				}
+				const timestamp = Math.max(Date.now(), floor + 1);
+				lastTimestamp = timestamp;
+				return { ...response, timestamp };
 			}),
 		);
 	return faux;
@@ -255,6 +279,55 @@ function hasRuntimeDisposal(runtime: object): runtime is { readonly dispose: () 
 	return typeof Reflect.get(runtime, "dispose") === "function";
 }
 
+export async function disposeModelRuntime(runtime: object): Promise<void> {
+	if (hasRuntimeDisposal(runtime)) {
+		await runtime.dispose();
+	}
+}
+
+function createHostSettingsManager(
+	cwd: string,
+	agentDir: string,
+	options: HostFixtureOptions,
+): SettingsManager {
+	if (options.settingsFile !== undefined) {
+		writeFileSync(join(agentDir, "settings.json"), options.settingsFile);
+		return SettingsManager.create(cwd, agentDir);
+	}
+	return SettingsManager.inMemory({
+		compaction: {
+			enabled: options.enabled ?? true,
+			reserveTokens: options.reserveTokens ?? 16_384,
+			...(options.keepRecentTokens === undefined
+				? {}
+				: { keepRecentTokens: options.keepRecentTokens }),
+		},
+		retry: { enabled: false },
+	});
+}
+
+function applyDiskSettingsOverrides(
+	settingsManager: SettingsManager,
+	options: HostFixtureOptions,
+): void {
+	if (options.settingsFile === undefined) {
+		return;
+	}
+	const compactionOverrides = {
+		...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+		...(options.reserveTokens === undefined ? {} : { reserveTokens: options.reserveTokens }),
+		...(options.keepRecentTokens === undefined
+			? {}
+			: { keepRecentTokens: options.keepRecentTokens }),
+	};
+	settingsManager.applyOverrides({
+		retry: { enabled: false },
+		...(Object.keys(compactionOverrides).length === 0
+			? {}
+			: { compaction: compactionOverrides }),
+	});
+}
+
 export async function hostFixture(
 	t: TestContext,
 	options: HostFixtureOptions = {},
@@ -277,19 +350,8 @@ export async function hostFixture(
 		modelsPath: null,
 	});
 	// Pi only disposes runtimes it creates. This fixture supplies its own.
-	if (hasRuntimeDisposal(modelRuntime)) {
-		cleanup.defer(() => modelRuntime.dispose());
-	}
-	const settingsManager = SettingsManager.inMemory({
-		compaction: {
-			enabled: options.enabled ?? true,
-			reserveTokens: options.reserveTokens ?? 16_384,
-			...(options.keepRecentTokens === undefined
-				? {}
-				: { keepRecentTokens: options.keepRecentTokens }),
-		},
-		retry: { enabled: false },
-	});
+	cleanup.defer(() => disposeModelRuntime(modelRuntime));
+	const settingsManager = createHostSettingsManager(cwd, agentDir, options);
 	const resourceLoader = await createHostResourceLoader(
 		cwd,
 		agentDir,
@@ -297,6 +359,8 @@ export async function hostFixture(
 		faux,
 		options,
 	);
+	// DefaultResourceLoader.reload() reloads SettingsManager from disk, so apply runtime overrides after it.
+	applyDiskSettingsOverrides(settingsManager, options);
 	const sessionsDir = join(temp, "sessions");
 	const sessionManager =
 		options.manager?.(cwd, sessionsDir) ?? SessionManager.create(cwd, sessionsDir);

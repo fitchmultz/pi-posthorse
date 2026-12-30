@@ -10,7 +10,7 @@ const result = Type.Object({
 			Type.Object({
 				type: Type.Literal("image"),
 				data: Type.String(),
-				mimeType: Type.Optional(Type.String()),
+				mimeType: Type.String(),
 			}),
 		]),
 	),

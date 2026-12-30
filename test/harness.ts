@@ -67,6 +67,13 @@ export async function loadFixture(
 	return { extension, runtime: loaded.runtime };
 }
 
+let nextFixtureToolCallId = 0;
+
+export function nextToolCallId(): string {
+	nextFixtureToolCallId += 1;
+	return `call-${nextFixtureToolCallId}`;
+}
+
 export async function executeFixtureTool(
 	extension: Extension,
 	name: string,
@@ -84,7 +91,7 @@ export async function executeFixtureTool(
 		Check(definition.parameters, prepared),
 		`Fixture arguments for ${name} must satisfy the registered schema`,
 	);
-	const id = options.id ?? "id";
+	const id = options.id ?? nextToolCallId();
 	for (const handler of extension.handlers.get("tool_execution_start") ?? []) {
 		await handler(
 			{ type: "tool_execution_start", toolCallId: id, toolName: name, args: prepared },

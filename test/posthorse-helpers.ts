@@ -10,11 +10,13 @@ import {
 	executeFixtureTool,
 	fixturePolicy,
 	loadFixture,
+	nextToolCallId,
 	requireValue,
 	record,
 	stringValue,
 } from "./harness.ts";
 import { createPosthorse } from "../index.ts";
+import { isRecord } from "../src/contracts.ts";
 import type { PosthorseDisplay } from "../ui.ts";
 import { Type, type TSchema } from "typebox";
 
@@ -24,7 +26,7 @@ export type ContextInput = Readonly<Omit<TestContext, "sessionManager">> & {
 type Handler = (event: Readonly<Record<string, unknown>>, context: ContextInput) => unknown;
 type Tool = {
 	readonly execute: (
-		id: string,
+		id: string | undefined,
 		params: Readonly<Record<string, unknown>>,
 		signal: AbortSignal | undefined,
 		context: ContextInput,
@@ -99,13 +101,11 @@ export function indexedBranch(
 				owned = {};
 				normalized.set(entry, owned);
 			}
+			const defaultParentId =
+				index > 0 ? (requireValue(branch[index - 1]).id ?? `fixture-${index - 1}`) : null;
 			Object.assign(owned, entry, {
 				id: entry.id ?? `fixture-${index}`,
-				parentId:
-					entry.parentId ??
-					(index > 0
-						? (requireValue(branch[index - 1]).id ?? `fixture-${index - 1}`)
-						: null),
+				parentId: entry.parentId !== undefined ? entry.parentId : defaultParentId,
 			});
 			return owned;
 		});
@@ -208,11 +208,55 @@ export async function setup(): Promise<Fixture> {
 			handlers.set(name, combineHandlers(callbacks));
 		}
 	}
+	const autoCallIds = new Map<string, string>();
+	const explicitLiteralIds = new Set<string>();
+	const turnEndHandler = handlers.get("turn_end");
+	if (turnEndHandler !== undefined) {
+		handlers.set("turn_end", (event, context) => {
+			let normalized = event;
+			if (Array.isArray(event.toolResults) && autoCallIds.size > 0) {
+				const mapped: unknown[] = [];
+				let changed = false;
+				for (const entry of event.toolResults) {
+					if (
+						isRecord(entry) &&
+						entry.toolCallId === "id" &&
+						typeof entry.toolName === "string" &&
+						!explicitLiteralIds.has(entry.toolName)
+					) {
+						const resolvedId = autoCallIds.get(entry.toolName);
+						if (resolvedId !== undefined) {
+							changed = true;
+							mapped.push({ ...entry, toolCallId: resolvedId });
+							continue;
+						}
+					}
+					mapped.push(entry);
+				}
+				if (changed) {
+					normalized = { ...event, toolResults: mapped };
+				}
+			}
+			autoCallIds.clear();
+			explicitLiteralIds.clear();
+			return turnEndHandler(normalized, context);
+		});
+	}
 	const tools = new Map<string, Tool>();
 	for (const name of loaded.extension.tools.keys()) {
 		tools.set(name, {
 			execute(id, params, signal, context) {
-				return executeFixtureTool(loaded.extension, name, params, context, { id, signal });
+				const resolvedId = id ?? nextToolCallId();
+				if (id === "id") {
+					explicitLiteralIds.add(name);
+					autoCallIds.delete(name);
+				} else if (id === undefined && !explicitLiteralIds.has(name)) {
+					autoCallIds.set(name, resolvedId);
+				}
+				return executeFixtureTool(loaded.extension, name, params, context, {
+					id: resolvedId,
+					signal,
+				});
 			},
 		});
 	}
@@ -350,8 +394,9 @@ export function run(
 	params: Readonly<Record<string, unknown>>,
 	context: ContextInput,
 	signal: AbortSignal = new AbortController().signal,
+	id?: string,
 ): ReturnType<Tool["execute"]> {
-	return requireValue(tools.get(name)).execute("id", params, signal, context);
+	return requireValue(tools.get(name)).execute(id, params, signal, context);
 }
 
 export function notesIn(
