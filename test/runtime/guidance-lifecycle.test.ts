@@ -612,7 +612,7 @@ await test("system-less requests never journal guidance and failed appends retry
 await test("fresh epochs resolve live tools without stale leakage, extend incrementally on append, and short-circuit locked leading", () => {
 	const journal = session();
 	const recorded: Recorded[] = [];
-	let activeTools = ["new_context", "get_context_remaining"];
+	const activeTools = ["new_context", "get_context_remaining"];
 	let toolReads = 0;
 	let entryReads = 0;
 	const ctx = {
@@ -679,12 +679,43 @@ await test("fresh epochs resolve live tools without stale leakage, extend increm
 	assert.equal(budgetReads, 0, "locked leading() must not recompute budget");
 	assert.equal(toolReads, 0, "locked leading() must not probe tool registry");
 
-	// Start a fresh epoch after removing tools: resolve() before plan() must use live tools, not epoch 1's tools.
-	activeTools = [];
-	journal.append({ type: "compaction", id: "c1", summary: "record", firstKeptEntryId: null });
-	const resolved = guidance.resolve(ctx, host(100_000));
-	assert.doesNotMatch(resolved.current, /new_context/u);
-	assert.doesNotMatch(resolved.current, /get_context_remaining/u);
+	// Start a fresh epoch after an epoch with restricted tools: resolve() before plan() must
+	// not leak prior epoch's tools (falls back to ALL_GUIDANCE_TOOLS without querying runtime
+	// tool registries), and plan() after compaction must populate firstPostAnchorId.
+	const restrictedJournal = session();
+	const restrictedRecorded: Recorded[] = [];
+	let restrictedToolReads = 0;
+	const restrictedGuidance = createWindowGuidance({
+		...piStub(restrictedRecorded, restrictedJournal),
+		getActiveTools() {
+			restrictedToolReads++;
+			return [];
+		},
+		getAllTools() {
+			restrictedToolReads++;
+			return [];
+		},
+	});
+	const restrictedEpoch1 = restrictedGuidance.plan(restrictedJournal.ctx, host(100_000));
+	assert.doesNotMatch(restrictedEpoch1.current, /new_context/u);
+	restrictedJournal.append({
+		type: "compaction",
+		id: "c1",
+		summary: "record",
+		firstKeptEntryId: null,
+	});
+	restrictedToolReads = 0;
+	const resolved = restrictedGuidance.resolve(restrictedJournal.ctx, host(100_000));
+	assert.equal(restrictedToolReads, 0, "resolve() must not probe runtime tool registries");
+	assert.match(resolved.current, /new_context is an optional clean reset/u);
+	assert.match(resolved.current, /call get_context_remaining/u);
+	const postCompactionPlan = restrictedGuidance.plan(restrictedJournal.ctx, host(100_000));
+	assert.equal(postCompactionPlan.anchorId, "c1");
+	assert.notEqual(
+		postCompactionPlan.firstPostAnchorId,
+		undefined,
+		"incremental extension from a compaction leaf must preserve firstPostAnchorId",
+	);
 });
 
 await test("quoted <posthorse> examples in the system prompt do not corrupt guidance token accounting", () => {

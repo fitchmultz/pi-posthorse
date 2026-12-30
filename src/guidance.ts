@@ -3,6 +3,7 @@ import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import {
+	ALL_GUIDANCE_TOOLS,
 	budgetGuidanceKey,
 	buildGuidance,
 	type GuidanceEstimate,
@@ -248,10 +249,10 @@ function extendPreviousEpoch(
 ): GuidanceEpoch {
 	const collected = collectGuidanceEntries(tail, previous);
 	return {
+		...withMemoryEpoch(collected, memoryByEpoch?.get(previous.anchorKey)),
 		anchorKey: previous.anchorKey,
 		anchorId: previous.anchorId,
 		firstPostAnchorId: previous.firstPostAnchorId ?? tail[0]?.id,
-		...withMemoryEpoch(collected, memoryByEpoch?.get(previous.anchorKey)),
 	};
 }
 function scanGuidanceEpoch(
@@ -394,8 +395,7 @@ export function createWindowGuidance(pi: GuidanceRegistry): WindowGuidance {
 			const epoch = epochs.read(ctx);
 			const key = budgetGuidanceKey(host);
 			const current =
-				epoch.byBudget.get(key) ??
-				buildGuidance(host, epoch.tools ?? activeGuidanceTools(pi));
+				epoch.byBudget.get(key) ?? buildGuidance(host, epoch.tools ?? ALL_GUIDANCE_TOOLS);
 			if (epoch.measuredUpdates === undefined || epoch.leadingText === undefined) {
 				return { current };
 			}
