@@ -12,8 +12,14 @@ import { textOf, toolCalls } from "./message-text.ts";
 import { sessionNoteTouches, scopeRecoveryTouches, type NotesRecovery } from "./note-evidence.ts";
 import { bareToolName } from "./note-tool-effects.ts";
 import { scopeDirectory, touchRecords } from "./note-scopes.ts";
-import { isFullyQualifiedWindowsPath, samePlatformText, toPosixSlashes } from "./paths.ts";
-import { noteTargetKey, type NoteTarget, type NoteTouch } from "./recovery-note-touches.ts";
+import { toPosixSlashes } from "./paths.ts";
+import {
+	hasWindowsJournalPathSyntax,
+	joinSessionNotePath,
+	noteTargetKey,
+	type NoteTarget,
+	type NoteTouch,
+} from "./recovery-note-touches.ts";
 import type { RetainedSpan } from "./retained-tail.ts";
 import { displayOf } from "./ui/display.ts";
 
@@ -281,12 +287,9 @@ function applyTouch(
 	};
 }
 function sameArchivedNotePath(left: string, right: string): boolean {
-	return samePlatformText(
-		posix.normalize(toPosixSlashes(left)),
-		posix.normalize(toPosixSlashes(right)),
-		isFullyQualifiedWindowsPath(left) && isFullyQualifiedWindowsPath(right)
-			? "win32"
-			: process.platform,
+	return (
+		noteTargetKey({ notePath: "", absPath: left }) ===
+		noteTargetKey({ notePath: "", absPath: right })
 	);
 }
 // Historical callers may have no directory evidence (undefined). An unavailable live
@@ -295,14 +298,14 @@ type NoteDestination = string | null | undefined;
 /** `notes read` resolves a bare name in this session's own notes, so a note elsewhere is named by its path. */
 function pathElsewhere(note: TrackedNote, notesDirectory: NoteDestination): string | undefined {
 	if (note.referenceScope !== undefined) {
-		return note.absPath ?? join(note.referenceScope, note.notePath);
+		return note.absPath ?? joinSessionNotePath(note.referenceScope, note.notePath);
 	}
 	if (notesDirectory === null) {
 		return note.absPath;
 	}
 	return note.absPath !== undefined &&
 		notesDirectory !== undefined &&
-		!sameArchivedNotePath(note.absPath, `${toPosixSlashes(notesDirectory)}/${note.notePath}`)
+		!sameArchivedNotePath(note.absPath, joinSessionNotePath(notesDirectory, note.notePath))
 		? note.absPath
 		: undefined;
 }
@@ -445,7 +448,7 @@ function uniqueAbsPathsByNotePath(touches: readonly NoteTouch[]): KnownNotePaths
 		if (touch.referenceScope !== undefined || touch.absPath === undefined) {
 			continue;
 		}
-		const windows = isFullyQualifiedWindowsPath(touch.absPath) || process.platform === "win32";
+		const windows = hasWindowsJournalPathSyntax(touch.absPath) || process.platform === "win32";
 		const seen = windows ? folded : exact;
 		const key = notePathIdentity(touch.notePath, windows);
 		const existing = seen.get(key);
@@ -466,9 +469,7 @@ function resolvedTouchAbsPath(
 		return touch.absPath;
 	}
 	if (defaultDir !== undefined) {
-		return isFullyQualifiedWindowsPath(defaultDir)
-			? `${defaultDir}/${touch.notePath}`.replaceAll("/", "\\")
-			: join(defaultDir, touch.notePath);
+		return joinSessionNotePath(defaultDir, touch.notePath);
 	}
 	const exact = uniqueAbs?.exact.get(notePathIdentity(touch.notePath, false));
 	const folded = uniqueAbs?.folded.get(notePathIdentity(touch.notePath, true));

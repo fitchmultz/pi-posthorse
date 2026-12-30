@@ -1,4 +1,4 @@
-import { posix } from "node:path";
+import { posix, win32 } from "node:path";
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import {
 	NOTE_RECEIPT,
@@ -17,7 +17,6 @@ import { matchNoteDirectory, type NoteOwner } from "./note-scopes.ts";
 import {
 	hasWindowsDrivePrefix,
 	isArchivedManagedForksPath,
-	isFullyQualifiedWindowsPath,
 	samePlatformText,
 	toPosixSlashes,
 } from "./paths.ts";
@@ -33,9 +32,26 @@ export type NoteTarget = {
 	readonly absPath?: string | undefined;
 	readonly referenceScope?: string | undefined;
 };
-function joinSessionNotePath(sessionDir: string, notePath: string): string {
-	const dir = toPosixSlashes(sessionDir).replace(/\/+$/u, "");
-	return `${dir}/${toPosixSlashes(notePath)}`;
+/** Forward slashes alone do not identify a UNC path in an archived POSIX journal. */
+export function hasWindowsJournalPathSyntax(
+	path: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	return (
+		hasWindowsDrivePrefix(path) ||
+		path.startsWith("\\\\") ||
+		(platform === "win32" && path.startsWith("//"))
+	);
+}
+
+export function joinSessionNotePath(
+	sessionDir: string,
+	notePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	return hasWindowsJournalPathSyntax(sessionDir, platform)
+		? win32.join(sessionDir, notePath)
+		: posix.join(toPosixSlashes(sessionDir), toPosixSlashes(notePath));
 }
 /** Normalize journal path spelling without resolving archived evidence against today's filesystem. */
 export function noteTargetKey(
@@ -43,17 +59,14 @@ export function noteTargetKey(
 	platform: NodeJS.Platform = process.platform,
 	sessionDir?: string,
 ): string {
+	const dir = target.referenceScope ?? sessionDir;
 	const location =
-		target.referenceScope ??
 		target.absPath ??
-		(sessionDir === undefined ? "" : joinSessionNotePath(sessionDir, target.notePath));
-	const normalizedLocation = posix.normalize(toPosixSlashes(location));
-	const normalizedPath = posix.normalize(toPosixSlashes(target.notePath));
-	const caseFold = platform === "win32" || isFullyQualifiedWindowsPath(location);
-	return JSON.stringify([
-		caseFold ? normalizedLocation.toLowerCase() : normalizedLocation,
-		caseFold ? normalizedPath.toLowerCase() : normalizedPath,
-	]);
+		(dir === undefined ? target.notePath : joinSessionNotePath(dir, target.notePath, platform));
+	const windows = platform === "win32" || hasWindowsJournalPathSyntax(location, platform);
+	return windows
+		? toPosixSlashes(win32.normalize(location)).toLowerCase()
+		: posix.normalize(toPosixSlashes(location));
 }
 export type NoteTouch = NoteTarget & {
 	readonly entryId: string;
@@ -323,9 +336,15 @@ function collectResultMap(
 export function stripNotesFileSuffix(rawPath: string, callPath: string): string | undefined {
 	const slash = toPosixSlashes(rawPath);
 	const suffix = `/${callPath}`;
-	return slash.length > suffix.length && samePlatformText(slash.slice(-suffix.length), suffix)
-		? slash.slice(0, slash.length - suffix.length)
-		: undefined;
+	const platform = hasWindowsJournalPathSyntax(rawPath) ? "win32" : process.platform;
+	if (
+		slash.length <= suffix.length ||
+		!samePlatformText(slash.slice(-suffix.length), suffix, platform)
+	) {
+		return undefined;
+	}
+	const dir = slash.slice(0, -suffix.length);
+	return rawPath.startsWith("\\\\") ? win32.normalize(dir) : dir;
 }
 function inferDirFromCall(
 	callArgs: Readonly<Record<string, unknown>>,
@@ -370,7 +389,9 @@ function learnNotesDirs(
 			notesDirectoryOf(info.header) ??
 			(caller === undefined ? undefined : inferDirFromCall(args, info));
 		if (match !== undefined) {
-			dirs.add(toPosixSlashes(match.trim()).replace(/\/+$/u, ""));
+			const trimmed = match.trim();
+			const spelling = trimmed.startsWith("\\\\") ? trimmed : toPosixSlashes(trimmed);
+			dirs.add(spelling.replace(/[/\\]+$/u, ""));
 		}
 	}
 	return dirs;
@@ -624,10 +645,8 @@ function touchesFromToolResult(
 }
 
 function notesDirectoryKey(directory: string): string {
-	const slash = toPosixSlashes(directory.trim()).replace(/\/+$/u, "");
-	return process.platform === "win32" || hasWindowsDrivePrefix(slash)
-		? slash.toLowerCase()
-		: slash;
+	const path = directory.trim().replace(/[/\\]+$/u, "");
+	return path === "" ? "" : noteTargetKey({ notePath: "", absPath: path });
 }
 
 function mergeKnownDirectories(

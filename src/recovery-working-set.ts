@@ -27,7 +27,11 @@ import {
 	pathComparisonKey,
 	platformPath,
 } from "./paths.ts";
-import { nestedArgs, nestedCallFailed } from "./recovery-note-touches.ts";
+import {
+	hasWindowsJournalPathSyntax,
+	nestedArgs,
+	nestedCallFailed,
+} from "./recovery-note-touches.ts";
 import { callsById, type LinkedCall, type RecoveryEntry } from "./recovery-results.ts";
 
 const HEADER = "Working set (compacted window; verify live state if modified):";
@@ -92,10 +96,11 @@ function clock(): TouchClock {
 
 function pathPlatform(path: string, cwd?: string, fallback = process.platform): NodeJS.Platform {
 	if (
-		hasWindowsDrivePrefix(path) ||
-		isFullyQualifiedWindowsPath(path) ||
+		hasWindowsJournalPathSyntax(path, fallback) ||
 		/^file:\/\/\/[A-Za-z]:[/\\]/u.test(path) ||
-		(cwd !== undefined && isFullyQualifiedWindowsPath(cwd))
+		(cwd !== undefined &&
+			hasWindowsJournalPathSyntax(cwd, fallback) &&
+			isFullyQualifiedWindowsPath(cwd))
 	) {
 		return "win32";
 	}
@@ -105,8 +110,10 @@ function pathPlatform(path: string, cwd?: string, fallback = process.platform): 
 	return fallback;
 }
 
-function absolutePath(path: string): boolean {
-	return platformPath(pathPlatform(path)).isAbsolute(path);
+function absolutePath(path: string, platform = pathPlatform(path)): boolean {
+	return platform === "win32"
+		? isFullyQualifiedWindowsPath(path)
+		: platformPath(platform).isAbsolute(path);
 }
 
 function activityKey(path: string): string {
@@ -122,7 +129,7 @@ function pathKey(
 		return undefined;
 	}
 	const api = platformPath(platform);
-	if (platform === "win32" ? isFullyQualifiedWindowsPath(path) : api.isAbsolute(path)) {
+	if (absolutePath(path, platform)) {
 		return api.normalize(path);
 	}
 	if (cwd === undefined || (platform === "win32" && !isFullyQualifiedWindowsPath(cwd))) {
@@ -518,8 +525,9 @@ function activityTarget(
 ): string | undefined {
 	if (isRecord(details)) {
 		for (const target of [details.workingTarget, details.workingPath]) {
-			if (typeof target === "string" && absolutePath(target)) {
-				return pathKey(target, undefined);
+			const resolved = typeof target === "string" ? pathKey(target, undefined) : undefined;
+			if (resolved !== undefined) {
+				return resolved;
 			}
 		}
 	}
@@ -748,7 +756,7 @@ function resolvedPreparedTargets(
 	if (path === undefined) {
 		return [];
 	}
-	const absolute = platform === "win32" ? isFullyQualifiedWindowsPath(path) : absolutePath(path);
+	const absolute = absolutePath(path, platform);
 	const cwd =
 		options.cwd !== undefined && !absolute && options.changeDir() ? undefined : options.cwd;
 	const resolved = pathKey(path, cwd, platform);

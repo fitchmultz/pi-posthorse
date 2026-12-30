@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { noteReadHeader, type EntryLike } from "../../src/contracts.ts";
 import { NOTES_TOUCH } from "../../src/note-scopes.ts";
-import { collectTouches } from "../../src/recovery-note-touches.ts";
+import { collectTouches, noteTargetKey } from "../../src/recovery-note-touches.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
 
 function notesCall(
@@ -145,6 +145,62 @@ await test("orphaned note listings and snippets cannot masquerade as receipts", 
 	assert.equal(touch.absPath, `${scoped.scope}/${scoped.path}`);
 	assert.equal(touch.referenceScope, scoped.scope);
 	assert.equal(touch.kind, "read");
+});
+
+await test("a scoped live reference and its recorded read describe one note", () => {
+	const scope = "/other/.pi/notes";
+	const path = "task.md";
+	const [call, result] = notesCall(
+		"scoped",
+		{ op: "read", scope, path },
+		`Read-only live reference: notes read ${JSON.stringify({ scope, path })}\nTask body.`,
+	);
+	const effect: EntryLike = {
+		type: "custom",
+		id: "scoped-effect",
+		customType: NOTES_TOUCH,
+		data: {
+			version: 1,
+			owner: { id: "session", timestamp: "2026-12-29T00:00:00Z" },
+			scope: { root: scope, scope: "" },
+			rootToolCallId: "scoped",
+			toolCallId: "scoped",
+			files: [{ root: scope, scope: "", path, kind: "read" }],
+		},
+	};
+	const lines = (noteView([call, effect, result]).section(4_000) ?? "")
+		.split("\n")
+		.filter((line) => line.startsWith("- Referenced note (read):"));
+	assert.equal(lines.length, 1);
+	assert.match(lines[0] ?? "", /\/other\/\.pi\/notes\/task\.md \(another notes scope\)/u);
+});
+
+await test("POSIX note paths with double slashes still resolve and compare case-sensitively", (t) => {
+	t.mock.property(process, "platform", "linux");
+	const dir = "//workspace/.pi/notes";
+	const upper = `${dir}/Task.md`;
+	const lower = `${dir}/task.md`;
+	assert.notEqual(
+		noteTargetKey({ absPath: upper, notePath: "Task.md" }),
+		noteTargetKey({ absPath: lower, notePath: "task.md" }),
+	);
+	assert.equal(
+		noteTargetKey({ referenceScope: "//host/share/notes", notePath: "Task.md" }, "win32"),
+		noteTargetKey({ absPath: "\\\\host\\share\\notes\\task.md", notePath: "task.md" }, "win32"),
+	);
+	const entries = [
+		...notesCall("directory", { op: "list" }, `Notes directory: ${dir}\n(no notes)`),
+		...notesCall("upper", { op: "write", path: "Task.md", content: "first" }, `Wrote ${upper}`),
+		...notesCall("lower", { op: "write", path: "task.md", content: "new" }, "OK"),
+	];
+	const evidence = noteView(entries);
+	assert.match(evidence.primaryNotePath ?? "", /\/workspace\/\.pi\/notes\/task\.md$/u);
+	assert.equal(evidence.section(4_000)?.match(/- Active note \(written\):/gu)?.length, 2);
+	const noDefault = noteView([
+		...entries,
+		...notesCall("second", { op: "list" }, "Notes directory: /elsewhere/.pi/notes\n(no notes)"),
+	]);
+	assert.equal(noDefault.primaryNotePath, "task.md");
 });
 
 await test("a complete retained note read survives later reads but not a later recorded edit", () => {

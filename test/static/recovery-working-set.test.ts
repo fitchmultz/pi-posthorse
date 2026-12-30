@@ -156,6 +156,61 @@ await test("archived Windows file paths and directory receipts use Windows synta
 	]);
 });
 
+await test("double leading slashes do not turn POSIX recovery paths into Windows shares", (t) => {
+	t.mock.property(process, "platform", "linux");
+	const entries = operation(
+		"read",
+		"read",
+		{ path: "//repo/src/app.ts" },
+		{ content: "line" },
+	).map((entry) => Object.assign(entry, { retained: false }));
+	const recovered = workingSet(entries, new Set(), 2_000);
+	assert.deepEqual(recovered.fileLists.readFiles, ["/repo/src/app.ts"]);
+	assert.deepEqual(indexLines(recovered.index ?? ""), ["/repo/src/app.ts (read L1)"]);
+	const windows = entries.map((entry) => Object.assign(entry, { cwd: "C:\\project" }));
+	assert.deepEqual(workingSet(windows, new Set(), 2_000).fileLists.readFiles, [
+		"\\\\repo\\src\\app.ts",
+	]);
+});
+
+await test("Windows skips drive-less receipt targets and recorded working directories", (t) => {
+	t.mock.property(process, "platform", "win32");
+	const base = "C:\\repo";
+	const directory = {
+		type: "custom_message",
+		id: "directory",
+		customType: "change-working-dir:context",
+		details: { cwd: "/foo/bar" },
+	};
+	const fromDetail = operation(
+		"detail",
+		"read",
+		{ path: "unresolved.ts" },
+		{
+			details: { workingTarget: "/foo/bar", workingPath: "D:\\live\\detail.ts" },
+			content: "line",
+		},
+	);
+	const fromMarker = operation(
+		"marker",
+		"read",
+		{ path: "unresolved.ts" },
+		{
+			details: { workingTarget: "/foo/bar" },
+			content: "line",
+		},
+	);
+	const entries = [...fromDetail, ...fromMarker].map((entry) =>
+		Object.assign(entry, { retained: false, cwd: base }),
+	);
+	const recovered = workingSet(entries, new Set(), 2_000, {
+		fileTargets: new Map([["marker", "D:\\live\\marker.ts"]]),
+	});
+	assert.deepEqual(recovered.fileLists.readFiles, ["D:\\live\\detail.ts", "D:\\live\\marker.ts"]);
+	assert.equal(entryDirectories([directory, ...entries], base).size, 0);
+	assert.equal(sessionHasChangeDir([directory]), false);
+});
+
 await test("ranged receipts cannot hide separate JSON reads on the same file", () => {
 	const path = join(cwd, "state.json");
 	const entries = [
