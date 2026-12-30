@@ -141,7 +141,14 @@ await test("folder pages and local writes reuse siblings, including their search
 	const folder = [first.split("\n")[0], ...first.split("\n").slice(3)].join("\n");
 	assert.match(await search(), /No notes match/u);
 	const listing = mock.method(fsPromises, "readdir");
+	const opens = mock.method(fsPromises, "open");
 	const reads = mock.method(fsPromises, "readFile");
+	const isReadOnlyOpen = (flags: unknown) =>
+		flags === undefined ||
+		flags === "r" ||
+		(typeof flags === "number" &&
+			(flags & fs.constants.O_WRONLY) === 0 &&
+			(flags & fs.constants.O_RDWR) === 0);
 	syncBuiltinESMExports();
 	try {
 		assert.equal(await list("right"), folder);
@@ -157,11 +164,17 @@ await test("folder pages and local writes reuse siblings, including their search
 			false,
 		);
 		assert.deepEqual(
-			reads.mock.calls.map(({ arguments: [path] }) => path),
+			[
+				...reads.mock.calls.map(({ arguments: [path] }) => path),
+				...opens.mock.calls
+					.filter(({ arguments: [, flags] }) => isReadOnlyOpen(flags))
+					.map(({ arguments: [path] }) => path),
+			],
 			[join(root, "left/a")],
 		);
 	} finally {
 		listing.mock.restore();
+		opens.mock.restore();
 		reads.mock.restore();
 		syncBuiltinESMExports();
 	}
@@ -1197,24 +1210,37 @@ await test("fork appends reuse validated manifests and refresh adopted copy grou
 	}
 	const search = async () => toolText(await notes({ op: "search", query: "updated" }));
 	assert.match(await search(), /No notes match/u);
+	const opens = mock.method(fsPromises, "open");
 	const reads = mock.method(fsPromises, "readFile");
+	const isReadOnlyOpen = (flags: unknown) =>
+		flags === undefined ||
+		flags === "r" ||
+		(typeof flags === "number" &&
+			(flags & fs.constants.O_WRONLY) === 0 &&
+			(flags & fs.constants.O_RDWR) === 0);
 	syncBuiltinESMExports();
 	try {
 		await notes({ op: "append", path: "log", content: "first" });
 		assert.match(await search(), /No notes match/u);
 		assert.deepEqual(
-			reads.mock.calls
-				.map(({ arguments: [path] }) => path)
-				.filter((path) => typeof path === "string" && path.startsWith(root)),
+			[
+				...reads.mock.calls.map(({ arguments: [path] }) => path),
+				...opens.mock.calls
+					.filter(({ arguments: [, flags] }) => isReadOnlyOpen(flags))
+					.map(({ arguments: [path] }) => path),
+			].filter((path) => typeof path === "string" && path.startsWith(root)),
 			[join(root, scope, "log")],
 		);
 		await write("edited");
 		assert.doesNotMatch(await list(), /identical copies/u);
 		assert.equal(
-			reads.mock.calls.some(({ arguments: [path] }) => path === manifest),
+			[...reads.mock.calls, ...opens.mock.calls].some(
+				({ arguments: [path] }) => path === manifest,
+			),
 			false,
 		);
 	} finally {
+		opens.mock.restore();
 		reads.mock.restore();
 		syncBuiltinESMExports();
 	}
