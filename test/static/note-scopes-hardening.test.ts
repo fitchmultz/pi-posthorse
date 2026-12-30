@@ -85,7 +85,7 @@ await test("R2-087: probeCaseInsensitive stops at mount boundaries and probes in
 		const statMock = t.mock.method(
 			fs,
 			"statSync",
-			(target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			(target: fs.PathLike, options?: fs.StatOptions) => {
 				const text = String(target);
 				if (text === probeRoot) {
 					return;
@@ -133,7 +133,7 @@ await test("R2-087: probeCaseInsensitive stops at mount boundaries and probes in
 	const emptyStatMock = t.mock.method(
 		fs,
 		"statSync",
-		(target: fs.PathLike, options?: fs.StatSyncOptions) => {
+		(target: fs.PathLike, options?: fs.StatOptions) => {
 			const text = String(target);
 			if (text === emptyProbeRoot) {
 				return;
@@ -384,6 +384,23 @@ await test("R2-091: matchNoteDirectory handles double slashes, normalized length
 	assert.deepEqual(
 		matchNoteDirectory("/Repo/.pi/Notes/Task.md", ["/repo/.pi/notes"], "darwin", true),
 		{ directory: "/repo/.pi/notes", path: "Task.md" },
+	);
+	// Length-changing Unicode case folding and NFC/NFD normalization must slice at component boundaries.
+	assert.deepEqual(matchNoteDirectory("/STRASSE/sub/a.md", ["/Straße"], "darwin", true), {
+		directory: "/Straße",
+		path: "sub/a.md",
+	});
+	assert.deepEqual(matchNoteDirectory("/Straße/sub/a.md", ["/STRASSE"], "darwin", true), {
+		directory: "/STRASSE",
+		path: "sub/a.md",
+	});
+	assert.deepEqual(
+		matchNoteDirectory("/cafe\u0301/.pi/notes/t.md", ["/café/.pi/notes"], "darwin", false),
+		{ directory: "/café/.pi/notes", path: "t.md" },
+	);
+	assert.equal(
+		matchNoteDirectory("/\u0131/.pi/notes/t.md", ["/i/.pi/notes"], "darwin", true),
+		undefined,
 	);
 
 	// Unicode NFC/NFD folding on darwin, exact preservation on case-sensitive Linux.

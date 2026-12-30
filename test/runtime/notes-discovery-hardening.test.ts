@@ -887,6 +887,57 @@ await test("R2-097: searchNoteInventory handles concurrent EISDIR/ELOOP and fsta
 		openMock.mock.restore();
 		syncBuiltinESMExports();
 	}
+
+	// Post-inventory binding: search reads open the validated resolved target with O_NOFOLLOW and verify (dev, ino).
+	const outsideSecret = join(dir, "outside-secret.md");
+	writeFileSync(outsideSecret, "needle in external secret");
+	const forkOwner = { id: "fork-097", timestamp: "2026-12-29T00:00:01.000Z" };
+	const forkScopePath = forkScope(forkOwner);
+	const forkDir = join(root, forkScopePath);
+	mkdirSync(forkDir, { recursive: true });
+	const directSwapped = join(forkDir, "swapped-to-symlink.md");
+	const inodeReplaced = join(forkDir, "replaced-inode.md");
+	const insideTarget = join(forkDir, "inside-target.md");
+	const validAlias = join(forkDir, "valid-alias.md");
+	writeFileSync(directSwapped, "initial benign");
+	writeFileSync(inodeReplaced, "initial benign");
+	writeFileSync(insideTarget, "needle in validated inside target");
+	symlinkSync(insideTarget, validAlias);
+	const forkBinding: ForkBinding = {
+		version: 1,
+		kind: "fork",
+		owner: forkOwner,
+		root,
+		scope: forkScopePath,
+		source: null,
+		seeds: [],
+		absent: [],
+	};
+	const forkSession = makeSessionNotes(forkBinding, manager);
+	const discovery = new NoteDiscovery();
+	const snapshot = await discovery.list(forkSession, {
+		scope: forkDir,
+		signal: undefined,
+	});
+	// Swap direct file -> escaping symlink, replace another file with a new inode, and retarget validAlias -> outsideSecret.
+	unlinkSync(directSwapped);
+	symlinkSync(outsideSecret, directSwapped);
+	unlinkSync(inodeReplaced);
+	writeFileSync(inodeReplaced, "needle in swapped inode");
+	unlinkSync(validAlias);
+	symlinkSync(outsideSecret, validAlias);
+
+	const boundHits = await searchNoteInventory(
+		forkSession,
+		snapshot,
+		"needle",
+		{ offset: 0, maxRows: 20 },
+		undefined,
+	);
+	assert.deepEqual(boundHits.rows.toSorted(), [
+		"inside-target.md:1: needle in validated inside target",
+		"valid-alias.md:1: needle in validated inside target",
+	]);
 });
 
 await test("R2-098: #references folds folder filters on APFS, normalizes './' and './.', and readReference preserves ancestor fork lineage", async (t) => {

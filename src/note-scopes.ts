@@ -15,7 +15,6 @@ import {
 	isManagedForksPath,
 	noteLookupKey,
 	isArchivedManagedForksPath,
-	samePlatformText,
 	toPosixSlashes,
 } from "./paths.ts";
 
@@ -686,15 +685,75 @@ function isUncSlashPath(slash: string): boolean {
 function normalizeDirectoryPrefix(directory: string): string {
 	return toPosixSlashes(directory).replace(/\/+$/u, "");
 }
+type SlashComponent = { readonly name: string; readonly end: number };
+type ParsedSlashPath = {
+	readonly root: string;
+	readonly components: readonly SlashComponent[];
+};
+function parseSlashPath(slash: string): ParsedSlashPath {
+	let root = "";
+	let cursor = 0;
+	if (isUncSlashPath(slash)) {
+		const match = /^\/\/[^/]+\/[^/]+/u.exec(slash);
+		if (match !== null) {
+			root = match[0];
+			cursor = root.length;
+		}
+	} else if (hasWindowsDrivePrefix(slash)) {
+		root = slash.slice(0, 2);
+		cursor = 2;
+	} else if (slash.startsWith("/")) {
+		root = "/";
+		cursor = 1;
+	}
+	const components: SlashComponent[] = [];
+	while (cursor < slash.length) {
+		while (cursor < slash.length && slash[cursor] === "/") {
+			cursor++;
+		}
+		if (cursor >= slash.length) {
+			break;
+		}
+		const start = cursor;
+		while (cursor < slash.length && slash[cursor] !== "/") {
+			cursor++;
+		}
+		components.push({ name: slash.slice(start, cursor), end: cursor });
+	}
+	return { root, components };
+}
+function directoryComponentsMatch(
+	pathParsed: ParsedSlashPath,
+	dirParsed: ParsedSlashPath,
+	foldCase: boolean,
+	comparePlatform: NodeJS.Platform,
+): boolean {
+	if (
+		pathParsed.components.length <= dirParsed.components.length ||
+		noteOwnershipKey(pathParsed.root, foldCase, comparePlatform) !==
+			noteOwnershipKey(dirParsed.root, foldCase, comparePlatform)
+	) {
+		return false;
+	}
+	return dirParsed.components.every((dirPart, index) => {
+		const pathPart = pathParsed.components[index];
+		return (
+			pathPart !== undefined &&
+			noteOwnershipKey(pathPart.name, foldCase, comparePlatform) ===
+				noteOwnershipKey(dirPart.name, foldCase, comparePlatform)
+		);
+	});
+}
 /** Pure longest-prefix matching is also used for historical paths on unavailable filesystems. */
 function matchSingleNoteDirectory(
 	slash: string,
+	pathParsed: ParsedSlashPath,
 	directory: string,
+	dirParsed: ParsedSlashPath,
 	platform: NodeJS.Platform,
 	caseInsensitive?: boolean,
 ): string | undefined {
 	const normalized = normalizeDirectoryPrefix(directory);
-	const prefix = `${normalized}/`;
 	const windowsContext =
 		platform === "win32" ||
 		hasWindowsDrivePrefix(slash) ||
@@ -702,13 +761,19 @@ function matchSingleNoteDirectory(
 		isUncSlashPath(slash) ||
 		isUncSlashPath(normalized);
 	const foldCase = caseInsensitive ?? windowsContext;
-	if (!samePlatformText(slash.slice(0, prefix.length), prefix, foldCase ? "win32" : platform)) {
+	const comparePlatform: NodeJS.Platform = windowsContext ? "win32" : platform;
+	if (!directoryComponentsMatch(pathParsed, dirParsed, foldCase, comparePlatform)) {
 		return undefined;
 	}
-	const part = slash.slice(prefix.length).replace(/^\/+/u, "");
+	const boundary =
+		dirParsed.components.length === 0
+			? pathParsed.root.length
+			: (pathParsed.components[dirParsed.components.length - 1]?.end ??
+				pathParsed.root.length);
+	const part = slash.slice(boundary).replace(/^\/+/u, "");
 	return part === "" ||
-		isArchivedManagedForksPath(part, slash, foldCase ? "win32" : platform) ||
-		isReservedForksSegment(part, windowsContext ? "win32" : platform, foldCase)
+		isArchivedManagedForksPath(part, slash, comparePlatform) ||
+		isReservedForksSegment(part, comparePlatform, foldCase)
 		? undefined
 		: part;
 }
@@ -719,14 +784,29 @@ export function matchNoteDirectory(
 	caseInsensitive?: boolean,
 ): { readonly directory: string; readonly path: string } | undefined {
 	const slash = toPosixSlashes(path);
+	const pathParsed = parseSlashPath(slash);
 	const ordered = directories
-		.map((directory) => ({
+		.map((directory) => {
+			const normalized = normalizeDirectoryPrefix(directory);
+			return {
+				directory,
+				parsed: parseSlashPath(normalized),
+				normalizedLength: normalized.length,
+			};
+		})
+		.toSorted((a, b) => {
+			const byDepth = b.parsed.components.length - a.parsed.components.length;
+			return byDepth !== 0 ? byDepth : b.normalizedLength - a.normalizedLength;
+		});
+	for (const { directory, parsed } of ordered) {
+		const part = matchSingleNoteDirectory(
+			slash,
+			pathParsed,
 			directory,
-			normalizedLength: normalizeDirectoryPrefix(directory).length,
-		}))
-		.toSorted((a, b) => b.normalizedLength - a.normalizedLength);
-	for (const { directory } of ordered) {
-		const part = matchSingleNoteDirectory(slash, directory, platform, caseInsensitive);
+			parsed,
+			platform,
+			caseInsensitive,
+		);
 		if (part !== undefined) {
 			return { directory, path: part };
 		}
@@ -761,17 +841,27 @@ function matchResolvedTarget(
 	resolvedScopes: readonly ResolvedNoteScope[],
 ): NoteAddress | null | undefined {
 	const slash = toPosixSlashes(target);
+	const pathParsed = parseSlashPath(slash);
 	const ordered = resolvedScopes
-		.map((item) => ({
-			item,
-			caseInsensitive: isCaseInsensitiveNotesRoot(item.scope.root),
-			normalizedLength: normalizeDirectoryPrefix(item.canonicalDirectory).length,
-		}))
-		.toSorted((a, b) => b.normalizedLength - a.normalizedLength);
-	for (const { item, caseInsensitive } of ordered) {
+		.map((item) => {
+			const normalized = normalizeDirectoryPrefix(item.canonicalDirectory);
+			return {
+				item,
+				caseInsensitive: isCaseInsensitiveNotesRoot(item.scope.root),
+				parsed: parseSlashPath(normalized),
+				normalizedLength: normalized.length,
+			};
+		})
+		.toSorted((a, b) => {
+			const byDepth = b.parsed.components.length - a.parsed.components.length;
+			return byDepth !== 0 ? byDepth : b.normalizedLength - a.normalizedLength;
+		});
+	for (const { item, caseInsensitive, parsed } of ordered) {
 		const part = matchSingleNoteDirectory(
 			slash,
+			pathParsed,
 			item.canonicalDirectory,
+			parsed,
 			process.platform,
 			caseInsensitive,
 		);

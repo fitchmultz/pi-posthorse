@@ -1,6 +1,6 @@
 import { isAscii } from "node:buffer";
-import type { Dirent } from "node:fs";
-import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { constants, type Dirent } from "node:fs";
+import { lstat, open, readdir, realpath, stat, type FileHandle } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesStat } from "./bounded-cache.ts";
@@ -79,9 +79,10 @@ function compareDiscoveredNotes(a: DiscoveredNote, b: DiscoveredNote): number {
 	);
 	return scopeOrder !== 0 ? scopeOrder : compareCodeUnits(a.path, b.path);
 }
+const UNSEARCHABLE_NOTE_CODES = new Set(["ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "ENXIO"]);
 function ignoreUnsearchableNote(error: unknown): undefined {
 	const code = errorCode(error);
-	if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EISDIR" && code !== "ELOOP") {
+	if (code === undefined || !UNSEARCHABLE_NOTE_CODES.has(code)) {
 		throw error instanceof Error ? error : new Error(String(error));
 	}
 }
@@ -91,18 +92,16 @@ function manifestMatchesProjectRoot(
 	paths: Map<string, string>,
 ): boolean {
 	try {
-		if (
-			sameCanonicalScope(
-				{ root: manifestRoot, scope: "" },
-				{ root: sessionRoot, scope: "" },
-				paths,
-			)
-		) {
-			return true;
+		const same = sameCanonicalScope(
+			{ root: manifestRoot, scope: "" },
+			{ root: sessionRoot, scope: "" },
+			paths,
+		);
+		if (!same) {
+			// Reject manifests whose root cannot be canonicalized cleanly (e.g. symlink loops).
+			canonicalPath(manifestRoot, paths);
 		}
-		// Reject manifests whose root cannot be canonicalized cleanly (e.g. symlink loops).
-		canonicalPath(manifestRoot, paths);
-		return false;
+		return same;
 	} catch {
 		return false;
 	}
@@ -458,47 +457,58 @@ type SearchRead =
 	| { readonly kind: "oversized" }
 	| { readonly kind: "skip" };
 const SEARCH_READ_CHUNK = 64 * 1024;
-async function readSearchableNote(
-	path: string,
+const SEARCH_OPEN_FLAGS =
+	constants.O_RDONLY |
+	(process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+async function readBoundedSearchBytes(
+	handle: FileHandle,
+	size: number,
 	signal: AbortSignal | undefined,
 ): Promise<SearchRead> {
-	const handle = await open(path, "r").catch(ignoreUnsearchableNote);
+	const chunks: Buffer[] = [];
+	let total = 0;
+	const bufferSize = Math.min(SEARCH_READ_CHUNK, Math.max(size + 1, 1024));
+	while (total <= MAX_NOTE_BYTES) {
+		signal?.throwIfAborted();
+		const remaining = MAX_NOTE_BYTES + 1 - total;
+		const chunk = Buffer.allocUnsafe(Math.min(bufferSize, remaining));
+		const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+		if (bytesRead === 0) {
+			break;
+		}
+		total += bytesRead;
+		if (total > MAX_NOTE_BYTES) {
+			return { kind: "oversized" };
+		}
+		chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+	}
+	return {
+		kind: "ok",
+		bytes:
+			chunks.length === 1 && chunks[0] !== undefined
+				? chunks[0]
+				: Buffer.concat(chunks, total),
+	};
+}
+async function readSearchableNote(
+	note: DiscoveredNote,
+	signal: AbortSignal | undefined,
+): Promise<SearchRead> {
+	const targetPath = note.resolvedPath ?? note.path;
+	const handle = await open(targetPath, SEARCH_OPEN_FLAGS).catch(ignoreUnsearchableNote);
 	if (handle === undefined) {
 		return { kind: "skip" };
 	}
 	try {
 		signal?.throwIfAborted();
 		const info = await handle.stat();
-		if (!info.isFile()) {
+		if (!info.isFile() || info.dev !== note.dev || info.ino !== note.ino) {
 			return { kind: "skip" };
 		}
 		if (info.size > MAX_NOTE_BYTES) {
 			return { kind: "oversized" };
 		}
-		const chunks: Buffer[] = [];
-		let total = 0;
-		const bufferSize = Math.min(SEARCH_READ_CHUNK, Math.max(info.size + 1, 1024));
-		while (total <= MAX_NOTE_BYTES) {
-			signal?.throwIfAborted();
-			const remaining = MAX_NOTE_BYTES + 1 - total;
-			const chunk = Buffer.allocUnsafe(Math.min(bufferSize, remaining));
-			const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-			if (bytesRead === 0) {
-				break;
-			}
-			total += bytesRead;
-			if (total > MAX_NOTE_BYTES) {
-				return { kind: "oversized" };
-			}
-			chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
-		}
-		return {
-			kind: "ok",
-			bytes:
-				chunks.length === 1 && chunks[0] !== undefined
-					? chunks[0]
-					: Buffer.concat(chunks, total),
-		};
+		return await readBoundedSearchBytes(handle, info.size, signal);
 	} catch (error) {
 		signal?.throwIfAborted();
 		ignoreUnsearchableNote(error);
@@ -544,7 +554,7 @@ export async function searchNoteInventory(
 				if (note.size > MAX_NOTE_BYTES || lastMiss.get(note) === filter.lower) {
 					return { note, result: { kind: "skip" } as const };
 				}
-				return { note, result: await readSearchableNote(note.path, signal) };
+				return { note, result: await readSearchableNote(note, signal) };
 			}),
 		);
 		for (const { note, result } of batch) {
@@ -601,7 +611,7 @@ async function readReference(
 	) {
 		return;
 	}
-	const info = await stat(target.path).catch(ignoreMissingPath);
+	const info = await lstat(resolved).catch(ignoreMissingPath);
 	if (info?.isFile() !== true) {
 		return;
 	}
@@ -619,6 +629,7 @@ async function readReference(
 	return {
 		...fileIdentity(info),
 		path: target.path,
+		...(resolved === target.path ? {} : { resolvedPath: resolved }),
 		address: target.address,
 		lineage: seed?.lineage ?? target.address,
 		seed,

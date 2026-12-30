@@ -18,7 +18,10 @@ import {
 } from "./note-scopes.ts";
 import { fileIdentity } from "./note-snapshots.ts";
 
-export type NoteFile = NoteIdentity & { readonly path: string };
+export type NoteFile = NoteIdentity & {
+	readonly path: string;
+	readonly resolvedPath?: string | undefined;
+};
 /** Maximum overlapped stats; 256 measured equivalent on the 212,751-note tree and faster on small temp trees. */
 const WALK_BATCH = 256;
 /** A dangling alias or symlink loop cannot be inventoried; skip it without aborting the walk. */
@@ -121,13 +124,20 @@ class ScopeInventory {
 		}
 	}
 
-	file(path: string, info: NoteIdentity): NoteFile {
+	file(path: string, info: NoteIdentity, resolvedPath?: string): NoteFile {
 		const key = this.#key(path);
 		const prior = this.#files.get(key);
-		if (prior?.path === path && matchesStat(prior, info)) {
+		if (
+			prior?.path === path &&
+			prior.resolvedPath === resolvedPath &&
+			matchesStat(prior, info)
+		) {
 			return prior;
 		}
-		const file = { path, ...fileIdentity(info) };
+		const file: NoteFile =
+			resolvedPath === undefined
+				? { path, ...fileIdentity(info) }
+				: { path, resolvedPath, ...fileIdentity(info) };
 		this.#files.set(key, file);
 		return file;
 	}
@@ -179,7 +189,7 @@ class ScopeInventory {
 			if (!info.isFile()) {
 				return false;
 			}
-			const current = this.file(file.path, info);
+			const current = this.file(file.path, info, file.resolvedPath);
 			if (current !== file) {
 				changed ??= prior.ordered.slice();
 				changed[index] = current;
@@ -342,10 +352,33 @@ async function walk(directory: string, info: NoteIdentity, state: WalkState): Pr
 	}
 	state.ancestors.add(root);
 	state.directories.push({ path: directory, ...fileIdentity(info) });
-	await visit(entries, state);
+	await visit(entries, state, root === directory ? undefined : root);
 	state.ancestors.delete(root);
 }
-async function visit(entries: readonly Entry[], state: WalkState): Promise<void> {
+async function visitFile(
+	entry: Entry,
+	current: Stats,
+	state: WalkState,
+	canonicalDirectory: string | undefined,
+): Promise<void> {
+	if (entry.alias) {
+		const resolved = await visibleAlias(entry.path, state);
+		if (resolved !== undefined) {
+			state.files.push(state.cache.file(entry.path, resolved.info, resolved.target));
+		}
+		return;
+	}
+	const resolvedPath =
+		canonicalDirectory === undefined
+			? undefined
+			: join(canonicalDirectory, basename(entry.path));
+	state.files.push(state.cache.file(entry.path, current, resolvedPath));
+}
+async function visit(
+	entries: readonly Entry[],
+	state: WalkState,
+	canonicalDirectory: string | undefined,
+): Promise<void> {
 	// Preserve depth-first tie order and recheck later siblings after visiting each folder.
 	let start = 0;
 	while (start < entries.length) {
@@ -364,23 +397,30 @@ async function visit(entries: readonly Entry[], state: WalkState): Promise<void>
 			} else if (current.isDirectory()) {
 				await walk(entry.path, current, state);
 				break;
-			} else if (
-				current.isFile() &&
-				(!entry.alias || (await visibleAlias(entry.path, state)))
-			) {
-				state.files.push(state.cache.file(entry.path, current));
+			} else if (current.isFile()) {
+				await visitFile(entry, current, state, canonicalDirectory);
 			}
 		}
 	}
 }
 
-async function visibleAlias(path: string, state: WalkState): Promise<boolean> {
+async function visibleAlias(
+	path: string,
+	state: WalkState,
+): Promise<{ readonly target: string; readonly info: Stats } | undefined> {
 	const target = await realpath(path).catch(ignoreMissingOrLoop);
-	return (
-		target !== undefined &&
-		!isHiddenResolvedTarget(target, state.scopeRoot, state.caseInsensitive) &&
-		state.allowed(target)
-	);
+	if (
+		target === undefined ||
+		isHiddenResolvedTarget(target, state.scopeRoot, state.caseInsensitive) ||
+		!state.allowed(target)
+	) {
+		return;
+	}
+	const info = await lstat(target).catch(ignoreMissingOrLoop);
+	if (info?.isFile() !== true) {
+		return;
+	}
+	return { target, info };
 }
 
 async function resolveSingleFile(
@@ -407,7 +447,13 @@ async function resolveSingleFile(
 		cache.remove(target);
 		return [];
 	}
-	return [cache.file(target, info)];
+	const resolvedInfo = await lstat(resolved).catch(ignoreMissingOrLoop);
+	options.signal?.throwIfAborted();
+	if (resolvedInfo?.isFile() !== true) {
+		cache.remove(target);
+		return [];
+	}
+	return [cache.file(target, resolvedInfo, resolved === target ? undefined : resolved)];
 }
 
 export class NoteInventory {
