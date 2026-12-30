@@ -246,9 +246,26 @@ await test("executeFixtureTool and run generate unique monotonic toolCallIds by 
 	assert.equal(budgetResults.length, 2);
 });
 
-await test("explicit literal 'id' call is preserved verbatim when concurrent with an auto-generated id", async () => {
+await test("explicit call ids match turn_end verbatim and auto-generated ids are not aliased to 'id'", async () => {
 	const { handlers, tools, context } = await setup();
 	const signal = new AbortController().signal;
+
+	// An auto-generated call must not silently match a hardcoded placeholder "id".
+	await run(tools, "new_context", { handoff: "auto only" }, context, signal);
+	const unmatched = requireValue(handlers.get("turn_end"))(
+		{
+			message: { role: "assistant", stopReason: "toolUse", content: [] },
+			toolResults: [{ toolName: "new_context", toolCallId: "id" }],
+			entries: [],
+			continue: true,
+			outcome: "completed",
+			context: { pendingMessages: [] },
+		},
+		context,
+	);
+	assert.equal(unmatched, undefined);
+
+	// Concurrent explicit "id" + auto-generated id preserves exact matching on "id".
 	await Promise.all([
 		run(tools, "new_context", { handoff: "first explicit id" }, context, signal, "id"),
 		run(tools, "new_context", { handoff: "second auto id" }, context, signal),

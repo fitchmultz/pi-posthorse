@@ -173,27 +173,19 @@ export interface HostFixture {
 	readonly resourceLoader: DefaultResourceLoader;
 }
 
-const agentDirRestorations = new WeakMap<TestContext, Array<() => void>>();
+const agentDirRestorations = new WeakMap<TestContext, DisposableStack>();
 
 export function isolateAgentDir(t: TestContext, agentDir: string): void {
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	let stack = agentDirRestorations.get(t);
 	if (stack === undefined) {
-		stack = [];
-		agentDirRestorations.set(t, stack);
-		t.after(() => {
-			const restores = agentDirRestorations.get(t);
-			if (restores === undefined) {
-				return;
-			}
-			agentDirRestorations.delete(t);
-			for (let index = restores.length - 1; index >= 0; index -= 1) {
-				restores[index]?.();
-			}
-		});
+		const created = new DisposableStack();
+		agentDirRestorations.set(t, created);
+		t.after(() => created.dispose());
+		stack = created;
 	}
-	stack.push(() => {
+	stack.defer(() => {
 		if (previous === undefined) {
 			delete process.env.PI_CODING_AGENT_DIR;
 		} else {
