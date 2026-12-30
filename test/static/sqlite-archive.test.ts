@@ -5,6 +5,8 @@ import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -14,7 +16,7 @@ import {
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,6 +26,9 @@ import { sessionListing } from "../../src/session-project-scope.ts";
 import { scopedSessionFiles, sessionScan } from "../../src/session-files.ts";
 import { shortKey } from "../../src/message-text.ts";
 import { archiveDatabasePath, openArchive } from "../../src/sqlite-archive.ts";
+
+const ARCHIVE_SCHEMA_VERSION = 3;
+const FUTURE_SCHEMA_VERSION = ARCHIVE_SCHEMA_VERSION + 1;
 
 function fixture(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-cache-"));
@@ -405,9 +410,9 @@ await test("warm project searches skip SQLite and cold opens do not renegotiate 
 		assert.equal(close.mock.callCount(), 1);
 		assert.equal(discoveryOpens, 1);
 		await searchFresh("absent");
-		assert.equal(close.mock.callCount(), 2);
+		assert.equal(close.mock.callCount(), 1);
 		await searchFresh("absent");
-		assert.equal(close.mock.callCount(), 2);
+		assert.equal(close.mock.callCount(), 1);
 		assert.equal(discoveryOpens, 1);
 	} finally {
 		open.mock.restore();
@@ -415,11 +420,29 @@ await test("warm project searches skip SQLite and cold opens do not renegotiate 
 	}
 	writeFileSync(join(dir, "second.jsonl"), journal("second"));
 	assert.equal((await search("second")).hits.length, 1);
-	assert.equal(close.mock.callCount(), 3);
+	assert.equal(close.mock.callCount(), 2);
 	assert.equal(
 		exec.mock.calls.filter((call) => /journal_mode\s*=\s*wal/iu.test(call.arguments[0])).length,
 		1,
 	);
+});
+
+await test("removing a zero-byte WAL on the last close keeps the next search warm", async (t) => {
+	const { dir, database, journal, search } = fixture(t);
+	writeFileSync(join(dir, "archive.jsonl"), journal("archive"));
+	const wal = `${database}-wal`;
+	let sizeBeforeClose: number | undefined;
+	const observe = t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+		observe.mock.restore();
+		sizeBeforeClose = statSync(wal, { throwIfNoEntry: false })?.size;
+		this.close();
+	});
+	await search("absent");
+	assert.equal(sizeBeforeClose, 0);
+	assert.equal(statSync(wal, { throwIfNoEntry: false }), undefined);
+	const close = t.mock.method(DatabaseSync.prototype, "close");
+	await search("absent");
+	assert.equal(close.mock.callCount(), 0);
 });
 
 await test("only project searches persist discovery; a new process skips every unchanged directory read and header open but still uses ripgrep", async (t) => {
@@ -481,8 +504,25 @@ await test("removing a run tree prunes all descendants without deleting a simila
 	assert.equal((await search("shared-marker")).hits.length, 4);
 	const db = new DatabaseSync(database);
 	t.after(() => db.close());
+	const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
 	rmSync(removed, { recursive: true });
 	assert.equal((await search("shared-marker")).hits.length, 2);
+	const deletes = prepare.mock.calls
+		.map(({ arguments: [sql] }) => sql)
+		.filter((sql) =>
+			/^DELETE FROM (?:headers WHERE dir=\? OR|listings WHERE path=\? OR)/u.test(sql),
+		);
+	assert.equal(deletes.length, 2);
+	for (const sql of deletes) {
+		const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+		const plans = plan.all(
+			removed,
+			removed + sep,
+			removed + String.fromCharCode(sep.charCodeAt(0) + 1),
+		);
+		assert.ok(plans.some(({ detail }) => String(detail).includes("USING PRIMARY KEY")));
+		assert.ok(plans.every(({ detail }) => !String(detail).startsWith("SCAN ")));
+	}
 	for (const query of ["SELECT path FROM listings", "SELECT dir AS path FROM headers"]) {
 		const paths = db
 			.prepare(query)
@@ -511,13 +551,40 @@ await test("a fresh process replaces an obsolete schema and preserves the rebuil
 		CREATE TABLE listings(path TEXT PRIMARY KEY);
 		PRAGMA user_version=0;`);
 	assert.deepEqual(cold("absent").result, JSON.parse(JSON.stringify(miss)));
-	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
 	assert.equal(db.prepare("SELECT count(*) AS n FROM headers").get()?.n, 1);
 	assert.equal(
 		db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()?.n,
 		2,
 	);
 	assert.equal(cold("absent").discoveryOpens, 0);
+});
+
+await test("upgrading a v2 archive rescans a cached null header for a BOM-prefixed journal", async (t) => {
+	const { root, dir, sessions, database, search, journal } = fixture(t);
+	const path = join(dir, "bom.jsonl");
+	writeFileSync(path, `\uFEFF${journal("bom")}`);
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(path, statSync(path), undefined);
+	} finally {
+		archive.close();
+	}
+	{
+		using db = new DatabaseSync(database);
+		db.exec("PRAGMA user_version=2;");
+		assert.equal(
+			db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.header_id,
+			null,
+		);
+	}
+	assert.equal((await search("shared-marker bom")).hits.length, 1);
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
+	assert.equal(
+		db.prepare("SELECT header_id FROM headers WHERE name='bom.jsonl'").get()?.header_id,
+		"bom",
+	);
 });
 
 await test("a busy writer or corrupt database cannot hide a changed journal", async (t) => {
@@ -540,6 +607,209 @@ await test("a busy writer or corrupt database cannot hide a changed journal", as
 	const live = await search("new-marker");
 	assert.equal(live.hits.length, 1);
 	assert.deepEqual(busy, JSON.parse(JSON.stringify(live)));
+	using repaired = new DatabaseSync(database);
+	assert.equal(
+		repaired.prepare("SELECT header_id FROM headers WHERE name='archive.jsonl'").get()
+			?.header_id,
+		"new-marker",
+	);
+});
+
+await test("a corrupt archive is recreated on the same open and saves fresh rows", (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	mkdirSync(dirname(database), { recursive: true });
+	writeFileSync(database, "not a SQLite database");
+	writeFileSync(`${database}-wal`, "abandoned");
+	writeFileSync(`${database}-shm`, "abandoned");
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+	} finally {
+		archive.close();
+	}
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+});
+
+await test("a corrupt rollback-journal archive rebuilds after switching the same file to WAL", (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	mkdirSync(dirname(database), { recursive: true });
+	{
+		using db = new DatabaseSync(database);
+		db.exec(
+			"PRAGMA journal_mode=DELETE; CREATE TABLE headers(legacy); INSERT INTO headers VALUES ('old');",
+		);
+		assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+		assert.equal(
+			db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='headers'").get()?.rootpage,
+			2,
+		);
+	}
+	const bytes = readFileSync(database);
+	const pageSize = bytes.readUInt16BE(16);
+	// Page 2 starts with a table b-tree page type. Zero is invalid.
+	assert.equal(bytes[pageSize], 13);
+	bytes[pageSize] = 0;
+	writeFileSync(database, bytes);
+	utimesSync(database, 1, 1);
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+	} finally {
+		archive.close();
+	}
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, ARCHIVE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+});
+
+await test("corruption repair does not remove an archive replaced while the old database closes", (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	mkdirSync(dirname(database), { recursive: true });
+	writeFileSync(database, "not a SQLite database");
+	const replacement = join(root, "replacement.sqlite");
+	{
+		using db = new DatabaseSync(replacement);
+		db.exec(
+			`PRAGMA user_version=${FUTURE_SCHEMA_VERSION}; CREATE TABLE future(value); INSERT INTO future VALUES ('keep');`,
+		);
+	}
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const close = t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+		close.mock.restore();
+		this.close();
+		renameSync(replacement, database);
+	});
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+	} finally {
+		archive.close();
+	}
+	using db = new DatabaseSync(database, { readOnly: true });
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, FUTURE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT value FROM future").get()?.value, "keep");
+});
+
+for (const missing of ["tables", "columns"]) {
+	await test(`matching archive version repairs missing ${missing}`, async (t) => {
+		const { dir, database, search, journal } = fixture(t);
+		mkdirSync(dirname(database), { recursive: true });
+		if (missing === "columns") {
+			await search("initialize");
+		}
+		{
+			using db = new DatabaseSync(database);
+			db.exec(
+				missing === "tables"
+					? `PRAGMA user_version=${ARCHIVE_SCHEMA_VERSION};`
+					: "DROP TABLE listings; CREATE TABLE listings(path TEXT PRIMARY KEY);",
+			);
+		}
+		writeFileSync(join(dir, "archive.jsonl"), journal("repaired"));
+		assert.equal((await search("repaired")).hits.length, 1);
+		using db = new DatabaseSync(database);
+		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "repaired");
+		assert.equal(
+			db.prepare("SELECT files FROM listings WHERE path=?").get(dir)?.files,
+			'["archive.jsonl"]',
+		);
+	});
+}
+
+await test("older clients leave newer archive schemas untouched", async (t) => {
+	const { dir, database, search, journal } = fixture(t);
+	mkdirSync(dirname(database), { recursive: true });
+	using db = new DatabaseSync(database);
+	db.exec(
+		`PRAGMA user_version=${FUTURE_SCHEMA_VERSION}; CREATE TABLE headers(future); INSERT INTO headers VALUES ('keep');`,
+	);
+	writeFileSync(join(dir, "archive.jsonl"), journal("future"));
+	assert.equal((await search("future")).hits.length, 1);
+	assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, FUTURE_SCHEMA_VERSION);
+	assert.equal(db.prepare("SELECT future FROM headers").get()?.future, "keep");
+});
+
+await test("invalid listing JSON is repaired without discarding sibling header writes", async (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const info = statSync(dir);
+	const initial = openArchive(root, sessions);
+	initial.saveListing(dir, info, { dirs: [], files: [file] });
+	initial.close();
+	using db = new DatabaseSync(database);
+	db.exec("UPDATE listings SET dirs = 'corrupt'");
+	const archive = openArchive(root, sessions);
+	try {
+		assert.equal(archive.listing(dir, info), undefined);
+		archive.saveListing(dir, info, { dirs: [], files: [file] });
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+		await archive.persist();
+		assert.deepEqual(archive.listing(dir, info), { dirs: [], files: [file] });
+		assert.equal(db.prepare("SELECT header_id FROM headers").get()?.header_id, "keep");
+	} finally {
+		archive.close();
+	}
+});
+
+await test("archive commit explicitly rolls back a failed write batch", async (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const archive = openArchive(root, sessions);
+	try {
+		archive.saveHeader(file, statSync(file), { id: "keep", cwd: root });
+		archive.saveListing(dir, statSync(dir), { dirs: [], files: [file] });
+		using db = new DatabaseSync(database);
+		db.exec(
+			"CREATE TRIGGER fail_listing BEFORE INSERT ON listings BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+		);
+		const exec = t.mock.method(DatabaseSync.prototype, "exec");
+		await archive.persist();
+		assert.ok(exec.mock.calls.some(({ arguments: [sql] }) => sql === "ROLLBACK"));
+		assert.equal(db.prepare("SELECT COUNT(*) AS count FROM headers").get()?.count, 0);
+	} finally {
+		archive.close();
+	}
+});
+
+await test("warm directory listings use normalized paths and repopulate a recreated archive", async (t) => {
+	const { root, dir, sessions, database, journal } = fixture(t);
+	const file = join(dir, "keep.jsonl");
+	writeFileSync(file, journal("keep"));
+	const archive = openArchive(root, sessions);
+	const alias = dir + sep;
+	archive.saveHeader(join(dir, "orphan.jsonl"), statSync(file), { id: "orphan", cwd: root });
+	archive.saveListing(alias, statSync(dir), { dirs: [], files: [file] });
+	await archive.persist();
+	assert.deepEqual(archive.listing(dir, statSync(dir)), { dirs: [], files: [file] });
+	assert.equal(archive.header(join(dir, "orphan.jsonl"), statSync(file)), undefined);
+	const readdir = t.mock.method(fs, "readdir");
+	syncBuiltinESMExports();
+	try {
+		await sessionListing(alias, archive);
+		archive.close();
+		unlinkSync(database);
+		const recreated = openArchive(root, sessions);
+		try {
+			assert.deepEqual(await sessionListing(dir, recreated), { dirs: [], files: [file] });
+			assert.equal(readdir.mock.callCount(), 0);
+		} finally {
+			recreated.close();
+		}
+		using db = new DatabaseSync(database, { readOnly: true });
+		assert.equal(db.prepare("SELECT path FROM listings").get()?.path, dir);
+	} finally {
+		archive.close();
+		readdir.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
 
 await test("a persisted listing is visible on the same cache and later pruning removes orphan headers", async (t) => {

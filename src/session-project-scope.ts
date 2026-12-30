@@ -1,12 +1,13 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 import { BoundedCache, matchesStat, StatCache, type FileStatFingerprint } from "./bounded-cache.ts";
 import { errorCode, isRecord, optionalString, presentText } from "./contracts.ts";
-import { gitWorktreeRoot, ignoreMissingPath } from "./files.ts";
+import { gitWorktreeRoot } from "./files.ts";
 import { mapBatch } from "./note-snapshots.ts";
-import { pathComparisonKey, samePath, samePlatformText, uniquePaths } from "./paths.ts";
+import { pathComparisonKey, samePath, samePlatformText } from "./paths.ts";
+import { withoutJournalBom } from "./session-lines.ts";
 import type { ArchiveCache, CachedHeader } from "./sqlite-archive.ts";
 import type {
 	SessionScope,
@@ -36,9 +37,13 @@ export type ProjectLayout = {
 
 export type HeaderReader = ((file: string) => Promise<SessionHeaderInfo | undefined>) & {
 	readonly archive?: ArchiveCache | undefined;
+	readonly fingerprint?: (file: string) => FileStatFingerprint | undefined;
 };
 
 export function isIgnorableDiscoveryError(error: unknown): boolean {
+	if (isRecord(error) && error.name === "AbortError") {
+		return false;
+	}
 	const code = errorCode(error);
 	return (
 		code === "ENOENT" ||
@@ -56,16 +61,19 @@ export async function sessionListing(
 	path: string,
 	archive?: ArchiveCache,
 ): Promise<SessionListing> {
-	const info = await stat(path);
-	const cached = listings.get(path, info);
+	const dir = resolve(path);
+	const info = await stat(dir);
+	const key = pathComparisonKey(dir);
+	const cached = listings.get(key, info);
 	if (cached !== undefined) {
+		archive?.rememberListing(dir, info, cached.value);
 		return cached.value;
 	}
-	const persisted = archive?.listing(path, info);
-	const listing = persisted ?? (await readListing(path));
-	listings.set(path, info, listing);
+	const persisted = archive?.listing(dir, info);
+	const listing = persisted ?? (await readListing(dir));
+	listings.set(key, info, listing);
 	if (persisted === undefined) {
-		archive?.saveListing(path, info, listing);
+		archive?.rememberListing(dir, info, listing);
 	}
 	return listing;
 }
@@ -139,7 +147,8 @@ async function journalStat(
 	file: string,
 	known?: JournalStats,
 ): Promise<FileStatFingerprint | undefined> {
-	const cached = known?.get(file);
+	const key = pathComparisonKey(file);
+	const cached = known?.get(key);
 	if (cached !== undefined) {
 		return cached;
 	}
@@ -147,7 +156,7 @@ async function journalStat(
 	if (!info.isFile()) {
 		return;
 	}
-	known?.set(file, info);
+	known?.set(key, info);
 	return info;
 }
 
@@ -167,8 +176,10 @@ export async function newestFirst(
 			const info = await journalStat(file, known);
 			return info === undefined ? undefined : { file, info };
 		} catch (error) {
-			ignoreMissingPath(error);
-			return undefined;
+			if (isIgnorableDiscoveryError(error)) {
+				return undefined;
+			}
+			throw error;
 		}
 	});
 	return stats
@@ -185,19 +196,57 @@ function insideDir(dir: string, file: string): boolean {
 	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function realCwd(cwd: string): string {
+	const resolved = resolve(cwd);
+	try {
+		return realpathSync.native(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+/** Resolve aliases only when the lexical cwd differs, and reuse them within this discovery. */
+export function projectCwdMatcher(...cwds: readonly string[]): (candidate: string) => boolean {
+	const lexical = new Set(cwds.map((cwd) => pathComparisonKey(cwd)));
+	const aliases = new Map<string, string>();
+	let canonical: Set<string> | undefined;
+	const realKey = (cwd: string) => pathComparisonKey(realCwd(cwd));
+	return (candidate) => {
+		const key = pathComparisonKey(candidate);
+		if (lexical.has(key)) {
+			return true;
+		}
+		canonical ??= new Set(cwds.map(realKey));
+		let alias = aliases.get(key);
+		if (alias === undefined) {
+			alias = realKey(candidate);
+			aliases.set(key, alias);
+		}
+		return canonical.has(alias);
+	};
+}
+
 export function historyProjectCwd(launchCwd: string, activeCwd: string): string {
 	const active = resolve(activeCwd);
 	if (samePath(active, launchCwd)) {
 		return launchCwd;
 	}
+	const realActive = realCwd(active);
+	const realLaunch = realCwd(launchCwd);
+	if (samePath(realActive, realLaunch)) {
+		return launchCwd;
+	}
 	const activeRoot = gitWorktreeRoot(active);
 	if (activeRoot !== undefined) {
 		const launchRoot = gitWorktreeRoot(launchCwd);
-		return launchRoot !== undefined && samePath(activeRoot, launchRoot)
+		return launchRoot !== undefined && samePath(realCwd(activeRoot), realCwd(launchRoot))
 			? launchCwd
 			: activeRoot;
 	}
-	return insideDir(launchCwd, active) ? launchCwd : active;
+	// A deleted descendant has no realpath, but still belongs to its lexical launch directory.
+	return insideDir(resolve(launchCwd), active) || insideDir(realLaunch, realActive)
+		? launchCwd
+		: active;
 }
 
 export function isEncodedSessionDir(name: string): boolean {
@@ -208,9 +257,14 @@ export function isSubagentRunsDir(name: string): boolean {
 	return name === "agent-runs" || name === "subagent-runs";
 }
 
-function parseHeaderLine(line: Buffer): SessionHeaderInfo | undefined | null {
+export function isNonProjectSessionsDir(name: string): boolean {
+	return isSubagentRunsDir(name) || samePlatformText(name, "blobs");
+}
+
+function parseHeaderLine(line: Buffer, firstLine: boolean): SessionHeaderInfo | undefined | null {
 	try {
-		const value: unknown = JSON.parse(line.toString("utf8"));
+		const text = line.toString("utf8");
+		const value: unknown = JSON.parse(firstLine ? withoutJournalBom(text, 0) : text);
 		if (value === null) {
 			return null;
 		}
@@ -234,29 +288,40 @@ const cachedHeaders = new StatCache<CachedHeader>(MAX_CACHED_HEADERS);
 
 type HeaderChunkStep =
 	| { readonly done: true; readonly header: SessionHeaderInfo | undefined }
-	| { readonly done: false; readonly carry: readonly Buffer[] };
+	| { readonly done: false; readonly carry: readonly Buffer[]; readonly firstLine: boolean };
 
-function scanHeaderChunk(chunk: Buffer, carry: readonly Buffer[]): HeaderChunkStep {
+function scanHeaderChunk(
+	chunk: Buffer,
+	carry: readonly Buffer[],
+	atFirstLine: boolean,
+): HeaderChunkStep {
 	let pending = carry;
+	let firstLine = atFirstLine;
 	let start = 0;
 	for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
 		const slice = chunk.subarray(start, end);
 		const line = pending.length === 0 ? slice : Buffer.concat([...pending, slice]);
 		pending = [];
-		const header = parseHeaderLine(line);
+		const header = parseHeaderLine(line, firstLine);
 		if (header !== null) {
 			return { done: true, header };
 		}
+		firstLine = false;
 		start = end + 1;
 	}
 	if (start < chunk.length) {
-		return { done: false, carry: [...pending, Buffer.from(chunk.subarray(start))] };
+		return { done: false, carry: [...pending, Buffer.from(chunk.subarray(start))], firstLine };
 	}
-	return { done: false, carry: pending };
+	return { done: false, carry: pending, firstLine };
 }
 
-function parseFinalHeaderCarry(carry: readonly Buffer[]): SessionHeaderInfo | undefined {
-	return carry.length === 0 ? undefined : (parseHeaderLine(Buffer.concat(carry)) ?? undefined);
+function parseFinalHeaderCarry(
+	carry: readonly Buffer[],
+	firstLine: boolean,
+): SessionHeaderInfo | undefined {
+	return carry.length === 0
+		? undefined
+		: (parseHeaderLine(Buffer.concat(carry), firstLine) ?? undefined);
 }
 
 async function scanHeaderHandle(
@@ -265,27 +330,29 @@ async function scanHeaderHandle(
 ): Promise<SessionHeaderInfo | undefined> {
 	const buffer = Buffer.allocUnsafe(HEADER_CHUNK_BYTES);
 	let carry: readonly Buffer[] = [];
+	let firstLine = true;
 	let scanned = 0;
 	while (scanned < MAX_HEADER_SCAN_BYTES) {
 		signal?.throwIfAborted();
 		const length = Math.min(buffer.length, MAX_HEADER_SCAN_BYTES - scanned);
 		const { bytesRead } = await handle.read(buffer, 0, length, scanned);
 		if (bytesRead === 0) {
-			return parseFinalHeaderCarry(carry);
+			return parseFinalHeaderCarry(carry, firstLine);
 		}
 		scanned += bytesRead;
-		const step = scanHeaderChunk(buffer.subarray(0, bytesRead), carry);
+		const step = scanHeaderChunk(buffer.subarray(0, bytesRead), carry, firstLine);
 		if (step.done) {
 			return step.header;
 		}
 		carry = step.carry;
+		firstLine = step.firstLine;
 	}
 	if (carry.length === 0) {
 		return undefined;
 	}
 	const probe = Buffer.allocUnsafe(1);
 	const { bytesRead: extra } = await handle.read(probe, 0, 1, scanned);
-	return extra === 0 ? parseFinalHeaderCarry(carry) : undefined;
+	return extra === 0 ? parseFinalHeaderCarry(carry, firstLine) : undefined;
 }
 
 async function scanSessionHeader(
@@ -344,7 +411,8 @@ export function headerReader(
 	archive?: ArchiveCache,
 ): HeaderReader {
 	const cache = new Map<string, Promise<SessionHeaderInfo | undefined>>();
-	const context = { signal, known, archive };
+	const stats = known ?? new Map<string, FileStatFingerprint>();
+	const context = { signal, known: stats, archive };
 	return Object.assign(
 		(file: string) => {
 			const resolved = resolve(file);
@@ -356,20 +424,19 @@ export function headerReader(
 			}
 			return pending;
 		},
-		{ archive },
+		{ archive, fingerprint: (file: string) => stats.get(pathComparisonKey(file)) },
 	);
 }
 
-/** Recognizes `<sessionsRoot>/agent-runs/<ownerId>/<runId>` (or deeper under `<ownerId>`). */
 type AgentRunContext = {
 	readonly sessionsRoot: string;
 	readonly agentRunsDir: string;
 	readonly ownerId: string;
 };
 
-function agentRunContext(dir: string): AgentRunContext | undefined {
-	const resolvedDir = resolve(dir);
-	let current = resolvedDir;
+/** Locate `<ownerId>` even when the journal lives directly inside it. */
+function enclosingRunDir(dir: string): AgentRunContext | undefined {
+	let current = resolve(dir);
 	while (true) {
 		const name = basename(current);
 		if (isEncodedSessionDir(name) || name === "sessions") {
@@ -379,10 +446,7 @@ function agentRunContext(dir: string): AgentRunContext | undefined {
 		if (parent === current) {
 			return undefined;
 		}
-		if (basename(parent) === "agent-runs") {
-			if (current === resolvedDir) {
-				return undefined;
-			}
+		if (isSubagentRunsDir(basename(parent))) {
 			return {
 				sessionsRoot: dirname(parent),
 				agentRunsDir: parent,
@@ -393,6 +457,35 @@ function agentRunContext(dir: string): AgentRunContext | undefined {
 	}
 }
 
+function hasEncodedProject(sessionsRoot: string): boolean {
+	try {
+		return readdirSync(sessionsRoot, { withFileTypes: true }).some(
+			(entry) => entry.isDirectory() && isEncodedSessionDir(entry.name),
+		);
+	} catch (error) {
+		if (isIgnorableDiscoveryError(error)) {
+			return false;
+		}
+		throw error;
+	}
+}
+
+function agentRunContext(dir: string, parentSession?: string): AgentRunContext | undefined {
+	const run = enclosingRunDir(dir);
+	if (run === undefined || basename(run.agentRunsDir) !== "agent-runs") {
+		return undefined;
+	}
+	// A custom sessions root can also be established by a fork from a sibling project.
+	const parent = presentText(parentSession);
+	return basename(run.sessionsRoot) === "sessions" ||
+		(parent !== undefined &&
+			insideDir(run.sessionsRoot, parent) &&
+			!insideDir(run.agentRunsDir, parent)) ||
+		hasEncodedProject(run.sessionsRoot)
+		? run
+		: undefined;
+}
+
 // Pi encodes the absolute cwd in default session directory names.
 export function encodedCwd(cwd: string): string {
 	return `--${resolve(cwd)
@@ -401,10 +494,10 @@ export function encodedCwd(cwd: string): string {
 }
 
 export function destinationHistoryDir(
-	launch: Pick<SessionScope, "cwd" | "dir">,
+	launch: Pick<SessionScope, "cwd" | "dir" | "parentSession">,
 	destinationCwd: string,
 ): string {
-	const run = agentRunContext(launch.dir);
+	const run = agentRunContext(launch.dir, launch.parentSession);
 	if (run !== undefined) {
 		return join(run.sessionsRoot, encodedCwd(destinationCwd));
 	}
@@ -414,21 +507,11 @@ export function destinationHistoryDir(
 }
 
 function isInsideSubagentTree(file: string, sessionsRoot: string): boolean {
-	let current = dirname(resolve(file));
-	while (true) {
-		const name = basename(current);
-		if (samePath(current, sessionsRoot) || isEncodedSessionDir(name) || name === "sessions") {
-			return false;
-		}
-		const parent = dirname(current);
-		if (parent === current || samePath(parent, sessionsRoot)) {
-			return false;
-		}
-		if (isSubagentRunsDir(basename(parent))) {
-			return true;
-		}
-		current = parent;
-	}
+	const run = enclosingRunDir(dirname(resolve(file)));
+	return (
+		run !== undefined &&
+		(samePath(run.sessionsRoot, sessionsRoot) || insideDir(sessionsRoot, run.sessionsRoot))
+	);
 }
 
 type SessionAncestor = { readonly file: string; readonly header: SessionHeaderInfo };
@@ -437,6 +520,7 @@ async function ancestorChain(
 	start: string | undefined,
 	readHeader: HeaderReader,
 	originFile?: string,
+	watch?: (file: string) => void,
 ): Promise<SessionAncestor[]> {
 	const seen = new Set<string>();
 	if (originFile !== undefined) {
@@ -452,6 +536,7 @@ async function ancestorChain(
 		}
 		seen.add(key);
 		const header = await readHeader(current);
+		watch?.(current);
 		if (header === undefined) {
 			break;
 		}
@@ -470,10 +555,13 @@ type DiscoveredLayout = {
 	readonly ancestorFiles: readonly string[];
 };
 type FingerprintedPath = readonly [file: string, info: FileStatFingerprint | undefined];
+type SiblingLayoutMatch = {
+	readonly layout: DiscoveredLayout;
+	/** Only owner matches can be revalidated without scanning sibling project directories. */
+	readonly watchedFiles?: readonly FingerprintedPath[];
+};
 type CachedSiblingLayout = {
-	readonly anchorFile?: string | undefined;
-	readonly traversedFiles?: readonly string[] | undefined;
-	readonly watchedFiles?: readonly FingerprintedPath[] | undefined;
+	readonly watchedFiles: readonly FingerprintedPath[];
 	readonly projectInfo?: FileStatFingerprint | undefined;
 	readonly localInfo?: FileStatFingerprint | undefined;
 	readonly sessionsRootInfo?: FileStatFingerprint | undefined;
@@ -502,39 +590,20 @@ function unchangedPath(
 		return true;
 	}
 	const current = pathFingerprint(path);
-	return current !== undefined && (expected === undefined || matchesStat(expected, current));
+	return expected !== undefined && current !== undefined && matchesStat(expected, current);
 }
-function withLayoutFingerprints(
-	cached: CachedSiblingLayout,
-	sessionsRoot: string,
-): CachedSiblingLayout {
-	const files = uniquePaths([
-		...(cached.anchorFile === undefined ? [] : [cached.anchorFile]),
-		...cached.layout.ancestorFiles,
-		...(cached.traversedFiles ?? []),
-	]);
-	return {
-		...cached,
-		watchedFiles: files.map((file) => [file, pathFingerprint(file)] as const),
-		projectInfo: pathFingerprint(cached.layout.projectDir),
-		localInfo: pathFingerprint(cached.layout.localDir),
-		sessionsRootInfo: pathFingerprint(sessionsRoot),
-	};
-}
-function validWatchedFiles(files: readonly FingerprintedPath[] | undefined): boolean {
-	return (
-		files === undefined ||
-		files.every(([file, expected]) => {
-			const current = pathFingerprint(file);
-			return (
-				current !== undefined && expected !== undefined && matchesStat(expected, current)
-			);
-		})
-	);
+function stillMissing(file: string): boolean {
+	try {
+		return statSync(file, { throwIfNoEntry: false }) === undefined;
+	} catch (error) {
+		return errorCode(error) === "ENOTDIR";
+	}
 }
 function isValidCachedLayout(cached: CachedSiblingLayout, sessionsRoot: string): boolean {
 	return (
-		validWatchedFiles(cached.watchedFiles) &&
+		cached.watchedFiles.every(([file, expected]) =>
+			expected === undefined ? stillMissing(file) : unchangedPath(file, expected),
+		) &&
 		unchangedPath(cached.layout.projectDir, cached.projectInfo) &&
 		unchangedPath(cached.layout.localDir, cached.localInfo) &&
 		unchangedPath(sessionsRoot, cached.sessionsRootInfo)
@@ -547,7 +616,7 @@ function siblingProjectDirOf(file: string, sessionsRoot: string): string | undef
 		return undefined;
 	}
 	const [first] = rel.split(sep);
-	return first === undefined || first === "" || first === ".." || isSubagentRunsDir(first)
+	return first === undefined || first === "" || first === ".." || isNonProjectSessionsDir(first)
 		? undefined
 		: join(sessionsRoot, first);
 }
@@ -557,10 +626,12 @@ export function isSubagentFile(file: string, layout: ProjectLayout): boolean {
 	if (isInsideSubagentTree(resolved, layout.sessionsRoot)) {
 		return true;
 	}
-	for (const dir of [layout.projectDir, layout.localDir]) {
-		if (dir !== undefined && insideDir(dir, resolved)) {
-			return !samePath(dirname(resolved), dir);
-		}
+	const dirs = [layout.projectDir, layout.localDir];
+	if (dirs.some((dir) => dir !== undefined && samePath(dirname(resolved), dir))) {
+		return false;
+	}
+	if (dirs.some((dir) => dir !== undefined && insideDir(dir, resolved))) {
+		return true;
 	}
 	const siblingDir = siblingProjectDirOf(resolved, layout.sessionsRoot);
 	return siblingDir !== undefined && !samePath(dirname(resolved), siblingDir);
@@ -575,7 +646,7 @@ async function listSiblingSessionFiles(
 	try {
 		const { dirs } = await sessionListing(sessionsRoot, archive);
 		const siblingDirs = dirs
-			.filter((name) => !isSubagentRunsDir(name))
+			.filter((name) => !isNonProjectSessionsDir(name))
 			.map((name) => join(sessionsRoot, name))
 			.filter((dir) => excludedKey === undefined || pathComparisonKey(dir) !== excludedKey);
 		return (await mapBatch(siblingDirs, (dir) => sessionFiles(dir, archive))).flat();
@@ -598,18 +669,34 @@ async function toCachedOwnerLayout(
 	file: string,
 	header: SessionHeaderInfo,
 	lookup: SiblingLookup,
-): Promise<CachedSiblingLayout> {
+): Promise<SiblingLayoutMatch> {
 	const resolvedFile = resolve(file);
 	const localDir = siblingProjectDirOf(resolvedFile, lookup.runCtx.sessionsRoot);
 	const ownerCwd = presentText(header.cwd);
 	const resolvedOwnerCwd = ownerCwd === undefined ? lookup.cwd : resolve(ownerCwd);
-	const chain = await ancestorChain(header.parentSession, lookup.readHeader, resolvedFile);
+	const watched = [resolvedFile];
+	const chain = await ancestorChain(
+		header.parentSession,
+		lookup.readHeader,
+		resolvedFile,
+		(path) => {
+			watched.push(path);
+		},
+	);
+	const fingerprint = lookup.readHeader.fingerprint;
+	const watchedFiles =
+		fingerprint === undefined
+			? {}
+			: { watchedFiles: watched.map((path) => [path, fingerprint(path)] as const) };
 	const root = chain.at(-1);
-	if (root !== undefined && agentRunContext(dirname(root.file)) === undefined) {
+	if (
+		root !== undefined &&
+		agentRunContext(dirname(root.file), root.header.parentSession) === undefined
+	) {
 		const rootDir = dirname(root.file);
 		const rootCwd = presentText(root.header.cwd);
 		return {
-			anchorFile: resolvedFile,
+			...watchedFiles,
 			layout: {
 				projectDir: rootDir,
 				localDir:
@@ -621,8 +708,7 @@ async function toCachedOwnerLayout(
 		};
 	}
 	return {
-		anchorFile: resolvedFile,
-		traversedFiles: chain.map((item) => item.file),
+		...watchedFiles,
 		layout: {
 			projectDir: localDir,
 			projectCwd: resolvedOwnerCwd,
@@ -634,7 +720,7 @@ async function toCachedOwnerLayout(
 async function findOwnerInFiles(
 	files: readonly string[],
 	lookup: SiblingLookup,
-): Promise<CachedSiblingLayout | undefined> {
+): Promise<SiblingLayoutMatch | undefined> {
 	for (const file of files) {
 		const header = await lookup.readHeader(file);
 		if (header?.id === lookup.runCtx.ownerId) {
@@ -646,7 +732,7 @@ async function findOwnerInFiles(
 
 async function matchOwnerSiblingLayout(
 	lookup: SiblingLookup,
-): Promise<CachedSiblingLayout | undefined> {
+): Promise<SiblingLayoutMatch | undefined> {
 	const { ownerId } = lookup.runCtx;
 	const hinted = lookup.siblingFiles.filter((file) => basename(file).includes(ownerId));
 	const hintedMatch = await findOwnerInFiles(hinted, lookup);
@@ -675,7 +761,8 @@ async function matchOwnerSiblingLayout(
 
 async function matchFallbackCwdLayout(
 	lookup: SiblingLookup,
-): Promise<CachedSiblingLayout | undefined> {
+): Promise<SiblingLayoutMatch | undefined> {
+	const matchCwd = projectCwdMatcher(lookup.cwd);
 	const headers = await mapBatch(lookup.siblingFiles, async (file) => ({
 		file,
 		header: await lookup.readHeader(file),
@@ -683,7 +770,7 @@ async function matchFallbackCwdLayout(
 	const matchingFiles = headers
 		.filter(({ header }) => {
 			const headerCwd = presentText(header?.cwd);
-			return headerCwd !== undefined && samePath(headerCwd, lookup.cwd);
+			return headerCwd !== undefined && matchCwd(headerCwd);
 		})
 		.map(({ file }) => file);
 	if (matchingFiles.length === 0) {
@@ -694,7 +781,6 @@ async function matchFallbackCwdLayout(
 		return undefined;
 	}
 	return {
-		anchorFile: resolve(best.file),
 		layout: {
 			projectDir: siblingProjectDirOf(best.file, lookup.runCtx.sessionsRoot),
 			projectCwd: lookup.cwd,
@@ -707,7 +793,7 @@ async function findSiblingProjectLayout(
 	cwd: string,
 	runCtx: AgentRunContext,
 	readHeader: HeaderReader,
-): Promise<CachedSiblingLayout | undefined> {
+): Promise<SiblingLayoutMatch | undefined> {
 	const expectedDir = join(runCtx.sessionsRoot, encodedCwd(cwd));
 	const expectedFiles = existsSync(expectedDir)
 		? await sessionFiles(expectedDir, readHeader.archive)
@@ -760,9 +846,19 @@ async function discoverSiblingProjectLayout(
 		}
 		resolvedSiblingLayouts.delete(cacheKey);
 	}
+	const sessionsRootInfo = pathFingerprint(runCtx.sessionsRoot);
 	const match = await findSiblingProjectLayout(cwd, runCtx, readHeader);
 	if (match !== undefined) {
-		resolvedSiblingLayouts.set(cacheKey, withLayoutFingerprints(match, runCtx.sessionsRoot));
+		const { layout, watchedFiles } = match;
+		if (watchedFiles !== undefined) {
+			resolvedSiblingLayouts.set(cacheKey, {
+				layout,
+				watchedFiles,
+				projectInfo: pathFingerprint(layout.projectDir),
+				localInfo: pathFingerprint(layout.localDir),
+				sessionsRootInfo,
+			});
+		}
 		return match.layout;
 	}
 	return { projectDir: undefined, projectCwd: cwd, ancestorFiles: [] };
@@ -775,7 +871,9 @@ function ancestorAgentRunLayout(
 	runCtx: AgentRunContext,
 ): ProjectLayout {
 	const rootDir = dirname(ancestor.file);
-	const nearestMain = chain.find((item) => agentRunContext(dirname(item.file)) === undefined);
+	const nearestMain = chain.find(
+		(item) => agentRunContext(dirname(item.file), item.header.parentSession) === undefined,
+	);
 	const localDir = nearestMain === undefined ? undefined : dirname(nearestMain.file);
 	const ancestorCwd = presentText(ancestor.header.cwd);
 	const localMainCwd = presentText(nearestMain?.header.cwd);
@@ -803,7 +901,10 @@ async function resolveAgentRunLayout(
 		(currentFile === undefined ? undefined : (await readHeader(currentFile))?.parentSession);
 	const chain = await ancestorChain(parent, readHeader, currentFile);
 	const ancestor = chain.at(-1);
-	if (ancestor !== undefined && agentRunContext(dirname(ancestor.file)) === undefined) {
+	if (
+		ancestor !== undefined &&
+		agentRunContext(dirname(ancestor.file), ancestor.header.parentSession) === undefined
+	) {
 		return ancestorAgentRunLayout(chain, ancestor, cwd, runCtx);
 	}
 	const discovered = await discoverSiblingProjectLayout(cwd, runCtx, readHeader);
@@ -880,7 +981,7 @@ async function resolveMainSessionLayout(
 			ancestorFiles,
 		};
 	}
-	const rootRunCtx = agentRunContext(dirname(root.file));
+	const rootRunCtx = agentRunContext(dirname(root.file), root.header.parentSession);
 	if (rootRunCtx !== undefined) {
 		return resolveRootAgentRunMainLayout(rootRunCtx, { dir, cwd, ancestorFiles }, readHeader);
 	}
@@ -900,7 +1001,10 @@ async function resolveMainSessionLayout(
 
 export function projectRunContext(scope: SessionScope): AgentRunContext | undefined {
 	const currentFile = presentText(scope.currentFile);
-	return agentRunContext(currentFile === undefined ? scope.dir : dirname(currentFile));
+	return agentRunContext(
+		currentFile === undefined ? scope.dir : dirname(currentFile),
+		scope.parentSession,
+	);
 }
 
 export async function resolveProjectLayout(
