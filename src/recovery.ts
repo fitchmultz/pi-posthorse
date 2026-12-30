@@ -10,7 +10,7 @@ import { contextStart, rapidAutomaticRollover } from "./boundary.ts";
 import { fileTargets } from "./core-tool-paths.ts";
 import { contextEdits } from "./history-entries.ts";
 import type { RecoveryEvidenceCollector } from "./host.ts";
-import { boundedBlock, codePointBoundary, excerpt } from "./message-text.ts";
+import { boundedBlock, codePointBoundary } from "./message-text.ts";
 import { effectiveEntryId, recoveryInputs, type SelectedInputs } from "./recovery-inputs.ts";
 import { withChildReports, type ChildReport } from "./recovery-reports.ts";
 import {
@@ -36,6 +36,7 @@ import {
 } from "./recovery-working-set.ts";
 import {
 	callsById,
+	formatRecoveryBlock,
 	recoverableToolResults,
 	type RecoveryBatch,
 	type RecoveryBlock,
@@ -131,7 +132,7 @@ function preparedPrefixIds(
 	}
 	return ids;
 }
-function projectedToolEntries(
+export function projectedToolEntries(
 	entries: readonly EntryLike[],
 	projected: readonly ProjectedEntry[],
 	options: {
@@ -189,12 +190,12 @@ function batchHeader(batch: RecoveryBatch): string {
 	const call =
 		batch.callId === undefined || batch.callId === ""
 			? ""
-			: ` Tool-call entry ${batch.callId}:`;
+			: ` Tool-call entry ${sanitizeHeaderField(batch.callId, "unknown", 120)}:`;
 	return `Tool result evidence (current projected window; may already have been received or handled; not current progress).${call}`;
 }
-function batchOmission(batch: RecoveryBatch, count: number): string {
+function batchOmission(batch: RecoveryBatch, count: number, includeCallId = true): string {
 	const recovery =
-		batch.callId === undefined || batch.callId === ""
+		!includeCallId || batch.callId === undefined || batch.callId === ""
 			? "Use "
 			: `Use history read with tool-call entry ${batch.callId}, then `;
 	return `Omitted ${count} earlier tool result(s) whose headers could not fit. ${recovery}history search/read to recover them.`;
@@ -213,6 +214,9 @@ function planBatch(batch: RecoveryBatch | undefined, available: number): BatchPl
 		}
 		used -= cost(block.header);
 		omission = batchOmission(batch, ++first);
+	}
+	if (omission !== undefined && used + cost(omission) > available && batch.callId !== undefined) {
+		omission = batchOmission(batch, first, false);
 	}
 	used += cost(omission);
 	return used > available
@@ -238,7 +242,8 @@ function renderBatch(plan: BatchPlan | undefined, room: number) {
 			if (block.text.length <= limit) {
 				covered.add(block.result);
 			}
-			return limit > 0 ? `${block.header}\n${excerpt(block.text, limit)}` : block.header;
+			const body = formatRecoveryBlock(block, limit);
+			return body === "" ? block.header : `${block.header}\n${body}`;
 		}),
 	]);
 	return { text, covered };
@@ -310,7 +315,11 @@ function appendEvidence(
 		chainStartId: branch.entries[branch.chainStart]?.id ?? null,
 		maxChars,
 	});
-	return evidence === undefined ? handoff : handoff + EVIDENCE_PREFIX + evidence;
+	if (evidence === undefined) {
+		return handoff;
+	}
+	const bounded = clipToBudget(evidence.toWellFormed(), maxChars);
+	return bounded === "" ? handoff : handoff + EVIDENCE_PREFIX + bounded;
 }
 function notesAndCheckpoint(
 	notes: ReturnType<typeof sessionNotesEvidence>,

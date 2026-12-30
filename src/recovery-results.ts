@@ -13,6 +13,8 @@ const MAX_RESULT_HEADER_ID_CHARS = 120;
 const MAX_CALL_ARGUMENTS_CHARS = 240;
 const MAX_EXECUTION_ARGUMENTS_CHARS = 160;
 const MAX_ARGUMENTS_ERROR_CHARS = 120;
+const MIN_OUTPUT_PRIORITY_CHARS = 300;
+const MIN_ARGS_DISPLAY_CHARS = 48;
 
 export type RecoveryEntry = EntryLike & {
 	readonly retained: boolean;
@@ -29,6 +31,9 @@ export type RecoveryBlock = {
 	readonly result: RecoveryEntry;
 	readonly header: string;
 	readonly text: string;
+	readonly output: string;
+	readonly identity: string;
+	readonly argumentsText: string;
 };
 export type RecoveryBatch = {
 	readonly callId?: string | undefined;
@@ -103,16 +108,24 @@ function boundedExecutionText(call: ToolCallLike): string {
 			: `\nArguments error: ${excerpt(error.toWellFormed(), MAX_ARGUMENTS_ERROR_CHARS)}`;
 	return `${execution}${errorLine}`;
 }
-function callDetails(matching: LinkedCall | undefined, allLinked: boolean): string {
+function callProvenance(
+	matching: LinkedCall | undefined,
+	allLinked: boolean,
+): { readonly entryLine: string; readonly argumentsText: string } {
 	if (matching === undefined) {
-		return "\nNo matching projected call";
+		return { entryLine: "\nNo matching projected call", argumentsText: "" };
 	}
-	const entry = allLinked ? "" : `\nCall entry: ${sanitizeFullId(matching.entry.id)}`;
+	const entryLine = allLinked
+		? ""
+		: `\nCall entry: ${sanitizeHeaderField(matching.entry.id, "unknown", MAX_RESULT_HEADER_ID_CHARS)}`;
 	const args = excerpt(
 		safeJsonStringify(matching.block.arguments ?? {}),
 		MAX_CALL_ARGUMENTS_CHARS,
 	);
-	return `${entry}\nCall arguments: ${args}${boundedExecutionText(matching.block)}`;
+	return {
+		entryLine,
+		argumentsText: `\nCall arguments: ${args}${boundedExecutionText(matching.block)}`,
+	};
 }
 function resultBlock(
 	result: RecoveryEntry,
@@ -126,11 +139,48 @@ function resultBlock(
 		presentText(message.namespace) ?? presentText(matching?.block.namespace),
 	).toWellFormed();
 	const resultId = sanitizeHeaderField(result.id, "unknown", MAX_RESULT_HEADER_ID_CHARS);
+	const output = resultOutput(result);
+	const { entryLine, argumentsText } = callProvenance(matching, allLinked);
+	const identity = `\n\nTool: ${name}\nCall ID: ${sanitizeFullId(toolCallId)}${entryLine}`;
 	return {
 		result,
 		header: `[${message.isError === true ? "error" : "result"} entry ${resultId}]`,
-		text: `${resultOutput(result)}\n\nTool: ${name}\nCall ID: ${sanitizeFullId(toolCallId)}${callDetails(matching, allLinked)}`,
+		text: `${output}${identity}${argumentsText}`,
+		output,
+		identity,
+		argumentsText,
 	};
+}
+/** Preserve result output tail and tool/call identity ahead of bulky call arguments under tight caps. */
+export function formatRecoveryBlock(block: RecoveryBlock, limit: number): string {
+	if (limit <= 0) {
+		return "";
+	}
+	if (block.text.length <= limit) {
+		return block.text;
+	}
+	if (block.identity.length >= limit) {
+		return excerpt(block.identity.trimStart(), limit);
+	}
+	const remaining = limit - block.identity.length;
+	let args = "";
+	let outputRoom = remaining;
+	if (block.argumentsText !== "") {
+		const slack = Math.max(
+			remaining - block.output.length,
+			remaining - MIN_OUTPUT_PRIORITY_CHARS,
+		);
+		const argsRoom = Math.min(block.argumentsText.length, slack);
+		if (argsRoom >= block.argumentsText.length) {
+			args = block.argumentsText;
+			outputRoom = remaining - args.length;
+		} else if (argsRoom >= MIN_ARGS_DISPLAY_CHARS) {
+			args = excerpt(block.argumentsText, argsRoom);
+			outputRoom = remaining - args.length;
+		}
+	}
+	const output = outputRoom > 0 ? excerpt(block.output, outputRoom) : "";
+	return `${output}${block.identity}${args}`;
 }
 /** Async receipts may arrive after a response; completion does not establish receipt delivery. */
 export function recoverableToolResults(

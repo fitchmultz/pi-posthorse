@@ -11,6 +11,7 @@ type ReportScope = {
 	readonly sessionId: string | undefined;
 	readonly retained: ReadonlySet<string>;
 	readonly omittedIds: ReadonlySet<string>;
+	readonly omittedEntries?: ReadonlySet<EntryLike> | undefined;
 	readonly edits: ReadonlyMap<string, EntryLike>;
 };
 
@@ -81,8 +82,9 @@ export function trackChildReport(
 function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: ReportScope): void {
 	const source = presentText(entry.id);
 	if (
-		source !== undefined &&
-		(scope.omittedIds.has(source) || scope.edits.get(source)?.replacement === null)
+		scope.omittedEntries?.has(entry) === true ||
+		(source !== undefined &&
+			(scope.omittedIds.has(source) || scope.edits.get(source)?.replacement === null))
 	) {
 		return;
 	}

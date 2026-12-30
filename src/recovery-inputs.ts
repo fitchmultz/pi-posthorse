@@ -99,7 +99,13 @@ function createBranchLookup(
 	const { omittedIds, omittedEntries } = collectOmitted(projected);
 	const { edits } = options;
 	const reports = new Map<string, ChildReport>();
-	const scope = { sessionId: options.sessionId, retained: options.retained, edits, omittedIds };
+	const scope = {
+		sessionId: options.sessionId,
+		retained: options.retained,
+		edits,
+		omittedIds,
+		omittedEntries,
+	};
 	const delegated = new Set<string>();
 	const delegatedEntries = new Set<EntryLike>();
 	const indexById = new Map<string, number>();
@@ -441,6 +447,7 @@ function earlierWindowSlices(
 type CarryState = {
 	readonly models: ReadonlyMap<string, string>;
 	readonly seenIds: Set<string>;
+	readonly seenIndices: Set<number>;
 	readonly seenRecords: Set<RecoveryRecord>;
 	readonly carriedBySource: Map<RecoveryRecord, RecoveryRecord>;
 	readonly carriedById: Map<string, RecoveryRecord>;
@@ -449,11 +456,15 @@ type CarryState = {
 function isSeenDirective(directive: RecoveryRecord, state: CarryState): boolean {
 	return (
 		state.seenRecords.has(directive) ||
+		(directive.branchIndex !== undefined && state.seenIndices.has(directive.branchIndex)) ||
 		(directive.missingId !== true && state.seenIds.has(directive.id))
 	);
 }
 function markSeenDirective(directive: RecoveryRecord, state: CarryState): void {
 	state.seenRecords.add(directive);
+	if (directive.branchIndex !== undefined) {
+		state.seenIndices.add(directive.branchIndex);
+	}
 	if (directive.missingId !== true) {
 		state.seenIds.add(directive.id);
 	}
@@ -567,15 +578,20 @@ function recoveryAncestry(
 		.reduce((chars, record) => chars + record.text.length, 0);
 	let room = recordAllowance(options.maxChars) - held;
 	const seenIds = new Set<string>(options.retained);
+	const seenIndices = new Set<number>();
 	for (const record of options.current) {
 		if (record.missingId !== true) {
 			seenIds.add(record.id);
+		}
+		if (record.branchIndex !== undefined) {
+			seenIndices.add(record.branchIndex);
 		}
 	}
 	const { windows } = options;
 	const state: CarryState = {
 		models: windows.length > 0 ? entryModels(entries) : new Map<string, string>(),
 		seenIds,
+		seenIndices,
 		seenRecords: new Set<RecoveryRecord>(),
 		carriedBySource: new Map<RecoveryRecord, RecoveryRecord>(),
 		carriedById: new Map<string, RecoveryRecord>(),
@@ -617,22 +633,34 @@ function recoveryAncestry(
 	// for decisions, reusing the projections already consulted for carry and the root.
 	function* earlierPriority(): Generator<RecoveryRecord> {
 		const yieldedIds = new Set<string>();
+		const yieldedIndices = new Set<number>();
 		for (const [index, window] of windows.entries()) {
 			const windowIds: string[] = [];
+			const windowIndices: number[] = [];
 			for (const directive of directivesAt(index).toReversed()) {
+				const seenEarlier =
+					(directive.missingId !== true && yieldedIds.has(directive.id)) ||
+					(directive.branchIndex !== undefined &&
+						yieldedIndices.has(directive.branchIndex));
 				if (
 					!isSeenDirective(directive, state) &&
-					(directive.missingId === true || !yieldedIds.has(directive.id)) &&
+					!seenEarlier &&
 					isPriority(directive, lookup)
 				) {
 					if (directive.missingId !== true) {
 						windowIds.push(directive.id);
+					}
+					if (directive.branchIndex !== undefined) {
+						windowIndices.push(directive.branchIndex);
 					}
 					yield carriedRecord(directive, window.compactionsAgo, state.models);
 				}
 			}
 			for (const id of windowIds) {
 				yieldedIds.add(id);
+			}
+			for (const branchIdx of windowIndices) {
+				yieldedIndices.add(branchIdx);
 			}
 		}
 	}
@@ -698,19 +726,19 @@ function orderedOptionalRecords(
 	const carriedRoutine: RecoveryRecord[] = [];
 	let pinnedRoot: RecoveryRecord | undefined;
 	for (const record of carried.toReversed()) {
-		if (isPriority(record, lookup)) {
-			carriedPriority.push(record);
-		} else if (record === carriedRoot) {
+		if (record === carriedRoot) {
 			pinnedRoot = record;
+		} else if (isPriority(record, lookup)) {
+			carriedPriority.push(record);
 		} else {
 			carriedRoutine.push(record);
 		}
 	}
 	return [
-		...carriedPriority,
 		...coordination,
 		...(rootMission === undefined ? [] : [rootMission]),
 		...(pinnedRoot === undefined ? [] : [pinnedRoot]),
+		...carriedPriority,
 		...carriedRoutine,
 	];
 }

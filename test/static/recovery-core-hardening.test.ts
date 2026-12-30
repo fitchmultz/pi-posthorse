@@ -11,6 +11,7 @@ import {
 	type EntryLike,
 	type ProjectedEntry,
 } from "../../src/contracts.ts";
+import { contextEdits } from "../../src/history-entries.ts";
 import { nestedAnswer, ownerAnswers } from "../../src/owner-answers.ts";
 import { withChildReports, type ChildReport } from "../../src/recovery-reports.ts";
 import { formatRecord, recordHeader, recoveryRecord } from "../../src/recovery-records.ts";
@@ -19,7 +20,11 @@ import {
 	recoverableToolResults,
 	type RecoveryEntry,
 } from "../../src/recovery-results.ts";
-import { buildAutoRecovery, hasRetainedRolloverMarker } from "../../src/recovery.ts";
+import {
+	buildAutoRecovery,
+	hasRetainedRolloverMarker,
+	projectedToolEntries,
+} from "../../src/recovery.ts";
 import { FIXTURE_PNG } from "../host-helpers.ts";
 
 function owner(id: string | undefined, content: string, timestamp?: string): EntryLike {
@@ -127,6 +132,16 @@ await test("R2-234 (L3-HE-02): missing-ID entries do not collapse onto 'unknown'
 		handoff.indexOf("ANCIENT_ROOT_MISSION") < handoff.indexOf("NEVER_DELETE_DB"),
 		"chronological order preserved for id-less entries",
 	);
+
+	// An ID-less owner input inside an automatic rollover's kept range must not be duplicated.
+	const keptOverlap: EntryLike[] = [
+		owner("root", "Root work."),
+		owner(undefined, "Never deploy without QA."),
+		autoRollover("auto-keep", "root"),
+		owner("now", "Continue."),
+	];
+	const overlapHandoff = recover(keptOverlap, { maxChars: 20_000, registered: false }).handoff;
+	assert.equal(overlapHandoff.split("Never deploy without QA.").length - 1, 1, overlapHandoff);
 });
 
 await test("R2-235 (L3-HE-03): carried root mission and priority corrections are not evicted behind routine carried follow-ups", () => {
@@ -135,7 +150,9 @@ await test("R2-235 (L3-HE-03): carried root mission and priority corrections are
 			owner("root", "Build billing."),
 			owner("hold", "Never deploy."),
 			...Array.from({ length: count }, (_, i) => owner(`check-${i}`, `Check ${i}.`)),
-			...Array.from({ length: 250 }, (_, i) => autoRollover(`auto-${i}`)),
+			...Array.from({ length: 250 }, (_, i) =>
+				autoRollover(`auto-compaction-${String(i).padStart(4, "0")}`),
+			),
 			owner("now", "Ok."),
 			{
 				type: "message",
@@ -149,6 +166,16 @@ await test("R2-235 (L3-HE-03): carried root mission and priority corrections are
 			assert.ok(handoff.includes("Never deploy."), `N=${count} maxChars=${maxChars}`);
 		}
 	}
+
+	// Pinned root mission must not be displaced by a longer carried correction under a tight budget.
+	const tightRoot: EntryLike[] = [
+		owner("root", "Build billing."),
+		owner("corr", `Never deploy. ${"R".repeat(100)}`),
+		autoRollover("a1"),
+		owner("now", "Continue."),
+	];
+	const tightHandoff = recover(tightRoot, { maxChars: 1_111, registered: false }).handoff;
+	assert.ok(tightHandoff.includes("Build billing."), tightHandoff);
 });
 
 await test("R2-235 (L3-DS-04): newestThatFit does not admit a second record exceeding remaining carry allowance", () => {
@@ -333,6 +360,20 @@ await test("R2-238 (L3-HE-05, L3-DS-16): retained receipts do not waste inputRes
 			assert.ok(hasRetainedRolloverMarker(tinyRetained.handoff));
 		}
 	}
+
+	// Extension evidence callback returning more than maxChars must never overflow handoff.
+	const ownerEntry = owner("u-ev", "Keep working.");
+	const evidenceResult = buildAutoRecovery(
+		[ownerEntry],
+		[{ sourceEntry: ownerEntry, messages: [ownerEntry.message ?? {}] }],
+		1_000,
+		{
+			ownerQuestionRegistered: false,
+			collectEvidence: () => `${"E".repeat(1_999)}😀`,
+		},
+	);
+	assert.ok(evidenceResult.handoff.length <= 1_000, `${evidenceResult.handoff.length} > 1000`);
+	assert.ok(evidenceResult.handoff.isWellFormed());
 });
 
 await test("R2-239 (L3-HE-06): hasRetainedRolloverMarker inspects only the opening preamble paragraph", () => {
@@ -416,7 +457,7 @@ await test("R2-241 (L3-DS-17, L3-DS-12): background codemode receipts survive em
 	assert.ok(handoff.includes("/workspace/out.ts (edited)"), handoff);
 	assert.deepEqual(fileLists.modifiedFiles, ["/workspace/out.ts"]);
 
-	// Non-null context_edit preserves background entry; null context_edit removes it.
+	// Non-null context_edit uses effective edit ID; malformed edit keeps original ID; null removes it.
 	const editedEntries: EntryLike[] = [
 		...entries,
 		{
@@ -426,6 +467,31 @@ await test("R2-241 (L3-DS-17, L3-DS-12): background codemode receipts survive em
 			replacement: { content: "Updated background summary." },
 		},
 	];
+	const projectedEdited = projectedToolEntries(editedEntries, projected, {
+		retained: new Set(),
+		cwd: "/workspace",
+		prepared: undefined,
+		edits: contextEdits(editedEntries),
+	});
+	assert.equal(projectedEdited.length, 1);
+	const firstEdited = projectedEdited[0];
+	assert.ok(firstEdited !== undefined);
+	assert.equal(firstEdited.id, "bg-edit");
+	assert.ok(firstEdited.background !== undefined);
+
+	const noopEditedEntries: EntryLike[] = [
+		...entries,
+		{ type: "context_edit", id: "bg-noop", targetId: "bg-1" },
+	];
+	const projectedNoop = projectedToolEntries(noopEditedEntries, projected, {
+		retained: new Set(),
+		cwd: "/workspace",
+		prepared: undefined,
+		edits: contextEdits(noopEditedEntries),
+	});
+	assert.equal(projectedNoop.length, 1);
+	assert.equal(projectedNoop[0]?.id, "bg-1");
+
 	const edited = recover(editedEntries, {
 		projected,
 		cwd: "/workspace",
@@ -437,6 +503,13 @@ await test("R2-241 (L3-DS-17, L3-DS-12): background codemode receipts survive em
 		...entries,
 		{ type: "context_edit", id: "bg-del", targetId: "bg-1", replacement: null },
 	];
+	const projectedDeleted = projectedToolEntries(deletedEntries, projected, {
+		retained: new Set(),
+		cwd: "/workspace",
+		prepared: undefined,
+		edits: contextEdits(deletedEntries),
+	});
+	assert.equal(projectedDeleted.length, 0);
 	const deleted = recover(deletedEntries, {
 		projected,
 		cwd: "/workspace",
@@ -568,6 +641,31 @@ await test("R2-243 (L3-HE-07, L3-HE-08, L3-HE-09): id-less resets/markers and ma
 	];
 	const missingEditHandoff = recover(missingEditIdBranch, { registered: false }).handoff;
 	assert.match(missingEditHandoff, /\[parent task \| [^\]]+ \| entry task\]\nNew parent work\./u);
+
+	// ID-less v1 child completion notice with an explicitly empty host projection must stay omitted.
+	const omittedIdLessNotice: EntryLike = {
+		type: "custom_message",
+		customType: "agent-completion",
+		display: true,
+		content: "Omitted child body",
+		details: {
+			reportVersion: 1,
+			owner: "main",
+			id: "omitted-idless-run",
+			completed: true,
+			status: "failed",
+		},
+	};
+	const ownerForOmit = owner("u-omit", "Check.");
+	const omittedChildHandoff = recover([ownerForOmit, omittedIdLessNotice], {
+		sessionId: "main",
+		registered: false,
+		projected: [
+			{ sourceEntry: ownerForOmit, messages: [ownerForOmit.message ?? {}] },
+			{ sourceEntry: omittedIdLessNotice, messages: [] },
+		],
+	}).handoff;
+	assert.doesNotMatch(omittedChildHandoff, /omitted-idless-run|Child reports:/u);
 });
 
 await test("R2-244 (L3-HE-10, L3-HE-11, L3-HE-12): empty omittedIds, non-barrier reminders/hidden/deleted turns, and whitespace assistant text", () => {
@@ -892,6 +990,63 @@ await test("R2-247..R2-250 (L3-HE-16..18, L3-DS-02, L3-DS-09, L3-DS-10): tool re
 	assert.ok(hugeArgsHandoff.includes("Tool: write"), hugeArgsHandoff);
 	assert.ok(hugeArgsHandoff.includes("Call ID: c1"), hugeArgsHandoff);
 
+	// Two 700-char write failures + 20k-char write args at maxChars=1800 must keep both tails, Tool:, and Call ID:.
+	const dualHugeHandoff = recover(
+		[
+			owner("u-dual", "Write both files."),
+			{
+				type: "message",
+				id: "a-dual",
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					content: [
+						{
+							type: "toolCall",
+							id: "c1",
+							name: "write",
+							arguments: { path: "one.ts", content: "A".repeat(20_000) },
+						},
+						{
+							type: "toolCall",
+							id: "c2",
+							name: "write",
+							arguments: { path: "two.ts", content: "B".repeat(20_000) },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "r1",
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "write",
+					isError: true,
+					content: `${"X".repeat(680)} FATAL_TAIL_ONE`,
+				},
+			},
+			{
+				type: "message",
+				id: "r2",
+				message: {
+					role: "toolResult",
+					toolCallId: "c2",
+					toolName: "write",
+					isError: true,
+					content: `${"Y".repeat(680)} FATAL_TAIL_TWO`,
+				},
+			},
+		],
+		{ maxChars: 1_800, registered: false },
+	).handoff;
+	assert.ok(dualHugeHandoff.includes("FATAL_TAIL_ONE"), dualHugeHandoff);
+	assert.ok(dualHugeHandoff.includes("FATAL_TAIL_TWO"), dualHugeHandoff);
+	assert.ok(dualHugeHandoff.includes("Call ID: c1"), dualHugeHandoff);
+	assert.ok(dualHugeHandoff.includes("Call ID: c2"), dualHugeHandoff);
+	assert.equal(dualHugeHandoff.split("Tool: write").length - 1, 2, dualHugeHandoff);
+
 	// L3-HE-18 & L3-DS-02: orphan trailing toolResult after incomplete assistant does not hide earlier result.
 	for (const stopReason of ["length", "error", "aborted"] as const) {
 		const orphanHandoff = recover(
@@ -943,43 +1098,83 @@ await test("R2-247..R2-250 (L3-HE-16..18, L3-DS-02, L3-DS-09, L3-DS-10): tool re
 		assert.ok(orphanHandoff.includes("UNCONSUMED_FAIL"), stopReason);
 	}
 
-	// L3-DS-09: 200-char ID and emoji crossing index 120 keep full history read ID and well-formed headers.
+	// L3-DS-09: 200-char ID and emoji crossing index 120 keep full history read ID and structured callId,
+	// while surrogate-safely bounding display headings so a 900-char assistant ID never drops a batch.
 	const emojiId = `${"a".repeat(119)}😀${"b".repeat(80)}`;
 	const callEmojiId = `${"c".repeat(119)}😀${"d".repeat(80)}`;
-	const longIdHandoff = recover(
+	const emojiEntries: EntryLike[] = [
+		{
+			type: "message",
+			id: callEmojiId,
+			message: {
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "toolCall",
+						id: "img-call",
+						name: "read",
+						arguments: { path: "x.png" },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: emojiId,
+			message: {
+				role: "toolResult",
+				toolCallId: "img-call",
+				toolName: "read",
+				content: [FIXTURE_PNG],
+			},
+		},
+	];
+	const emojiBatch = recoverableToolResults(
+		emojiEntries.map((entry) => ({ ...entry, retained: false })),
+	);
+	assert.equal(emojiBatch?.callId, callEmojiId);
+	const longIdHandoff = recover(emojiEntries, { registered: false }).handoff;
+	assert.ok(longIdHandoff.isWellFormed());
+	assert.ok(longIdHandoff.includes(`recover with history read id ${emojiId}`), longIdHandoff);
+	assert.ok(longIdHandoff.includes(`Tool-call entry ${"c".repeat(119)}:`), longIdHandoff);
+
+	const giantCallId = "k".repeat(900);
+	const giantCallHandoff = recover(
 		[
+			owner("u-giant", "Run check."),
 			{
 				type: "message",
-				id: callEmojiId,
+				id: giantCallId,
 				message: {
 					role: "assistant",
 					stopReason: "toolUse",
 					content: [
 						{
 							type: "toolCall",
-							id: "img-call",
-							name: "read",
-							arguments: { path: "x.png" },
+							id: "g1",
+							name: "bash",
+							arguments: { command: "test" },
 						},
 					],
 				},
 			},
 			{
 				type: "message",
-				id: emojiId,
+				id: "r-giant",
 				message: {
 					role: "toolResult",
-					toolCallId: "img-call",
-					toolName: "read",
-					content: [FIXTURE_PNG],
+					toolCallId: "g1",
+					toolName: "bash",
+					isError: true,
+					content: "SHORT_ERROR_OUTPUT",
 				},
 			},
 		],
-		{ registered: false },
+		{ maxChars: 2_000, registered: false },
 	).handoff;
-	assert.ok(longIdHandoff.isWellFormed());
-	assert.ok(longIdHandoff.includes(`recover with history read id ${emojiId}`), longIdHandoff);
-	assert.ok(longIdHandoff.includes(`Tool-call entry ${callEmojiId}:`), longIdHandoff);
+	assert.ok(giantCallHandoff.includes("SHORT_ERROR_OUTPUT"), giantCallHandoff);
+	assert.ok(giantCallHandoff.includes("[error entry r-giant]"), giantCallHandoff);
 });
 
 await test("R2-251..R2-253 (L3-DS-03, L3-HE-19..22): owner question dismissals, id-less cancellation, malformed edits, pending replies, empty IDs", () => {
