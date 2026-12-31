@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.118 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Report available steering room when Posthorse rolls over again (#377) ([b90700d](https://github.com/fitchmultz/pi-posthorse/commit/b90700df1b00edf34d853c9eef25de314eb80673))
+
+### What's Changed
+
+- Report available steering room when Posthorse rolls over again by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/377
+- Bind rollover and context estimates to the request they describe by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/378
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.117...v0.10.118
+
 ## 0.10.117 - 2026-12-31
 
 <!-- npm-release:unreleased:start -->
