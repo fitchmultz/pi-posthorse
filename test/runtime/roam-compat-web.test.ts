@@ -102,8 +102,23 @@ await test("Chord registers the Roam settings page, Notes routes, commands, and 
 		renderPane(".posthorse-notes-invalid", "task.md"),
 		/Notes from another conversation/u,
 	);
+	for (const segments of [
+		["", "task.md"],
+		["folder/task.md"],
+		["folder", "..", "task.md"],
+		[".forks", "task.md"],
+		["folder", ".posthorse-notes-3", "task.md"],
+		["a\\b"],
+		["\uD800"],
+	]) {
+		assert.doesNotMatch(
+			renderPane(".posthorse-notes-2", ...segments),
+			/Notes from another conversation/u,
+			JSON.stringify(segments),
+		);
+	}
 	assert.match(
-		renderPane(".posthorse-notes-2", "task.md"),
+		renderPane(".posthorse-notes-2", "folder", "task.md"),
 		/Notes from another conversation.*Back to this conversation’s notes/su,
 	);
 	activeLanguage.set(german);

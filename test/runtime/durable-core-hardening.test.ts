@@ -351,6 +351,8 @@ if (peerSkipReason !== undefined) {
 			modelOverrides: { "faux/faux-1": { providerSummary: "window" as const } },
 		};
 		const agent = { ...(await root.agent(ctx)), model };
+		// Exercise the legacy host shape without a resolved policy.
+		Reflect.deleteProperty(agent, "policy");
 		const resolved = resolveAgentCompaction(
 			{},
 			agent,

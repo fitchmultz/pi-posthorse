@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -47,12 +49,17 @@ await test("same-MIME edits and summaries preserve audio, video, and document at
 		mimeType: "application/pdf",
 		data: "UERGRkFLRQ==",
 	} as const;
+	const root = historyRoot(t);
+	const documentBytes = Buffer.from("%PDF-1.4\n% Unnamed document fixture\n%%EOF\n");
+	const blobRef = `${hash("sha256", documentBytes, "hex")}.pdf`;
+	const blobDir = join(root, "blobs");
+	mkdirSync(blobDir);
+	writeFileSync(join(blobDir, blobRef), documentBytes);
 	const docNoName = {
 		type: "document",
 		mimeType: "application/pdf",
-		blobRef: `${"a".repeat(64)}.pdf`,
+		blobRef,
 	} as const;
-	const root = historyRoot(t);
 	const file = join(root, "media.jsonl");
 	const cases = [
 		["audio", audio, [caption, { ...audio, data: "TkVXQVVESU8=" }], /\[1 audio: audio\/wav\]/u],
@@ -109,10 +116,11 @@ await test("same-MIME edits and summaries preserve audio, video, and document at
 		assert.equal(read.content.length, 1);
 		assert.doesNotMatch(toolText(read), /QVVESU8|UERGRkFLRQ|TkVXQVVESU8|TkVXUERG/u);
 	}
-	assert.match(
-		toolText(await run(tools, "history", { op: "read", id: "active" }, ctx)),
-		/\[1 document: application\/pdf\]/u,
-	);
+	const active = await run(tools, "history", { op: "read", id: "active" }, ctx);
+	const activeText = toolText(active);
+	assert.match(activeText, /\[1 document: application\/pdf\]/u);
+	assert.equal(active.content.length, 1);
+	assert.ok(!activeText.includes(documentBytes.toString("base64")));
 
 	const handoff = automaticHandoff(handlers, context, [
 		...records.filter((entry) => entry.type === "message"),

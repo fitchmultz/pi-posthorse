@@ -257,9 +257,17 @@ await test("Roam UI in Chromium", async (roam, t) => {
 	await scenario(
 		"Settings creation previews valid drafts and reloads workspace overrides",
 		async (browser) => {
-			await browser.evaluate('fixture.mount("make", {overrides: "a"})');
+			const proactive = '[data-posthorse-setting="proactiveNewContext"] button';
+			await browser.evaluate(
+				'fixture.mount("make", {overrides: "a", prefill: {proactiveNewContext: true}})',
+			);
 			await browser.wait(
 				`document.querySelector('${input("reserveTokens")}')?.value === "24000"`,
+			);
+			assert.equal(await browser.text(proactive), "Enabled");
+			assert.equal(
+				await browser.evaluate(`document.querySelector('${proactive}').disabled`),
+				false,
 			);
 			await browser.type(input("softReminderBandMaxTokens"), "32000");
 			await browser.evaluate('fixture.setInput("reserveTokens", "invalid")');
@@ -273,6 +281,11 @@ await test("Roam UI in Chromium", async (roam, t) => {
 			assert.doesNotMatch(await browser.text(settings), /Enter a whole number/u);
 			await browser.evaluate("fixture.patch({blocked: true})");
 			await browser.wait(`document.querySelector('${input("reserveTokens")}') === null`);
+			assert.equal(await browser.text(proactive), "Enabled");
+			assert.equal(
+				await browser.evaluate(`document.querySelector('${proactive}').disabled`),
+				true,
+			);
 			assert.equal(
 				await browser.evaluate(
 					`document.querySelector('${settings}').getAttribute('aria-busy')`,

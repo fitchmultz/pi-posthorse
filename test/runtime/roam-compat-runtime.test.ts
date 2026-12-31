@@ -63,12 +63,15 @@ await test("Roam recovers from overflow without an extra model summary", async (
 			compaction: {
 				enabled: true,
 				reserveTokens: 200,
-				keepRecentTokens: 80,
+				keepRecentTokens: 1,
 				backgroundTokens: 0,
 			},
 		},
 		ctx,
 	);
+	// Durable can only cut the transcript when there is an earlier turn to discard.
+	harness.respond([fauxAssistantMessage("First draft ready")]);
+	await harness.ask("Draft the outline", ctx);
 	let overflowModelCalls = 0;
 	harness.respond([
 		() => {

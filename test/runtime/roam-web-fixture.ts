@@ -70,6 +70,7 @@ async function buildRoamWeb(roam: Roam, dir: string) {
 	);
 	const web = await buildFacet(plugin, "web", { ...options, ...KINDS.web }, ctx);
 	assert.equal(web.kind, "script", web.kind === "failed" ? web.errors.join("\n") : undefined);
+	assert.ok(web.css !== undefined && web.css.text.trim().length > 0, "expected web CSS");
 	return evaluateFacet(web, { hostPackages, plugin });
 }
 export async function openRoamWeb(roam: Roam, t: TestContext): Promise<RoamWebFixture> {

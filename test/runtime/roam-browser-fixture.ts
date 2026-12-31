@@ -73,7 +73,7 @@ export function InputRow({label, description, value, data, end, onChange, onSubm
 }
 export function ValueRow({label, description, value, data}) { return h("div", data, label, description, value); }
 export function PickRow({label, description, options, value, onPick, data}) {
-  return h("div", {...data, style: {display: "grid"}}, h("div", null, label, h("small", null, description)), h("button", {onClick: () => onPick?.(options.find((option) => option.value !== value).value)}, options.find((option) => option.value === value)?.label));
+  return h("div", {...data, style: {display: "grid"}}, h("div", null, label, h("small", null, description)), h("button", {disabled: onPick === undefined, onClick: () => onPick?.(options.find((option) => option.value !== value).value)}, options.find((option) => option.value === value)?.label));
 }
 `;
 
@@ -109,7 +109,7 @@ function mount(mode, more = {}) {
   calls.length = 0;
   patch({ mode, session, conversation, index: {}, path: undefined, shown: true, note: "Live note",
     query: "", menu: null, send: "loading", configure: true, values: defaults, blocked: false,
-    readOnly: false, overrides: undefined, inherited: {a: 24000, b: 48000}, makeState: null, ...more,
+    readOnly: false, overrides: undefined, prefill: undefined, inherited: {a: 24000, b: 48000}, makeState: null, ...more,
     invoke: (op, outcome, session, conversation, followUp) => defer({op, session, conversation, followUp}, () => outcome),
   });
 }
@@ -143,7 +143,7 @@ function Scene() {
     return h(PosthorseSettingsView, {held, readOnly: s.readOnly});
   }
   if (s.mode === "make") {
-    return h("div", null, h(PosthorseSettingsMake, {workspace: session, blocked: s.blocked, overrides: s.overrides, onState}),
+    return h("div", null, h(PosthorseSettingsMake, {workspace: session, blocked: s.blocked, overrides: s.overrides, prefill: s.prefill, onState}),
       h("p", {id: "footer"}, s.makeState?.line));
   }
   return h("div", null, h("div", {id: "table-frame", style: {width: "320px"}}, h(NoteText, {text: s.note})),
