@@ -60,6 +60,9 @@ including when `keepRecentTokens` is zero.
 Eligibility is checked at completed-turn boundaries, not continuously. A large assistant response
 or tool batch can cross the entire reminder band. Unknown usage, overflow, or a restart can also
 prevent delivery. An eligible turn can arrive well inside the band rather than at its first token.
+If an earlier turn-end handler proposes a compaction or context edit, Posthorse does not send a
+reminder from the pre-edit usage. A later completed working turn can qualify using the new
+context.
 
 The band leaves room for a note update without making note maintenance depend on one particular
 model's output length or the maintainer's reserve. It is not a measured optimum for every workload.

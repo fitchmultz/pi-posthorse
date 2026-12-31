@@ -341,8 +341,7 @@ function completedTurn(event: TurnEndEvent, ctx: ExtensionContext): boolean {
 function fallbackTurnEligible(event: TurnEndEvent, ctx: ExtensionContext): boolean {
 	return (
 		completedTurn(event, ctx) &&
-		!(event.message.role === "assistant" && event.message.stopReason === "length") &&
-		!event.entries.some((entry) => entry.type === "compaction" || entry.type === "context_edit")
+		!(event.message.role === "assistant" && event.message.stopReason === "length")
 	);
 }
 type Preparation<Draft> =
@@ -702,17 +701,20 @@ export function registerRollover(
 				}
 			);
 		}
-		if (aborted) {
+		// Pi's usage belongs to the committed projection, not an earlier handler's replacement.
+		if (
+			aborted ||
+			event.entries.some(
+				(entry) => entry.type === "compaction" || entry.type === "context_edit",
+			)
+		) {
 			return;
 		}
 		const fallback = PreparedTurnCompaction.threshold(event, pi, ctx, { ...capacity, host });
 		if (fallback !== undefined) {
 			return fallback;
 		}
-		if (
-			ctx.signal?.aborted === true ||
-			event.entries.some((entry) => entry.type === "compaction")
-		) {
+		if (ctx.signal?.aborted === true) {
 			return;
 		}
 		const reminder = reminderDecision(event, ctx, host, { reminders, terminates });

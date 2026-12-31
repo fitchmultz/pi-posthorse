@@ -3,11 +3,13 @@ import { test } from "node:test";
 import { estimateTokens, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { freshWindowTokens, policySnapshot } from "../../src/budget.ts";
+import { POSTHORSE_SOFT_REMINDER_TEXT } from "../../src/core-contracts.ts";
 import { record, requireValue } from "../harness.ts";
 import {
 	FIXTURE_PNG,
 	posthorseBoundaries,
 	registerDump,
+	reminderEntries,
 	textOf,
 	toolTurn,
 } from "../host-helpers.ts";
@@ -27,6 +29,69 @@ function activeToolCost(pi: ExtensionAPI): number {
 
 function handoffCost(summary: string): number {
 	return estimateTokens({ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 });
+}
+
+for (const redacted of [false, true]) {
+	await test(`checkpoint reminder uses valid usage for the next request (${redacted ? "redacted receipt" : "unchanged receipt"})`, async (t) => {
+		let preEditTokens: number | null | undefined;
+		let nextTokens: number | null | undefined;
+		let suppliedReminder = false;
+		let suppliedReceipt = false;
+		const { session, faux, sessionManager } = await fixture(t, {
+			contextWindow: 200_000,
+			reserveTokens: 64_000,
+			keepRecentTokens: 30_000,
+			extension(pi) {
+				registerDump(pi, { size: 520_000 });
+				pi.on("turn_end", (event, ctx) => {
+					const dump = event.toolResults.findIndex(
+						(result) => result.toolName === "dump",
+					);
+					if (dump < 0) {
+						return;
+					}
+					preEditTokens = ctx.getContextUsage()?.tokens;
+					const entries = [
+						...event.entries,
+						{ type: "custom" as const, customType: "receipt-observed" },
+					];
+					if (redacted) {
+						entries.push({
+							type: "context_edit",
+							targetId: requireValue(event.toolResultEntryIds[dump]),
+							replacement: { content: [{ type: "text", text: "REDACTED" }] },
+						});
+					}
+					return { entries };
+				});
+			},
+		});
+		faux.setResponses([
+			toolTurn(fauxToolCall("dump", {})),
+			({ messages }) => {
+				nextTokens = session.getContextUsage()?.tokens;
+				suppliedReminder = messages.some((message) =>
+					textOf(message).includes(POSTHORSE_SOFT_REMINDER_TEXT),
+				);
+				suppliedReceipt = messages.some(
+					(message) =>
+						message.role === "toolResult" &&
+						textOf(message).includes(redacted ? "REDACTED" : "DUMP_TAIL"),
+				);
+				return fauxAssistantMessage("Done.");
+			},
+		]);
+		await session.prompt("Inspect the dump.");
+		assert.equal(faux.state.callCount, 2);
+		assert.equal(posthorseBoundaries(sessionManager).length, 0);
+		assert.ok(typeof preEditTokens === "number" && preEditTokens >= 122_401);
+		assert.ok(preEditTokens < 136_001);
+		assert.ok(typeof nextTokens === "number");
+		assert.equal(nextTokens < 122_401, redacted);
+		assert.ok(suppliedReceipt);
+		assert.equal(suppliedReminder, !redacted);
+		assert.equal(reminderEntries(sessionManager).length, redacted ? 0 : 1);
+	});
 }
 
 await test("an explicit reset after native compaction announces the retain-none room before steering", async (t) => {
@@ -62,6 +127,7 @@ await test("an explicit reset after native compaction announces the retain-none 
 				if (!event.toolResults.some((result) => result.toolName === "new_context")) {
 					return;
 				}
+				const dump = event.toolResults.findIndex((result) => result.toolName === "dump");
 				oldTokens = ctx.getContextUsage()?.tokens;
 				assert.equal(event.context.pendingMessages.length, 1);
 				freshRoom =
@@ -75,6 +141,11 @@ await test("an explicit reset after native compaction announces the retain-none 
 				return {
 					entries: [
 						...event.entries,
+						{
+							type: "context_edit",
+							targetId: requireValue(event.toolResultEntryIds[dump]),
+							replacement: { content: [{ type: "text", text: "REDACTED" }] },
+						},
 						{
 							type: "custom_message",
 							customType: "preceding-fixture",
@@ -109,6 +180,7 @@ await test("an explicit reset after native compaction announces the retain-none 
 		["threshold", "explicit"],
 	);
 	assert.equal(requireValue(boundaries[1]).summary, handoff);
+	assert.ok(sessionManager.getBranch().some((entry) => entry.type === "context_edit"));
 	assert.ok(
 		sessionManager
 			.getBranch()
