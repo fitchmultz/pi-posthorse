@@ -6,7 +6,13 @@ import type {
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { activeBoundaryIndex } from "./boundary.ts";
-import { budgetFor, freshCapacityRemedy, freshPayloadChars } from "./budget.ts";
+import {
+	budgetFor,
+	freshCapacityRemedy,
+	freshPayloadChars,
+	freshPayloadLimit,
+	freshWindowTokens,
+} from "./budget.ts";
 import {
 	BOUNDARY_TYPE,
 	POSTHORSE_SOFT_REMINDER_TEXT,
@@ -67,43 +73,28 @@ import {
 } from "./reminders.ts";
 import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-tail.ts";
 import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
-import { emitSteeringBudget } from "./steering-budget.ts";
+import {
+	emitSteeringBudget,
+	preparedSteeringBudget,
+	type PreparedSteeringBudget,
+} from "./steering-budget.ts";
 
-function explicitReset(
-	event: TurnEndEvent,
-	summary: string,
-	limit: number,
-	host: PolicyContext,
-): BoundaryResult {
-	if (summary.length > limit) {
-		const content =
-			event.context.pendingMessages.length > 0
-				? "Posthorse reset deferred: queued messages leave too little room for the requested handoff. The current context is unchanged; process those messages, then retry with a shorter handoff."
-				: `Posthorse reset deferred: too little fresh context capacity for the requested handoff. The current context is unchanged; save fuller state in notes and retry with a shorter handoff. ${freshCapacityRemedy(host)}`;
-		return {
-			entries: [
-				...event.entries,
-				{
-					type: "custom_message",
-					customType: RESET_DEFERRED_TYPE,
-					display: true,
-					content,
-				},
-			],
-			continue: event.continue,
-		};
-	}
+function deferredReset(event: TurnEndEvent, host: PolicyContext): BoundaryResult {
+	const content =
+		event.context.pendingMessages.length > 0
+			? "Posthorse reset deferred: queued messages leave too little room for the requested handoff. The current context is unchanged; process those messages, then retry with a shorter handoff."
+			: `Posthorse reset deferred: too little fresh context capacity for the requested handoff. The current context is unchanged; save fuller state in notes and retry with a shorter handoff. ${freshCapacityRemedy(host)}`;
 	return {
 		entries: [
 			...event.entries,
 			{
-				type: "compaction",
-				summary,
-				firstKeptEntryId: null,
-				details: posthorseDetails("explicit"),
+				type: "custom_message",
+				customType: RESET_DEFERRED_TYPE,
+				display: true,
+				content,
 			},
 		],
-		continue: true,
+		continue: event.continue,
 	};
 }
 /**
@@ -354,8 +345,7 @@ function completedTurn(event: TurnEndEvent, ctx: ExtensionContext): boolean {
 function fallbackTurnEligible(event: TurnEndEvent, ctx: ExtensionContext): boolean {
 	return (
 		completedTurn(event, ctx) &&
-		!(event.message.role === "assistant" && event.message.stopReason === "length") &&
-		!event.entries.some((entry) => entry.type === "compaction" || entry.type === "context_edit")
+		!(event.message.role === "assistant" && event.message.stopReason === "length")
 	);
 }
 type Preparation<Draft> =
@@ -374,14 +364,15 @@ export function automaticProviderSummary(
 				: undefined,
 	});
 }
-function thresholdFallback(
+
+function thresholdRecovery(
 	pi: ExtensionAPI,
 	event: TurnEndEvent,
 	ctx: ExtensionContext,
 	capacity: Pick<CommandResources, "toolTokens" | "notes"> & {
 		readonly host: PolicyContext;
 	},
-): { readonly draft: BoundaryResult; readonly remainingTokens: number } | undefined {
+): ReturnType<typeof automaticRecovery> {
 	if (!fallbackTurnEligible(event, ctx)) {
 		return undefined;
 	}
@@ -389,13 +380,12 @@ function thresholdFallback(
 	if (!reachedThreshold(host)) {
 		return undefined;
 	}
-	if (!freshWindowWithoutInput(event.context.contextEntries)) {
+	const projected = event.context.contextEntries;
+	if (!freshWindowWithoutInput(projected)) {
 		return undefined;
 	}
-	const projected = event.context.contextEntries;
-	let recovery: ReturnType<typeof automaticRecovery>;
 	try {
-		recovery = automaticRecovery(
+		const recovery = automaticRecovery(
 			sessionBranchMetadata(ctx.sessionManager),
 			projected,
 			{
@@ -410,37 +400,99 @@ function thresholdFallback(
 			},
 			ownerQuestionTool(pi),
 		);
+		return ctx.signal?.aborted === true ? undefined : recovery;
 	} catch (error) {
 		if (ctx.signal?.aborted !== true) {
 			reportAutomaticFailure(ctx, error);
 		}
 		return undefined;
 	}
-	if (recovery === undefined || ctx.signal?.aborted === true) {
-		return undefined;
+}
+
+/** The eager result and its steering estimate can only be prepared together. */
+class PreparedTurnCompaction {
+	readonly steeringBudget: PreparedSteeringBudget;
+	readonly #result: BoundaryResult;
+
+	private constructor(
+		event: TurnEndEvent,
+		kind: PreparedSteeringBudget["boundary"],
+		compaction: Extract<TurnEndEvent["entries"][number], { type: "compaction" }>,
+		roomBeforeHandoff: number,
+	) {
+		this.#result = {
+			entries: [...event.entries, compaction],
+			continue: kind === "explicit" || event.continue,
+		};
+		const handoffTokens = tokenEstimates.replay({
+			role: "compactionSummary",
+			summary: compaction.summary,
+		});
+		this.steeringBudget = preparedSteeringBudget(
+			kind,
+			roomBeforeHandoff - handoffTokens,
+			compaction.summary,
+			compaction.firstKeptEntryId,
+		);
 	}
-	// ponytail: turn_end drafts are eager. Later projection editors must replace/remove this draft;
-	// upgrade to a host post-boundary hook if recovery must include later handler edits.
-	const handoffTokens = tokenEstimates.replay({
-		role: "compactionSummary",
-		summary: recovery.handoff,
-	});
-	return {
-		remainingTokens: Math.max(0, Math.floor(recovery.roomBeforeHandoff - handoffTokens)),
-		draft: {
-			entries: [
-				...event.entries,
-				{
-					type: "compaction",
-					summary: recovery.handoff,
-					firstKeptEntryId: recovery.firstKeptEntryId ?? null,
-					details: compactionDetails("threshold", recovery.fileLists),
-					...providerSummaryField(recovery.providerSummary),
-				},
-			],
-			continue: event.continue,
-		},
-	};
+
+	static explicit(
+		event: TurnEndEvent,
+		summary: string,
+		host: PolicyContext,
+		toolTokens: number,
+	): PreparedTurnCompaction | undefined {
+		const { operational } = freshWindowTokens(host, toolTokens, {
+			pendingMessages: event.context.pendingMessages,
+		});
+		if (summary.length > freshPayloadLimit(operational)) {
+			return undefined;
+		}
+		return new PreparedTurnCompaction(
+			event,
+			"explicit",
+			{
+				type: "compaction",
+				summary,
+				firstKeptEntryId: null,
+				details: posthorseDetails("explicit"),
+			},
+			operational,
+		);
+	}
+
+	static threshold(
+		event: TurnEndEvent,
+		pi: ExtensionAPI,
+		ctx: ExtensionContext,
+		capacity: Parameters<typeof thresholdRecovery>[3],
+	): PreparedTurnCompaction | undefined {
+		const recovery = thresholdRecovery(pi, event, ctx, capacity);
+		if (recovery === undefined) {
+			return undefined;
+		}
+		// Later projection editors must replace or remove an eager draft if they change its evidence.
+		return new PreparedTurnCompaction(
+			event,
+			"threshold",
+			{
+				type: "compaction",
+				summary: recovery.handoff,
+				firstKeptEntryId: recovery.firstKeptEntryId ?? null,
+				details: compactionDetails("threshold", recovery.fileLists),
+				...providerSummaryField(recovery.providerSummary),
+			},
+			recovery.roomBeforeHandoff,
+		);
+	}
+
+	get result(): BoundaryResult {
+		return this.#result;
+	}
+
+	get kind(): PreparedSteeringBudget["boundary"] {
+		return this.steeringBudget.boundary;
+	}
 }
 type RolloverPreparation =
 	| Preparation<Parameters<typeof rolloverDraft>[2]>
@@ -632,63 +684,76 @@ export function registerRollover(
 		notes: resources.notes,
 	};
 	registerCompaction(pi, { ...capacity, projection: resources.projection });
+	function prepareTurnEnd(
+		event: TurnEndEvent,
+		ctx: ExtensionContext,
+	):
+		| PreparedTurnCompaction
+		| { readonly kind: "deferred"; readonly host: PolicyContext }
+		| undefined {
+		const aborted = event.outcome === "aborted" || ctx.signal?.aborted === true;
+		const { reset, terminates } = resetRequests.settle(event.toolResults, { aborted });
+		if (keepsContext(event, reset)) {
+			return;
+		}
+		const host = policy(ctx);
+		if (reset.kind === "reset") {
+			return (
+				PreparedTurnCompaction.explicit(event, reset.handoff, host, activeToolTokens()) ?? {
+					kind: "deferred",
+					host,
+				}
+			);
+		}
+		// Pi's usage belongs to the committed projection, not an earlier handler's replacement.
+		if (
+			aborted ||
+			event.entries.some(
+				(entry) => entry.type === "compaction" || entry.type === "context_edit",
+			)
+		) {
+			return;
+		}
+		const fallback = PreparedTurnCompaction.threshold(event, pi, ctx, { ...capacity, host });
+		if (fallback !== undefined) {
+			return fallback;
+		}
+		if (ctx.signal?.aborted === true) {
+			return;
+		}
+		const reminder = reminderDecision(event, ctx, host, { reminders, terminates });
+		if (reminder.kind === "send") {
+			pi.sendMessage(
+				{
+					customType: REMINDER_TYPE,
+					content: POSTHORSE_SOFT_REMINDER_TEXT,
+					display: true,
+					details: reminder.fingerprint,
+				},
+				{ deliverAs: "steer" },
+			);
+		}
+		return;
+	}
 	pi.on("turn_end", (event, ctx) => {
 		if (isToolOnlyHost(ctx)) {
 			return;
 		}
-		const aborted = event.outcome === "aborted" || ctx.signal?.aborted === true;
-		let remainingTokens: number | undefined;
+		let prepared: PreparedTurnCompaction | undefined;
 		try {
-			const { reset, terminates } = resetRequests.settle(event.toolResults, { aborted });
-			if (keepsContext(event, reset)) {
-				return;
+			const decision = prepareTurnEnd(event, ctx);
+			if (decision?.kind === "deferred") {
+				return deferredReset(event, decision.host);
 			}
-			const host = policy(ctx);
-			if (reset.kind === "reset") {
-				return explicitReset(
-					event,
-					reset.handoff,
-					freshPayloadChars(host, activeToolTokens(), {
-						pendingMessages: event.context.pendingMessages,
-					}),
-					host,
-				);
-			}
-			if (aborted) {
-				return;
-			}
-			const fallback = thresholdFallback(pi, event, ctx, { ...capacity, host });
-			if (fallback !== undefined) {
-				remainingTokens = fallback.remainingTokens;
-				return fallback.draft;
-			}
-			if (
-				ctx.signal?.aborted === true ||
-				event.entries.some((entry) => entry.type === "compaction")
-			) {
-				return;
-			}
-			const reminder = reminderDecision(event, ctx, host, { reminders, terminates });
-			if (reminder.kind === "send") {
-				pi.sendMessage(
-					{
-						customType: REMINDER_TYPE,
-						content: POSTHORSE_SOFT_REMINDER_TEXT,
-						display: true,
-						details: reminder.fingerprint,
-					},
-					{ deliverAs: "steer" },
-				);
-			}
-			return;
+			prepared = decision;
+			return prepared?.result;
 		} finally {
 			if (completedTurn(event, ctx)) {
 				emitSteeringBudget(
 					pi,
 					ctx,
-					remainingTokens === undefined
-						? { type: "turn_end" }
-						: { type: "turn_end", remainingTokens },
+					prepared?.steeringBudget ?? { type: "turn_end" },
+					event,
 				);
 			}
 		}

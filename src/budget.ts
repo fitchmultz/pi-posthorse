@@ -15,7 +15,7 @@ import {
 	type MessageLike,
 } from "./core-contracts.ts";
 import type { GuidanceUpdates, PolicyContext, PolicyReader } from "./contracts.ts";
-import { tokenEstimates } from "./host.ts";
+import { isToolOnlyHost, tokenEstimates } from "./host.ts";
 import { guidanceUpdateMessage, wrapGuidanceSection } from "./guidance-placement.ts";
 import { journalMedia, textOf } from "./message-text.ts";
 
@@ -47,7 +47,7 @@ export type Budget = {
 };
 /** A synchronous evaluation owns one snapshot; never carry it across an await. */
 export function policySnapshot(
-	ctx: ExtensionContext,
+	ctx: ExtensionContext & { readonly getContextModel?: () => PolicyContext["estimationModel"] },
 	getPolicy: PolicyReader,
 	livePolicy?: CompactionPolicy,
 	resolvers?: PolicySnapshotResolvers,
@@ -63,7 +63,8 @@ export function policySnapshot(
 	};
 	let tools: GuidanceTools | undefined;
 	const host: PolicyContext = {
-		estimationModel: ctx.model,
+		...(isToolOnlyHost(ctx) ? { toolHostOnly: true } : {}),
+		estimationModel: ctx.getContextModel === undefined ? ctx.model : ctx.getContextModel(),
 		getCompactionSettings: () => {
 			settings ??= { ...(livePolicy ?? getPolicy(ctx)) };
 			return settings;
@@ -556,13 +557,17 @@ export function freshWindowTokens(
 	};
 }
 /** Half the fresh capacity after prompt/tool/input overhead remains for continued work. */
+export function freshPayloadLimit(operational: number, cap = MAX_HANDOFF_CHARS): number {
+	return Math.min(cap, Math.max(0, Math.floor(operational / 2)) * 4);
+}
+
 export function freshPayloadChars(
 	ctx: PolicyContext,
 	toolTokens: number,
 	options: FreshOptions = {},
 ): number {
 	const { operational } = freshWindowTokens(ctx, toolTokens, options);
-	return Math.min(options.cap ?? MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
+	return freshPayloadLimit(operational, options.cap);
 }
 export function pageCapacity(ctx: PolicyContext, toolTokens: () => number): number {
 	const usage = ctx.getContextUsage();

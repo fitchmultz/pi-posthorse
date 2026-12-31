@@ -1,7 +1,6 @@
 import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
 import type {
 	Agent,
-	ContextEdit,
 	ConversationId,
 	Cursor,
 	EntryId,
@@ -28,7 +27,6 @@ import {
 } from "../peer-contract.ts";
 import { createDurableHistoryTool } from "./history.ts";
 import {
-	applyEntryContribution,
 	configuredDurableModels,
 	durableBudget,
 	durableToolStatus,
@@ -36,10 +34,12 @@ import {
 	effectiveProviderSummary,
 	forEstimate,
 	formatDurableToolReference,
+	hasToolDelta,
+	matchesModel,
 	pairToolResults,
-	rememberEdits,
 	resolveAgentCompaction,
 	resolveAgentModel,
+	usageEntryBaseline,
 	resolveContextWindow,
 	resolveDurableModels,
 	storedProviderSummary,
@@ -53,6 +53,7 @@ import { createBeforeCompactHook, isAbortError } from "./recovery.ts";
 import { hostSoftReminderConfigured, hostSoftReminderKey } from "./reminder.ts";
 import { createBeforeRequestHook } from "./request-hook.ts";
 import type {
+	ContextToolBudget,
 	DurableMessage,
 	PosthorseContext,
 	PosthorseDurableOptions,
@@ -60,6 +61,7 @@ import type {
 	PosthorseExtension,
 	PosthorseToolRegistration,
 } from "./types.ts";
+import { UsageAnchors } from "./usage-anchors.ts";
 
 const RESET_PARAMETERS = {
 	type: "object",
@@ -195,22 +197,13 @@ function createResetTool(
 type TokenEstimates = Pick<
 	PosthorseDurablePrimitives,
 	| "calculateContextTokens"
+	| "matchesContextModel"
 	| "estimateMessageTokens"
 	| "calculateReplayContextTokens"
 	| "estimateContentTokens"
+	| "contextToolBudget"
+	| "projectProviderSummary"
 >;
-
-function matchesModel(
-	message: Extract<Message, { role: "assistant" }>,
-	model: Model<Api>,
-): boolean {
-	const underlying: unknown = Reflect.get(model, "underlyingProvider");
-	return (
-		message.provider === (underlying ?? model.provider) &&
-		message.api === model.api &&
-		message.model === model.id
-	);
-}
 
 type AssistantBlock = Extract<Message, { role: "assistant" }>["content"][number];
 
@@ -243,6 +236,7 @@ function contentOnlyMessage(message: Message): Message {
 // that supply their own estimators use them without specifying a model.
 function usageEstimate(primitives: TokenEstimates, activeModel: Model<Api> | null | undefined) {
 	const model = activeModel ?? undefined;
+	const matchesReceipt = primitives.matchesContextModel ?? matchesModel;
 	const replay = primitives.calculateReplayContextTokens;
 	const options = model === undefined ? undefined : { model };
 	const contentOnly = activeModel === null && replay !== undefined;
@@ -261,16 +255,20 @@ function usageEstimate(primitives: TokenEstimates, activeModel: Model<Api> | nul
 		measure(this: void, message: DurableMessage): number {
 			return message.role === "assistant" &&
 				!contentOnly &&
-				(model === undefined || replay === undefined || matchesModel(message, model))
+				(model === undefined || matchesReceipt(message, model))
 				? primitives.calculateContextTokens(message.usage)
 				: 0;
 		},
 		total(projected: readonly DurableMessage[], measured = 0): number {
 			// A measured assistant may be the tool round that is asking for this
 			// estimate. Do not charge synthetic results for its still-running tools.
-			const messages = pairToolResults(projected, measured === 0, omittedCalls).map(
+			const paired = pairToolResults(projected, measured === 0, omittedCalls).map(
 				forEstimate,
 			);
+			const messages =
+				measured === 0 && model !== undefined
+					? (primitives.projectProviderSummary?.(model, paired) ?? paired)
+					: paired;
 			if (contentOnly) {
 				return messages.reduce(
 					(total, message) => total + contentEstimate(contentOnlyMessage(message)),
@@ -309,18 +307,109 @@ function assistantToolIds(messages: readonly DurableMessage[]): readonly string[
 	);
 }
 
-function measuredAnchor(
-	messages: readonly DurableMessage[],
-	measure: (message: DurableMessage) => number,
-) {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		const measured = message === undefined ? 0 : measure(message);
-		if (measured > 0) {
-			return { index, measured };
+type UsageAnchor = NonNullable<UsageAnchors["verified"]>;
+type UsageEntry = {
+	readonly id: EntryId;
+	readonly messages: readonly DurableMessage[];
+	readonly edited?: EntryRecord;
+	readonly baseline?: DurableMessage | null | false;
+};
+
+function hasUnmeasuredTools(tail: readonly UsageEntry[], anchor?: UsageAnchor): boolean {
+	const limit = anchor?.tailIndex ?? tail.length - 1;
+	for (let index = 0; index <= limit; index++) {
+		const item = tail[index];
+		const messages =
+			index === anchor?.tailIndex ? item?.messages.slice(anchor.index + 1) : item?.messages;
+		if (messages?.some(hasToolDelta) === true) {
+			return true;
 		}
 	}
-	return;
+	return false;
+}
+
+function leadWithContextBaseline(
+	messages: DurableMessage[],
+	tail: readonly UsageEntry[],
+	head: EntryId | undefined,
+): number {
+	const initial = messages.findIndex((message) => message.role === "system");
+	if (initial <= 0) {
+		return 0;
+	}
+	const baseline = tail.findLast(({ id, baseline: declared }) =>
+		head === undefined
+			? declared !== undefined
+			: id > head && declared !== undefined && declared !== false,
+	)?.baseline;
+	if (
+		messages[initial] !== baseline &&
+		!messages.slice(0, initial).every((message) => message.role === "user")
+	) {
+		return 0;
+	}
+	// Durable moves its first baseline before earlier input or retained history.
+	messages.unshift(...messages.splice(initial, 1));
+	return initial;
+}
+
+function usageEntry(
+	entry: EntryRecord,
+	{ messages, edited }: ReturnType<UsageAnchors["contribute"]>,
+	baseline: UsageEntry["baseline"],
+): UsageEntry {
+	return {
+		id: entry.id,
+		messages,
+		...(edited ? { edited: entry } : {}),
+		...(baseline === undefined ? {} : { baseline }),
+	};
+}
+
+function projectUsageEntries(
+	tail: readonly UsageEntry[],
+	lead: readonly DurableMessage[],
+	summary: ReturnType<typeof storedProviderSummary>,
+	usage: ReturnType<typeof usageEstimate>,
+	truncateAt: UsageAnchor | undefined,
+	offsets?: number[],
+): DurableMessage[] {
+	const messages = truncateAt === undefined ? [...lead] : [];
+	const end = truncateAt?.tailIndex ?? tail.length - 1;
+	for (let index = end; index >= 0; index--) {
+		const item = tail[index];
+		if (item === undefined) {
+			continue;
+		}
+		if (item.edited !== undefined) {
+			usage.recordEditedCalls(item.edited, item.messages);
+		}
+		if (offsets !== undefined) {
+			offsets[index] = messages.length;
+		}
+		messages.push(
+			...(index === truncateAt?.tailIndex
+				? item.messages.slice(truncateAt.index)
+				: item.messages),
+		);
+		if (summary !== undefined && item.id === summary.boundaryEntry) {
+			messages.push(summary.boundary);
+		}
+	}
+	return messages;
+}
+
+function toolBudgetReceiptIndex(
+	anchor: UsageAnchor,
+	offsets: readonly number[],
+	movedBaseline: number,
+): number | undefined {
+	const offset = offsets[anchor.tailIndex];
+	if (offset === undefined) {
+		return undefined;
+	}
+	const index = offset + anchor.index;
+	return index < movedBaseline ? index + 1 : index;
 }
 
 /** Match Durable's compaction estimate: only usage measured after the latest head
@@ -331,64 +420,103 @@ export async function activeContextUsage(
 	primitives: TokenEstimates,
 	model?: Model<Api> | null,
 ): Promise<number> {
-	const edits = new Map<EntryId, ContextEdit>();
+	const anchors = new UsageAnchors();
 	const usage = usageEstimate(primitives, model);
-	const tail: { readonly id: EntryId; readonly messages: readonly DurableMessage[] }[] = [];
+	const toolBudget = model ? primitives.contextToolBudget?.(model) : undefined;
+	const tail: UsageEntry[] = [];
+	let chosen: UsageAnchor | undefined;
 	let head: EntryRecord | undefined;
 	let lead: readonly DurableMessage[] = [];
 	let summary: ReturnType<typeof storedProviderSummary>;
-	function total(): number {
-		const boundaryEntry = summary?.boundaryEntry;
-		const projected = [...lead];
-		if (summary !== undefined && boundaryEntry === head?.id) {
-			projected.push(summary.boundary);
+
+	function total(anchor: UsageAnchor | undefined, projectTools?: ContextToolBudget): number {
+		if (projectTools === undefined) {
+			return usage.total(
+				projectUsageEntries(tail, lead, summary, usage, anchor),
+				anchor?.measured,
+			);
 		}
-		for (const { id, messages } of tail.toReversed()) {
-			projected.push(...messages);
-			if (summary !== undefined && id === boundaryEntry) {
-				projected.push(summary.boundary);
+		const offsets: number[] = [];
+		const messages = projectUsageEntries(tail, lead, summary, usage, undefined, offsets);
+		const movedBaseline = leadWithContextBaseline(messages, tail, head?.id);
+		const latest =
+			anchor === undefined
+				? undefined
+				: toolBudgetReceiptIndex(anchor, offsets, movedBaseline);
+		let earlier: Set<number> | undefined;
+		const projected = projectTools(messages, latest, (index) => {
+			if (earlier === undefined) {
+				earlier = new Set();
+				for (const candidate of anchors.compatible()) {
+					const receipt = toolBudgetReceiptIndex(candidate, offsets, movedBaseline);
+					if (receipt !== undefined) {
+						earlier.add(receipt);
+					}
+				}
 			}
+			return earlier.has(index);
+		});
+		if (projected.receiptIndex === undefined) {
+			return usage.total(projected.messages);
 		}
-		return usage.total(projected);
+		const receipt = projected.messages[projected.receiptIndex];
+		const measured = receipt === undefined ? 0 : usage.measure(receipt);
+		return usage.total(projected.messages.slice(projected.receiptIndex), measured);
+	}
+	function finishWindow(): number {
+		const anchor = chosen ?? anchors.atWindowStart();
+		return total(
+			anchor,
+			toolBudget &&
+				(chosen !== undefined ||
+					(anchor === undefined && lead.some(hasToolDelta)) ||
+					hasUnmeasuredTools(tail, anchor))
+				? toolBudget
+				: undefined,
+		);
+	}
+	function include(entry: EntryRecord): void {
+		anchors.remember(entry);
+		if (entry.head === undefined) {
+			const contribution = anchors.contribute(entry);
+			if (head === undefined) {
+				anchors.consider(entry, contribution, tail.length, usage.measure);
+			}
+			const baseline =
+				toolBudget === undefined
+					? undefined
+					: usageEntryBaseline(entry, head !== undefined);
+			tail.push(usageEntry(entry, contribution, baseline));
+		} else if (head === undefined) {
+			head = entry;
+			anchors.boundWindow(entry.head);
+			summary = storedProviderSummary(entry);
+			lead = anchors.contribute(entry, summary?.messages).messages;
+			if (summary !== undefined && summary.boundaryEntry === entry.id) {
+				lead = [...lead, summary.boundary];
+			}
+		} else {
+			anchors.discard(entry.id);
+		}
 	}
 	let cursor: Cursor | undefined;
 	do {
 		const page = await tx.scanEntries({ conversationId, order: "descending" }, 256, cursor);
 		for (const entry of page.items) {
 			if (head?.head !== undefined && entry.id < head.head) {
-				return total();
+				return finishWindow();
 			}
-			rememberEdits(entry, edits);
-			const edit = edits.get(entry.id);
-			edits.delete(entry.id);
-			if (entry.head !== undefined) {
-				if (head !== undefined) {
-					continue;
+			include(entry);
+			if (chosen === undefined) {
+				chosen = anchors.verified;
+				if (chosen !== undefined && (!toolBudget || !hasUnmeasuredTools(tail, chosen))) {
+					return total(chosen);
 				}
-				head = entry;
-				summary = storedProviderSummary(entry);
-				lead = summary?.messages ?? applyEntryContribution(entry, edit);
-				continue;
 			}
-			const messages = applyEntryContribution(entry, edit);
-			if (edit !== undefined) {
-				usage.recordEditedCalls(entry, messages);
-			}
-			const anchor = head === undefined ? measuredAnchor(messages, usage.measure) : undefined;
-			if (anchor !== undefined) {
-				return usage.total(
-					[
-						...messages.slice(anchor.index),
-						...tail.toReversed().flatMap((item) => item.messages),
-					],
-					anchor.measured,
-				);
-			}
-			tail.push({ id: entry.id, messages });
 		}
 		cursor = page.next;
 	} while (cursor !== undefined);
-	return total();
+	return finishWindow();
 }
 
 function capacityModeLines(budget: DurableBudget, used: number | undefined): readonly string[] {

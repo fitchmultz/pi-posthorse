@@ -4,6 +4,7 @@
  * Pi owns persisted context boundaries. Posthorse owns recent-tail retention, reminder and
  * rollover policy, bounded recovery, durable notes, and history retrieval.
  */
+import { isDeepStrictEqual } from "node:util";
 import {
 	SettingsManager,
 	estimateTokens,
@@ -41,11 +42,23 @@ import { endsBeforeJournalAssistant, isTruncatedContext } from "./src/reminders.
 import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
 import { emitSteeringBudget } from "./src/steering-budget.ts";
 
-type RegisteredToolEntry = ToolInfo & Pick<Tool, "description" | "parameters">;
+type RegisteredToolEntry = ToolInfo &
+	Pick<Tool, "description" | "parameters"> & { readonly outputSchema?: unknown };
 
-function registeredToolMap(pi: ExtensionAPI): ReadonlyMap<string, RegisteredToolEntry> {
+type ToolPricingAPI = ExtensionAPI & {
+	readonly getModelToolDeclarations?: () => Tool[];
+	readonly getToolRegistryVersion?: () => number;
+};
+
+function registeredToolMap(
+	pi: ExtensionAPI,
+	active: ReadonlySet<string>,
+): ReadonlyMap<string, RegisteredToolEntry> {
 	const byName = new Map<string, RegisteredToolEntry>();
 	for (const tool of pi.getAllTools()) {
+		if (!active.has(tool.name)) {
+			continue;
+		}
 		const entry: RegisteredToolEntry = tool;
 		const existing = byName.get(entry.name);
 		if (
@@ -60,7 +73,7 @@ function registeredToolMap(pi: ExtensionAPI): ReadonlyMap<string, RegisteredTool
 }
 
 function codemodeModelTools(
-	pi: ExtensionAPI,
+	registered: ReadonlyMap<string, RegisteredToolEntry>,
 	tools: Tool[],
 	hiddenAtRunStart: readonly string[],
 	hasCodemodeSection: boolean,
@@ -77,7 +90,6 @@ function codemodeModelTools(
 	if (preparedCodemode === undefined) {
 		return hidden === undefined ? tools : tools.filter((tool) => !hidden.has(tool.name));
 	}
-	const registered = registeredToolMap(pi);
 	const registeredCodemode = registered.get("codemode");
 	const hidesUnannotatedDirect =
 		registeredCodemode !== undefined &&
@@ -123,34 +135,117 @@ function declarationTokens(toolsAdded: Tool[]): number {
 		? 0
 		: estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
 }
-type PreparedToolCost = { readonly activeTools: string; readonly tokens: number };
-function activeToolsSignature(active: readonly string[]): string {
-	return active.join("\0");
+type RunRegistry = {
+	readonly active: readonly string[];
+	readonly version: number | undefined;
+	readonly registered: ReadonlyMap<string, RegisteredToolEntry>;
+};
+type PreparedTools = {
+	readonly registry: RunRegistry;
+	readonly visible: Tool[];
+	tokens?: number;
+};
+function sameActiveTools(registry: RunRegistry, active: readonly string[]): boolean {
+	return (
+		registry.active.length === active.length &&
+		registry.active.every((name, index) => name === active[index])
+	);
 }
-function activeToolTokens(pi: ExtensionAPI, prepared: PreparedToolCost | undefined): number {
+function activeRegistry(
+	pi: ExtensionAPI,
+	active: readonly string[],
+	previous: RunRegistry | undefined,
+	version = previous?.version,
+): RunRegistry {
+	if (
+		previous !== undefined &&
+		previous.version === version &&
+		sameActiveTools(previous, active)
+	) {
+		return previous;
+	}
+	return { active, version, registered: registeredToolMap(pi, new Set(active)) };
+}
+function activeToolTokens(pi: ToolPricingAPI, prepared: PreparedTools | undefined): number {
+	const declarations = pi.getModelToolDeclarations?.();
+	if (declarations !== undefined) {
+		return declarationTokens(declarations);
+	}
 	const activeList = pi.getActiveTools();
-	const active = new Set(activeList);
+	const version = prepared?.registry.version;
 	if (
 		prepared !== undefined &&
-		active.has("codemode") &&
-		prepared.activeTools === activeToolsSignature(activeList)
+		version !== undefined &&
+		version === pi.getToolRegistryVersion?.() &&
+		sameActiveTools(prepared.registry, activeList)
 	) {
+		prepared.tokens ??= declarationTokens(prepared.visible);
 		return prepared.tokens;
 	}
-	const registered = registeredToolMap(pi);
+	return declarationTokens(liveDeclarations(pi, activeList, prepared));
+}
+
+function liveDescription(
+	current: RegisteredToolEntry,
+	original: RegisteredToolEntry | undefined,
+	prepared: Tool,
+): string {
+	if (original === undefined || !isDeepStrictEqual(current.outputSchema, original.outputSchema)) {
+		return current.description;
+	}
+	if (current.description === original.description) {
+		return prepared.description;
+	}
+	// Codemode appends the script's return type to the registered description. A change
+	// to the description alone doesn't change that output type.
+	const base = original.description.trim();
+	return prepared.description.startsWith(`${base}\n\nCodemode`)
+		? current.description.trim() + prepared.description.slice(base.length)
+		: current.description;
+}
+
+// Official Pi has no registry generation. Reconcile by name so enabling one tool doesn't
+// unhide other declarations or discard their prepared codemode annotations.
+function liveDeclarations(
+	pi: ExtensionAPI,
+	activeList: readonly string[],
+	prepared: PreparedTools | undefined,
+): Tool[] {
+	const active = new Set(activeList);
+	const live = registeredToolMap(pi, active);
 	const toolsAdded: Tool[] = [];
-	for (const name of active) {
-		const tool = registered.get(name);
-		if (tool !== undefined) {
-			toolsAdded.push({
-				name: tool.name,
-				description: tool.description,
-				parameters: tool.parameters,
-			});
+	if (prepared !== undefined && active.has("codemode")) {
+		const unchanged = sameActiveTools(prepared.registry, activeList);
+		for (const tool of prepared.visible) {
+			if (!unchanged && !active.has(tool.name)) {
+				continue;
+			}
+			const current = live.get(tool.name);
+			if (current === undefined) {
+				toolsAdded.push(tool);
+			} else {
+				const original = prepared.registry.registered.get(tool.name);
+				const description = liveDescription(current, original, tool);
+				toolsAdded.push({ ...tool, description, parameters: current.parameters });
+			}
+		}
+		for (const name of prepared.registry.active) {
+			active.delete(name);
 		}
 	}
-	return declarationTokens(toolsAdded);
+	for (const name of active) {
+		const tool = live.get(name);
+		if (tool !== undefined) {
+			toolsAdded.push({ name, description: tool.description, parameters: tool.parameters });
+		}
+	}
+	return toolsAdded;
 }
+function hasCodemodePrompt(options: BeforeAgentStartEvent["systemPromptOptions"] | undefined) {
+	const sections: unknown = options === undefined ? undefined : Reflect.get(options, "sections");
+	return isRecord(sections) && sections["codemode"] !== undefined;
+}
+
 function liveCapabilities(ctx: ExtensionContext, projection: ProjectionCache) {
 	const toolHostOnly = isToolOnlyHost(ctx);
 	const summary = toolHostOnly
@@ -240,7 +335,7 @@ function registerCapabilities(
 export function createPosthorse(
 	getPolicy?: PolicyReader,
 ): ((pi: ExtensionAPI) => void) & { readonly supportsLiveSteering: true } {
-	const posthorse = (pi: ExtensionAPI) => {
+	const posthorse = (pi: ToolPricingAPI) => {
 		const readPolicy: PolicyReader = getPolicy ?? createCompactionPolicyReader(pi);
 		const guidance = createWindowGuidance(pi);
 		const projection = createProjectionCache();
@@ -249,16 +344,28 @@ export function createPosthorse(
 				guidance: (target, host) => guidance.resolve(target, host),
 				guidanceTools: () => activeGuidanceTools(pi),
 			});
-		let prepared: PreparedToolCost | undefined;
+		let prepared: PreparedTools | undefined;
+		let registry: RunRegistry | undefined;
 		let promptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 		let settled = false;
 		pi.on("before_agent_start", (event) => {
+			if (pi.getModelToolDeclarations !== undefined) {
+				return;
+			}
 			promptOptions = event.systemPromptOptions;
+			// Context handlers can register tools after Pi prepared the request. Only a
+			// generation spanning preparation and the budget read certifies its cost.
+			const active = pi.getActiveTools();
+			const version = pi.getToolRegistryVersion?.();
+			registry = active.includes("codemode")
+				? activeRegistry(pi, active, version === undefined ? undefined : registry, version)
+				: undefined;
 			settled = false;
 		});
 		onReadOnlyContext(pi, (event, ctx) => {
 			const { messages } = event;
 			if (
+				pi.getModelToolDeclarations !== undefined ||
 				settled ||
 				isToolOnlyHost(ctx) ||
 				isTruncatedContext(event) ||
@@ -274,9 +381,7 @@ export function createPosthorse(
 			}
 			const tools = getCurrentTools(messages);
 			const hidden = promptOptions?.hiddenTools ?? [];
-			const sections: unknown =
-				promptOptions === undefined ? undefined : Reflect.get(promptOptions, "sections");
-			const hasCodemodeSection = isRecord(sections) && sections["codemode"] !== undefined;
+			const hasCodemodeSection = hasCodemodePrompt(promptOptions);
 			if (hasCodemodeSection) {
 				const declared = new Set(tools.map((tool) => tool.name));
 				if (active.some((name) => !declared.has(name) && !hidden.includes(name))) {
@@ -292,11 +397,10 @@ export function createPosthorse(
 					return;
 				}
 			}
+			registry = activeRegistry(pi, active, registry);
 			prepared = {
-				activeTools: activeToolsSignature(active),
-				tokens: declarationTokens(
-					codemodeModelTools(pi, tools, hidden, hasCodemodeSection),
-				),
+				registry,
+				visible: codemodeModelTools(registry.registered, tools, hidden, hasCodemodeSection),
 			};
 		});
 		const toolTokens = () => activeToolTokens(pi, prepared);
@@ -317,6 +421,7 @@ export function createPosthorse(
 		};
 		const resetPrepared = () => {
 			prepared = undefined;
+			registry = undefined;
 			promptOptions = undefined;
 			settled = false;
 		};

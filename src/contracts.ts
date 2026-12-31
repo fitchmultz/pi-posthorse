@@ -8,6 +8,7 @@ export type GuidanceUpdates = {
 };
 
 export type PolicyContext = {
+	readonly toolHostOnly?: true;
 	readonly estimationModel?: ExtensionContext["model"];
 	readonly getCompactionSettings: () => CompactionPolicy;
 	readonly getContextUsage: () => ContextUsage | undefined;

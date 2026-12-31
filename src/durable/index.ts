@@ -1,8 +1,10 @@
+import * as piModels from "@earendil-works/pi-ai/models";
 import {
 	calculateContextTokens,
 	estimateMessageTokens,
 } from "@earendil-works/pi-ai/utils/estimate";
 import * as modelOperations from "@earendil-works/pi-ai/utils/model-operations";
+import * as transcript from "@earendil-works/pi-ai/utils/transcript";
 import * as piDurable from "@earendil-works/pi-durable";
 import {
 	AgentDoc,
@@ -21,13 +23,20 @@ import {
 } from "@earendil-works/pi-durable";
 import { createPosthorseDurableExtensionWithPrimitives } from "./core.ts";
 import { hostContextPrimitives } from "./host.ts";
+import { hostSummaryEstimate } from "./provider-summary-estimate.ts";
 import type {
 	PosthorseDurableOptions,
 	PosthorseDurablePrimitives,
 	PosthorseExtension,
 } from "./types.ts";
+import { hostUsageMatcher } from "./usage-anchors.ts";
 
-const contextPrimitives = hostContextPrimitives(piDurable, estimateMessageTokens);
+const contextPrimitives = hostContextPrimitives(
+	piDurable,
+	estimateMessageTokens,
+	transcript,
+	piModels,
+);
 const modelPrimitives = hostContextPrimitives(modelOperations, estimateMessageTokens);
 const providerSummaryScope =
 	contextPrimitives.providerSummaryScope ?? modelPrimitives.providerSummaryScope;
@@ -35,6 +44,12 @@ const providerSummaryScope =
 const DURABLE_PRIMITIVES: PosthorseDurablePrimitives = {
 	calculateContextTokens,
 	...contextPrimitives,
+	...hostUsageMatcher(piDurable),
+	...hostSummaryEstimate(
+		piDurable,
+		transcript.normalizeContext,
+		providerSummaryScope !== undefined,
+	),
 	defineExtension,
 	defineTool,
 	section,

@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type {
 	Api,
+	AssistantMessage,
 	Message,
 	Model,
 	Models,
@@ -60,6 +61,12 @@ export type DurableMessage =
 	| (Omit<UserMessage, "content"> & { content: string | DurableContent[] })
 	| (Omit<ToolResultMessage, "content"> & { content: DurableContent[] });
 
+export type ContextToolBudget = (
+	messages: readonly DurableMessage[],
+	receiptIndex: number | undefined,
+	isEarlierReceipt: (index: number) => boolean,
+) => { readonly messages: readonly DurableMessage[]; readonly receiptIndex: number | undefined };
+
 /** Durable tool registration extended with Roam's optional `direct` placement marker. */
 export type PosthorseToolRegistration<
 	TParameters extends object = object,
@@ -75,12 +82,18 @@ export type PosthorseToolRegistration<
  */
 export interface PosthorseDurablePrimitives {
 	readonly calculateContextTokens: typeof calculateContextTokens;
+	readonly matchesContextModel?: (message: AssistantMessage, model: Model<Api>) => boolean;
 	readonly estimateMessageTokens: (message: Message, model?: Model<Api>) => number;
 	readonly estimateContentTokens?: (message: Message, model?: Model<Api>) => number;
 	readonly calculateReplayContextTokens?: (
 		messages: readonly Message[],
 		options?: { readonly provider?: string; readonly model?: Model<Api> },
 	) => number;
+	readonly contextToolBudget?: (model: Model<Api>) => ContextToolBudget | undefined;
+	readonly projectProviderSummary?: (
+		model: Model<Api>,
+		messages: readonly Message[],
+	) => readonly Message[];
 	readonly defineExtension: typeof defineExtension;
 	readonly defineTool: typeof defineTool;
 	readonly section: typeof section;

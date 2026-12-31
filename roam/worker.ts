@@ -27,8 +27,10 @@ import { ESTIMATED_IMAGE_CHARS, isRecord, unknownArray } from "../src/core-contr
 import { createPosthorseDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { hostContextPrimitives, supportsAutoProviderSummary } from "../src/durable/host.ts";
 import { createDurableNoteDocs } from "../src/durable/notes.ts";
+import { hostSummaryEstimate } from "../src/durable/provider-summary-estimate.ts";
 import { buildFreshContextHandoff } from "../src/durable/recovery.ts";
 import { createPosthorseSoftReminder } from "../src/durable/reminder.ts";
+import { hostUsageMatcher } from "../src/durable/usage-anchors.ts";
 import type {
 	ManualRolloverClaim,
 	NoteBodyState,
@@ -543,7 +545,9 @@ export function createRoamPosthorse(worker: typeof piRoamWorker): {
 	const primitives = {
 		calculateContextTokens,
 		// On Fitch Pi the worker also exposes the model-aware content and replay estimators.
-		...hostContextPrimitives(worker, estimateMessageTokens),
+		...hostContextPrimitives(worker, estimateMessageTokens, worker),
+		...hostUsageMatcher(worker),
+		...hostSummaryEstimate(worker, worker.normalizeContext),
 		defineExtension: worker.defineExtension,
 		defineTool: worker.defineTool,
 		section: worker.section,

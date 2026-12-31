@@ -1,4 +1,11 @@
-import type { Api, Message, Model, Models, SystemMessage } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, Models, SystemMessage, Tool } from "@earendil-works/pi-ai";
+import type {
+	getCurrentTools as getTranscriptTools,
+	normalizeContext as normalizeToolContext,
+	resolveTranscript as resolveSystemPlacement,
+	resolveTranscriptTools as resolveToolPlacement,
+	TranscriptToolSupport,
+} from "@earendil-works/pi-ai/utils/transcript";
 import type {
 	Agent,
 	ContextEdit,
@@ -14,6 +21,7 @@ import {
 	isRecord,
 	unknownArray,
 } from "../core-contracts.ts";
+import { fastJsonEqual } from "../json-equality.ts";
 import type {
 	NegotiatedPosthorseComposition,
 	PosthorsePeerCapabilitiesV1,
@@ -21,6 +29,7 @@ import type {
 import type {
 	CompactionFallback,
 	CompactionProviderSummary,
+	ContextToolBudget,
 	DeferredPayload,
 	DurableMessage,
 	PosthorseDurableOptions,
@@ -28,6 +37,18 @@ import type {
 } from "./types.ts";
 
 const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
+
+export function matchesModel(
+	identity: { readonly provider: string; readonly api: string; readonly model: string },
+	model: Model<Api>,
+): boolean {
+	const underlying: unknown = Reflect.get(model, "underlyingProvider");
+	return (
+		identity.provider === (underlying ?? model.provider) &&
+		identity.api === model.api &&
+		identity.model === model.id
+	);
+}
 
 export function rememberEdits(entry: EntryRecord, edits: Map<EntryId, ContextEdit>): void {
 	for (const edit of entry.edits?.toReversed() ?? []) {
@@ -65,6 +86,31 @@ function earliestToolResults(
 		}
 	}
 	return results;
+}
+
+/** A result-only contribution replays the first result per call, in the
+ * assistant's call order rather than in the contribution's own order. */
+export function sameContextContribution(
+	left: readonly DurableMessage[],
+	right: readonly DurableMessage[],
+): boolean {
+	if (fastJsonEqual(left, right, "structural")) {
+		return true;
+	}
+	if (
+		left.some((message) => message.role !== "toolResult") ||
+		right.some((message) => message.role !== "toolResult")
+	) {
+		return false;
+	}
+	const before = earliestToolResults(left, 0);
+	const after = earliestToolResults(right, 0);
+	return (
+		before.size === after.size &&
+		before
+			.entries()
+			.every(([callId, result]) => fastJsonEqual(result, after.get(callId), "structural"))
+	);
 }
 
 /** Project Durable's tool exchanges; compacted recovery records omit synthetic missing results. */
@@ -492,15 +538,319 @@ function isSummaryScopeProbe(
 	return typeof value === "function";
 }
 
+function isToolBudgetProjector(value: unknown): value is (
+	messages: readonly DurableMessage[],
+	model: Model<Api>,
+	options: {
+		readonly receiptIndex?: number;
+		readonly isEarlierReceipt: (index: number) => boolean;
+	},
+) => ReturnType<ContextToolBudget> {
+	return typeof value === "function";
+}
+
+function isContextToolSupportProbe(
+	value: unknown,
+): value is (model: Model<Api>) => TranscriptToolSupport | undefined {
+	return typeof value === "function";
+}
+
+function legacyToolSupport(model: Model<Api>): TranscriptToolSupport | undefined {
+	const compat: unknown = model.compat;
+	const flags = isRecord(compat) ? compat : {};
+	const mid = flags["supportsMidConvoSystemMessages"] === true;
+	switch (model.api) {
+		case "mistral-conversations":
+		case "bedrock-converse-stream":
+		case "google-generative-ai":
+		case "google-vertex":
+		case "google-interactions":
+			return "none";
+		case "anthropic-messages":
+			return mid && flags["supportsMidConvoToolChanges"] === true ? "changes" : "none";
+		case "openai-completions":
+			return mid && flags["supportsMidConvoToolAdditions"] === true ? "additions" : "none";
+		case "openai-responses":
+		case "azure-openai-responses":
+		case "openai-codex-responses":
+			if (mid && flags["supportsAdditionalTools"] === true) {
+				return "changes";
+			}
+			return mid && flags["supportsToolSearch"] === true ? "additions" : "none";
+		case "pi-messages":
+		default:
+			return undefined;
+	}
+}
+
+type LegacyTranscriptTools = {
+	readonly getCurrentTools: typeof getTranscriptTools;
+	readonly normalizeContext: typeof normalizeToolContext;
+	readonly resolveTranscript: typeof resolveSystemPlacement;
+	readonly resolveTranscriptTools: typeof resolveToolPlacement;
+};
+
+function keepsNativeAnthropicTools(
+	messages: readonly DurableMessage[],
+	{ normalizeContext, resolveTranscript }: LegacyTranscriptTools,
+): boolean {
+	const first = messages[0];
+	if (first?.role !== "system") {
+		return false;
+	}
+	if ((first.toolsAdded?.length ?? 0) > 0) {
+		return true;
+	}
+	const leading = [];
+	for (const message of messages) {
+		if (message.role !== "system") {
+			break;
+		}
+		leading.push(message);
+	}
+	const normalized = resolveTranscript(normalizeContext({ messages: leading }), true).messages[0];
+	return normalized?.role === "system" && (normalized.toolsAdded?.length ?? 0) > 0;
+}
+
+function matchesAdditionPrefix(
+	messages: readonly DurableMessage[],
+	receipt: number,
+	current: ReturnType<typeof resolveToolPlacement>,
+	resolve: typeof resolveToolPlacement,
+): boolean {
+	const previous = resolve(messages.slice(0, receipt), "additions");
+	if (!fastJsonEqual(previous.requestTools, current.requestTools, "structural")) {
+		return false;
+	}
+	if (previous.foldedSystemMessages >= current.foldedSystemMessages) {
+		return true;
+	}
+	let ordinal = 0;
+	for (let index = 0; index < receipt && ordinal < current.foldedSystemMessages; index++) {
+		const message = messages[index];
+		if (
+			message?.role === "system" &&
+			++ordinal > previous.foldedSystemMessages &&
+			hasToolDelta(message)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function compatibleLegacyReceipt(
+	messages: readonly DurableMessage[],
+	receiptIndex: number,
+	isEarlierReceipt: (index: number) => boolean,
+	transcript: LegacyTranscriptTools,
+	placement: ReturnType<typeof resolveToolPlacement>,
+	mode: "none" | "additions",
+): number | undefined {
+	const { getCurrentTools, resolveTranscriptTools } = transcript;
+	if (
+		mode === "additions" &&
+		matchesAdditionPrefix(messages, receiptIndex, placement, resolveTranscriptTools)
+	) {
+		return receiptIndex;
+	}
+	const candidate = matchingCatalogReceipt(
+		messages,
+		receiptIndex,
+		(index) => (index === receiptIndex ? mode === "none" : isEarlierReceipt(index)),
+		getCurrentTools,
+		placement.requestTools,
+	);
+	if (
+		candidate !== undefined &&
+		(mode === "none" ||
+			matchesAdditionPrefix(messages, candidate, placement, resolveTranscriptTools))
+	) {
+		return candidate;
+	}
+	return undefined;
+}
+
+export function messageProviderSummary(
+	lead: DurableMessage | undefined,
+): SummaryPayload | undefined {
+	const summary: unknown = lead?.role === "system" && Reflect.get(lead, "providerSummary");
+	const mode = isRecord(summary) && summary["scope"] === "window" ? "window" : "prefix";
+	return isSummaryPayload(summary, mode) ? summary : undefined;
+}
+
+function legacyCatalogBudget(
+	transcript: LegacyTranscriptTools,
+	support: TranscriptToolSupport,
+	model: Model<Api>,
+): ContextToolBudget {
+	return (messages, receiptIndex, isEarlierReceipt) => {
+		const summary = messageProviderSummary(messages[0]);
+		if (summary !== undefined && matchesModel(summary, model)) {
+			return { messages, receiptIndex };
+		}
+		if (support === "changes" && keepsNativeAnthropicTools(messages, transcript)) {
+			return { messages, receiptIndex };
+		}
+		const mode = support === "additions" ? support : "none";
+		const placement = transcript.resolveTranscriptTools(messages, mode);
+		const compatible =
+			receiptIndex === undefined
+				? undefined
+				: compatibleLegacyReceipt(
+						messages,
+						receiptIndex,
+						isEarlierReceipt,
+						transcript,
+						placement,
+						mode,
+					);
+		return {
+			messages: projectLegacyTools(messages, placement, compatible),
+			receiptIndex: compatible === undefined ? undefined : 0,
+		};
+	};
+}
+
+function projectLegacyTools(
+	messages: readonly DurableMessage[],
+	{ requestTools, foldedSystemMessages }: ReturnType<typeof resolveToolPlacement>,
+	compatible: number | undefined,
+): DurableMessage[] {
+	// Keep declarations sent inline. A compatible receipt already includes
+	// the top-level catalog and every declaration in its measured prefix.
+	const projected: DurableMessage[] = [];
+	let ordinal = 0;
+	for (const [index, message] of messages.entries()) {
+		const folded = message.role === "system" && ++ordinal <= foldedSystemMessages;
+		if (compatible !== undefined && index < compatible) {
+			continue;
+		}
+		if (message.role !== "system" || !folded) {
+			projected.push(message);
+		} else {
+			const { toolsAdded: _added, toolsRemoved: _removed, ...withoutTools } = message;
+			projected.push(
+				compatible === undefined && ordinal === 1 && requestTools.length > 0
+					? { ...withoutTools, toolsAdded: requestTools }
+					: withoutTools,
+			);
+		}
+	}
+	return projected;
+}
+
+function matchingCatalogReceipt(
+	messages: readonly DurableMessage[],
+	newest: number,
+	isEligible: (index: number) => boolean,
+	getCurrentTools: typeof getTranscriptTools,
+	current: readonly Tool[],
+): number | undefined {
+	let tools: Tool[] = [];
+	let matches: boolean | undefined;
+	let compatible: number | undefined;
+	for (let index = 0; index <= newest; index++) {
+		const message = messages[index];
+		if (message === undefined) {
+			break;
+		}
+		if (hasToolDelta(message)) {
+			const snapshot = { role: "system", toolsAdded: tools };
+			tools = getCurrentTools([snapshot, message]);
+			matches = undefined;
+		} else if (isEligible(index)) {
+			matches ??= fastJsonEqual(tools, current, "structural");
+			if (matches) {
+				compatible = index;
+			}
+		}
+	}
+	return compatible;
+}
+
+export function hasToolDelta(message: DurableMessage): boolean {
+	return (
+		message.role === "system" &&
+		((message.toolsAdded?.length ?? 0) > 0 || (message.toolsRemoved?.length ?? 0) > 0)
+	);
+}
+
+export function usageEntryBaseline(
+	entry: EntryRecord,
+	hasHead: boolean,
+): SystemMessage | null | false | undefined {
+	const isSystem = (message: DurableMessage): message is SystemMessage =>
+		message.role === "system";
+	if (entry.kind === "pi.system") {
+		return entry.model?.find(isSystem) ?? null;
+	}
+	// Without a head, Durable's baseline scan stops even at raw system
+	// messages a later edit removed.
+	if (
+		!hasHead &&
+		(entry.model?.some(isSystem) === true ||
+			entry.edits?.some(
+				(edit) => edit.action === "replace" && edit.messages.some(isSystem),
+			) === true)
+	) {
+		return false;
+	}
+	return undefined;
+}
+
+function contextToolBudget(
+	host: object,
+	transcript: LegacyTranscriptTools | undefined,
+	modelCapabilities: object,
+): NonNullable<PosthorseDurablePrimitives["contextToolBudget"]> {
+	const contextSupport: unknown = Reflect.get(host, "getContextToolSupport");
+	const project: unknown = Reflect.get(host, "projectToolBudget");
+	if (!isContextToolSupportProbe(contextSupport) || !isToolBudgetProjector(project)) {
+		const inline: unknown = Reflect.get(modelCapabilities, "getMidConvoToolSupport");
+		return (model) => {
+			const fallback = legacyToolSupport(model);
+			if (transcript === undefined || fallback === undefined) {
+				return;
+			}
+			const support = isContextToolSupportProbe(inline)
+				? (inline(model) ?? fallback)
+				: fallback;
+			if (support === "changes" && model.api !== "anthropic-messages") {
+				return;
+			}
+			// Responses adapters collapse system updates before tool search without mid-conversation instructions.
+			return legacyCatalogBudget(
+				transcript,
+				support === "changes" ? support : fallback,
+				model,
+			);
+		};
+	}
+	return (model) => {
+		if (contextSupport(model) === undefined) {
+			return;
+		}
+		return (messages, receiptIndex, isEarlierReceipt) =>
+			project(messages, model, {
+				...(receiptIndex === undefined ? {} : { receiptIndex }),
+				isEarlierReceipt,
+			});
+	};
+}
+
 /** Durable and Roam name the replay estimator like pi-ai's unrelated Usage calculator. */
 export function hostContextPrimitives(
 	host: object,
 	fallback: PosthorseDurablePrimitives["estimateMessageTokens"],
+	transcript?: LegacyTranscriptTools,
+	modelCapabilities: object = host,
 ): Pick<
 	PosthorseDurablePrimitives,
 	| "estimateMessageTokens"
 	| "estimateContentTokens"
 	| "calculateReplayContextTokens"
+	| "contextToolBudget"
 	| "providerSummaryScope"
 	| "supportsAutoProviderSummary"
 > {
@@ -510,6 +860,7 @@ export function hostContextPrimitives(
 	const scope: unknown = Reflect.get(host, "getProviderSummaryScope");
 	return {
 		supportsAutoProviderSummary: supportsAutoProviderSummary(host),
+		contextToolBudget: contextToolBudget(host, transcript, modelCapabilities),
 		estimateMessageTokens: isMessageEstimator(message) ? message : fallback,
 		...(isMessageEstimator(content) ? { estimateContentTokens: content } : {}),
 		...(isReplayEstimator(replay) ? { calculateReplayContextTokens: replay } : {}),

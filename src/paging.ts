@@ -49,7 +49,7 @@ type NotesPage = {
 	  }
 );
 export type PageAccess = {
-	/** Reconcile, build synchronously, and reserve before another page can be admitted. */
+	/** Build synchronously, reconciling and reserving model-turn budget when present. */
 	readonly deliver: (
 		ctx: PolicyContext,
 		request: PageRequest,
@@ -102,8 +102,8 @@ export class PageReservations {
 	 * instead of refusing, so reading keeps making progress; Pi's rollover handles the overshoot.
 	 */
 	private size(ctx: PolicyContext, request: PageRequest): number {
-		this.settle(ctx);
-		const remaining = pageCapacity(ctx, this.toolTokens) - this.accounting.tokens;
+		const reserved = this.settle(ctx);
+		const remaining = pageCapacity(ctx, this.toolTokens) - reserved;
 		const budget = Math.min(
 			MAX_PAGE_CHARS,
 			Math.max(0, remaining - PAGE_MARGIN_TOKENS) * 4 -
@@ -111,10 +111,18 @@ export class PageReservations {
 		);
 		return Math.max(MIN_PAGE_CHARS, budget - (request.headerChars ?? 0));
 	}
-	private settle(ctx: PolicyContext): void {
+	private settle(ctx: PolicyContext): number {
+		// Independent tool-host calls never contribute to a shared local model turn.
+		if (ctx.toolHostOnly === true) {
+			return 0;
+		}
 		this.accounting = reconcile(this.accounting, ctx.getContextUsage()?.tokens);
+		return this.accounting.tokens;
 	}
-	private reserve(content: TextResult["content"] | string): void {
+	private reserve(ctx: PolicyContext, content: TextResult["content"] | string): void {
+		if (ctx.toolHostOnly === true) {
+			return;
+		}
 		this.accounting = withTokens(
 			this.accounting,
 			this.accounting.tokens + estimateTokens({ role: "user", content, timestamp: 0 }),
@@ -126,12 +134,12 @@ export class PageReservations {
 		build: (chars: number) => TextResult,
 	): TextResult {
 		const result = build(this.size(ctx, request));
-		this.reserve(result.content);
+		this.reserve(ctx, result.content);
 		return result;
 	}
 	error(ctx: PolicyContext, message: string): never {
 		this.settle(ctx);
-		this.reserve(message);
+		this.reserve(ctx, message);
 		throw new Error(message);
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {

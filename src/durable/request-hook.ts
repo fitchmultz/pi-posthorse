@@ -22,6 +22,7 @@ import {
 	pairToolResults,
 	storedProviderSummary,
 } from "./host.ts";
+import { STAND_IN_PREFIX, STAND_IN_UNAVAILABLE } from "./provider-summary-estimate.ts";
 import {
 	buildDurableRecoveryRecord,
 	isAbortError,
@@ -54,9 +55,6 @@ const SCAN_PAGE_SIZE = 128;
 const MAX_CACHED_RECOVERIES = 64;
 const MAX_CACHED_RECOVERY_CHARS = 512 * 1024;
 const MAX_CACHED_REMINDER_CHARS = 32 * 1024;
-const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
-const STAND_IN_UNAVAILABLE =
-	"The earlier conversation was summarized. Its summary is not available to this model.";
 
 type CachedProviderRecovery = {
 	readonly summary: string;

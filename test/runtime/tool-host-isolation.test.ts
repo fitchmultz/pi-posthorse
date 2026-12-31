@@ -346,6 +346,29 @@ await test("tool-only hosts do not schedule resets, report invented budgets, or 
 	);
 });
 
+await test("independent tool-host reads do not inherit a previous page reservation", async (t) => {
+	const { tools, context, handlers } = await setup();
+	const cwd = project(t);
+	const ctx = {
+		...context,
+		cwd,
+		sessionManager: SessionManager.inMemory(cwd),
+		getContextUsage: () => undefined,
+	};
+	await requireValue(handlers.get("session_start"))({ toolHost: true }, ctx);
+	const path = "long.md";
+	await run(tools, "notes", { op: "write", path, content: "n".repeat(45_000) }, ctx);
+	const ends: number[] = [];
+	for (let read = 0; read < 3; read++) {
+		const { details } = await run(tools, "notes", { op: "read", path, offset: 0 }, ctx);
+		assert.ok(details?.kind === "note-read");
+		ends.push(details.end);
+	}
+	const first = requireValue(ends[0]);
+	assert.ok(first > 39_000, `expected a full first page, got ${first} characters`);
+	assert.deepEqual(ends, [first, first, first]);
+});
+
 function metadata(root: string, path: string, key: string) {
 	const note = hash("sha256", path).slice(0, 16);
 	const id = hash("sha256", key);
