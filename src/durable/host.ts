@@ -14,6 +14,7 @@ import {
 	isRecord,
 	unknownArray,
 } from "../core-contracts.ts";
+import { fastJsonEqual } from "../json-equality.ts";
 import type {
 	NegotiatedPosthorseComposition,
 	PosthorsePeerCapabilitiesV1,
@@ -65,6 +66,31 @@ function earliestToolResults(
 		}
 	}
 	return results;
+}
+
+/** A result-only contribution replays the first result per call, in the
+ * assistant's call order rather than in the contribution's own order. */
+export function sameContextContribution(
+	left: readonly DurableMessage[],
+	right: readonly DurableMessage[],
+): boolean {
+	if (fastJsonEqual(left, right, "structural")) {
+		return true;
+	}
+	if (
+		left.some((message) => message.role !== "toolResult") ||
+		right.some((message) => message.role !== "toolResult")
+	) {
+		return false;
+	}
+	const before = earliestToolResults(left, 0);
+	const after = earliestToolResults(right, 0);
+	return (
+		before.size === after.size &&
+		before
+			.entries()
+			.every(([callId, result]) => fastJsonEqual(result, after.get(callId), "structural"))
+	);
 }
 
 /** Project Durable's tool exchanges; compacted recovery records omit synthetic missing results. */

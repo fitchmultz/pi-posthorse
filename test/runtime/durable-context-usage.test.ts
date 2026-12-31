@@ -10,7 +10,7 @@ if (peerSkipReason !== undefined) {
 	await test("Durable context usage", (t) => t.skip(peerSkipReason));
 } else {
 	const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/context");
-	const { createModels, fauxAssistantMessage, fauxProvider } =
+	const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } =
 		await import("@earendil-works/pi-ai");
 	const { calculateContextTokens, estimateMessageTokens } =
 		await import("@earendil-works/pi-ai/utils/estimate");
@@ -157,10 +157,92 @@ if (peerSkipReason !== undefined) {
 		await edit({ action: "replace", target: entry.id, messages: [original] });
 		assert.ok(expanded.measured > assistant.measured + 10_000);
 		assert.notEqual(await replay(), expanded.measured);
-		assert.equal(
-			await usage(2),
-			assistant.measured + estimate((await root.context(context)).messages.slice(-2)),
+		const expected =
+			assistant.measured + estimate((await root.context(context)).messages.slice(-2));
+		assert.equal(await usage(2), expected);
+
+		const reordered = {
+			timestamp: original.timestamp,
+			content: original.content,
+			role: original.role,
+		};
+		await edit({ action: "replace", target: entry.id, messages: [reordered] });
+		const projected = (await root.context(context)).messages.find(
+			(message) => message.role === "user" && message.content === original.content,
 		);
+		assert.ok(projected);
+		assert.deepEqual(Object.keys(projected), Object.keys(reordered));
+		assert.notDeepEqual(Object.keys(projected), Object.keys(original));
+		assert.equal(await usage(2), expected);
+	});
+
+	await test("Durable occupancy preserves a measured prefix within a structurally equivalent replacement", async (t) => {
+		const { edit, estimate, run, usage } = await fixture(t);
+		const { answer, message, measured } = await run(large);
+		const { timestamp, ...rest } = message;
+		const { cost, ...tokens } = message.usage;
+		const suffix = user("added after the unchanged answer");
+		await edit({
+			action: "replace",
+			target: answer.id,
+			messages: [{ timestamp, ...rest, usage: { cost, ...tokens } }, suffix],
+		});
+		assert.equal(await usage(1), measured + estimate([suffix]));
+	});
+
+	await test("Durable occupancy preserves a measurement when a tool-result edit leaves replay unchanged", async (t) => {
+		const { root, edit, replay, run, usage } = await fixture(t);
+		function result(toolCallId: string, text: string): Message {
+			return {
+				role: "toolResult",
+				toolName: "read",
+				toolCallId,
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: 1,
+			};
+		}
+		const first = result("first", "visible result: first");
+		const second = result("second", "visible result: second");
+		const duplicate = result("first", "duplicate never replayed");
+		const entry = await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: "pi.assistant",
+				model: [
+					fauxAssistantMessage(
+						[
+							fauxToolCall("read", {}, { id: "first" }),
+							fauxToolCall("read", {}, { id: "second" }),
+						],
+						{ stopReason: "toolUse" },
+					),
+				],
+			});
+			return tx.appendEntry(root.id, {
+				kind: "pi.toolResult",
+				model: [second, first, duplicate],
+			});
+		}, context);
+		const { measured } = await run(large);
+		const before = (await root.context(context)).messages;
+		assert.equal(await usage(1), measured);
+		for (const messages of [
+			[second, first, result("first", "different duplicate")],
+			[first, second, duplicate],
+			[first, second],
+		]) {
+			await edit({ action: "replace", target: entry.id, messages });
+			assert.deepEqual((await root.context(context)).messages, before);
+			assert.equal(await usage(1), measured);
+		}
+		await edit({
+			action: "replace",
+			target: entry.id,
+			messages: [result("first", "changed first visible result"), second, first],
+		});
+		assert.notDeepEqual((await root.context(context)).messages, before);
+		assert.notEqual(await replay(), measured);
+		assert.equal(await usage(1), await replay());
 	});
 
 	await test("Durable occupancy does not read through a reset to prove edits to discarded context", async (t) => {
@@ -176,5 +258,30 @@ if (peerSkipReason !== undefined) {
 		}, context);
 		await edit({ action: "omit", target: old.input.id });
 		assert.equal(await usage(1), latest.measured);
+	});
+
+	await test("Durable occupancy reads each page once across multiple edited targets", async (t) => {
+		const { root, edit, run, usage } = await fixture(t);
+		const originals = await root.commit(async (tx) => {
+			const entries = [];
+			for (let index = 0; index < 8; index++) {
+				const message = user(`original ${index}`);
+				const entry = await tx.appendEntry(root.id, {
+					kind: "test.original",
+					model: [message],
+				});
+				entries.push({ id: entry.id, message });
+			}
+			for (let index = 0; index < 512; index++) {
+				await tx.appendEntry(root.id, { kind: "test.display" });
+			}
+			return entries;
+		}, context);
+		const { measured } = await run("measure the originals");
+		assert.equal(await usage(1), measured);
+		for (const { id, message } of originals) {
+			await edit({ action: "replace", target: id, messages: [message] });
+			assert.equal(await usage(3), measured);
+		}
 	});
 }

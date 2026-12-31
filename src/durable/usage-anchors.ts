@@ -1,5 +1,6 @@
 import type { ContextEdit, EntryId, EntryRecord } from "@earendil-works/pi-durable";
-import { applyEntryContribution } from "./host.ts";
+import { fastJsonEqual } from "../json-equality.ts";
+import { applyEntryContribution, sameContextContribution } from "./host.ts";
 import type { DurableMessage } from "./types.ts";
 
 type EditRevision = { readonly at: EntryId; readonly edit: ContextEdit };
@@ -25,7 +26,6 @@ function compatibleAnchors(
 	// Both lists are newest first. Compare each projected version at most once.
 	let revision = 0;
 	let matches = true;
-	let latest: string | undefined;
 	return anchors.filter(({ at }) => {
 		const before = revision;
 		for (
@@ -36,9 +36,10 @@ function compatibleAnchors(
 			revision++;
 		}
 		if (revision !== before) {
-			latest ??= JSON.stringify(messages);
-			matches =
-				latest === JSON.stringify(applyEntryContribution(entry, revisions[revision]?.edit));
+			matches = sameContextContribution(
+				messages,
+				applyEntryContribution(entry, revisions[revision]?.edit),
+			);
 		}
 		return matches;
 	});
@@ -99,7 +100,7 @@ export class UsageAnchors {
 		const original = edited ? applyEntryContribution(entry, undefined) : messages;
 		const changed = edited
 			? messages.findIndex(
-					(message, index) => JSON.stringify(message) !== JSON.stringify(original[index]),
+					(message, index) => !fastJsonEqual(message, original[index], "structural"),
 				)
 			: -1;
 		// A replacement can carry copied usage. Only measure unchanged original
