@@ -112,9 +112,11 @@ for (const change of [
 	"add tool",
 	"refresh schema",
 	"edit description",
+	"add output schema",
 	"remove output schema",
 ]) {
 	await test(`/new-context prices codemode output after a model switch: ${change}`, async (t) => {
+		let api: ExtensionAPI | undefined;
 		const h = await fixture(t, {
 			models: [
 				{ id: "large", contextWindow: 464_000, maxTokens: 1000 },
@@ -124,7 +126,8 @@ for (const change of [
 			keepRecentTokens: 30_000,
 			async extension(pi) {
 				await createCodemodeExtension()(pi);
-				registerCatalog(pi, 1200, "Catalog details", true);
+				api = pi;
+				registerCatalog(pi, 1200, "Catalog details", change !== "add output schema");
 				pi.on("model_select", () => {
 					if (change === "add tool") {
 						pi.setActiveTools([...pi.getActiveTools(), "history"]);
@@ -141,6 +144,13 @@ for (const change of [
 				});
 			},
 		});
+		if (
+			change === "add output schema" &&
+			typeof Reflect.get(requireValue(api), "getModelToolDeclarations") !== "function"
+		) {
+			t.skip("This host does not expose new codemode annotations until the next request.");
+			return;
+		}
 		h.session.setActiveToolsByName([
 			"codemode",
 			"new_context",

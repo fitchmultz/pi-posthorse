@@ -45,9 +45,10 @@ import { emitSteeringBudget } from "./src/steering-budget.ts";
 type RegisteredToolEntry = ToolInfo &
 	Pick<Tool, "description" | "parameters"> & { readonly outputSchema?: unknown };
 
-function registryVersion(pi: ExtensionAPI & { readonly getToolRegistryVersion?: () => number }) {
-	return pi.getToolRegistryVersion?.();
-}
+type ToolPricingAPI = ExtensionAPI & {
+	readonly getModelToolDeclarations?: () => Tool[];
+	readonly getToolRegistryVersion?: () => number;
+};
 
 function registeredToolMap(
 	pi: ExtensionAPI,
@@ -165,34 +166,31 @@ function activeRegistry(
 	}
 	return { active, version, registered: registeredToolMap(pi, new Set(active)) };
 }
-function activeToolTokens(pi: ExtensionAPI, prepared: PreparedTools | undefined): number {
+function activeToolTokens(pi: ToolPricingAPI, prepared: PreparedTools | undefined): number {
+	const declarations = pi.getModelToolDeclarations?.();
+	if (declarations !== undefined) {
+		return declarationTokens(declarations);
+	}
 	const activeList = pi.getActiveTools();
 	const version = prepared?.registry.version;
 	if (
 		prepared !== undefined &&
 		version !== undefined &&
-		version === registryVersion(pi) &&
+		version === pi.getToolRegistryVersion?.() &&
 		sameActiveTools(prepared.registry, activeList)
 	) {
 		prepared.tokens ??= declarationTokens(prepared.visible);
 		return prepared.tokens;
 	}
-	const active = new Set(activeList);
-	return declarationTokens(
-		liveDeclarations(pi, active, active.has("codemode") ? prepared : undefined),
-	);
+	return declarationTokens(liveDeclarations(pi, activeList, prepared));
 }
 
 function liveDescription(
 	current: RegisteredToolEntry,
 	original: RegisteredToolEntry | undefined,
-	prepared: Tool | undefined,
+	prepared: Tool,
 ): string {
-	if (
-		prepared === undefined ||
-		original === undefined ||
-		!isDeepStrictEqual(current.outputSchema, original.outputSchema)
-	) {
+	if (original === undefined || !isDeepStrictEqual(current.outputSchema, original.outputSchema)) {
 		return current.description;
 	}
 	if (current.description === original.description) {
@@ -210,31 +208,44 @@ function liveDescription(
 // unhide other declarations or discard their prepared codemode annotations.
 function liveDeclarations(
 	pi: ExtensionAPI,
-	active: ReadonlySet<string>,
-	prior: PreparedTools | undefined,
+	activeList: readonly string[],
+	prepared: PreparedTools | undefined,
 ): Tool[] {
+	const active = new Set(activeList);
 	const live = registeredToolMap(pi, active);
-	const visible =
-		prior === undefined ? undefined : new Map(prior.visible.map((tool) => [tool.name, tool]));
 	const toolsAdded: Tool[] = [];
-	for (const name of active) {
-		const tool = visible?.get(name);
-		const original = prior?.registry.registered.get(name);
-		if (original !== undefined && tool === undefined) {
-			continue;
-		}
-		const current = live.get(name);
-		if (current === undefined) {
-			if (tool !== undefined) {
-				toolsAdded.push(tool);
+	if (prepared !== undefined && active.has("codemode")) {
+		const unchanged = sameActiveTools(prepared.registry, activeList);
+		for (const tool of prepared.visible) {
+			if (!unchanged && !active.has(tool.name)) {
+				continue;
 			}
-			continue;
+			const current = live.get(tool.name);
+			if (current === undefined) {
+				toolsAdded.push(tool);
+			} else {
+				const original = prepared.registry.registered.get(tool.name);
+				const description = liveDescription(current, original, tool);
+				toolsAdded.push({ ...tool, description, parameters: current.parameters });
+			}
 		}
-		const description = liveDescription(current, original, tool);
-		toolsAdded.push({ ...tool, name, description, parameters: current.parameters });
+		for (const name of prepared.registry.active) {
+			active.delete(name);
+		}
+	}
+	for (const name of active) {
+		const tool = live.get(name);
+		if (tool !== undefined) {
+			toolsAdded.push({ name, description: tool.description, parameters: tool.parameters });
+		}
 	}
 	return toolsAdded;
 }
+function hasCodemodePrompt(options: BeforeAgentStartEvent["systemPromptOptions"] | undefined) {
+	const sections: unknown = options === undefined ? undefined : Reflect.get(options, "sections");
+	return isRecord(sections) && sections["codemode"] !== undefined;
+}
+
 function liveCapabilities(ctx: ExtensionContext, projection: ProjectionCache) {
 	const toolHostOnly = isToolOnlyHost(ctx);
 	const summary = toolHostOnly
@@ -324,7 +335,7 @@ function registerCapabilities(
 export function createPosthorse(
 	getPolicy?: PolicyReader,
 ): ((pi: ExtensionAPI) => void) & { readonly supportsLiveSteering: true } {
-	const posthorse = (pi: ExtensionAPI) => {
+	const posthorse = (pi: ToolPricingAPI) => {
 		const readPolicy: PolicyReader = getPolicy ?? createCompactionPolicyReader(pi);
 		const guidance = createWindowGuidance(pi);
 		const projection = createProjectionCache();
@@ -338,11 +349,14 @@ export function createPosthorse(
 		let promptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 		let settled = false;
 		pi.on("before_agent_start", (event) => {
+			if (pi.getModelToolDeclarations !== undefined) {
+				return;
+			}
 			promptOptions = event.systemPromptOptions;
 			// Context handlers can register tools after Pi prepared the request. Only a
 			// generation spanning preparation and the budget read certifies its cost.
 			const active = pi.getActiveTools();
-			const version = registryVersion(pi);
+			const version = pi.getToolRegistryVersion?.();
 			registry = active.includes("codemode")
 				? activeRegistry(pi, active, version === undefined ? undefined : registry, version)
 				: undefined;
@@ -351,6 +365,7 @@ export function createPosthorse(
 		onReadOnlyContext(pi, (event, ctx) => {
 			const { messages } = event;
 			if (
+				pi.getModelToolDeclarations !== undefined ||
 				settled ||
 				isToolOnlyHost(ctx) ||
 				isTruncatedContext(event) ||
@@ -366,9 +381,7 @@ export function createPosthorse(
 			}
 			const tools = getCurrentTools(messages);
 			const hidden = promptOptions?.hiddenTools ?? [];
-			const sections: unknown =
-				promptOptions === undefined ? undefined : Reflect.get(promptOptions, "sections");
-			const hasCodemodeSection = isRecord(sections) && sections["codemode"] !== undefined;
+			const hasCodemodeSection = hasCodemodePrompt(promptOptions);
 			if (hasCodemodeSection) {
 				const declared = new Set(tools.map((tool) => tool.name));
 				if (active.some((name) => !declared.has(name) && !hidden.includes(name))) {
