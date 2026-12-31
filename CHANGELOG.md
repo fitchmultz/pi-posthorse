@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+## 0.10.117 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+<!-- npm-release:carried:start -->
+
+- Roam counts audio, video, and document attachments in context usage and shows handoff and history details for Posthorse tool calls.
+- Paginated note and history reads use the same character ranges in Roam and Durable while keeping continuation offsets unchanged.
+
+<!-- npm-release:carried:end -->
+
+- Supersedes unpublished 0.10.116 from c3eac5147a5fc1048deaa32225b8c0290190093c. Includes all changes since v0.10.114; the original release records remain unchanged.
+
+- Fix the WebSocket dependency blocking Posthorse releases (#376) ([ef16540](https://github.com/fitchmultz/pi-posthorse/commit/ef16540a6095dd2cf0c6870e24af40f5ab209ecb))
+
+### What's Changed
+
+- fix(roam): media token accounting, structured pagination, EN/DE history & handoff cards, and plugin requires by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/343
+- Test rendered Roam history translations by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/344
+- feat(roam): add /new-context and /rollover commands and opt-in proactiveNewContext by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/345
+- perf: reuse projection cache and deduplicate startup journal reads by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/346
+- fix(roam): evolve Posthorse settings contracts to v2 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/347
+- docs: align reference, ownership, and maintainer docs with live contracts by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/348
+- fix: harden contracts, paging boundaries, and TUI renderers by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/349
+- test: harden test fixtures, native isolation, and bundle purity checks by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/350
+- chore(quality): tighten build, prepare, toolchain, and workflow policy gates by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/352
+- fix(harness): harden controlled-comparison lifecycle, parsing, and shell guards by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/351
+- fix: harden recovery extraction, retention cost, and linear tail pairing by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/355
+- fix: harden history search, archive scanning, session scoping, and caches by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/356
+- fix(roam): harden rollover scheduling, config merging, media estimation, and web UI by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/358
+- fix: harden rollover, budget, guidance, and boundary handling by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/353
+- fix: harden notes storage, forks, locks, paging, and cross-session scopes by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/354
+- fix(durable): harden parity, recovery packing, cache isolation, and bundle purity by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/357
+- test(docs): isolate native test environments, harden harnesses, and align compatibility docs by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/361
+- fix(guidance): harden section stripping, placement clamping, host probes, and boundary adapters by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/363
+- fix(archive): harden SQLite cache self-healing, ripgrep prefilter, and session scope discovery by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/362
+- fix(notes): harden note storage durability, atomic claims, and mutation guards by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/359
+- fix(durable): harden reminder edits, request-hook caching, occupancy parity, and bundle purity by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/365
+- fix(contracts,ui): harden terminal sanitization, paging boundaries, caches, UNC paths, and Immutable tuples by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/366
+- fix(retention): harden media cut guards, coordination parsing, working-set paths, and note touch dedup by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/364
+- fix(roam): harden Notes pane focus/routing, live commands, tool cards, settings state, and container layouts by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/367
+- fix(history): harden visibility dedup, pagination, lookup, and normalization by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/360
+- fix(rollover): harden prefix-summary reminders, budget scanning, capability announcements, and reset requests by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/368
+- fix(recovery): harden record identity, budget packing, child reports, results, and owner answers by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/369
+- chore(standards): adopt FitchHub engineering standards v1.8, Oxlint-Oxfmt v6.4, and Python v1.6 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/373
+- Fix lint exemptions and abandoned note claim recovery by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/375
+- Fix the WebSocket dependency blocking Posthorse releases by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/376
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.114...v0.10.117
+
 ## 0.10.116 - 2026-12-31
 
 <!-- npm-release:unreleased:start -->
