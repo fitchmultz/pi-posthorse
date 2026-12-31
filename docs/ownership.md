@@ -41,6 +41,8 @@ Paged output uses `PageAccess.deliver`: it reconciles usage, calls a synchronous
 and reserves the returned text and images before returning. Callers finish their asynchronous
 reads before entering this operation. Page sizing is private, so a caller cannot hold an
 unreserved size across an await or forget to reserve the completed result.
+Tool-only hosts have no local model turn, so independent requests size pages without sharing
+reservations.
 
 Session discovery caches immediate directory listings and parsed journal headers separately.
 Every search checks each nested directory and file again: a new grandchild or an in-place

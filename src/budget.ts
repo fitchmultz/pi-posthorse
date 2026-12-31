@@ -15,7 +15,7 @@ import {
 	type MessageLike,
 } from "./core-contracts.ts";
 import type { GuidanceUpdates, PolicyContext, PolicyReader } from "./contracts.ts";
-import { tokenEstimates } from "./host.ts";
+import { isToolOnlyHost, tokenEstimates } from "./host.ts";
 import { guidanceUpdateMessage, wrapGuidanceSection } from "./guidance-placement.ts";
 import { journalMedia, textOf } from "./message-text.ts";
 
@@ -63,6 +63,7 @@ export function policySnapshot(
 	};
 	let tools: GuidanceTools | undefined;
 	const host: PolicyContext = {
+		...(isToolOnlyHost(ctx) ? { toolHostOnly: true } : {}),
 		estimationModel: ctx.model,
 		getCompactionSettings: () => {
 			settings ??= { ...(livePolicy ?? getPolicy(ctx)) };
