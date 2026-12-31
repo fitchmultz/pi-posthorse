@@ -1,211 +1,209 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { inspectSuppressions } from "../../scripts/quality-directives.ts";
-import { sourcePolicies } from "../../scripts/quality-source.ts";
 import { fixture, repository, runCli } from "../quality-support.ts";
 
-await test("suppression policy reads actual comments, not strings, regexes or documentation", () => {
-	const project = fixture({
-		files: {
-			"examples.ts": [
-				"export const quoted = '🙂 // oxlint-disable';",
-				"export const template = `/* @ts-nocheck */ ${'// eslint-disable'}`;",
-				"export const regex = /[/*]oxlint-disable-next-line no-floating-promises/u;",
-				"/** Documentation mentions oxlint-disable-next-line and @ts-ignore without applying either. */",
-				"// @ts-nocheck",
-				"/* oxlint-disable */",
-				"// oxlint-disable-next-line typescript/no-floating-promises",
-				"export const number = 1;",
-			].join("\n"),
-		},
-	});
-	try {
-		const source = sourcePolicies(project.root, ["examples.ts"])[0];
-		assert.ok(source);
-		assert.deepEqual(inspectSuppressions(source).problems, [
-			"examples.ts:5: compiler suppression is forbidden",
-			"examples.ts:6: lint suppressions are not permitted",
-			"examples.ts:7: lint suppressions are not permitted",
-		]);
-	} finally {
-		project.dispose();
+const oxlint = join(repository, "node_modules/oxlint/bin/oxlint");
+function lint(root: string, files: readonly string[]): ReturnType<typeof runCli> {
+	// Override globs resolve relative to the config, not the process working directory.
+	mkdirSync(join(root, "scripts"));
+	for (const path of [".oxlintrc.json", "scripts/compiler-comments.mjs"]) {
+		copyFileSync(join(repository, path), join(root, path));
 	}
-});
+	return runCli(process.execPath, [oxlint, "--format=agent", ...files], root);
+}
 
-await test("suppression governance sees empty containers and punctuation gaps", async (t) => {
-	for (const container of [
-		"export const empty = { /* oxlint-disable eqeqeq */ };",
-		"export const empty = [ /* oxlint-disable eqeqeq */ ];",
-		"export function empty(): void { /* oxlint-disable eqeqeq */ }",
-		"export const number = ( /* oxlint-disable eqeqeq */ 1 );",
-		"export const first = 1; /* oxlint-disable eqeqeq */ export const second = 2;",
-	]) {
-		await t.test(container, () => {
-			const files = {
-				"hidden.ts": `${container}\nexport function unsafe(n: number): boolean { return n == 1; }\n`,
-			};
-			const project = fixture({ files });
-			try {
-				const source = sourcePolicies(project.root, ["hidden.ts"])[0];
-				assert.ok(source);
-				assert.deepEqual(inspectSuppressions(source).problems, [
-					"hidden.ts:1: lint suppressions are not permitted",
-				]);
-			} finally {
-				project.dispose();
-			}
-		});
-	}
-});
-
-await test("JSX text is not a directive, but JSX expression comments are", () => {
-	const project = fixture({
-		files: {
-			"example.tsx": [
-				"export const template = `🙂 /* oxlint-disable */`;",
-				"export const view = <div>// oxlint-disable",
-				"@ts-nocheck",
-				"{/* oxlint-disable eqeqeq */}</div>;",
-			].join("\n"),
-		},
-		compiler: { jsx: "preserve" },
-	});
-	try {
-		const source = sourcePolicies(project.root, ["example.tsx"])[0];
-		assert.ok(source);
-		assert.deepEqual(inspectSuppressions(source).problems, [
-			"example.tsx:4: lint suppressions are not permitted",
-		]);
-	} finally {
-		project.dispose();
-	}
-});
-
-await test("used formatter suppressions cannot hide maintained source from acceptance", async (t) => {
-	for (const directive of ["oxfmt-ignore", "prettier-ignore"]) {
-		await t.test(directive, async () => {
-			const project = fixture({
-				files: { "hidden.ts": `// ${directive}\nexport const value={messy:1};\n` },
-			});
-			try {
-				const source = sourcePolicies(project.root, ["hidden.ts"])[0];
-				assert.ok(source);
-				const ignored = await runCli(
-					process.execPath,
-					[join(repository, "node_modules/oxfmt/bin/oxfmt"), "--check", "hidden.ts"],
-					project.root,
-				);
-				assert.equal(ignored.signal, null);
-				assert.equal(ignored.status, 0, ignored.stdout + ignored.stderr);
-				assert.deepEqual(inspectSuppressions(source).problems, [
-					"hidden.ts:1: formatting suppressions require a recorded byte or readability contract",
-				]);
-				writeFileSync(
-					join(project.root, "hidden.ts"),
-					`export const example = "// ${directive}";\nexport const value = { messy: 1 };\n`,
-				);
-				const valid = sourcePolicies(project.root, ["hidden.ts"])[0];
-				assert.ok(valid);
-				assert.deepEqual(inspectSuppressions(valid).problems, []);
-			} finally {
-				project.dispose();
-			}
-		});
-	}
-});
-
-await test("only documented preceding-line Oxlint directives for one rule are accepted", () => {
-	const operation = "export const value = 1;";
-	const valid =
-		"// oxlint-disable-next-line eqeqeq -- This comparison accepts a host compatibility value.";
+await test("comment policy ignores quoted examples and preserves documented single-rule disables", async () => {
 	const files = {
-		"valid.ts": [valid, operation].join("\n"),
-		"blanket.ts": ["// oxlint-disable-next-line", operation].join("\n"),
-		"same-line.ts": [`${operation} ${valid}`, operation.replace("value", "other")].join("\n"),
-		"same-line-form.ts": `${operation} // oxlint-disable-line eqeqeq -- This reason is long enough.`,
-		"multiple.ts": [valid.replace("eqeqeq", "eqeqeq, no-console"), operation].join("\n"),
-		"invalid-rule.ts": [valid.replace("eqeqeq", "eqeqeq!"), operation].join("\n"),
-		"short.ts": ["// oxlint-disable-next-line eqeqeq -- Short", operation].join("\n"),
-		"gap.ts": [valid, "", operation].join("\n"),
-		"block.ts": [valid.replace("// ", "/* ") + " */", operation].join("\n"),
-		"eslint.ts": [valid.replace("oxlint", "eslint"), operation].join("\n"),
-		"range.ts": ["// oxlint-disable eqeqeq", operation, "// oxlint-enable eqeqeq"].join("\n"),
+		"examples.ts": [
+			"export const quoted = '🙂 // oxlint-disable';",
+			"export const template = `/* @ts-nocheck */ ${quoted} // eslint-disable`;",
+			"export const regex = /[/*]oxlint-disable-next-line no-floating-promises/u;",
+			"/** Documentation mentions oxlint-disable-next-line and @ts-ignore without applying either. */",
+			"export function same(value: number): boolean {",
+			"// oxlint-disable-next-line eqeqeq -- Exercise the authorized single-rule form.",
+			"return value == 1;",
+			"}",
+		].join("\n"),
+		"test/negative.test-d.tsx":
+			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
+		"test/negative.spec-d.mts":
+			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
+		"additional-check.js": "// @ts-check\nexport const value = 1;\n",
 	};
 	const project = fixture({ files });
 	try {
+		const result = await lint(project.root, Object.keys(files));
+		assert.equal(result.status, 0, result.stdout + result.stderr);
+	} finally {
+		project.dispose();
+	}
+});
+
+await test("comment policy rejects prohibited directives including JSX gaps and its own disable", async () => {
+	const narrow =
+		"// oxlint-disable-next-line eqeqeq -- Exercise the authorized single-rule form.";
+	const value = "export const value = 1;";
+	const files = {
+		"same-line.ts": `${value} ${narrow}\nexport const other = 2;`,
+		"same-line-form.ts": `${value} // oxlint-disable-line eqeqeq -- This reason is long enough.`,
+		"multiple.ts": `${narrow.replace("eqeqeq", "eqeqeq, no-console")}\n${value}`,
+		"invalid-rule.ts": `${narrow.replace("eqeqeq", "eqeqeq!")}\n${value}`,
+		"short.ts": `// oxlint-disable-next-line eqeqeq -- Short\n${value}`,
+		"gap.ts": `${narrow}\n\n${value}`,
+		"eslint.ts": `${narrow.replace("oxlint", "eslint")}\n${value}`,
+		"range.ts": `// oxlint-disable eqeqeq\n${value}\n// oxlint-enable eqeqeq`,
+		"containers.ts": [
+			"export const object = { /* oxlint-disable eqeqeq */ };",
+			"export const array = [ /* oxlint-disable eqeqeq */ ];",
+			"export function empty(): void { /* oxlint-disable eqeqeq */ }",
+			"export const number = ( /* oxlint-disable eqeqeq */ 1 );",
+		].join("\n"),
+		"jsx.tsx":
+			"export const view = <div>// oxlint-disable\n@ts-nocheck\n{/* oxlint-disable eqeqeq */}</div>;",
+		"blanket.ts": `// oxlint-disable-next-line\n${value}`,
+		"plugin-off.ts": `// oxlint-disable-next-line compiler-comments/directives -- It targets itself.\n${value}`,
+		"native-off.ts": `// oxlint-disable-next-line typescript/ban-ts-comment -- It targets the native rule.\n// @ts-nocheck\n${value}`,
+		"eslint-off.ts": `/* eslint-disable compiler-comments/directives */\n${value}`,
+	};
+	const project = fixture({ files, compiler: { jsx: "preserve" } });
+	try {
+		const result = await lint(project.root, Object.keys(files));
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, output);
 		assert.deepEqual(
-			sourcePolicies(project.root, Object.keys(files)).flatMap(
-				(source) => inspectSuppressions(source).problems,
-			),
+			output
+				.split("\n")
+				.flatMap((line) => {
+					const location =
+						/^([^:]+:\d+):\d+:.*compiler-comments\(directives\): lint suppressions are not permitted/u.exec(
+							line,
+						)?.[1];
+					return location === undefined ? [] : [location];
+				})
+				.toSorted(),
 			[
-				...Object.keys(files)
-					.slice(1)
-					.map((file) => `${file}:1: lint suppressions are not permitted`),
-				"range.ts:3: lint suppressions are not permitted",
+				"containers.ts:1",
+				"containers.ts:2",
+				"containers.ts:3",
+				"containers.ts:4",
+				"eslint.ts:1",
+				"gap.ts:1",
+				"invalid-rule.ts:1",
+				"jsx.tsx:3",
+				"multiple.ts:1",
+				"range.ts:1",
+				"range.ts:3",
+				"same-line-form.ts:1",
+				"same-line.ts:1",
+				"short.ts:1",
 			],
+			output,
 		);
+		for (const file of ["blanket.ts", "plugin-off.ts", "native-off.ts", "eslint-off.ts"]) {
+			assert.ok(
+				output
+					.split("\n")
+					.some(
+						(line) =>
+							line.includes("Disabling comment policy is prohibited in ") &&
+							line.startsWith(`${file}:`),
+					),
+				output,
+			);
+		}
 	} finally {
 		project.dispose();
 	}
 });
 
-await test("compiler-recognized JavaScript suppressions cannot bypass the policy", async () => {
+await test("native lint rejects formatting comments even when Oxfmt passes the files", async () => {
 	const files = {
-		"unchecked.mjs": "// @TS-NOCHECK\nmissing();\n",
-		"ignored.js": "// @ts-ignoreReason\nmissing();\n",
-		"upper-ignore.js": "// @TS-IGNORE\nexport {};\n",
-		"multiline.cjs": "/* reason\n * @ts-expect-error */\nmissing();\n",
+		"oxfmt.ts": "// oxfmt-ignore\nexport const value={messy:1};\n",
+		"prettier.ts": "// prettier-ignore\nexport const value={messy:1};\n",
 	};
 	const project = fixture({ files });
 	try {
-		const compile = await runCli(
+		const format = await runCli(
 			process.execPath,
-			[join(repository, "node_modules/typescript/bin/tsc"), "--noEmit"],
+			[join(repository, "node_modules/oxfmt/bin/oxfmt"), "--check", ...Object.keys(files)],
 			project.root,
 		);
-		assert.equal(compile.status, 0, compile.stdout + compile.stderr);
-		assert.deepEqual(
-			sourcePolicies(project.root, Object.keys(files)).flatMap(
-				(source) => inspectSuppressions(source).problems,
-			),
-			[
-				"unchecked.mjs:1: compiler suppression is forbidden",
-				"ignored.js:1: compiler suppression is forbidden",
-				"upper-ignore.js:1: compiler suppression is forbidden",
-				"multiline.cjs:1: expected compiler errors belong in described dedicated type tests",
-			],
-		);
+		assert.equal(format.status, 0, format.stdout + format.stderr);
+		const result = await lint(project.root, Object.keys(files));
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, output);
+		for (const file of Object.keys(files)) {
+			assert.ok(
+				output.includes(
+					`${file}:1:1: error compiler-comments(directives): formatting suppressions require a recorded byte or readability contract`,
+				),
+				output,
+			);
+		}
 	} finally {
 		project.dispose();
 	}
 });
 
-await test("only described dedicated negative type tests may use expect-error", () => {
+await test("native lint covers compiler-recognized comments across checked JS and TS", async () => {
 	const files = {
-		"production.ts":
-			"// @TS-EXPECT-ERROR: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
-		"test/types.test-d.tsx":
-			"// @ts-expect-error: The component prop requires a number.\nexport const view = <component value={'wrong'} />;\n",
-		"test/types.test-d.ts":
-			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
-		"test/types.spec-d.mts":
-			"// @ts-expect-error: A string violates this numeric contract.\nexport const value: number = 'wrong';\n",
-		"test/short.test-d.ts":
-			"// @ts-expect-error short\nexport const value: number = 'wrong';\n",
+		"uppercase.mjs": "// @TS-NOCHECK\nmissing();\n",
+		"boundary.ts": "// @TS-NOCHECKK\nmissing();\n",
+		"cr.ts": "/* text\r * @ts-ignore */\nmissing();\n",
+		"line.ts": "/* text\u2028 * @ts-ignore */\nmissing();\n",
+		"paragraph.ts": "/* text\u2029 * @ts-ignore */\nmissing();\n",
+		"ignored.js": "// @ts-ignoreReason\nmissing();\n",
+		"multiline.cjs": "/* reason\n * @ts-expect-error */\nmissing();\n",
+		"triple.ts": "/// @ts-nocheck\nmissing();\n",
+		"test/mixed.test-d.ts":
+			"/* @ts-expect-error: A misleading description.\r * @ts-ignore */\nmissing();\n",
+		"outside.test-d.ts":
+			"// @ts-expect-error: Outside the repository's type-test scope.\nmissing();\n",
+		"test/short.test-d.ts": "// @ts-expect-error short\nmissing();\n",
 	};
 	const project = fixture({ files });
 	try {
-		assert.deepEqual(
-			sourcePolicies(project.root, Object.keys(files)).flatMap(
-				(source) => inspectSuppressions(source).problems,
-			),
-			[
-				"production.ts:1: expected compiler errors belong in described dedicated type tests",
-				"test/short.test-d.ts:1: expected compiler errors belong in described dedicated type tests",
-			],
-		);
+		const args = [join(repository, "node_modules/typescript/bin/tsc"), "--noEmit"];
+		const compiler = await runCli(process.execPath, args, project.root);
+		assert.equal(compiler.status, 0, compiler.stdout + compiler.stderr);
+		// v6.5 also prohibits a BOM-prefixed directive even on compilers that ignore it.
+		writeFileSync(join(project.root, "bom.ts"), "// \ufeff@ts-ignore\nmissing();\n");
+		const checked = [...Object.keys(files), "bom.ts"];
+		const result = await lint(project.root, checked);
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, output);
+		for (const file of checked) {
+			assert.ok(
+				output
+					.split("\n")
+					.some(
+						(line) =>
+							line.startsWith(`${file}:`) &&
+							/(?:compiler-comments\(directives\)|typescript\(ban-ts-comment\))/u.test(
+								line,
+							),
+					),
+				output,
+			);
+		}
+		for (const [file, source] of Object.entries(files)) {
+			writeFileSync(join(project.root, file), source.replace(/@ts-/giu, "not-a-directive-"));
+		}
+		const unsuppressed = await runCli(process.execPath, args, project.root);
+		for (const file of Object.keys(files)) {
+			assert.ok(
+				unsuppressed.stdout
+					.split("\n")
+					.some(
+						(line) =>
+							line.startsWith(`${file}(`) &&
+							line.includes("error TS2304: Cannot find name 'missing'"),
+					),
+				unsuppressed.stdout + unsuppressed.stderr,
+			);
+		}
 	} finally {
 		project.dispose();
 	}

@@ -63,11 +63,13 @@ async function checkCards(t: TestContext, session: SessionId): Promise<void> {
 		await loadViews();
 	const ctx = api.BACKGROUND_CONTEXT;
 	const principal: Principal = { kind: "worker", session };
+	await using cleanup = new AsyncDisposableStack();
 	const host = api.createHost({
 		address: api.Session({ session }),
 		principal,
 		onError: (error) => assert.fail(JSON.stringify(error)),
 	});
+	cleanup.defer(() => host.close(ctx));
 	const wording = (translations: typeof messages.translations) =>
 		defineFacet((_registry, self) => self.contribute(api.Translations, translations));
 	const loaded = await host.load(
@@ -623,6 +625,13 @@ async function notesLive(browser: Browser): Promise<void> {
 	const firstReader = await browser.evaluate(
 		`document.querySelector('${readerScroll}').getAttribute("aria-labelledby")`,
 	);
+	assert.ok(typeof firstReader === "string" && firstReader.length > 0);
+	assert.equal(
+		await browser.evaluate(
+			`document.querySelectorAll('[aria-labelledby="${firstReader}"]').length`,
+		),
+		1,
+	);
 	await browser.evaluate(
 		`fixture.patch({session: fixture.otherSession, index: {[fixture.otherSession + "/1"]: ["older.md", "newest.md"]}})`,
 	);
@@ -818,6 +827,10 @@ async function layouts(browser: Browser): Promise<void> {
 		"anywhere",
 	);
 	const table = '#table-frame [role="group"][tabindex="0"]';
+	assert.equal(
+		await browser.evaluate(`document.querySelector('${table}').getAttribute("aria-label")`),
+		"Note table",
+	);
 	assert.equal(
 		await browser.evaluate(
 			`((e) => e.scrollWidth > e.clientWidth)(document.querySelector('${table}'))`,

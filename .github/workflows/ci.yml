@@ -80,7 +80,7 @@ jobs:
           PI_ROAM_BROWSER_TESTS: "1"
 
   resolve:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
@@ -222,6 +222,10 @@ jobs:
           node automation/scripts/qualify.mjs --runtime-only \
             --repo pi-posthorse --source "$GITHUB_WORKSPACE/extension" \
             --host fork --target "$RUNNER_TEMP/fork-package" --output "$RUNNER_TEMP/posthorse-fork"
+      - if: matrix.host == 'fork'
+        name: Type-check the packed exports against the qualified SDK
+        working-directory: extension
+        run: npm run check:consumer -- "$RUNNER_TEMP/fork-package" "$RUNNER_TEMP/posthorse-fork/"*.tgz
       - if: inputs.candidate-artifact != ''
         name: Match the qualified package and host to the retained candidate
         env:

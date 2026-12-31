@@ -127,6 +127,7 @@ const components: Partial<MarkdownComponents> = {
 		);
 	},
 	table: function NoteTable({ head, body, caption }) {
+		const { t } = useMessages(messages);
 		const captionId = useId();
 		const hasCaption = caption !== undefined && caption !== null;
 		return (
@@ -135,6 +136,7 @@ const components: Partial<MarkdownComponents> = {
 				fade
 				tabIndex={0}
 				role="group"
+				aria-label={hasCaption ? undefined : t("noteTable")}
 				aria-labelledby={hasCaption ? captionId : undefined}
 			>
 				<Table.Root data-reveal="with-next">
@@ -349,7 +351,7 @@ function Reader({
 		return () => observer.disconnect();
 	}, [external, lastFocus, list, shown]);
 	return (
-		<section className={styles["reader"]} aria-labelledby={titleId}>
+		<section className={styles["reader"]}>
 			<header className={styles["header"]}>
 				<IconButton
 					ref={back}

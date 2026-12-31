@@ -23,130 +23,137 @@ const REQUIRED_LANES = JSON.stringify([
 
 function configurationFixture() {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-config-"));
-	mkdirSync(join(root, ".github/workflows"), { recursive: true });
-	const shared = (name: string) => ({
-		uses: `fitchmultz/.github/.github/workflows/${name}@main`,
-	});
-	const planned = (name: string) => ({
-		...shared(name),
-		with: { "automation-ref": "${{ needs.plan.outputs.automation-ref }}" },
-	});
-	const files = {
-		[CI]: {
-			jobs: {
-				quality: { uses: "./.github/workflows/release-qualification.yml" },
-				resolve: {
-					...shared("resolve-hosts.yml"),
-					with: { "automation-ref": "${{ inputs.automation-ref }}" },
-				},
-				qualify: {
-					strategy: { matrix: { host: ["official", "fork"] } },
-					steps: [
-						{
-							uses: `actions/checkout@${PINNED_REF}`,
-							with: {
-								repository: "fitchmultz/.github",
-								ref: "${{ needs.resolve.outputs.automation-ref }}",
+	try {
+		mkdirSync(join(root, ".github/workflows"), { recursive: true });
+		const shared = (name: string) => ({
+			uses: `fitchmultz/.github/.github/workflows/${name}@${PINNED_REF}`,
+		});
+		const planned = (name: string) => ({
+			...shared(name),
+			with: { "automation-ref": "${{ needs.plan.outputs.automation-ref }}" },
+		});
+		const files = {
+			[CI]: {
+				jobs: {
+					quality: { uses: "./.github/workflows/release-qualification.yml" },
+					resolve: {
+						...shared("resolve-hosts.yml"),
+						with: { "automation-ref": "${{ inputs.automation-ref }}" },
+					},
+					qualify: {
+						"runs-on": "ubuntu-26.04",
+						strategy: { matrix: { host: ["official", "fork"] } },
+						steps: [
+							{
+								uses: `actions/checkout@${PINNED_REF}`,
+								with: {
+									repository: "fitchmultz/.github",
+									ref: "${{ needs.resolve.outputs.automation-ref }}",
+								},
 							},
-						},
-						{
-							run: "qualify floor 1.9.0",
-						},
-					],
-				},
-				receipt: {
-					steps: [
-						{
-							env: { LANES: REQUIRED_LANES },
-							run: "jq -n '{}'",
-						},
-					],
-				},
-			},
-		},
-		[RELEASE]: {
-			jobs: {
-				plan: shared("npm-release-plan.yml"),
-				prepare: planned("npm-release-prepare.yml"),
-				coverage: {
-					...planned("npm-release-coverage.yml"),
-					with: {
-						"automation-ref": "${{ needs.plan.outputs.automation-ref }}",
-						"required-lanes": REQUIRED_LANES,
+							{
+								run: "qualify floor 1.9.0",
+							},
+						],
+					},
+					receipt: {
+						steps: [
+							{
+								env: { LANES: REQUIRED_LANES },
+								run: "jq -n '{}'",
+							},
+						],
 					},
 				},
-				checks: {
-					uses: "./.github/workflows/ci.yml",
-					with: { "automation-ref": "${{ needs.plan.outputs.automation-ref }}" },
-				},
-				publish: planned("npm-release-qualified.yml"),
-				qualification: {
-					steps: [
-						{
-							uses: `actions/checkout@${PINNED_REF}`,
-							with: {
-								repository: "fitchmultz/.github",
-								ref: "${{ needs.plan.outputs.automation-ref }}",
+			},
+			[RELEASE]: {
+				jobs: {
+					plan: shared("npm-release-plan.yml"),
+					prepare: planned("npm-release-prepare.yml"),
+					coverage: {
+						...planned("npm-release-coverage.yml"),
+						with: {
+							"automation-ref": "${{ needs.plan.outputs.automation-ref }}",
+							"required-lanes": REQUIRED_LANES,
+						},
+					},
+					checks: {
+						uses: "./.github/workflows/ci.yml",
+						with: { "automation-ref": "${{ needs.plan.outputs.automation-ref }}" },
+					},
+					publish: planned("npm-release-qualified.yml"),
+					qualification: {
+						steps: [
+							{
+								uses: `actions/checkout@${PINNED_REF}`,
+								with: {
+									repository: "fitchmultz/.github",
+									ref: "${{ needs.plan.outputs.automation-ref }}",
+								},
 							},
-						},
-					],
+						],
+					},
 				},
 			},
-		},
-		[VERSION]: {
-			concurrency: { queue: "max" },
-			jobs: { reconcile: shared("npm-release-bump.yml") },
-		},
-		[QUALIFICATION]: {
-			jobs: {
-				quality: {
-					steps: [
-						{ uses: `actions/checkout@${PINNED_REF}` },
-						{ run: "npm run check:assets" },
-						{ run: "npm run check:static" },
-						{
-							if: "steps.controls-scope.outputs.controls-required == 'true'",
-							run: "bash scripts/release-quality-controls.sh",
-						},
-						{ run: "npm run check:audit" },
-					],
+			[VERSION]: {
+				concurrency: { queue: "max", "cancel-in-progress": false },
+				jobs: { reconcile: shared("npm-release-bump.yml") },
+			},
+			[QUALIFICATION]: {
+				jobs: {
+					quality: {
+						"runs-on": "ubuntu-26.04",
+						steps: [
+							{ uses: `actions/checkout@${PINNED_REF}` },
+							{ run: "npm run check:assets" },
+							{ run: "npm run check:static" },
+							{
+								if: "steps.controls-scope.outputs.controls-required == 'true'",
+								run: "bash scripts/release-quality-controls.sh",
+							},
+							{ run: "npm run check:audit" },
+						],
+					},
 				},
 			},
-		},
-		"package.json": {
-			version: "1.0.0",
-			devDependencies: {
-				"@earendil-works/pi-agent-core": "1.4.0",
-				"@earendil-works/pi-ai": "1.4.0",
-				"@earendil-works/pi-coding-agent": "1.4.0",
-				"@earendil-works/pi-tui": "1.4.0",
+			"package.json": {
+				version: "1.0.0",
+				devDependencies: {
+					"@earendil-works/pi-agent-core": "1.4.0",
+					"@earendil-works/pi-ai": "1.4.0",
+					"@earendil-works/pi-coding-agent": "1.4.0",
+					"@earendil-works/pi-tui": "1.4.0",
+				},
+				peerDependencies: {
+					"@earendil-works/pi-agent-core": "*",
+					"@earendil-works/pi-ai": "*",
+					"@earendil-works/pi-coding-agent": "*",
+					"@earendil-works/pi-tui": "*",
+				},
+				peerDependenciesMeta: {
+					"@earendil-works/pi-agent-core": { optional: true },
+					"@earendil-works/pi-ai": { optional: true },
+					"@earendil-works/pi-coding-agent": { optional: true },
+					"@earendil-works/pi-tui": { optional: true },
+				},
 			},
-			peerDependencies: {
-				"@earendil-works/pi-agent-core": "*",
-				"@earendil-works/pi-ai": "*",
-				"@earendil-works/pi-coding-agent": "*",
-				"@earendil-works/pi-tui": "*",
-			},
-			peerDependenciesMeta: {
-				"@earendil-works/pi-agent-core": { optional: true },
-				"@earendil-works/pi-ai": { optional: true },
-				"@earendil-works/pi-coding-agent": { optional: true },
-				"@earendil-works/pi-tui": { optional: true },
-			},
-		},
-	};
-	for (const [file, value] of Object.entries(files)) {
-		writeFileSync(
-			join(root, file),
-			file.endsWith(".json") ? JSON.stringify(value) : stringify(value),
-		);
+		};
+		for (const [file, value] of Object.entries(files)) {
+			writeFileSync(
+				join(root, file),
+				file.endsWith(".json") ? JSON.stringify(value) : stringify(value),
+			);
+		}
+		return {
+			root,
+			dispose: () => rmSync(root, { recursive: true, force: true }),
+		};
+	} catch (error) {
+		rmSync(root, { recursive: true, force: true });
+		throw error;
 	}
-	return {
-		root,
-		dispose: () => rmSync(root, { recursive: true, force: true }),
-	};
 }
-await test("configuration policy accepts coherent @main refs and a future support-floor update through its real CLI", async () => {
+await test("configuration policy accepts coherent pinned shared refs and a future support-floor update through its real CLI", async () => {
 	const project = configurationFixture();
 	try {
 		change(
@@ -155,6 +162,27 @@ await test("configuration policy accepts coherent @main refs and a future suppor
 			["devDependencies", "@earendil-works/elanor-markdown"],
 			"0.3.1",
 		);
+		assert.deepEqual(checkConfiguration(project.root), []);
+		for (const [file, job, workflow] of [
+			[CI, "resolve", "resolve-hosts.yml"],
+			[RELEASE, "plan", "npm-release-plan.yml"],
+			[RELEASE, "prepare", "npm-release-prepare.yml"],
+			[RELEASE, "coverage", "npm-release-coverage.yml"],
+			[RELEASE, "publish", "npm-release-qualified.yml"],
+			[VERSION, "reconcile", "npm-release-bump.yml"],
+		] as const) {
+			change(
+				project.root,
+				file,
+				["jobs", job, "uses"],
+				`fitchmultz/.github/.github/workflows/${workflow}@${NEXT_REF}`,
+			);
+			if (file !== VERSION) {
+				const [problem = ""] = checkConfiguration(project.root);
+				assert.match(problem, /pin one identical/u);
+				assert.ok(problem.includes(`${file}:jobs.${job}`));
+			}
+		}
 		assert.deepEqual(checkConfiguration(project.root), []);
 		for (const name of ["pi-agent-core", "pi-ai", "pi-coding-agent", "pi-tui"]) {
 			change(
@@ -190,13 +218,13 @@ await test("configuration policy rejects each independently drifted workflow ref
 		[
 			CI,
 			["jobs", "resolve", "uses"],
-			`fitchmultz/.github/.github/workflows/resolve-hosts.yml@${NEXT_REF}`,
+			"fitchmultz/.github/.github/workflows/resolve-hosts.yml@main",
 		],
 		[CI, ["jobs", "resolve", "with", "automation-ref"], NEXT_REF],
 		[
 			RELEASE,
 			["jobs", "plan", "uses"],
-			`fitchmultz/.github/.github/workflows/npm-release-plan.yml@${NEXT_REF}`,
+			"fitchmultz/.github/.github/workflows/npm-release-plan.yml@main",
 		],
 		[RELEASE, ["jobs", "plan", "with", "automation-ref"], NEXT_REF],
 		[RELEASE, ["jobs", "prepare", "with", "automation-ref"], NEXT_REF],
@@ -204,17 +232,24 @@ await test("configuration policy rejects each independently drifted workflow ref
 		[
 			RELEASE,
 			["jobs", "publish", "uses"],
-			`fitchmultz/.github/.github/workflows/npm-release-qualified.yml@${NEXT_REF}`,
+			"fitchmultz/.github/.github/workflows/npm-release-qualified.yml@main",
 		],
 		[RELEASE, ["jobs", "publish", "with", "automation-ref"], NEXT_REF],
 		[RELEASE, ["jobs", "qualification", "steps", 0, "with", "ref"], NEXT_REF],
+		[RELEASE, ["jobs", "qualification", "steps", 0, "with", "ref"], "main"],
 		[
 			VERSION,
 			["jobs", "reconcile", "uses"],
-			`fitchmultz/.github/.github/workflows/npm-release-bump.yml@${NEXT_REF}`,
+			"fitchmultz/.github/.github/workflows/npm-release-bump.yml@main",
+		],
+		[
+			VERSION,
+			["jobs", "reconcile", "uses"],
+			`fitchmultz/.github/.github/workflows/npm-release-bump.yml@${"A".repeat(40)}`,
 		],
 		[VERSION, ["jobs", "reconcile", "with", "automation-ref"], NEXT_REF],
 		[CI, ["jobs", "qualify", "steps", 0, "with", "ref"], NEXT_REF],
+		[CI, ["jobs", "qualify", "steps", 0, "with", "ref"], "main"],
 		[CI, ["jobs", "qualify", "env", "PI_AUTOMATION_REF"], NEXT_REF],
 		[CI, ["jobs", "qualify", "steps", 0, "env", "PI_AUTOMATION_REF"], NEXT_REF],
 	];
@@ -523,7 +558,65 @@ await test("configuration policy validates workflow pinning, release qualificati
 			);
 			const problems = checkConfiguration(project.root);
 			assert.equal(problems.length, 1, problems.join("\n"));
-			assert.match(problems[0] ?? "", /resolve-hosts\.yml@main/u);
+			assert.match(problems[0] ?? "", /40-hex commit SHA.*resolve-hosts\.yml/u);
+		} finally {
+			project.dispose();
+		}
+	});
+
+	await t.test("mixed-case repository names still use the planned automation revision", () => {
+		const project = configurationFixture();
+		try {
+			change(
+				project.root,
+				CI,
+				["jobs", "qualify", "steps", 0, "with", "repository"],
+				"Fitchmultz/.GitHub",
+			);
+			const setPrepare = (sha: string) =>
+				change(
+					project.root,
+					RELEASE,
+					["jobs", "prepare", "uses"],
+					`Fitchmultz/.GitHub/.github/workflows/npm-release-prepare.yml@${sha}`,
+				);
+			setPrepare(NEXT_REF);
+			assert.match(
+				checkConfiguration(project.root)[0] ?? "",
+				/pin one identical.*jobs\.prepare/u,
+			);
+			setPrepare(PINNED_REF);
+			assert.deepEqual(checkConfiguration(project.root), []);
+			change(project.root, RELEASE, ["jobs", "prepare", "with", "automation-ref"], NEXT_REF);
+			assert.match(
+				checkConfiguration(project.root)[0] ?? "",
+				/jobs\.prepare\.with\.automation-ref/u,
+			);
+		} finally {
+			project.dispose();
+		}
+	});
+
+	await t.test("shared actions must match the qualification and release workflows", () => {
+		const project = configurationFixture();
+		try {
+			for (const sha of [PINNED_REF, NEXT_REF]) {
+				change(
+					project.root,
+					QUALIFICATION,
+					["jobs", "quality", "steps", 0, "uses"],
+					`Fitchmultz/.GitHub/.github/actions/setup@${sha}`,
+				);
+				const problems = checkConfiguration(project.root);
+				if (sha === PINNED_REF) {
+					assert.deepEqual(problems, []);
+				} else {
+					assert.match(
+						problems[0] ?? "",
+						/pin one identical.*jobs\.quality\.steps\[0\]/u,
+					);
+				}
+			}
 		} finally {
 			project.dispose();
 		}
@@ -648,7 +741,10 @@ await test("configuration policy validates workflow pinning, release qualificati
 				change(project.root, QUALIFICATION, ["jobs", "helper"], {
 					uses: "fitchmultz/.github/.github/workflows/helper.yml@experiment",
 				});
-				assert.match(checkConfiguration(project.root)[0] ?? "", /track @main/u);
+				assert.match(
+					checkConfiguration(project.root)[0] ?? "",
+					/lowercase 40-hex commit SHA/u,
+				);
 
 				const guarded = configurationFixture();
 				try {

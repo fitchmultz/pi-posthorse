@@ -28,6 +28,7 @@ export function fixture(options: FixtureOptions): {
 		mkdirSync(join(root, "node_modules"));
 		for (const name of [
 			".bin",
+			"@oxlint",
 			"@types",
 			"@tsrs",
 			"@earendil-works",

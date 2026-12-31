@@ -3,10 +3,9 @@ import { spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
+	mkdtempDisposableSync,
 	readdirSync,
 	readFileSync,
-	rmSync,
 	statSync,
 	symlinkSync,
 	writeFileSync,
@@ -32,12 +31,11 @@ for (const [signal, status] of [
 		{
 			skip: process.platform === "win32",
 		},
-		(t) => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-controls-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
-			const evidence = signal === "TERM" ? join(root, "explicit") : "";
+		() => {
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-controls-"));
+			const evidence = signal === "TERM" ? join(root.path, "explicit") : "";
 			writeFileSync(
-				join(root, "npm"),
+				join(root.path, "npm"),
 				`#!/usr/bin/env bash
 if [[ "$1" == run ]]; then
   echo "$$" > "$RUNNER_TEMP/pid"
@@ -52,16 +50,16 @@ fi
 				encoding: "utf8",
 				env: {
 					...process.env,
-					PATH: [root, process.env["PATH"]].join(delimiter),
-					RUNNER_TEMP: root,
+					PATH: [root.path, process.env["PATH"]].join(delimiter),
+					RUNNER_TEMP: root.path,
 					PI_RELEASE_QUALITY_EVIDENCE: evidence,
 				},
 			});
 			assert.equal(result.status, status, result.stderr);
-			const pid = Number(readFileSync(join(root, "pid"), "utf8"));
+			const pid = Number(readFileSync(join(root.path, "pid"), "utf8"));
 			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 			assert.deepEqual(
-				readdirSync(root).sort(),
+				readdirSync(root.path).sort(),
 				evidence === "" ? ["npm", "pid"] : ["explicit", "npm", "pid"],
 			);
 			if (evidence !== "") {
@@ -76,61 +74,53 @@ fi
 }
 
 await test("the actual verify command rejects a different invoking npm before any child gate", async () => {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-toolchain-"));
-	try {
-		const pkg = readObject(join(repository, "package.json"));
-		assert.ok(isRecord(pkg["scripts"]));
-		writeFileSync(
-			join(root, "package.json"),
-			JSON.stringify({
-				...pkg,
-				packageManager: "npm@0.0.0",
-				scripts: {
-					...pkg["scripts"],
-					"quality:policy": `node -e "require('node:fs').writeFileSync('child-ran', 'yes')"`,
-				},
-			}),
-		);
-		symlinkSync(join(repository, "scripts"), join(root, "scripts"), "junction");
-		const result = await runCli("npm", ["run", "verify"], root);
-		assert.equal(result.signal, null);
-		assert.equal(existsSync(join(root, "child-ran")), false);
-		assert.equal(result.status, 1);
-		assert.match(
-			result.stderr,
-			/Toolchain policy: package\.json packageManager requires npm@0\.0\.0, but the invoking CLI is npm@\d+\.\d+\.\d+/u,
-		);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
+	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-toolchain-"));
+	const pkg = readObject(join(repository, "package.json"));
+	assert.ok(isRecord(pkg["scripts"]));
+	writeFileSync(
+		join(root.path, "package.json"),
+		JSON.stringify({
+			...pkg,
+			packageManager: "npm@0.0.0",
+			scripts: {
+				...pkg["scripts"],
+				"quality:policy": `node -e "require('node:fs').writeFileSync('child-ran', 'yes')"`,
+			},
+		}),
+	);
+	symlinkSync(join(repository, "scripts"), join(root.path, "scripts"), "junction");
+	const result = await runCli("npm", ["run", "verify"], root.path);
+	assert.equal(result.signal, null);
+	assert.equal(existsSync(join(root.path, "child-ran")), false);
+	assert.equal(result.status, 1);
+	assert.match(
+		result.stderr,
+		/Toolchain policy: package\.json packageManager requires npm@0\.0\.0, but the invoking CLI is npm@\d+\.\d+\.\d+/u,
+	);
 });
 
 await test("the loader accepts the installed graph and rejects a foreign SDK before execution", () => {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-sdk-identity-"));
+	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-sdk-identity-"));
 	const installed = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
-	const foreign = join(root, "foreign.js");
+	const foreign = join(root.path, "foreign.js");
 	writeFileSync(foreign, "export const foreign = true;\n");
-	try {
-		for (const path of [installed, foreign]) {
-			const result = spawnSync(
-				process.execPath,
-				["--import", join(repository, "test/pi-loader.ts"), "--eval", ""],
-				{ encoding: "utf8", env: { ...process.env, PI_HOST_INDEX: path } },
+	for (const path of [installed, foreign]) {
+		const result = spawnSync(
+			process.execPath,
+			["--import", join(repository, "test/pi-loader.ts"), "--eval", ""],
+			{ encoding: "utf8", env: { ...process.env, PI_HOST_INDEX: path } },
+		);
+		assert.equal(result.signal, null);
+		assert.equal(result.status, path === installed ? 0 : 1);
+		if (path === installed) {
+			assert.equal(result.stderr, "");
+			assert.ok(result.stdout.includes('"sdk":'), result.stdout);
+		} else {
+			assert.match(
+				result.stderr,
+				/PI_HOST_INDEX must select the installed SDK\/types graph/u,
 			);
-			assert.equal(result.signal, null);
-			assert.equal(result.status, path === installed ? 0 : 1);
-			if (path === installed) {
-				assert.equal(result.stderr, "");
-				assert.ok(result.stdout.includes('"sdk":'), result.stdout);
-			} else {
-				assert.match(
-					result.stderr,
-					/PI_HOST_INDEX must select the installed SDK\/types graph/u,
-				);
-			}
 		}
-	} finally {
-		rmSync(root, { recursive: true, force: true });
 	}
 });
 
@@ -172,17 +162,16 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 	await t.test(
 		"failed build preserves existing dist/index.js with zero leftover staging dir",
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-build-atomic-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-atomic-"));
 			writeFileSync(
-				join(root, "package.json"),
+				join(root.path, "package.json"),
 				JSON.stringify({
 					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
 				}),
 			);
-			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root, "dist"));
-			writeFileSync(join(root, "dist/index.js"), "export const previous = true;\n");
+			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
+			mkdirSync(join(root.path, "dist"));
+			writeFileSync(join(root.path, "dist/index.js"), "export const previous = true;\n");
 
 			await assert.rejects(
 				() =>
@@ -192,16 +181,16 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 								throw new Error("simulated esbuild failure");
 							},
 						},
-						root,
+						root.path,
 					),
 				/simulated esbuild failure/u,
 			);
 			assert.equal(
-				readFileSync(join(root, "dist/index.js"), "utf8"),
+				readFileSync(join(root.path, "dist/index.js"), "utf8"),
 				"export const previous = true;\n",
 			);
 			assert.deepEqual(
-				readdirSync(root).filter((name) => name.startsWith(".dist-")),
+				readdirSync(root.path).filter((name) => name.startsWith(".dist-")),
 				[],
 			);
 		},
@@ -210,10 +199,9 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 	await t.test(
 		"missing exported src/durable/index.ts fails build before touching dist",
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-build-export-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-export-"));
 			writeFileSync(
-				join(root, "package.json"),
+				join(root.path, "package.json"),
 				JSON.stringify({
 					exports: {
 						".": { types: "./index.ts", import: "./dist/index.js" },
@@ -224,9 +212,9 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 					},
 				}),
 			);
-			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root, "dist"));
-			writeFileSync(join(root, "dist/index.js"), "export const previous = true;\n");
+			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
+			mkdirSync(join(root.path, "dist"));
+			writeFileSync(join(root.path, "dist/index.js"), "export const previous = true;\n");
 
 			await assert.rejects(
 				() =>
@@ -236,12 +224,12 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 								throw new Error("should not invoke esbuild");
 							},
 						},
-						root,
+						root.path,
 					),
 				/Export \.\/durable requires missing source entry \.\/src\/durable\/index\.ts/u,
 			);
 			assert.equal(
-				readFileSync(join(root, "dist/index.js"), "utf8"),
+				readFileSync(join(root.path, "dist/index.js"), "utf8"),
 				"export const previous = true;\n",
 			);
 		},
@@ -250,10 +238,9 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 	await t.test(
 		"nested ./dist/durable/index.js export path is rejected instead of silently skipped",
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-build-nested-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-nested-"));
 			writeFileSync(
-				join(root, "package.json"),
+				join(root.path, "package.json"),
 				JSON.stringify({
 					exports: {
 						".": { types: "./index.ts", import: "./dist/index.js" },
@@ -264,9 +251,9 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 					},
 				}),
 			);
-			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root, "src/durable"), { recursive: true });
-			writeFileSync(join(root, "src/durable/index.ts"), "export const durable = 1;\n");
+			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
+			mkdirSync(join(root.path, "src/durable"), { recursive: true });
+			writeFileSync(join(root.path, "src/durable/index.ts"), "export const durable = 1;\n");
 
 			await assert.rejects(
 				() =>
@@ -276,7 +263,7 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 								throw new Error("should not invoke esbuild");
 							},
 						},
-						root,
+						root.path,
 					),
 				/unsupported dist entry path/u,
 			);
@@ -286,23 +273,22 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 	await t.test(
 		"swap rollback restores previous dist/index.js when the second rename fails",
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-build-rollback-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-rollback-"));
 			writeFileSync(
-				join(root, "package.json"),
+				join(root.path, "package.json"),
 				JSON.stringify({
 					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
 				}),
 			);
-			writeFileSync(join(root, "index.ts"), "export const next = 2;\n");
-			mkdirSync(join(root, "dist"));
-			writeFileSync(join(root, "dist/index.js"), "export const previous = true;\n");
+			writeFileSync(join(root.path, "index.ts"), "export const next = 2;\n");
+			mkdirSync(join(root.path, "dist"));
+			writeFileSync(join(root.path, "dist/index.js"), "export const previous = true;\n");
 
 			const esbuild = await import("esbuild");
 			let renameCount = 0;
 			await assert.rejects(
 				() =>
-					build(esbuild, root, async (oldPath, newPath) => {
+					build(esbuild, root.path, async (oldPath, newPath) => {
 						renameCount++;
 						if (renameCount === 2) {
 							throw new Error("simulated swap failure");
@@ -313,11 +299,11 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 			);
 			assert.equal(renameCount, 3);
 			assert.equal(
-				readFileSync(join(root, "dist/index.js"), "utf8"),
+				readFileSync(join(root.path, "dist/index.js"), "utf8"),
 				"export const previous = true;\n",
 			);
 			assert.deepEqual(
-				readdirSync(root).filter((name) => name.startsWith(".dist-")),
+				readdirSync(root.path).filter((name) => name.startsWith(".dist-")),
 				[],
 			);
 		},
@@ -326,10 +312,9 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 	await t.test(
 		"unsupported dist export condition such as default is rejected before staging",
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-build-default-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-default-"));
 			writeFileSync(
-				join(root, "package.json"),
+				join(root.path, "package.json"),
 				JSON.stringify({
 					exports: {
 						".": { types: "./index.ts", import: "./dist/index.js" },
@@ -340,9 +325,9 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 					},
 				}),
 			);
-			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root, "src"), { recursive: true });
-			writeFileSync(join(root, "src/peer-contract.ts"), "export const contract = 1;\n");
+			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
+			mkdirSync(join(root.path, "src"), { recursive: true });
+			writeFileSync(join(root.path, "src/peer-contract.ts"), "export const contract = 1;\n");
 
 			await assert.rejects(
 				() =>
@@ -352,7 +337,7 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 								throw new Error("should not invoke esbuild");
 							},
 						},
-						root,
+						root.path,
 					),
 				/Export \.\/contract uses unsupported dist export condition default/u,
 			);
@@ -363,46 +348,48 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 		"swapped dist inherits normal umask permissions instead of mkdtemp 0700 mode",
 		{ skip: process.platform === "win32" },
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "posthorse-build-mode-"));
-			t.after(() => rmSync(root, { recursive: true, force: true }));
+			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-mode-"));
 			writeFileSync(
-				join(root, "package.json"),
+				join(root.path, "package.json"),
 				JSON.stringify({
 					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
 				}),
 			);
-			writeFileSync(join(root, "index.ts"), "export const ok = 1;\n");
-			const referenceDir = join(root, "umask-reference");
+			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
+			const referenceDir = join(root.path, "umask-reference");
 			mkdirSync(referenceDir);
 			const expectedMode = statSync(referenceDir).mode & 0o777;
 
-			await build(await import("esbuild"), root);
-			const distMode = statSync(join(root, "dist")).mode & 0o777;
+			await build(await import("esbuild"), root.path);
+			const distMode = statSync(join(root.path, "dist")).mode & 0o777;
 			assert.equal(distMode, expectedMode);
 			if ((expectedMode & 0o077) !== 0) {
 				assert.notEqual(distMode, 0o700);
 			}
 			assert.deepEqual(
-				readdirSync(root).filter((name) => name.startsWith(".dist-")),
+				readdirSync(root.path).filter((name) => name.startsWith(".dist-")),
 				[],
 			);
 		},
 	);
 });
 
-await test("prepare overrides hostile npm_config_* flags and stops esbuild before removing temp prefix", async (t) => {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-prepare-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	const argsLog = join(root, "args.json");
-	const stopLog = join(root, "stop.json");
-	const fakeNpm = join(root, "fake-npm.mjs");
+await test("prepare overrides hostile npm_config_* flags and stops esbuild before removing temp prefix", async () => {
+	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-prepare-"));
+	const argsLog = join(root.path, "args.json");
+	const stopLog = join(root.path, "stop.json");
+	const fakeNpm = join(root.path, "fake-npm.mjs");
 	writeFileSync(
 		fakeNpm,
-		`import { mkdirSync, writeFileSync } from "node:fs";
+		`import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
 import { join } from "node:path";
 const args = process.argv.slice(2);
 writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args));
-const prefix = args[args.indexOf("--prefix") + 1];
+const prefix = process.cwd();
+assert.deepEqual(readFileSync("package-lock.json"), readFileSync(${JSON.stringify(join(repository, "package-lock.json"))}));
+const { devDependencies } = JSON.parse(readFileSync(${JSON.stringify(join(repository, "package.json"))}, "utf8"));
+assert.deepEqual(JSON.parse(readFileSync("package.json", "utf8")).dependencies, { esbuild: devDependencies.esbuild });
 const pkgDir = join(prefix, "node_modules", "esbuild");
 mkdirSync(pkgDir, { recursive: true });
 writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "esbuild", main: "index.cjs" }));
@@ -443,6 +430,9 @@ writeFileSync(
 	}
 	const capturedArgs: unknown = JSON.parse(readFileSync(argsLog, "utf8"));
 	assert.ok(Array.isArray(capturedArgs));
+	assert.equal(capturedArgs[0], "ci");
+	assert.ok(capturedArgs.includes("--package-lock=true"));
+	assert.ok(capturedArgs.includes("--ignore-scripts"));
 	assert.ok(capturedArgs.includes("--global=false"));
 	assert.ok(capturedArgs.includes("--dry-run=false"));
 	assert.ok(capturedArgs.includes("--package-lock-only=false"));
@@ -455,10 +445,9 @@ writeFileSync(
 });
 
 await test("verify stops early on SIGTERM and continues on normal non-zero gate exit", async (t) => {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-verify-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	const logPath = join(root, "gates.log");
-	const fakeNpm = join(root, "fake-npm.mjs");
+	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-verify-"));
+	const logPath = join(root.path, "gates.log");
+	const fakeNpm = join(root.path, "fake-npm.mjs");
 	writeFileSync(
 		fakeNpm,
 		`import { appendFileSync } from "node:fs";
@@ -499,15 +488,14 @@ if (gate === "sigterm") {
 	);
 });
 
-await test("test runner rejects unowned test files outside test/{static,quality,runtime,native}/", (t) => {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-orphan-test-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	mkdirSync(join(root, "test/static"), { recursive: true });
-	writeFileSync(join(root, "test/static/ok.test.ts"), "export {};\n");
-	writeFileSync(join(root, "test/orphan.test.ts"), "export {};\n");
+await test("test runner rejects unowned test files outside test/{static,quality,runtime,native}/", () => {
+	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-orphan-test-"));
+	mkdirSync(join(root.path, "test/static"), { recursive: true });
+	writeFileSync(join(root.path, "test/static/ok.test.ts"), "export {};\n");
+	writeFileSync(join(root.path, "test/orphan.test.ts"), "export {};\n");
 
 	const result = spawnSync(process.execPath, [join(repository, "scripts/test.ts"), "static"], {
-		cwd: root,
+		cwd: root.path,
 		encoding: "utf8",
 	});
 	assert.equal(result.signal, null);

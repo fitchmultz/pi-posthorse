@@ -14,6 +14,7 @@ import {
 	isRecord,
 	optionalString,
 	stripDurableSummaryEnvelope,
+	unknownArray,
 } from "../core-contracts.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
 import {
@@ -453,7 +454,7 @@ async function loadVerifiedNotesIndex(
 	let verified = true;
 	try {
 		const index = await api.snapshotAsOf(doc, api.conversationId, at, context);
-		if (isRecord(index) && Array.isArray(index.entries)) {
+		if (isRecord(index) && unknownArray(index.entries) !== undefined) {
 			return { index, verified };
 		}
 	} catch (error) {

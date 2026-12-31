@@ -12,7 +12,7 @@ from typing import TypedDict
 
 import cc
 from cc import ROOT, now, sh
-from table import PATCH_ERRORS, Record, as_record, as_text
+from table import PATCH_ERRORS, Record, as_list, as_record, as_text, parse_record
 
 DATASET, SPLIT = "wentingzhao/commit0_combined", "test"
 CACHE = ROOT / "c0cache"
@@ -97,14 +97,38 @@ def task_rows() -> dict[str, Record]:
     }
 
 
+def task_count(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("Expected an integer task count")
+    return value
+
+
 def load_task(lib: str) -> Task:
     path = CACHE / lib / "task.json"
     if not path.exists():
         sys.exit(f"{lib} is not prepared. Run: c0.py prepare {lib}")
-    task: Task = json.loads(path.read_text())
+    task = parse_record(path.read_text())
     if task["lib"] != lib:
         raise ValueError(f"Incorrect task in {path}")
-    return task
+    python = task["python"]
+    return {
+        "lib": lib,
+        "repo": as_text(task["repo"]),
+        "image": as_text(task["image"]),
+        "base_commit": as_text(task["base_commit"]),
+        "reference_commit": as_text(task["reference_commit"]),
+        "src_dir": as_text(task["src_dir"]),
+        "test_dir": as_text(task["test_dir"]),
+        "test_cmd": as_text(task["test_cmd"]),
+        "python": None if python is None else as_text(python),
+        "eval_script": as_text(task["eval_script"]),
+        "test_ids": task_count(task["test_ids"]),
+        "tracked_files": task_count(task["tracked_files"]),
+        "pycache_dirs_removed": task_count(task["pycache_dirs_removed"]),
+        "untracked_build_dirs_removed": [
+            as_text(name) for name in as_list(task["untracked_build_dirs_removed"])
+        ],
+    }
 
 
 def test_paths(task: Task) -> list[str]:

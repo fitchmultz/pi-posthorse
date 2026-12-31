@@ -98,7 +98,7 @@ function extractAssistantToolCalls(
 	message: Extract<DurableMessage, { role: "assistant" }>,
 ): Map<string, ToolCallMeta> {
 	const calls = new Map<string, ToolCallMeta>();
-	if (!Array.isArray(message.content)) {
+	if (unknownArray(message.content) === undefined) {
 		return calls;
 	}
 	for (const block of message.content) {

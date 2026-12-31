@@ -10,7 +10,8 @@ const CI = ".github/workflows/ci.yml";
 const RELEASE = ".github/workflows/npm-release.yml";
 const VERSION = ".github/workflows/npm-version.yml";
 const QUALIFICATION = ".github/workflows/release-qualification.yml";
-const SHARED_WORKFLOWS = "fitchmultz/.github/.github/workflows/";
+const SHARED_REPO = "fitchmultz/.github";
+const SHARED_WORKFLOWS = `${SHARED_REPO}/.github/workflows/`;
 const PI_SCOPE = "@earendil-works/";
 const PI_CODING_AGENT = "@earendil-works/pi-coding-agent";
 const REQUIRED_PI_PACKAGES: readonly string[] = [
@@ -18,8 +19,13 @@ const REQUIRED_PI_PACKAGES: readonly string[] = [
 	PI_CODING_AGENT,
 	"@earendil-works/pi-tui",
 ];
-const ACTION_SHA_REF = /@[a-f0-9]{40}$/u;
+const ACTION_SHA_REF = /^[^@\s]+@([a-f0-9]{40})$/u;
 const CONTROLS_GUARD = "steps.controls-scope.outputs.controls-required == 'true'";
+
+interface SharedWorkflowCall {
+	readonly path: string;
+	readonly sha: string;
+}
 
 function field(value: unknown, ...keys: readonly string[]): unknown {
 	return keys.reduce<unknown>(
@@ -53,11 +59,24 @@ function stepEntries(job: unknown): readonly [number, unknown][] {
 	const steps = field(job, "steps");
 	return Array.isArray(steps) ? [...steps.entries()] : [];
 }
+// GitHub repository identities are case-insensitive. Paths and refs are not.
+function sharedReference(value: unknown): string | undefined {
+	if (
+		typeof value !== "string" ||
+		value.slice(0, SHARED_REPO.length).toLowerCase() !== SHARED_REPO
+	) {
+		return;
+	}
+	const suffix = value.slice(SHARED_REPO.length);
+	if (suffix === "" || suffix.startsWith("/") || suffix.startsWith("@")) {
+		return SHARED_REPO + suffix;
+	}
+	return;
+}
 function sharedJobProblems(file: string, name: string, job: unknown, uses: string): string[] {
 	const path = `${file}:jobs.${name}`;
-	const at = uses.indexOf("@");
-	const workflowName = at === -1 ? uses : uses.slice(0, at);
-	const problems = mismatch(`${path}.uses (track @main)`, uses, `${workflowName}@main`);
+	const [workflowName] = uses.split("@", 1);
+	const problems: string[] = [];
 	const resolvesHosts = workflowName === `${SHARED_WORKFLOWS}resolve-hosts.yml`;
 	if (
 		resolvesHosts ||
@@ -84,13 +103,15 @@ function sharedJobProblems(file: string, name: string, job: unknown, uses: strin
 function sharedJobs(config: Configuration, file: string, requireShared = true): string[] {
 	const jobs = field(config, "jobs");
 	if (!isRecord(jobs)) {
-		return requireShared ? [`${file}: expected jobs using ${SHARED_WORKFLOWS} at @main`] : [];
+		return requireShared
+			? [`${file}: expected jobs using ${SHARED_WORKFLOWS} pinned to a 40-hex commit SHA`]
+			: [];
 	}
 	let shared = 0;
 	const problems: string[] = [];
 	for (const [name, job] of Object.entries(jobs)) {
-		const uses = field(job, "uses");
-		if (typeof uses !== "string" || !uses.startsWith(SHARED_WORKFLOWS)) {
+		const uses = sharedReference(field(job, "uses"));
+		if (uses === undefined || !uses.startsWith(SHARED_WORKFLOWS)) {
 			continue;
 		}
 		shared++;
@@ -98,36 +119,53 @@ function sharedJobs(config: Configuration, file: string, requireShared = true): 
 	}
 	if (requireShared && shared === 0) {
 		problems.push(
-			`${file}: no shared automation workflow found; use ${SHARED_WORKFLOWS} at @main`,
+			`${file}: no shared automation workflow found; use ${SHARED_WORKFLOWS} pinned to a 40-hex commit SHA`,
 		);
 	}
 	return problems;
 }
-function checkActionUses(path: string, uses: unknown, allowSharedWorkflow: boolean): string[] {
-	if (
-		typeof uses !== "string" ||
-		uses.startsWith("./") ||
-		(allowSharedWorkflow && uses.startsWith(SHARED_WORKFLOWS)) ||
-		ACTION_SHA_REF.test(uses)
-	) {
+function sharedWorkflowAlignmentProblems(pinnedCalls: readonly SharedWorkflowCall[]): string[] {
+	const locationsBySha = Map.groupBy(pinnedCalls, (call) => call.sha);
+	if (locationsBySha.size <= 1) {
 		return [];
 	}
+	const summary = [...locationsBySha.entries()]
+		.map(([sha, locations]) => `${sha} (${locations.map((call) => call.path).join(", ")})`)
+		.join("; ");
 	return [
-		`${path}.uses: third-party action must be pinned to a full 40-hex commit SHA, got ${JSON.stringify(uses)}`,
+		`shared automation refs must pin one identical 40-hex commit SHA across workflows; found ${locationsBySha.size}: ${summary}`,
 	];
 }
-function pinnedActions(config: Configuration, file: string): string[] {
+function checkActionUses(path: string, uses: unknown, shared: SharedWorkflowCall[]): string[] {
+	if (typeof uses !== "string" || uses.startsWith("./")) {
+		return [];
+	}
+	const sha = ACTION_SHA_REF.exec(uses)?.[1];
+	const firstParty = sharedReference(uses) !== undefined;
+	if (sha === undefined) {
+		const kind = firstParty ? "shared automation" : "third-party action";
+		return [
+			`${path}.uses: ${kind} must be pinned to a full lowercase 40-hex commit SHA, got ${JSON.stringify(uses)}`,
+		];
+	}
+	if (firstParty) {
+		shared.push({ path, sha });
+	}
+	return [];
+}
+
+function pinnedActions(
+	config: Configuration,
+	file: string,
+	pinnedCalls: SharedWorkflowCall[],
+): string[] {
 	const problems: string[] = [];
 	for (const [name, job] of jobEntries(config)) {
-		problems.push(...checkActionUses(`${file}:jobs.${name}`, field(job, "uses"), true));
+		problems.push(...checkActionUses(`${file}:jobs.${name}`, field(job, "uses"), pinnedCalls));
 		for (const [index, step] of stepEntries(job)) {
-			problems.push(
-				...checkActionUses(
-					`${file}:jobs.${name}.steps[${index}]`,
-					field(step, "uses"),
-					false,
-				),
-			);
+			const stepPath = `${file}:jobs.${name}.steps[${index}]`;
+			const uses = field(step, "uses");
+			problems.push(...checkActionUses(stepPath, uses, pinnedCalls));
 		}
 	}
 	return problems;
@@ -164,7 +202,7 @@ function automationCheckout(config: Configuration, file: string, expectedRef: st
 	let checkouts = 0;
 	for (const [name, job] of jobEntries(config)) {
 		for (const [index, step] of stepEntries(job)) {
-			if (field(step, "with", "repository") === "fitchmultz/.github") {
+			if (sharedReference(field(step, "with", "repository")) === SHARED_REPO) {
 				checkouts++;
 				problems.push(
 					...mismatch(
@@ -198,6 +236,13 @@ function releaseQualificationProblems(config: Configuration): string[] {
 	if (field(qualityJob, "if") !== undefined) {
 		problems.push(`${QUALIFICATION}:jobs.quality must run unconditionally without an if guard`);
 	}
+	problems.push(
+		...mismatch(
+			`${QUALIFICATION}:jobs.quality.runs-on`,
+			field(qualityJob, "runs-on"),
+			"ubuntu-26.04",
+		),
+	);
 	const qualitySteps = stepEntries(qualityJob).map(([, step]) => step);
 	for (const command of ["npm run check:audit", "npm run check:assets", "npm run check:static"]) {
 		const matchingSteps = qualitySteps.filter((step) => stepRunsCommand(step, command));
@@ -226,6 +271,11 @@ function releaseQualificationProblems(config: Configuration): string[] {
 function versionWorkflowProblems(config: Configuration): string[] {
 	return [
 		...mismatch(`${VERSION}:concurrency.queue`, field(config, "concurrency", "queue"), "max"),
+		...mismatch(
+			`${VERSION}:concurrency.cancel-in-progress`,
+			field(config, "concurrency", "cancel-in-progress"),
+			false,
+		),
 		...hardcodedAutomationRefProblems(
 			config,
 			VERSION,
@@ -319,6 +369,9 @@ function runsUncommentedPattern(run: unknown, pattern: RegExp): boolean {
 function ciQualifyProblems(ci: Configuration): string[] {
 	const problems: string[] = [];
 	const qualify = field(ci, "jobs", "qualify");
+	problems.push(
+		...mismatch(`${CI}:jobs.qualify.runs-on`, field(qualify, "runs-on"), "ubuntu-26.04"),
+	);
 	const hosts = field(qualify, "strategy", "matrix", "host");
 	if (!Array.isArray(hosts) || !hosts.includes("official") || !hosts.includes("fork")) {
 		problems.push(`${CI}:jobs.qualify.strategy.matrix.host must include official and fork`);
@@ -545,21 +598,23 @@ function floorProblems(root: string, manifest: Configuration): string[] {
 		...chordPluginProblems(root, manifest, baseline),
 	];
 }
-/** Validate shared @main reusable-workflow refs, dynamic automation checkouts, and Pi support floors. */
+/** Validate pinned shared reusable-workflow refs, dynamic automation checkouts, and Pi support floors. */
 export function checkConfiguration(root: string): readonly string[] {
 	const ci = workflow(root, CI);
 	const release = workflow(root, RELEASE);
 	const version = workflow(root, VERSION);
 	const qualification = workflow(root, QUALIFICATION);
+	const pinnedSharedCalls: SharedWorkflowCall[] = [];
 	return [
 		...sharedJobs(ci, CI),
 		...sharedJobs(release, RELEASE),
 		...sharedJobs(version, VERSION),
 		...sharedJobs(qualification, QUALIFICATION, false),
-		...pinnedActions(ci, CI),
-		...pinnedActions(release, RELEASE),
-		...pinnedActions(version, VERSION),
-		...pinnedActions(qualification, QUALIFICATION),
+		...pinnedActions(ci, CI, pinnedSharedCalls),
+		...pinnedActions(release, RELEASE, pinnedSharedCalls),
+		...pinnedActions(version, VERSION, pinnedSharedCalls),
+		...pinnedActions(qualification, QUALIFICATION, pinnedSharedCalls),
+		...sharedWorkflowAlignmentProblems(pinnedSharedCalls),
 		...automationCheckout(ci, CI, "${{ needs.resolve.outputs.automation-ref }}"),
 		...automationCheckout(release, RELEASE, "${{ needs.plan.outputs.automation-ref }}"),
 		...releaseQualificationProblems(qualification),

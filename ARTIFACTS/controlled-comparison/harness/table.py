@@ -45,7 +45,7 @@ def report_arms(
         "--names", help="One display name per arm (default: stock,Posthorse)"
     )
     args = parser.parse_args()
-    arms: list[str] = args.arms.split(",")
+    arms = as_text(args.arms).split(",")
     names: list[str]
     if args.names is None:
         names = ["stock", "Posthorse"][: len(arms)] + arms[2:]

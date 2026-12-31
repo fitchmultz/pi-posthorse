@@ -716,31 +716,37 @@ const ready = once(process.stdin, "data");
 console.log("ready");
 await ready;
 await notesIn(tools, context)(process.cwd(), ${JSON.stringify(request)});`;
+	const closed: Promise<void>[] = [];
+	await using cleanup = new AsyncDisposableStack();
+	// Dispose every child before joining their close events, including after a spawn error.
+	cleanup.defer(async () => {
+		await Promise.all(closed);
+	});
 	const peers = [0, 1].map(() => {
-		const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-			cwd,
-			timeout: 30_000,
-			stdio: ["pipe", "pipe", "inherit"],
-		});
+		const child = cleanup.use(
+			spawn(process.execPath, ["--input-type=module", "-e", script], {
+				cwd,
+				timeout: 30_000,
+				stdio: ["pipe", "pipe", "inherit"],
+			}),
+		);
+		closed.push(
+			new Promise<void>((resolveClose) => {
+				child.once("close", () => resolveClose());
+			}),
+		);
 		const exit = once(child, "exit");
 		const ready = once(child.stdout, "data");
 		return { child, exit, ready };
 	});
-	try {
-		await Promise.all(peers.map(({ ready, exit }) => Promise.race([ready, exit])));
-		for (const { child } of peers) {
-			child.stdin.end("go");
-		}
-		for (const { exit } of peers) {
-			assert.deepEqual(await exit, [0, null]);
-		}
-	} finally {
-		for (const { child } of peers) {
-			if (child.exitCode === null) {
-				child.kill();
-			}
-		}
+	await Promise.all(peers.map(({ ready, exit }) => Promise.race([ready, exit])));
+	for (const { child } of peers) {
+		child.stdin.end("go");
 	}
+	for (const { exit } of peers) {
+		assert.deepEqual(await exit, [0, null]);
+	}
+	await cleanup.disposeAsync();
 	assert.equal(existsSync(claim), false);
 	assert.equal(readFileSync(join(root, request.path), "utf8"), "résumé\n");
 });

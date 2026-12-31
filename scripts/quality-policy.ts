@@ -2,7 +2,6 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { posix, relative, resolve } from "node:path";
 import { sourcePolicies } from "./quality-source.ts";
-import { inspectSuppressions } from "./quality-directives.ts";
 import { resolvedLint, settingsProblems, testProfileFiles } from "./quality-settings.ts";
 
 /** Disposable policy probes also run outside Git. */
@@ -68,11 +67,7 @@ export function checkPolicy(root: string): readonly string[] {
 		}
 	}
 	for (const source of sourcePolicies(root, maintained)) {
-		const audit = inspectSuppressions(source);
-		problems.push(
-			...audit.problems,
-			...source.compilerProblems.map((problem) => `${source.file}: ${problem}`),
-		);
+		problems.push(...source.compilerProblems.map((problem) => `${source.file}: ${problem}`));
 		if (!isTest(source.file)) {
 			for (const imported of source.imports.filter(isTest)) {
 				problems.push(
@@ -87,7 +82,7 @@ export function checkPolicy(root: string): readonly string[] {
 if (import.meta.main) {
 	if (process.argv.includes("--help") || process.argv.includes("-h")) {
 		console.log(
-			"Usage: node scripts/quality-policy.ts [repository]\nCheck required verification commands, JS/TS source coverage, compiler membership, and suppression comments.\nExample: npm run quality:policy",
+			"Usage: node scripts/quality-policy.ts [repository]\nCheck required verification commands, JS/TS source coverage, and compiler membership.\nExample: npm run quality:policy",
 		);
 	} else {
 		const problems = checkPolicy(resolve(process.argv[2] ?? "."));
@@ -95,9 +90,7 @@ if (import.meta.main) {
 			console.error(problems.join("\n"));
 			process.exitCode = 1;
 		} else {
-			console.log(
-				"Quality policy: standard settings, source coverage and exception contracts passed.",
-			);
+			console.log("Quality policy: required settings and source coverage passed.");
 		}
 	}
 }

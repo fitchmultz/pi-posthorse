@@ -7,18 +7,10 @@ import {
 	type CompilerOptions,
 } from "typescript/sync";
 import type { SourceFile } from "typescript/ast";
-import { parseSync } from "oxc-parser";
 import { dirname, relative, resolve } from "node:path";
 
-export interface SourceComment {
-	readonly text: string;
-	readonly line: number;
-	readonly standalone: boolean;
-	readonly nextLine: string;
-}
 export interface SourcePolicy {
 	readonly file: string;
-	readonly comments: readonly SourceComment[];
 	readonly compilerProblems: readonly string[];
 	readonly imports: readonly string[];
 }
@@ -89,26 +81,6 @@ function compilerProblems(project: Project, source: SourceFile): readonly string
 	return problems;
 }
 
-/** Oxc's complete comment stream includes empty containers and punctuation gaps. */
-function parsedComments(file: string, source: SourceFile): readonly SourceComment[] {
-	const parsed = parseSync(file, source.text);
-	if (parsed.errors.length > 0) {
-		throw new Error(
-			`Could not parse ${file}: ${parsed.errors.map((error) => error.message).join("; ")}`,
-		);
-	}
-	const lines = source.text.split(/\r\n|[\n\r\u2028\u2029]/u);
-	return parsed.comments.map((comment) => {
-		const { line, character } = source.getLineAndCharacterOfPosition(comment.start);
-		return {
-			text: source.text.slice(comment.start, comment.end),
-			line,
-			standalone: lines[line]?.slice(0, character).trim() === "",
-			nextLine: lines[line + 1]?.trimStart() ?? "",
-		};
-	});
-}
-
 function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy {
 	const absolute = resolve(root, file);
 	const canonical = snapshot.getConfiguredProject(resolve(root, "tsconfig.json"));
@@ -122,7 +94,6 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 	if (source === undefined || project === undefined) {
 		throw new Error(`Compiler could not assign maintained source ${file}`);
 	}
-	const comments = parsedComments(file, source);
 	const imports = [
 		...new Set([
 			...source.imports.flatMap(
@@ -147,7 +118,6 @@ function oneSource(root: string, file: string, snapshot: Snapshot): SourcePolicy
 	];
 	return {
 		file,
-		comments,
 		compilerProblems:
 			project.id === canonical?.id
 				? compilerProblems(project, source)

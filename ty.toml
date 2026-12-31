@@ -17,5 +17,4 @@ unsound-return = "error"
 unsound-yield = "error"
 unused-coroutine = "error"
 unused-ignore-comment = "error"
-# Kept ignored because stdlib boundaries such as json.loads and re.findall return Any.
-unsound-assignment = "ignore"
+unsound-assignment = "error"

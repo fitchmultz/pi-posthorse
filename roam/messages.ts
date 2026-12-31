@@ -13,6 +13,7 @@ const historyRoles = new Map<string, { en: string; de: string }>([
 export const messages = posthorse.messages({
 	en: {
 		notes: "Notes",
+		noteTable: "Note table",
 		otherConversationNotes: "Notes from another conversation",
 		returnToOwnNotes: "Back to this conversation’s notes",
 		checkpoint: "Task-note reminder",
@@ -230,6 +231,7 @@ export const messages = posthorse.messages({
 	},
 	de: {
 		notes: "Notizen",
+		noteTable: "Tabelle in der Notiz",
 		otherConversationNotes: "Notizen aus einer anderen Unterhaltung",
 		returnToOwnNotes: "Zurück zu den Notizen dieser Unterhaltung",
 		checkpoint: "Hinweis zur Aufgabennotiz",
