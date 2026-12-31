@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -23,6 +23,7 @@ import {
 	section,
 	type CompactionHooks,
 	type CompactionSettings,
+	type Harness,
 	type Storage,
 	type StorageWrite,
 	type TaskId,
@@ -98,9 +99,21 @@ function wrapStorageCrashOnPlacement(inner: Storage, shouldCrash: () => boolean)
 	});
 }
 
+function ownHarnessStorage(
+	cleanup: AsyncDisposableStack,
+	storage: Storage,
+): (harness: Harness) => Harness {
+	let owner: Pick<Storage, "close"> = storage;
+	cleanup.defer(() => owner.close(BACKGROUND_CONTEXT));
+	return (harness) => {
+		owner = harness;
+		return harness;
+	};
+}
+
 await test("beforeCompact memoization resumes the exact same taskId across SQLite crash and reopen", async () => {
-	const tempDir = await mkdtemp(join(tmpdir(), "posthorse-memo-"));
-	const dbPath = join(tempDir, "memo.sqlite");
+	using tempDir = mkdtempDisposableSync(join(tmpdir(), "posthorse-memo-"));
+	const dbPath = join(tempDir.path, "memo.sqlite");
 	const { faux, models } = makeModels(16_000);
 	const peer = {
 		...createDefaultPeerCapabilities("durable"),
@@ -136,108 +149,103 @@ await test("beforeCompact memoization resumes the exact same taskId across SQLit
 		],
 	});
 
-	let innerStorage = await openNodeSqliteStorage(dbPath);
-	const crashedStorage = wrapStorageCrashOnPlacement(innerStorage, () => crashNextPlacement);
 	const compaction: CompactionSettings = {
 		enabled: true,
 		reserveTokens: 200,
 		keepRecentTokens: 80,
 		backgroundTokens: 0,
 	};
-	let harness = await makeHarness(
-		crashedStorage,
-		[observerExt, makeExtension({ peer, compaction })],
-		models,
-		compaction,
-	);
-	let compactTaskId: TaskId | undefined;
-	try {
-		const root = await harness.root(BACKGROUND_CONTEXT);
-		await root.configure(
-			{ model: { provider: "faux", modelId: "faux-1" } },
-			BACKGROUND_CONTEXT,
-		);
-		faux.setResponses([
-			fauxAssistantMessage(
-				[
-					fauxToolCall(
-						"notes",
-						{ op: "write", path: "v1.md", content: "before crash" },
-						{ id: "w1" },
-					),
-				],
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage("first reply"),
-		]);
-		const s1 = await root.submit(
-			{ type: "input", content: "Initial goal" },
-			BACKGROUND_CONTEXT,
-		);
-		await s1.wait(BACKGROUND_CONTEXT);
-
-		// Run 1: Posthorse commits memo to SQLite, then placement commit crashes the Session.
-		compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
-		await harness.closed;
-		const firstTaskRecord = await (async () => {
-			innerStorage = await openNodeSqliteStorage(dbPath);
-			return innerStorage.task(compactTaskId, BACKGROUND_CONTEXT);
-		})();
-		assert.ok(firstTaskRecord !== undefined);
-		assert.equal(firstTaskRecord.state.status, "running");
-		const memoEntries = firstTaskRecord.memos ?? {};
-		const firstMemoKey = Object.keys(memoEntries).find((key) =>
-			key.startsWith("posthorse:rollover:"),
-		);
-		assert.ok(firstMemoKey !== undefined, "expected memo persisted in SQLite before crash");
-		const firstSummary = memoEntries[firstMemoKey];
-		assert.equal(typeof firstSummary, "string");
-		assert.ok(typeof firstSummary === "string" && firstSummary.includes("v1.md"));
-
-		// Reopen the SAME SQLite file, mutate live notes BEFORE resuming the crashed task!
-		crashNextPlacement = false;
-		harness = await makeHarness(
-			innerStorage,
+	await using crashCleanup = new AsyncDisposableStack();
+	const innerStorage = await openNodeSqliteStorage(dbPath);
+	const adoptCrashHarness = ownHarnessStorage(crashCleanup, innerStorage);
+	const crashedStorage = wrapStorageCrashOnPlacement(innerStorage, () => crashNextPlacement);
+	const harness = adoptCrashHarness(
+		await makeHarness(
+			crashedStorage,
 			[observerExt, makeExtension({ peer, compaction })],
 			models,
 			compaction,
-		);
-		const reopenedRoot = await harness.root(BACKGROUND_CONTEXT);
-		await reopenedRoot.commit(async (tx) => {
-			const idx = await tx.doc(notesIndexDoc, reopenedRoot.id);
-			idx.entries.push({
-				path: "v2-after-crash.md",
-				updatedAt: 999_999,
-				bytes: 20,
-				version: 1,
-			});
-		}, BACKGROUND_CONTEXT);
-		harness.resume();
-		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
-		await harness.waitForIdle(BACKGROUND_CONTEXT);
+		),
+	);
+	const root = await harness.root(BACKGROUND_CONTEXT);
+	await root.configure({ model: { provider: "faux", modelId: "faux-1" } }, BACKGROUND_CONTEXT);
+	faux.setResponses([
+		fauxAssistantMessage(
+			[
+				fauxToolCall(
+					"notes",
+					{ op: "write", path: "v1.md", content: "before crash" },
+					{ id: "w1" },
+				),
+			],
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("first reply"),
+	]);
+	const s1 = await root.submit({ type: "input", content: "Initial goal" }, BACKGROUND_CONTEXT);
+	await s1.wait(BACKGROUND_CONTEXT);
 
-		assert.ok(
-			(hookCallsByTask.get(compactTaskId) ?? 0) >= 2,
-			`expected same taskId ${compactTaskId} to run beforeCompact >= 2 times, got ${String(hookCallsByTask.get(compactTaskId))}`,
-		);
-		assert.equal(sawMemoOnRerun, true);
-		const entries = await allEntries(reopenedRoot);
-		const compactions = entries.filter((entry) => CompactionEntry.is(entry));
-		assert.equal(compactions.length, 1);
-		const placedText =
-			compactions[0]?.model?.[0]?.role === "user" &&
-			Array.isArray(compactions[0].model[0].content)
-				? compactions[0].model[0].content
-						.flatMap((part) => (part.type === "text" ? [part.text] : []))
-						.join("")
-				: "";
-		assert.equal(stripDurableSummaryEnvelope(placedText).body, firstSummary);
-		assert.equal(placedText.includes("v2-after-crash.md"), false);
-	} finally {
-		await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
-		await innerStorage.close(BACKGROUND_CONTEXT).catch(() => undefined);
-		await rm(tempDir, { recursive: true, force: true });
-	}
+	// The placement commit crashes the Session after the memo is stored.
+	const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+	await harness.closed;
+	await crashCleanup.disposeAsync();
+
+	await using reopenCleanup = new AsyncDisposableStack();
+	const reopenedStorage = await openNodeSqliteStorage(dbPath);
+	const adoptReopenedHarness = ownHarnessStorage(reopenCleanup, reopenedStorage);
+	const firstTaskRecord = await reopenedStorage.task(compactTaskId, BACKGROUND_CONTEXT);
+	assert.ok(firstTaskRecord !== undefined);
+	assert.equal(firstTaskRecord.state.status, "running");
+	const memoEntries = firstTaskRecord.memos ?? {};
+	const firstMemoKey = Object.keys(memoEntries).find((key) =>
+		key.startsWith("posthorse:rollover:"),
+	);
+	assert.ok(firstMemoKey !== undefined, "expected memo persisted in SQLite before crash");
+	const firstSummary = memoEntries[firstMemoKey];
+	assert.equal(typeof firstSummary, "string");
+	assert.ok(typeof firstSummary === "string" && firstSummary.includes("v1.md"));
+
+	// Reopen the same SQLite file and mutate live notes before resuming the crashed task.
+	crashNextPlacement = false;
+	const reopenedHarness = adoptReopenedHarness(
+		await makeHarness(
+			reopenedStorage,
+			[observerExt, makeExtension({ peer, compaction })],
+			models,
+			compaction,
+		),
+	);
+	const reopenedRoot = await reopenedHarness.root(BACKGROUND_CONTEXT);
+	await reopenedRoot.commit(async (tx) => {
+		const idx = await tx.doc(notesIndexDoc, reopenedRoot.id);
+		idx.entries.push({
+			path: "v2-after-crash.md",
+			updatedAt: 999_999,
+			bytes: 20,
+			version: 1,
+		});
+	}, BACKGROUND_CONTEXT);
+	reopenedHarness.resume();
+	await reopenedHarness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);
+	await reopenedHarness.waitForIdle(BACKGROUND_CONTEXT);
+
+	assert.ok(
+		(hookCallsByTask.get(compactTaskId) ?? 0) >= 2,
+		`expected same taskId ${compactTaskId} to run beforeCompact >= 2 times, got ${String(hookCallsByTask.get(compactTaskId))}`,
+	);
+	assert.equal(sawMemoOnRerun, true);
+	const entries = await allEntries(reopenedRoot);
+	const compactions = entries.filter((entry) => CompactionEntry.is(entry));
+	assert.equal(compactions.length, 1);
+	const placedText =
+		compactions[0]?.model?.[0]?.role === "user" &&
+		Array.isArray(compactions[0].model[0].content)
+			? compactions[0].model[0].content
+					.flatMap((part) => (part.type === "text" ? [part.text] : []))
+					.join("")
+			: "";
+	assert.equal(stripDurableSummaryEnvelope(placedText).body, firstSummary);
+	assert.equal(placedText.includes("v2-after-crash.md"), false);
 });
 
 await test("live Harness editContext omit removes the omitted user input from placed compaction recovery", async () => {

@@ -1,6 +1,7 @@
 {
 	"$schema": "./node_modules/oxlint/configuration_schema.json",
 	"plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise", "node"],
+	"jsPlugins": ["./scripts/compiler-comments.mjs"],
 	"categories": {
 		"correctness": "error",
 		"suspicious": "error",
@@ -74,6 +75,7 @@
 				"ts-nocheck": true
 			}
 		],
+		"compiler-comments/directives": "error",
 		"typescript/strict-boolean-expressions": [
 			"error",
 			{
@@ -387,7 +389,7 @@
 			}
 		},
 		{
-			"files": ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
+			"files": ["test/**/*.test-d.{ts,tsx,mts,cts}", "test/**/*.spec-d.{ts,tsx,mts,cts}"],
 			"rules": {
 				"no-empty-function": "off",
 				"typescript/ban-ts-comment": [

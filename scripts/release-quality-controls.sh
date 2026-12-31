@@ -187,8 +187,9 @@ expect_verify_rejection assertion test 'release quality control: failed assertio
   'ERR_ASSERTION' "test/static/boundary.test.ts:$assertion_line:"
 
 inject $'// prettier-ignore\nexport const releaseGateSuppression = 1;'
-expect_verify_rejection policy 'quality:policy' \
-  "src/boundary.ts:$(( control_line - 1 )): formatting suppressions require a recorded byte or readability contract"
+expect_verify_rejection policy lint:oxlint \
+  "src/boundary.ts:$(( control_line - 1 )):" \
+  'compiler-comments(directives): formatting suppressions require a recorded byte or readability contract'
 
 inject $'var releaseGateValue=1;\nexport const releaseGateFix=releaseGateValue;'
 expect_success lint-fix-first lint:fix

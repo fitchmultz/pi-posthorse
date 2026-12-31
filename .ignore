@@ -1,6 +1,12 @@
 node_modules/
 /dist/
 .ruff_cache/
-ARTIFACTS/controlled-comparison/results/
-ARTIFACTS/controlled-comparison/labels/
-ARTIFACTS/rollover-reserve/
+ARTIFACTS/controlled-comparison/results/**/*.jsonl
+ARTIFACTS/controlled-comparison/results/**/*.tsv
+ARTIFACTS/controlled-comparison/results/**/*.txt
+ARTIFACTS/controlled-comparison/labels/**/*.jsonl
+ARTIFACTS/controlled-comparison/labels/**/*.tsv
+ARTIFACTS/controlled-comparison/labels/**/*.txt
+ARTIFACTS/rollover-reserve/**/*.json
+ARTIFACTS/rollover-reserve/**/*.log
+ARTIFACTS/rollover-reserve/**/*.txt

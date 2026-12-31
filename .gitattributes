@@ -1,3 +1,9 @@
-ARTIFACTS/controlled-comparison/results/** linguist-generated linguist-vendored
-ARTIFACTS/controlled-comparison/labels/** linguist-generated linguist-vendored
-ARTIFACTS/rollover-reserve/** linguist-generated linguist-vendored
+ARTIFACTS/controlled-comparison/results/**/*.jsonl linguist-generated
+ARTIFACTS/controlled-comparison/results/**/*.tsv linguist-generated
+ARTIFACTS/controlled-comparison/results/**/*.txt linguist-generated
+ARTIFACTS/controlled-comparison/labels/**/*.jsonl linguist-generated
+ARTIFACTS/controlled-comparison/labels/**/*.tsv linguist-generated
+ARTIFACTS/controlled-comparison/labels/**/*.txt linguist-generated
+ARTIFACTS/rollover-reserve/**/*.json linguist-generated
+ARTIFACTS/rollover-reserve/**/*.log linguist-generated
+ARTIFACTS/rollover-reserve/**/*.txt linguist-generated

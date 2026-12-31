@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In Roam, screen readers announce a note’s reading area once and identify tables even when the note has no table caption.
+
 ## 0.10.119 - 2026-12-31
 
 <!-- npm-release:unreleased:start -->

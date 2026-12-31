@@ -132,7 +132,7 @@ xargs -0 -n 64 sh -ec '
   for f do
     p="./$f"
     while [ "$p" != . ] && [ ! -L "$p" ]; do p=${p%/*}; done
-    if [ "$p" = . ] && [ -f "./$f" ] && [ -r "./$f" ]; then
+    if [ "$p" = . ] && [ -f "./$f" ]; then
       set -- "$@" "$f"
     fi
   done
@@ -146,7 +146,7 @@ xargs -0 -n 64 sh -ec '
     for _ in 1 2 3; do
       IFS= read -r attr
       case "${attr##*: }" in
-        set|true|TRUE|True|yes|YES|Yes|1|table|TABLE|Table)
+        [Ss][Ee][Tt]|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|1|[Tt][Aa][Bb][Ll][Ee])
           exempt=1
           ;;
       esac
@@ -387,7 +387,8 @@ while [ "$n" -gt 0 ]; do
       fi
       ;;
     *)
-      IFS= read -r shebang < "./$f" || :
+      shebang=
+      { IFS= read -r shebang || :; } < "./$f" || exit 1
       case "$shebang" in
         "#!"*python*|"#!"*node*|"#!"*sh*)
           ;;

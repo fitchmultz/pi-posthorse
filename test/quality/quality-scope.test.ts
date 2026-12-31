@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempDisposableSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -9,10 +9,15 @@ import { repository } from "../quality-support.ts";
 
 const SCOPE = join(repository, "scripts", "release-quality-scope.ts");
 
-function fixtureRepository(): { root: string; dispose: () => void } {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-scope-"));
-	execFileSync("git", ["init", "--initial-branch=main", root]);
-	return { root, dispose: () => rmSync(root, { recursive: true, force: true }) };
+function fixtureRepository() {
+	const dir = mkdtempDisposableSync(join(tmpdir(), "posthorse-scope-"));
+	try {
+		execFileSync("git", ["init", "--initial-branch=main", dir.path]);
+		return dir;
+	} catch (error) {
+		dir.remove();
+		throw error;
+	}
 }
 
 function commit(root: string, edits: Readonly<Record<string, string | null>>): string {
@@ -41,46 +46,32 @@ function commit(root: string, edits: Readonly<Record<string, string | null>>): s
 }
 
 await test("a pull request on fast paths skips the disposable controls", () => {
-	const project = fixtureRepository();
-	try {
-		const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
-		const head = commit(project.root, {
-			"src/feature.ts": "export const feature = 1;\n",
-			"test/static/feature.test.ts": 'import { test } from "node:test";\n',
-			"docs/feature.md": "# Feature\n",
-		});
-		const plan = scopeReleaseQualityControls(
-			{ event: "pull_request", base, head },
-			project.root,
-		);
-		assert.equal(plan.controlsRequired, false);
-		assert.deepEqual(
-			[...plan.files],
-			["docs/feature.md", "src/feature.ts", "test/static/feature.test.ts"],
-		);
-		assert.match(plan.reason, /product source and tests; documentation and policy/);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	const base = commit(project.path, { "src/anchor.ts": "export {};\n" });
+	const head = commit(project.path, {
+		"src/feature.ts": "export const feature = 1;\n",
+		"test/static/feature.test.ts": 'import { test } from "node:test";\n',
+		"docs/feature.md": "# Feature\n",
+	});
+	const plan = scopeReleaseQualityControls({ event: "pull_request", base, head }, project.path);
+	assert.equal(plan.controlsRequired, false);
+	assert.deepEqual(
+		[...plan.files],
+		["docs/feature.md", "src/feature.ts", "test/static/feature.test.ts"],
+	);
+	assert.match(plan.reason, /product source and tests; documentation and policy/);
 });
 
 await test("a pull request does not adopt main's paths advanced past the branch point", () => {
-	const project = fixtureRepository();
-	try {
-		commit(project.root, { "src/anchor.ts": "export {};\n" });
-		execFileSync("git", ["-C", project.root, "branch", "pr"]);
-		const base = commit(project.root, { "scripts/verify.ts": "export {};\n" });
-		execFileSync("git", ["-C", project.root, "checkout", "--quiet", "pr"]);
-		const head = commit(project.root, { "src/feature.ts": "export const feature = 1;\n" });
-		const plan = scopeReleaseQualityControls(
-			{ event: "pull_request", base, head },
-			project.root,
-		);
-		assert.equal(plan.controlsRequired, false);
-		assert.deepEqual([...plan.files], ["src/feature.ts"]);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	commit(project.path, { "src/anchor.ts": "export {};\n" });
+	execFileSync("git", ["-C", project.path, "branch", "pr"]);
+	const base = commit(project.path, { "scripts/verify.ts": "export {};\n" });
+	execFileSync("git", ["-C", project.path, "checkout", "--quiet", "pr"]);
+	const head = commit(project.path, { "src/feature.ts": "export const feature = 1;\n" });
+	const plan = scopeReleaseQualityControls({ event: "pull_request", base, head }, project.path);
+	assert.equal(plan.controlsRequired, false);
+	assert.deepEqual([...plan.files], ["src/feature.ts"]);
 });
 
 await test("quality-machinery paths require the controls", async (t) => {
@@ -105,78 +96,55 @@ await test("quality-machinery paths require the controls", async (t) => {
 		"test/static/boundary.test.ts",
 	]) {
 		await t.test(path, () => {
-			const project = fixtureRepository();
-			try {
-				const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
-				const head = commit(project.root, { [path]: "{}\n" });
-				const plan = scopeReleaseQualityControls(
-					{ event: "pull_request", base, head },
-					project.root,
-				);
-				assert.equal(plan.controlsRequired, true);
-				assert.match(plan.reason, new RegExp(RegExp.escape(path)));
-			} finally {
-				project.dispose();
-			}
+			using project = fixtureRepository();
+			const base = commit(project.path, { "src/anchor.ts": "export {};\n" });
+			const head = commit(project.path, { [path]: "{}\n" });
+			const plan = scopeReleaseQualityControls(
+				{ event: "pull_request", base, head },
+				project.path,
+			);
+			assert.equal(plan.controlsRequired, true);
+			assert.match(plan.reason, new RegExp(RegExp.escape(path)));
 		});
 	}
 });
 
 await test("deleted machinery paths still require the controls", () => {
-	const project = fixtureRepository();
-	try {
-		const base = commit(project.root, {
-			"tsconfig.json": "{}\n",
-			"src/anchor.ts": "export {};\n",
-		});
-		const head = commit(project.root, { "tsconfig.json": null });
-		const plan = scopeReleaseQualityControls(
-			{ event: "pull_request", base, head },
-			project.root,
-		);
-		assert.equal(plan.controlsRequired, true);
-		assert.deepEqual([...plan.files], ["tsconfig.json"]);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	const base = commit(project.path, {
+		"tsconfig.json": "{}\n",
+		"src/anchor.ts": "export {};\n",
+	});
+	const head = commit(project.path, { "tsconfig.json": null });
+	const plan = scopeReleaseQualityControls({ event: "pull_request", base, head }, project.path);
+	assert.equal(plan.controlsRequired, true);
+	assert.deepEqual([...plan.files], ["tsconfig.json"]);
 });
 
 await test("unclassified paths fail closed onto the controls", () => {
-	const project = fixtureRepository();
-	try {
-		const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
-		const head = commit(project.root, { "unknown.cfg": "{}\n" });
-		const plan = scopeReleaseQualityControls(
-			{ event: "pull_request", base, head },
-			project.root,
-		);
-		assert.equal(plan.controlsRequired, true);
-		assert.match(plan.reason, /Default rule/);
-		assert.match(plan.reason, /unknown\.cfg/);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	const base = commit(project.path, { "src/anchor.ts": "export {};\n" });
+	const head = commit(project.path, { "unknown.cfg": "{}\n" });
+	const plan = scopeReleaseQualityControls({ event: "pull_request", base, head }, project.path);
+	assert.equal(plan.controlsRequired, true);
+	assert.match(plan.reason, /Default rule/);
+	assert.match(plan.reason, /unknown\.cfg/);
 });
 
 await test("release controls follow the unversioned source, not the generated bump", () => {
-	const project = fixtureRepository();
-	try {
-		commit(project.root, { "package.json": "{}" });
-		const source = commit(project.root, { "src/change.ts": "export {};" });
-		const machinery = commit(project.root, { "scripts/verify.ts": "export {};" });
-		for (const event of ["push", "schedule", "workflow_dispatch", "workflow_call"]) {
-			assert.equal(
-				scopeReleaseQualityControls({ event, head: source }, project.root).controlsRequired,
-				false,
-			);
-			assert.equal(
-				scopeReleaseQualityControls({ event, head: machinery }, project.root)
-					.controlsRequired,
-				true,
-			);
-		}
-	} finally {
-		project.dispose();
+	using project = fixtureRepository();
+	commit(project.path, { "package.json": "{}" });
+	const source = commit(project.path, { "src/change.ts": "export {};" });
+	const machinery = commit(project.path, { "scripts/verify.ts": "export {};" });
+	for (const event of ["push", "schedule", "workflow_dispatch", "workflow_call"]) {
+		assert.equal(
+			scopeReleaseQualityControls({ event, head: source }, project.path).controlsRequired,
+			false,
+		);
+		assert.equal(
+			scopeReleaseQualityControls({ event, head: machinery }, project.path).controlsRequired,
+			true,
+		);
 	}
 });
 
@@ -189,75 +157,53 @@ await test("a pull request scope requires full commit SHAs", () => {
 });
 
 await test("unknown commits are rejected instead of silently skipping", () => {
-	const project = fixtureRepository();
-	try {
-		const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
-		assert.throws(() =>
-			scopeReleaseQualityControls(
-				{ event: "pull_request", base, head: "f".repeat(40) },
-				project.root,
-			),
-		);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	const base = commit(project.path, { "src/anchor.ts": "export {};\n" });
+	assert.throws(() =>
+		scopeReleaseQualityControls(
+			{ event: "pull_request", base, head: "f".repeat(40) },
+			project.path,
+		),
+	);
 });
 
 await test("an empty pull-request diff requires the controls", () => {
-	const project = fixtureRepository();
-	try {
-		const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
-		const head = commit(project.root, {});
-		const plan = scopeReleaseQualityControls(
-			{ event: "pull_request", base, head },
-			project.root,
-		);
-		assert.equal(plan.controlsRequired, true);
-		assert.match(plan.reason, /No changed paths/);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	const base = commit(project.path, { "src/anchor.ts": "export {};\n" });
+	const head = commit(project.path, {});
+	const plan = scopeReleaseQualityControls({ event: "pull_request", base, head }, project.path);
+	assert.equal(plan.controlsRequired, true);
+	assert.match(plan.reason, /No changed paths/);
 });
 
 await test("the CLI records the decision in workflow outputs", () => {
-	const output = mkdtempSync(join(tmpdir(), "posthorse-scope-output-"));
-	try {
-		const outputFile = join(output, "github-output.txt");
-		const summaryFile = join(output, "github-summary.md");
-		const result = spawnSync(process.execPath, [SCOPE, "--event", "push"], {
-			encoding: "utf8",
-			env: {
-				...process.env,
-				GITHUB_OUTPUT: outputFile,
-				GITHUB_STEP_SUMMARY: summaryFile,
-			},
-		});
-		assert.equal(result.status, 0, result.stderr);
-		assert.equal(readFileSync(outputFile, "utf8"), "controls-required=true\n");
-		assert.match(
-			readFileSync(summaryFile, "utf8"),
-			/Release quality controls required: \*\*true\*\*/,
-		);
-		assert.match(result.stdout, /"controlsRequired": true/);
-	} finally {
-		rmSync(output, { recursive: true, force: true });
-	}
+	using output = mkdtempDisposableSync(join(tmpdir(), "posthorse-scope-output-"));
+	const outputFile = join(output.path, "github-output.txt");
+	const summaryFile = join(output.path, "github-summary.md");
+	const result = spawnSync(process.execPath, [SCOPE, "--event", "push"], {
+		encoding: "utf8",
+		env: {
+			...process.env,
+			GITHUB_OUTPUT: outputFile,
+			GITHUB_STEP_SUMMARY: summaryFile,
+		},
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(readFileSync(outputFile, "utf8"), "controls-required=true\n");
+	assert.match(
+		readFileSync(summaryFile, "utf8"),
+		/Release quality controls required: \*\*true\*\*/,
+	);
+	assert.match(result.stdout, /"controlsRequired": true/);
 });
 
 await test("test/quality/ prefix exclusion does not block unrelated test paths", () => {
-	const project = fixtureRepository();
-	try {
-		const base = commit(project.root, { "src/anchor.ts": "export {};\n" });
-		const head = commit(project.root, { "test/quality-metrics.test.ts": "export {};\n" });
-		const plan = scopeReleaseQualityControls(
-			{ event: "pull_request", base, head },
-			project.root,
-		);
-		assert.equal(plan.controlsRequired, false);
-		assert.deepEqual([...plan.files], ["test/quality-metrics.test.ts"]);
-	} finally {
-		project.dispose();
-	}
+	using project = fixtureRepository();
+	const base = commit(project.path, { "src/anchor.ts": "export {};\n" });
+	const head = commit(project.path, { "test/quality-metrics.test.ts": "export {};\n" });
+	const plan = scopeReleaseQualityControls({ event: "pull_request", base, head }, project.path);
+	assert.equal(plan.controlsRequired, false);
+	assert.deepEqual([...plan.files], ["test/quality-metrics.test.ts"]);
 });
 
 await test("the CLI explains its usage and rejects a missing event", () => {

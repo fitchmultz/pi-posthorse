@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -65,17 +65,29 @@ export async function prepare(options = {}) {
 	/** @type {EsbuildApi | undefined} */
 	let esbuild;
 	try {
+		// npm ci prunes the unused development graph while retaining the registry
+		// integrity pins for both the compiler and its native platform package.
+		await copyFile(
+			new URL("../package-lock.json", import.meta.url),
+			join(prefix, "package-lock.json"),
+		);
+		await writeFile(
+			join(prefix, "package.json"),
+			JSON.stringify({
+				name: "posthorse-build",
+				private: true,
+				dependencies: { esbuild: manifest.devDependencies.esbuild },
+			}),
+		);
 		const cli = process.env["npm_execpath"];
 		const useCli = cli !== undefined && cli !== "";
 		execFileSync(
 			useCli ? process.execPath : "npm",
 			[
 				...(useCli ? [cli] : []),
-				"install",
-				"--prefix",
-				prefix,
-				"--no-save",
-				"--no-package-lock",
+				"ci",
+				"--omit=dev",
+				"--package-lock=true",
 				"--ignore-scripts",
 				"--include=optional",
 				"--no-audit",
@@ -83,7 +95,6 @@ export async function prepare(options = {}) {
 				"--global=false",
 				"--dry-run=false",
 				"--package-lock-only=false",
-				`esbuild@${manifest.devDependencies.esbuild}`,
 			],
 			{ cwd: prefix, stdio: "inherit", shell: !useCli && process.platform === "win32" },
 		);

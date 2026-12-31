@@ -32,21 +32,17 @@ select = [
 	"C400",
 	"C401",
 	"C402",
-	"ANN001",
-	"ANN002",
-	"ANN003",
-	"ANN201",
-	"ANN202",
-	"ANN204",
-	"ANN205",
-	"ANN206",
+	"ANN",
 ]
-ignore = ["W191", "E501", "S311", "S606", "S607"]
+# Ruff format owns line wrapping, including unsplittable patterns and command text.
+ignore = ["E501"]
 
 [lint.flake8-annotations]
 mypy-init-return = true
 
-[lint.per-file-ignores] # CLI benchmark commands
+[lint.per-file-ignores]
+# Benchmark CLIs print reports. Seeded samples must reproduce the same report (S311);
+# docker, pgrep, git and bash resolve from the benchmark environment's PATH (S607).
 "ARTIFACTS/controlled-comparison/harness/c0.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0audit.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0carried.py" = ["T20"]
@@ -57,13 +53,15 @@ mypy-init-return = true
 "ARTIFACTS/controlled-comparison/harness/c0mechsum.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0once.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0quitrate.py" = ["T20"]
-"ARTIFACTS/controlled-comparison/harness/c0rules.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0rules.py" = ["T20", "S607"]
 "ARTIFACTS/controlled-comparison/harness/c0rulesum.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0sizes.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0stops.py" = ["T20"]
-"ARTIFACTS/controlled-comparison/harness/c0summary.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0summary.py" = ["T20", "S311"]
 "ARTIFACTS/controlled-comparison/harness/c0table.py" = ["T20"]
 "ARTIFACTS/controlled-comparison/harness/c0void.py" = ["T20"]
-"ARTIFACTS/controlled-comparison/harness/cc.py" = ["T20"]
-"ARTIFACTS/controlled-comparison/harness/stoplabels.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/cc.py" = ["T20", "S607"]
+"ARTIFACTS/controlled-comparison/harness/stoplabels.py" = ["T20", "S311"]
 "ARTIFACTS/controlled-comparison/harness/table.py" = ["T20"]
+"ARTIFACTS/controlled-comparison/harness/c0_grade.py" = ["S607"]
+"ARTIFACTS/controlled-comparison/harness/c0open.py" = ["S607"]

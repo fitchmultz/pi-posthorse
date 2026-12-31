@@ -17,7 +17,13 @@ function policyFixture() {
 		"test/control.ts": "export {};\n",
 		"test/static/control.test.ts": "export {};\n",
 	};
-	for (const file of ["package.json", "tsconfig.json", ".oxlintrc.json", ".oxfmtrc.json"]) {
+	for (const file of [
+		"package.json",
+		"tsconfig.json",
+		".oxlintrc.json",
+		".oxfmtrc.json",
+		"scripts/compiler-comments.mjs",
+	]) {
 		files[file] = readFileSync(join(repository, file), "utf8");
 	}
 	return fixture({ files });
