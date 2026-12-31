@@ -31,6 +31,7 @@ import {
 	ownerQuestionRegistered as ownerQuestionTool,
 	recoveryEvidenceCollector,
 	sessionBranchMetadata,
+	tokenEstimates,
 } from "./host.ts";
 import {
 	capacityError,
@@ -66,6 +67,7 @@ import {
 } from "./reminders.ts";
 import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-tail.ts";
 import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
+import { emitSteeringBudget } from "./steering-budget.ts";
 
 function explicitReset(
 	event: TurnEndEvent,
@@ -346,11 +348,13 @@ function reachedThreshold(host: PolicyContext): boolean {
 		usage.tokens >= budget.rolloverAt
 	);
 }
+function completedTurn(event: TurnEndEvent, ctx: ExtensionContext): boolean {
+	return event.outcome === "completed" && ctx.signal?.aborted !== true;
+}
 function fallbackTurnEligible(event: TurnEndEvent, ctx: ExtensionContext): boolean {
 	return (
-		event.outcome === "completed" &&
+		completedTurn(event, ctx) &&
 		!(event.message.role === "assistant" && event.message.stopReason === "length") &&
-		ctx.signal?.aborted !== true &&
 		!event.entries.some((entry) => entry.type === "compaction" || entry.type === "context_edit")
 	);
 }
@@ -377,16 +381,16 @@ function thresholdFallback(
 	capacity: Pick<CommandResources, "toolTokens" | "notes"> & {
 		readonly host: PolicyContext;
 	},
-): Preparation<BoundaryResult> {
+): { readonly draft: BoundaryResult; readonly remainingTokens: number } | undefined {
 	if (!fallbackTurnEligible(event, ctx)) {
-		return { kind: "delegate" };
+		return undefined;
 	}
 	const { host, toolTokens } = capacity;
 	if (!reachedThreshold(host)) {
-		return { kind: "delegate" };
+		return undefined;
 	}
 	if (!freshWindowWithoutInput(event.context.contextEntries)) {
-		return { kind: "delegate" };
+		return undefined;
 	}
 	const projected = event.context.contextEntries;
 	let recovery: ReturnType<typeof automaticRecovery>;
@@ -410,16 +414,20 @@ function thresholdFallback(
 		if (ctx.signal?.aborted !== true) {
 			reportAutomaticFailure(ctx, error);
 		}
-		return { kind: "delegate" };
+		return undefined;
 	}
 	if (recovery === undefined || ctx.signal?.aborted === true) {
-		return { kind: "delegate" };
+		return undefined;
 	}
 	// ponytail: turn_end drafts are eager. Later projection editors must replace/remove this draft;
 	// upgrade to a host post-boundary hook if recovery must include later handler edits.
+	const handoffTokens = tokenEstimates.replay({
+		role: "compactionSummary",
+		summary: recovery.handoff,
+	});
 	return {
-		kind: "draft",
-		value: {
+		remainingTokens: Math.max(0, Math.floor(recovery.roomBeforeHandoff - handoffTokens)),
+		draft: {
 			entries: [
 				...event.entries,
 				{
@@ -504,7 +512,10 @@ function prepareRollover(
 	return {
 		kind: "draft",
 		value: {
-			...recovery,
+			handoff: recovery.handoff,
+			firstKeptEntryId: recovery.firstKeptEntryId,
+			providerSummary: recovery.providerSummary,
+			fileLists: recovery.fileLists,
 			tokensBefore: event.preparation.tokensBefore,
 			reason: event.reason === "manual" ? "rollover" : event.reason,
 		},
@@ -626,47 +637,61 @@ export function registerRollover(
 			return;
 		}
 		const aborted = event.outcome === "aborted" || ctx.signal?.aborted === true;
-		const { reset, terminates } = resetRequests.settle(event.toolResults, { aborted });
-		if (keepsContext(event, reset)) {
+		let remainingTokens: number | undefined;
+		try {
+			const { reset, terminates } = resetRequests.settle(event.toolResults, { aborted });
+			if (keepsContext(event, reset)) {
+				return;
+			}
+			const host = policy(ctx);
+			if (reset.kind === "reset") {
+				return explicitReset(
+					event,
+					reset.handoff,
+					freshPayloadChars(host, activeToolTokens(), {
+						pendingMessages: event.context.pendingMessages,
+					}),
+					host,
+				);
+			}
+			if (aborted) {
+				return;
+			}
+			const fallback = thresholdFallback(pi, event, ctx, { ...capacity, host });
+			if (fallback !== undefined) {
+				remainingTokens = fallback.remainingTokens;
+				return fallback.draft;
+			}
+			if (
+				ctx.signal?.aborted === true ||
+				event.entries.some((entry) => entry.type === "compaction")
+			) {
+				return;
+			}
+			const reminder = reminderDecision(event, ctx, host, { reminders, terminates });
+			if (reminder.kind === "send") {
+				pi.sendMessage(
+					{
+						customType: REMINDER_TYPE,
+						content: POSTHORSE_SOFT_REMINDER_TEXT,
+						display: true,
+						details: reminder.fingerprint,
+					},
+					{ deliverAs: "steer" },
+				);
+			}
 			return;
+		} finally {
+			if (completedTurn(event, ctx)) {
+				emitSteeringBudget(
+					pi,
+					ctx,
+					remainingTokens === undefined
+						? { type: "turn_end" }
+						: { type: "turn_end", remainingTokens },
+				);
+			}
 		}
-		const host = policy(ctx);
-		if (reset.kind === "reset") {
-			return explicitReset(
-				event,
-				reset.handoff,
-				freshPayloadChars(host, activeToolTokens(), {
-					pendingMessages: event.context.pendingMessages,
-				}),
-				host,
-			);
-		}
-		if (aborted) {
-			return;
-		}
-		const fallback = thresholdFallback(pi, event, ctx, { ...capacity, host });
-		if (fallback.kind === "draft") {
-			return fallback.value;
-		}
-		if (
-			ctx.signal?.aborted === true ||
-			event.entries.some((entry) => entry.type === "compaction")
-		) {
-			return;
-		}
-		const reminder = reminderDecision(event, ctx, host, { reminders, terminates });
-		if (reminder.kind === "send") {
-			pi.sendMessage(
-				{
-					customType: REMINDER_TYPE,
-					content: POSTHORSE_SOFT_REMINDER_TEXT,
-					display: true,
-					details: reminder.fingerprint,
-				},
-				{ deliverAs: "steer" },
-			);
-		}
-		return;
 	});
 	registerContextTools(pi, policy, activeToolTokens, (id, handoff) => {
 		resetRequests.request(id, handoff);

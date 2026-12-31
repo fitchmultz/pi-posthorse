@@ -22,6 +22,7 @@ export type RetainedTail = {
 	readonly firstKeptEntryId: string | undefined;
 	readonly ids: ReadonlySet<string>;
 	readonly requiresAssistantStart: boolean;
+	readonly tokens: number;
 };
 export type RetainedSpan = { readonly firstId: string; readonly lastId: string };
 
