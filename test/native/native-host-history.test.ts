@@ -158,6 +158,11 @@ await test("native page reads estimate current active schemas only when usage is
 	const tools = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
 	const runtime = h.resourceLoader.getExtensions().runtime;
 	let usage: ReturnType<ExtensionContext["getContextUsage"]>;
+	const declarations =
+		"getModelToolDeclarations" in runtime &&
+		typeof runtime.getModelToolDeclarations === "function"
+			? t.mock.method(runtime, "getModelToolDeclarations", {})
+			: undefined;
 	const probes = [
 		t.mock.method(runtime, "getActiveTools", () => h.session.getActiveToolNames()),
 		t.mock.method(runtime, "getAllTools", () => h.session.getAllTools()),
@@ -177,18 +182,29 @@ await test("native page reads estimate current active schemas only when usage is
 		expected: number[][] = [];
 	const call = async (name: string, params: Record<string, JsonValue>) => {
 		await runner.emit({ type: "turn_start", turnIndex: 0, timestamp: 1 });
+		declarations?.mock.resetCalls();
 		for (const probe of probes) {
 			probe.mock.resetCalls();
 		}
 		const result = fixtureResult(
 			await requireValue(tools.find((tool) => tool.name === name)).execute("page", params),
 		);
-		const counts = probes.map((probe) => probe.mock.callCount());
+		const counts = [
+			declarations?.mock.callCount() ?? 0,
+			...probes.map((probe) => probe.mock.callCount()),
+		];
 		const unknown = usage === undefined || usage.tokens === null;
+		const registryReads = Number(unknown && declarations === undefined);
 		actual.push(counts);
-		expected.push([Number(unknown), Number(unknown), 1, Number(usage !== undefined)]);
+		expected.push([
+			Number(unknown && declarations !== undefined),
+			registryReads,
+			registryReads,
+			1,
+			Number(usage !== undefined),
+		]);
 		t.diagnostic(
-			`${name} tokens=${String(usage?.tokens)} active/all/usage/policy=${counts.join("/")}`,
+			`${name} tokens=${String(usage?.tokens)} declarations/active/all/usage/policy=${counts.join("/")}`,
 		);
 		return result;
 	};
