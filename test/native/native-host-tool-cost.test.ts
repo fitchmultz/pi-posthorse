@@ -10,11 +10,21 @@ function registerCatalog(
 	pi: ExtensionAPI,
 	size: number,
 	description = "Look up a catalog item",
+	structured = false,
 ): void {
+	const outputSchema = structured
+		? {
+				type: "object",
+				properties: Object.fromEntries(
+					Array.from({ length: 500 }, (_, i) => [`field_${i}`, { type: "string" }]),
+				),
+			}
+		: undefined;
 	pi.registerTool({
 		name: "catalog",
 		label: "Catalog",
 		description,
+		...(outputSchema === undefined ? {} : { outputSchema }),
 		parameters: {
 			type: "object",
 			properties: {
@@ -95,6 +105,59 @@ for (const timing of ["before_agent_start", "context_with_system", "model_select
 			assert.equal(posthorseBoundaries(h.sessionManager).length, size === 2 ? 1 : 0);
 		});
 	}
+}
+
+for (const change of [
+	"none",
+	"add tool",
+	"refresh schema",
+	"edit description",
+	"remove output schema",
+]) {
+	await test(`/new-context prices codemode output after a model switch: ${change}`, async (t) => {
+		const h = await fixture(t, {
+			models: [
+				{ id: "large", contextWindow: 464_000, maxTokens: 1000 },
+				{ id: "small", contextWindow: 74_000, maxTokens: 1000 },
+			],
+			reserveTokens: 64_000,
+			keepRecentTokens: 30_000,
+			async extension(pi) {
+				await createCodemodeExtension()(pi);
+				registerCatalog(pi, 1200, "Catalog details", true);
+				pi.on("model_select", () => {
+					if (change === "add tool") {
+						pi.setActiveTools([...pi.getActiveTools(), "history"]);
+					} else if (change !== "none") {
+						registerCatalog(
+							pi,
+							1200,
+							change === "edit description"
+								? "Updated catalog details"
+								: "Catalog details",
+							change !== "remove output schema",
+						);
+					}
+				});
+			},
+		});
+		h.session.setActiveToolsByName([
+			"codemode",
+			"new_context",
+			"get_context_remaining",
+			"catalog",
+		]);
+		for (const input of ["first input", "previous input ".repeat(9000), "last input"]) {
+			h.faux.setResponses([fauxAssistantMessage("done")]);
+			await h.session.prompt(input);
+		}
+		await h.session.setModel(requireValue(h.faux.getModel("small")));
+		await h.session.prompt("/new-context");
+		assert.equal(
+			posthorseBoundaries(h.sessionManager).length,
+			change === "remove output schema" ? 1 : 0,
+		);
+	});
 }
 
 await test("automatic rollover makes room for a larger same-name declaration on the first try", async (t) => {

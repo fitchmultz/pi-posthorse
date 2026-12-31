@@ -4,6 +4,7 @@
  * Pi owns persisted context boundaries. Posthorse owns recent-tail retention, reminder and
  * rollover policy, bounded recovery, durable notes, and history retrieval.
  */
+import { isDeepStrictEqual } from "node:util";
 import {
 	SettingsManager,
 	estimateTokens,
@@ -166,45 +167,73 @@ function activeRegistry(
 }
 function activeToolTokens(pi: ExtensionAPI, prepared: PreparedTools | undefined): number {
 	const activeList = pi.getActiveTools();
-	if (prepared !== undefined && sameActiveTools(prepared.registry, activeList)) {
-		const { version, registered } = prepared.registry;
-		if (version !== undefined && version === registryVersion(pi)) {
-			prepared.tokens ??= declarationTokens(prepared.visible);
-			return prepared.tokens;
-		}
-		// Official Pi has no registry generation. Price the live schemas only when a budget
-		// needs them, keeping Pi's hidden declarations and unchanged codemode annotations.
-		const live = registeredToolMap(pi, new Set(activeList));
-		return declarationTokens(
-			prepared.visible.map((tool) => {
-				const current = live.get(tool.name);
-				if (current === undefined) {
-					return tool;
-				}
-				const original = registered.get(tool.name);
-				const description =
-					current.description === original?.description &&
-					current.outputSchema === original.outputSchema
-						? tool.description
-						: current.description;
-				return { ...tool, description, parameters: current.parameters };
-			}),
-		);
+	const version = prepared?.registry.version;
+	if (
+		prepared !== undefined &&
+		version !== undefined &&
+		version === registryVersion(pi) &&
+		sameActiveTools(prepared.registry, activeList)
+	) {
+		prepared.tokens ??= declarationTokens(prepared.visible);
+		return prepared.tokens;
 	}
 	const active = new Set(activeList);
-	const registered = registeredToolMap(pi, active);
+	return declarationTokens(
+		liveDeclarations(pi, active, active.has("codemode") ? prepared : undefined),
+	);
+}
+
+function liveDescription(
+	current: RegisteredToolEntry,
+	original: RegisteredToolEntry | undefined,
+	prepared: Tool | undefined,
+): string {
+	if (
+		prepared === undefined ||
+		original === undefined ||
+		!isDeepStrictEqual(current.outputSchema, original.outputSchema)
+	) {
+		return current.description;
+	}
+	if (current.description === original.description) {
+		return prepared.description;
+	}
+	// Codemode appends the script's return type to the registered description. A change
+	// to the description alone doesn't change that output type.
+	const base = original.description.trim();
+	return prepared.description.startsWith(`${base}\n\nCodemode`)
+		? current.description.trim() + prepared.description.slice(base.length)
+		: current.description;
+}
+
+// Official Pi has no registry generation. Reconcile by name so enabling one tool doesn't
+// unhide other declarations or discard their prepared codemode annotations.
+function liveDeclarations(
+	pi: ExtensionAPI,
+	active: ReadonlySet<string>,
+	prior: PreparedTools | undefined,
+): Tool[] {
+	const live = registeredToolMap(pi, active);
+	const visible =
+		prior === undefined ? undefined : new Map(prior.visible.map((tool) => [tool.name, tool]));
 	const toolsAdded: Tool[] = [];
 	for (const name of active) {
-		const tool = registered.get(name);
-		if (tool !== undefined) {
-			toolsAdded.push({
-				name: tool.name,
-				description: tool.description,
-				parameters: tool.parameters,
-			});
+		const tool = visible?.get(name);
+		const original = prior?.registry.registered.get(name);
+		if (original !== undefined && tool === undefined) {
+			continue;
 		}
+		const current = live.get(name);
+		if (current === undefined) {
+			if (tool !== undefined) {
+				toolsAdded.push(tool);
+			}
+			continue;
+		}
+		const description = liveDescription(current, original, tool);
+		toolsAdded.push({ ...tool, name, description, parameters: current.parameters });
 	}
-	return declarationTokens(toolsAdded);
+	return toolsAdded;
 }
 function liveCapabilities(ctx: ExtensionContext, projection: ProjectionCache) {
 	const toolHostOnly = isToolOnlyHost(ctx);
