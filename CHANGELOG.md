@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.10.120 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+
 - In Roam, screen readers announce a note’s reading area once and identify tables even when the note has no table caption.
+
+<!-- npm-release:unreleased:end -->
+
+- Verify packed Posthorse types and pin release workflows under FitchHub v1.9 (#380) ([92e5657](https://github.com/fitchmultz/pi-posthorse/commit/92e56571b645b917b04e92a5deca741720dc12da))
+
+### What's Changed
+
+- Verify packed Posthorse types and pin release workflows under FitchHub v1.9 by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/380
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.119...v0.10.120
 
 ## 0.10.119 - 2026-12-31
 
