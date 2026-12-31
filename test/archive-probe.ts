@@ -1,6 +1,6 @@
-/** Run from sqlite-archive.test.ts in a fresh process with an isolated Pi directory. */
+/** Measures SQLite archive discovery in a fresh process with an isolated Pi directory. */
 import assert from "node:assert/strict";
-import { subscribe } from "node:diagnostics_channel";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
@@ -21,10 +21,10 @@ mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
 });
 syncBuiltinESMExports();
 
-const { historyMatches } = await import("../src/history-search.ts");
-subscribe("child_process", () => {
+const onSpawn = () => {
 	spawns++;
-});
+};
+subscribe("child_process", onSpawn);
 const source = {
 	launchScope: scope,
 	agentDir: () => cwd,
@@ -33,19 +33,21 @@ const source = {
 	branch: () => [],
 	entry: () => undefined,
 };
-const result = await historyMatches(
-	source,
-	{ op: "search", all: true, query },
-	undefined,
-	(message) => {
-		throw new Error(message);
-	},
-);
-console.log(
-	JSON.stringify({
-		spawns,
-		listings: list.mock.callCount(),
-		discoveryOpens,
-		result,
-	}),
-);
+try {
+	const { historyMatches } = await import("../src/history-search.ts");
+	const result = await historyMatches(
+		source,
+		{ op: "search", all: true, query },
+		undefined,
+		(message) => {
+			throw new Error(message);
+		},
+	);
+	console.log(
+		JSON.stringify({ spawns, listings: list.mock.callCount(), discoveryOpens, result }),
+	);
+} finally {
+	unsubscribe("child_process", onSpawn);
+	mock.restoreAll();
+	syncBuiltinESMExports();
+}

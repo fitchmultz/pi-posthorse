@@ -1,100 +1,94 @@
 import assert from "node:assert/strict";
+import { copyFileSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { createEpochCache } from "../../src/epoch-cache.ts";
-import type { EntryLike } from "../../src/core-contracts.ts";
-import type { SessionHost } from "../../src/host.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createEpochCache, createProjectionCache } from "../../src/epoch-cache.ts";
+import type { SessionIdentity } from "../../src/host.ts";
 
-/** A session whose leaf moves when a caller appends, without reusing entry objects. */
-function session(entries: readonly EntryLike[], sessionId = "session-1") {
-	const host = {
-		getSessionId: () => sessionId,
-		getSessionFile: () => "/tmp/session.jsonl",
-		getLeafId: () => entries.at(-1)?.id ?? null,
-		getEntry: (id: string) => entries.find((entry) => entry.id === id),
-		getBranch: () => entries,
-		buildSessionProjection: () => ({ entries: [], messages: [] }),
-	};
-	return { sessionManager: host };
-}
+await test("epoch computation sees the previous value on append and reuses an unchanged leaf", () => {
+	const manager = SessionManager.inMemory();
+	const context = { sessionManager: manager };
+	const cache = createEpochCache<{
+		leaf: SessionIdentity["leaf"];
+		suppliedPrevious: SessionIdentity["leaf"];
+	}>((_context, identity, previous) => ({
+		leaf: identity.leaf,
+		suppliedPrevious: previous?.value.leaf,
+	}));
+	const empty = cache.read(context);
+	assert.equal(cache.read(context), empty);
 
-await test("an unchanged leaf reuses the cached value", () => {
-	let computed = 0;
-	const cache = createEpochCache<number>(() => {
-		computed += 1;
-		return computed;
-	});
-	const ctx = session([{ type: "message", id: "a" }]);
-	assert.equal(cache.read(ctx), 1);
-	assert.equal(cache.read(ctx), 1);
-	assert.equal(computed, 1);
+	const first = manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	const firstValue = cache.read(context);
+	assert.equal(firstValue.leaf, manager.getEntry(first));
+
+	const next = manager.appendMessage({ role: "user", content: "second", timestamp: 2 });
+	const appended = cache.read(context);
+	assert.equal(appended.leaf, manager.getEntry(next));
+	assert.equal(appended.suppliedPrevious, firstValue.leaf);
+	assert.equal(cache.read(context), appended);
 });
 
-await test("a new leaf recomputes and can extend the previous value by entry identity", () => {
-	const first: EntryLike = { type: "message", id: "a" };
-	const appended: EntryLike = { type: "message", id: "b", parentId: "a" };
-	const entries: EntryLike[] = [first];
-	const ctx = session(entries);
-	const cache = createEpochCache<readonly string[]>((_ctx, identity, previous) =>
-		previous === undefined || previous.identity.leaf !== first
-			? [`fresh:${identity.leaf?.id ?? "none"}`]
-			: [...previous.value, `extended:${identity.leaf?.id ?? "none"}`],
-	);
-	assert.deepEqual(cache.read(ctx), ["fresh:a"]);
-	entries.push(appended);
-	assert.deepEqual(cache.read(ctx), ["fresh:a", "extended:b"]);
-	assert.deepEqual(cache.read(ctx), ["fresh:a", "extended:b"]);
-});
+await test("journal reload invalidates reused entry IDs, and a new path or manager starts fresh", () => {
+	using dir = mkdtempDisposableSync(join(tmpdir(), "posthorse-reload-"));
+	const file = join(dir.path, "session.jsonl");
+	const source = SessionManager.inMemory(dir.path);
+	const id = source.appendMessage({ role: "user", content: "original", timestamp: 1 });
+	const original = source.getEntry(id);
+	assert.ok(original?.type === "message" && original.message.role === "user");
+	const save = (content: string) =>
+		writeFileSync(
+			file,
+			[source.getHeader(), { ...original, message: { ...original.message, content } }]
+				.map((entry) => JSON.stringify(entry))
+				.join("\n") + "\n",
+		);
+	save("original");
+	const manager = SessionManager.open(file, dir.path);
+	const ctx = { sessionManager: manager };
+	const epoch = createEpochCache<{
+		leaf: SessionIdentity["leaf"];
+		priorLeaf: SessionIdentity["leaf"];
+	}>((_context, identity, previous) => ({
+		leaf: identity.leaf,
+		priorLeaf: previous?.identity.leaf,
+	}));
+	const projection = createProjectionCache();
+	const originalEpoch = epoch.read(ctx);
+	const originalProjection = projection.read(ctx);
+	assert.equal(projection.read(ctx), originalProjection);
 
-await test("a different session or manager resets the cached value", () => {
-	let computed = 0;
-	const cache = createEpochCache<number>(() => {
-		computed += 1;
-		return computed;
+	save("replacement");
+	manager.setSessionFile(file);
+	const replaced = epoch.read(ctx);
+	assert.equal(replaced.leaf, manager.getEntry(id));
+	assert.equal(replaced.priorLeaf, originalEpoch.leaf);
+	assert.notEqual(replaced.leaf, originalEpoch.leaf);
+	const current = projection.read(ctx);
+	assert.notEqual(current, originalProjection);
+	assert.equal(current.entries[0]?.sourceEntry, replaced.leaf);
+	assert.deepEqual(current.entries[0]?.messages[0], {
+		role: "user",
+		content: "replacement",
+		timestamp: 1,
 	});
-	const entries = [{ type: "message", id: "a" }];
-	assert.equal(cache.read(session(entries)), 1);
-	assert.equal(cache.read(session(entries, "session-2")), 2);
-	const replacement: { sessionManager: SessionHost } = {
-		sessionManager: {
-			...session(entries, "session-2").sessionManager,
-			getSessionFile: () => undefined,
-		},
-	};
-	assert.equal(cache.read(replacement), 3);
-	cache.reset();
-	assert.equal(cache.read(replacement), 4);
-});
 
-await test("a null leaf id never aliases a missing non-null leaf id", () => {
-	let leafId: string | null = null;
-	const entries = new Map<string, EntryLike>();
-	const ctx: { sessionManager: SessionHost } = {
-		sessionManager: {
-			getSessionId: () => "session-1",
-			getSessionFile: () => "/tmp/session.jsonl",
-			getLeafId: () => leafId,
-			getEntry: (id: string) => entries.get(id),
-			getBranch: () => [...entries.values()],
-			buildSessionProjection: () => ({ entries: [], messages: [] }),
-		},
-	};
-	let computed = 0;
-	const cache = createEpochCache<number>(() => {
-		computed += 1;
-		return computed;
-	});
-	assert.equal(cache.read(ctx), 1);
-	assert.equal(cache.read(ctx), 1);
-	leafId = "missing-a";
-	assert.equal(cache.read(ctx), 2);
-	leafId = "missing-b";
-	assert.equal(cache.read(ctx), 3);
-	leafId = null;
-	assert.equal(cache.read(ctx), 4);
-	leafId = "missing-a";
-	assert.equal(cache.read(ctx), 5);
-	entries.set("missing-a", { type: "message", id: "missing-a" });
-	assert.equal(cache.read(ctx), 6);
-	assert.equal(cache.read(ctx), 6);
-	assert.equal(computed, 6);
+	projection.reset();
+	assert.notEqual(projection.read(ctx), current);
+
+	const other = join(dir.path, "copy.jsonl");
+	const sessionId = manager.getSessionId();
+	copyFileSync(file, other);
+	manager.setSessionFile(other);
+	assert.equal(manager.getSessionId(), sessionId);
+	assert.equal(manager.getLeafId(), id);
+	assert.equal(epoch.read(ctx).priorLeaf, undefined);
+
+	const duplicate = SessionManager.open(other, dir.path);
+	const duplicateContext = { sessionManager: duplicate };
+	assert.equal(epoch.read(duplicateContext).priorLeaf, undefined);
+	duplicate.newSession();
+	assert.equal(epoch.read(duplicateContext).priorLeaf, undefined);
 });

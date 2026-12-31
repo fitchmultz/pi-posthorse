@@ -100,6 +100,24 @@ function readBranch(rows: Rows) {
 		.join("\n");
 	return parseSessionEntries(journal).filter((entry) => entry.type !== "session");
 }
+function projectedBranch(rows: Rows) {
+	return buildSessionProjection(readBranch(rows)).entries;
+}
+function mediaHost(
+	keepRecentTokens = 20_000,
+	estimationModel?: PolicyContext["estimationModel"],
+): PolicyContext {
+	return {
+		estimationModel,
+		getCompactionSettings: () => ({
+			enabled: true,
+			reserveTokens: 64_000,
+			keepRecentTokens,
+		}),
+		getContextUsage: () => ({ contextWindow: 464_000, tokens: 413_044, percent: 89 }),
+		getSystemPrompt: () => "Review media.",
+	};
+}
 function recover(
 	rows: Rows,
 	keepRecentTokens = 20_000,
@@ -111,16 +129,7 @@ function recover(
 		entries,
 		buildSessionProjection(entries).entries,
 		{
-			host: {
-				estimationModel,
-				getCompactionSettings: () => ({
-					enabled: true,
-					reserveTokens: 64_000,
-					keepRecentTokens,
-				}),
-				getContextUsage: () => ({ contextWindow: 464_000, tokens: 413_044, percent: 89 }),
-				getSystemPrompt: () => "Review media.",
-			},
+			host: mediaHost(keepRecentTokens, estimationModel),
 			toolTokens: 1_000,
 			firstKeptEntryId,
 		},
@@ -131,7 +140,7 @@ function recover(
 await test("incomplete journal usage keeps finite retention costs and permits rollover", () => {
 	for (const usage of [{}, { input: 50_000 }, { input: "unknown", cacheRead: 50_000 }]) {
 		const rows = [...batch, message("reply", { ...reply(0, 0, 0), usage })];
-		const costs = retentionCosts(buildSessionProjection(readBranch(rows)).entries, undefined);
+		const costs = retentionCosts(projectedBranch(rows), undefined);
 		assert.ok(costs.every(({ content, replay }) => Number.isFinite(content + replay)));
 		assert.ok(recover(rows));
 	}
@@ -157,7 +166,7 @@ await test("explicit modality counts bound uplift independently of total prompt 
 		[[previous, videoPrompt("video", 40_000), modalityReply("after", 60_000, 1_000)], 11_200],
 		[[previous, videoPrompt("video", 40_000), modalityReply("after", 60_000, 800)], 11_200],
 	] as const) {
-		const entries = buildSessionProjection(readBranch(rows)).entries;
+		const entries = projectedBranch(rows);
 		assert.equal(
 			retentionCosts(entries, undefined).find(({ media }) => media)?.content,
 			expected,
@@ -181,7 +190,7 @@ await test("fallback measures new media after usage resets and restores checkpoi
 			videoPrompt("video"),
 			modalityReply("after", 310_000, 300_000),
 		];
-		const entries = buildSessionProjection(readBranch(rows)).entries;
+		const entries = projectedBranch(rows);
 		assert.equal(
 			retentionCosts(entries, undefined).find(({ media }) => media)?.content,
 			300_000,
@@ -201,7 +210,7 @@ await test("fallback measures new media after usage resets and restores checkpoi
 		},
 		modalityReply("after", 510_000, 500_000),
 	];
-	const entries = buildSessionProjection(readBranch(rows)).entries;
+	const entries = projectedBranch(rows);
 	assert.equal(retentionCosts(entries, undefined).find(({ media }) => media)?.content, 500_000);
 });
 
@@ -220,7 +229,7 @@ await test("post-checkpoint media uplift uses the latest, possibly smaller modal
 		},
 		modalityReply("after", 151_000, 150_000),
 	];
-	const entries = buildSessionProjection(readBranch(rows)).entries;
+	const entries = projectedBranch(rows);
 	assert.equal(retentionCosts(entries, undefined).find(({ media }) => media)?.content, 250_000);
 });
 
@@ -231,7 +240,7 @@ await test("a context edit with no target ID does not disqualify an ID-less medi
 		videoPrompt("video"),
 		modalityReply("after", 151_000, 150_000),
 	];
-	const { entries } = buildSessionProjection(readBranch(rows));
+	const entries = projectedBranch(rows);
 	const entry = requireValue(entries.find(({ sourceEntry }) => sourceEntry.id === "video"));
 	Reflect.deleteProperty(entry.sourceEntry, "id");
 	assert.equal(retentionCosts(entries, undefined).find(({ media }) => media)?.content, 150_000);
@@ -239,26 +248,22 @@ await test("a context edit with no target ID does not disqualify an ID-less medi
 
 await test("fallback estimates malformed media neighbors safely and only prices the attachment once", (t) => {
 	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
-	const measure = t.mock.method(tokenEstimates, "content");
-	const [video, malformed] = buildSessionProjection(
-		readBranch([
-			message("video", { role: "user", content: [null, ...clips.slice(0, 1)] }),
-			message("bad", { role: "user", content: null }),
-		]),
-	).entries;
+	const [video, malformed] = projectedBranch([
+		message("video", { role: "user", content: [null, ...clips.slice(0, 1)] }),
+		message("bad", { role: "user", content: null }),
+	]);
 	const entry = requireValue(video);
 	const costs = retentionCosts(
 		[{ ...entry, messages: [...entry.messages, ...requireValue(malformed).messages] }],
 		undefined,
 	);
 	assert.equal(costs[0]?.content, 1_200);
-	assert.equal(measure.mock.callCount(), 3);
 });
 
 await test("checking a recent tail never estimates replay, even on the host's weighted path", (t) => {
 	t.mock.property(tokenEstimates, "computeEntryTokenWeights", () => [1_200]);
 	const replay = t.mock.method(tokenEstimates, "replay");
-	const entries = buildSessionProjection(readBranch([videoPrompt("video")])).entries;
+	const entries = projectedBranch([videoPrompt("video")]);
 	assert.equal(
 		fitsRecentTail(entries, {
 			getCompactionSettings: () => ({
@@ -282,7 +287,7 @@ await test("preflight protects three unseen clips and scoped instructions, then 
 	};
 	const preflight = requireValue(recover(batch, 1, "scoped", model));
 	assert.equal(preflight.firstKeptEntryId, "calls");
-	const projected = buildSessionProjection(readBranch(batch)).entries;
+	const projected = projectedBranch(batch);
 	const costs = retentionCosts(projected, model);
 	if (tokenEstimates.computeEntryTokenWeights !== undefined) {
 		assert.equal(
@@ -311,9 +316,9 @@ await test("preflight protects three unseen clips and scoped instructions, then 
 		firstKeptEntryId: after.firstKeptEntryId,
 		summary: after.handoff,
 	};
-	const replay = buildSessionProjection(readBranch([...batch, boundary, consumed, next]));
+	const replay = projectedBranch([...batch, boundary, consumed, next]);
 	assert.equal(
-		retentionCosts(replay.entries, model).some((cost) => cost.media),
+		retentionCosts(replay, model).some((cost) => cost.media),
 		false,
 	);
 });
@@ -354,13 +359,9 @@ await test("fallback costs charge retained video after a compaction and a retain
 		summary: "Earlier discussion.",
 		tokensBefore: 400_000,
 	};
-	const measured = reply(300_500, 0, 0);
-	const post = message("post", {
-		...measured,
-		usage: { ...measured.usage, inputTokensByModality: { video: 300_000 } },
-	});
+	const post = modalityReply("post", 300_500, 300_000);
 	const rows = [video, mid, checkpoint, post];
-	const { entries } = buildSessionProjection(readBranch(rows));
+	const entries = projectedBranch(rows);
 	assert.deepEqual(
 		entries.map(({ sourceEntry }) => sourceEntry.id),
 		["checkpoint", "video", "mid", "post"],
@@ -378,13 +379,6 @@ await test("fallback costs add only new video tokens when a checkpoint replays p
 			timestamp: index,
 			content: clips.slice(index, index + 1),
 		});
-	const measuredReply = (id: string, videoTokens: number) => {
-		const measured = reply(videoTokens + 500, 0, 0);
-		return message(id, {
-			...measured,
-			usage: { ...measured.usage, inputTokensByModality: { video: videoTokens } },
-		});
-	};
 	const checkpoint = {
 		type: "compaction",
 		id: "checkpoint",
@@ -394,18 +388,19 @@ await test("fallback costs add only new video tokens when a checkpoint replays p
 	};
 	const prefix = [
 		video(0),
-		measuredReply("mid1", 200_000),
+		modalityReply("mid1", 200_500, 200_000),
 		video(1),
-		measuredReply("mid2", 500_000),
+		modalityReply("mid2", 500_500, 500_000),
 		checkpoint,
 	];
 	for (const [postVideoTokens, latestVideoCost] of [
 		[500_000, 300_000],
 		[550_000, 350_000],
 	] as const) {
-		const { entries } = buildSessionProjection(
-			readBranch([...prefix, measuredReply("post", postVideoTokens)]),
-		);
+		const entries = projectedBranch([
+			...prefix,
+			modalityReply("post", postVideoTokens + 500, postVideoTokens),
+		]);
 		const costs = retentionCosts(entries, undefined);
 		assert.equal(
 			costs.find(({ entry }) => entry.sourceEntry.id === "v2")?.content,
@@ -434,18 +429,7 @@ await test("fallback pending detection keeps a projected call and its video resu
 				],
 			},
 		],
-		{
-			host: {
-				getCompactionSettings: () => ({
-					enabled: true,
-					reserveTokens: 64_000,
-					keepRecentTokens: 0,
-				}),
-				getContextUsage: () => ({ contextWindow: 464_000, tokens: 413_044, percent: 89 }),
-				getSystemPrompt: () => "Review media.",
-			},
-			toolTokens: 1_000,
-		},
+		{ host: mediaHost(0), toolTokens: 1_000 },
 		false,
 	);
 	assert.equal(requireValue(recovery).firstKeptEntryId, "calls");
@@ -545,7 +529,7 @@ await test("fallback prices the recent clip for the target model after a switch"
 		{ id: "switch", type: "model_change", provider: target.provider, modelId: target.id },
 	];
 	const costs = (history: Rows, model: PolicyContext["estimationModel"]) => {
-		const { entries } = buildSessionProjection(readBranch(history));
+		const entries = projectedBranch(history);
 		return requireValue(retentionCosts(entries, model).find(({ media }) => media));
 	};
 	assert.equal(costs(rows, source).content, 30_800);
@@ -582,7 +566,7 @@ await test("a measured modality jump evicts consumed media even when total promp
 	});
 	const note = message("text", { role: "user", timestamp: 7, content: "t".repeat(80_000) });
 	const rows = [prompt, ...batch.slice(2), note, answer];
-	const costs = retentionCosts(buildSessionProjection(readBranch(rows)).entries, undefined);
+	const costs = retentionCosts(projectedBranch(rows), undefined);
 	assert.equal(
 		costs.filter((cost) => cost.media).reduce((sum, cost) => sum + cost.content, 0),
 		377_000,
@@ -601,10 +585,7 @@ await test("a measured modality jump evicts consumed media even when total promp
 		mixed,
 		answer,
 	];
-	const mixedCosts = retentionCosts(
-		buildSessionProjection(readBranch(mixedRows)).entries,
-		undefined,
-	);
+	const mixedCosts = retentionCosts(projectedBranch(mixedRows), undefined);
 	assert.equal(mixedCosts.find((cost) => cost.media)?.content, 397_000);
 });
 

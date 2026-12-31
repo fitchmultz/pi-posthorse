@@ -3,6 +3,7 @@ import { run } from "node:test";
 import { spec } from "node:test/reporters";
 
 const OWNED_TEST_PATH = /^test\/(?:static|quality|runtime|native)\//u;
+const HEAVY_TEST_PATH = /^test\/(?:quality\/|runtime\/roam-)/u;
 
 function assertOwnedTests(): void {
 	const unowned = globSync("test/**/*.test.ts")
@@ -32,10 +33,18 @@ function testPattern(suite: string | undefined): string {
 }
 
 assertOwnedTests();
-// Use file size as a proxy for run time so larger suites get workers first.
+// Start subprocess-heavy quality probes and Roam suites ahead of smaller files so workers drain evenly.
 const files = globSync(testPattern(process.argv[2]))
-	.map((path) => ({ path, size: statSync(path).size }))
-	.sort((a, b) => b.size - a.size)
+	.toSorted()
+	.map((path) => ({
+		path,
+		heavy: HEAVY_TEST_PATH.test(path.replaceAll("\\", "/")),
+		size: statSync(path).size,
+	}))
+	.sort((a, b) => {
+		const priority = Number(b.heavy) - Number(a.heavy);
+		return priority !== 0 ? priority : b.size - a.size;
+	})
 	.map(({ path }) => path);
 if (files.length === 0) {
 	throw new Error("No test files selected");

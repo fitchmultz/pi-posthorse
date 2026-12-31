@@ -1,12 +1,13 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, type StatOptions } from "node:fs";
+import { hash } from "node:crypto";
+import { mkdirSync, mkdtempDisposableSync, realpathSync, type StatOptions } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { SessionManager } from "@earendil-works/pi-coding-agent";
-import { requireValue } from "../harness.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { fixtureTempRoot, requireValue } from "../harness.ts";
+import { run, setup } from "../posthorse-helpers.ts";
 import {
 	forkScope,
 	NOTES_TOUCH,
@@ -14,6 +15,7 @@ import {
 	type NoteScope,
 	type NoteTouchRecord,
 } from "../../src/note-scopes.ts";
+import { SessionNotes } from "../../src/note-store.ts";
 
 /** Runs `during` while each completed `fs.promises.stat` also reports its path to `observe`. */
 export async function withObservedStats<T>(
@@ -39,9 +41,14 @@ export async function withObservedStats<T>(
 	}
 }
 
+export function notesTempDirectory(t: TestContext): string {
+	const directory = mkdtempDisposableSync(join(fixtureTempRoot, "posthorse-notes-"));
+	t.after(() => directory.remove());
+	return realpathSync(directory.path);
+}
+
 export function temporaryNotes(t: TestContext): { readonly cwd: string; readonly root: string } {
-	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-note-reliability-")));
-	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const cwd = notesTempDirectory(t);
 	const root = join(cwd, ".pi", "notes");
 	mkdirSync(root, { recursive: true });
 	return { cwd, root };
@@ -89,4 +96,63 @@ export function recordNotesReceipt(
 		isError: false,
 		timestamp: 0,
 	});
+}
+
+type NotesFixture = Awaited<ReturnType<typeof setup>>;
+
+export async function noteRunner(
+	cwd: string,
+	sessionManager = SessionManager.inMemory(cwd),
+): Promise<{
+	readonly notes: (
+		params: Readonly<Record<string, unknown>>,
+		signal?: AbortSignal,
+	) => ReturnType<typeof run>;
+	readonly handlers: NotesFixture["handlers"];
+	readonly ctx: NotesFixture["context"];
+}> {
+	const { context, tools, handlers } = await setup();
+	const ctx = { ...context, cwd, sessionManager };
+	return {
+		notes: (params, signal) => run(tools, "notes", params, ctx, signal),
+		handlers,
+		ctx,
+	};
+}
+
+export function observeNotesFs(t: TestContext, restore: () => void): void {
+	syncBuiltinESMExports();
+	t.after(() => {
+		restore();
+		syncBuiltinESMExports();
+	});
+}
+
+export function appendRequest(
+	path = "task.md",
+	idempotencyKey = "retry",
+): Readonly<{ op: "append"; path: string; content: string; idempotencyKey: string }> {
+	return { op: "append", path, content: "added", idempotencyKey };
+}
+
+export function receiptName(key: string): string {
+	return `.posthorse-append-receipt-${hash("sha256", key)}.json`;
+}
+
+export function privateSession(
+	root: string,
+	manager: SessionManager,
+	parent?: string,
+): SessionNotes {
+	return new SessionNotes(
+		{
+			appendEntry(type, data) {
+				manager.appendCustomEntry(type, data);
+			},
+		},
+		forkBindingOf(manager, root),
+		manager,
+		{ entries: [], bindings: [], file: parent, missing: [] },
+		{ entries: [], bindings: [] },
+	);
 }

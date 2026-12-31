@@ -6,40 +6,25 @@ import {
 	parseSessionEntries,
 	shouldCompact,
 } from "@earendil-works/pi-coding-agent";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { budgetFor, fitsActiveWindow, pageCapacity } from "../../src/budget.ts";
 import { tokenEstimates } from "../../src/host.ts";
 import { retentionCosts } from "../../src/retention-cost.ts";
-import { run, setup, turnEnd } from "../posthorse-helpers.ts";
+import { executeFixtureTool } from "../harness.ts";
+import { boundary, policy, rolloverFixture } from "./rollover-test-helpers.ts";
 
-const WINDOW = 335_000;
-const scenarios = [
-	{ reserve: 64_000, usable: 271_000, line: 271_001 },
-	{ reserve: 32_000, usable: 303_000, line: 303_001 },
-	{ reserve: 24_000, usable: 311_000, line: 311_001 },
-] as const;
-
-for (const scenario of scenarios) {
-	await test(`reserve scenario ${scenario.reserve} agrees with the native threshold`, () => {
-		const settings = {
-			enabled: true,
-			reserveTokens: scenario.reserve,
-			keepRecentTokens: 20_000,
-		};
-		const budget = budgetFor({
-			getCompactionSettings: () => settings,
-			getContextUsage: () => ({ tokens: null, contextWindow: WINDOW, percent: null }),
-			getSystemPrompt: () => "Synthetic reserve arithmetic",
-		});
-		assert.equal(budget?.state, "enabled");
-		assert.equal(budget.usable, scenario.usable);
-		assert.equal(budget.rolloverAt, scenario.line);
-		assert.equal(shouldCompact(scenario.usable, WINDOW, settings), false);
-		assert.equal(shouldCompact(scenario.line, WINDOW, settings), true);
+await test("the rollover line is the first token where Pi compacts", () => {
+	const contextWindow = 335_000;
+	const settings = { ...policy, reserveTokens: 64_000 };
+	const budget = budgetFor({
+		getCompactionSettings: () => settings,
+		getContextUsage: () => ({ tokens: null, contextWindow, percent: null }),
+		getSystemPrompt: () => "",
 	});
-}
+	assert.equal(budget?.state, "enabled");
+	assert.equal(budget.rolloverAt, 271_001);
+	assert.equal(shouldCompact(budget.rolloverAt - 1, contextWindow, settings), false);
+	assert.equal(shouldCompact(budget.rolloverAt, contextWindow, settings), true);
+});
 
 function project(rows: readonly Record<string, unknown>[]) {
 	const journal = rows
@@ -121,82 +106,55 @@ await test("zero-baseline media uses measured modality instead of unattributed p
 	assert.equal(measured, 5_000);
 });
 
-await test("non-finite or non-positive budgets degrade cleanly across budgetFor, pageCapacity, and reminders", async () => {
-	const cases = [
-		{ contextWindow: NaN, reserveTokens: 16_384 },
-		{ contextWindow: Infinity, reserveTokens: 16_384 },
-		{ contextWindow: -Infinity, reserveTokens: 16_384 },
-		{ contextWindow: 0, reserveTokens: 16_384 },
-		{ contextWindow: -100, reserveTokens: 16_384 },
-		{ contextWindow: 100_000, reserveTokens: NaN },
-		{ contextWindow: 100_000, reserveTokens: Infinity },
-		{ contextWindow: 100_000, reserveTokens: -1 },
-	];
-	const { handlers, messages, context } = await setup();
-	for (const { contextWindow, reserveTokens } of cases) {
-		const policy = {
-			getCompactionSettings: () => ({ enabled: true, reserveTokens }),
+await test("invalid native budgets leave page capacity bounded when the window is still known", async (t) => {
+	const f = await rolloverFixture(t);
+	for (const [contextWindow, reserveTokens, knownWindow] of [
+		[NaN, 16_384, false],
+		[Infinity, 16_384, false],
+		[0, 16_384, false],
+		[-100, 16_384, false],
+		[100_000, NaN, true],
+		[100_000, -1, true],
+	] as const) {
+		const context = {
+			...f.context,
+			getCompactionSettings: () => ({ ...policy, reserveTokens }),
 			getContextUsage: () => ({ tokens: 50_000, contextWindow, percent: 50 }),
-			getSystemPrompt: () => "Synthetic policy",
 		};
-		assert.equal(budgetFor(policy), undefined);
-		const capacity = pageCapacity(policy, () => 0);
-		if (Number.isFinite(contextWindow) && contextWindow > 0) {
-			assert.ok(
-				Number.isFinite(capacity) && capacity <= contextWindow - 50_000,
-				`expected pageCapacity bounded by contextWindow - tokens, got ${capacity}`,
-			);
+		assert.equal(budgetFor(context), undefined);
+		const capacity = pageCapacity(context, () => 0);
+		if (knownWindow) {
+			assert.ok(capacity <= 50_000);
 		} else {
 			assert.equal(capacity, Infinity);
 		}
-		turnEnd(handlers, {
-			...context,
-			getCompactionSettings: policy.getCompactionSettings,
-			getContextUsage: policy.getContextUsage,
-		});
-		assert.equal(messages.length, 0);
+		await f.turn(boundary(f), context);
+		assert.equal(f.sent.length, 0);
 	}
+});
 
-	// Non-finite usage.tokens must fall back to fresh-window capacity rather than returning NaN
-	// or poisoning subsequent PageReservations reads through policySnapshot.
-	for (const tokens of [NaN, Infinity, -Infinity]) {
-		const rawPolicy = {
-			getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
+await test("non-finite usage falls back to fresh capacity without poisoning later notes reads", async (t) => {
+	const f = await rolloverFixture(t);
+	await executeFixtureTool(
+		f.extension,
+		"notes",
+		{ op: "write", path: "big.md", content: "a".repeat(6_000) },
+		f.context,
+	);
+	for (const tokens of [2_000, NaN, Infinity, 3_000]) {
+		const context = {
+			...f.context,
 			getContextUsage: () => ({ tokens, contextWindow: 100_000, percent: NaN }),
-			getSystemPrompt: () => "Synthetic policy",
 		};
-		assert.ok(Number.isFinite(pageCapacity(rawPolicy, () => 0)));
-		assert.equal(fitsActiveWindow(rawPolicy, 0, 0, "next"), true);
-	}
-
-	const dir = mkdtempSync(join(tmpdir(), "posthorse-nonfinite-pages-"));
-	try {
-		const { tools, context: base } = await setup();
-		const noteCtx = { ...base, cwd: dir };
-		await run(
-			tools,
+		assert.ok(Number.isFinite(pageCapacity(context, () => 0)));
+		assert.equal(fitsActiveWindow(context, 0, 0, "next"), true);
+		const result = await executeFixtureTool(
+			f.extension,
 			"notes",
-			{ op: "write", path: "big.md", content: "a".repeat(6_000) },
-			noteCtx,
+			{ op: "read", path: "big.md" },
+			context,
 		);
-		for (const tokens of [2_000, NaN, 3_000]) {
-			const res = await run(
-				tools,
-				"notes",
-				{ op: "read", path: "big.md" },
-				{
-					...noteCtx,
-					getContextUsage: () => ({ tokens, contextWindow: 100_000, percent: 2 }),
-				},
-			);
-			assert.equal(res.details?.kind, "note-read");
-			assert.equal(
-				res.details.end,
-				6_000,
-				`expected full 6,000-char read for tokens=${String(tokens)}`,
-			);
-		}
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		assert.equal(result.details?.kind, "note-read");
+		assert.equal(result.details.end, 6_000, `usage: ${String(tokens)}`);
 	}
 });

@@ -14,24 +14,20 @@ function fakeStat(overrides: Partial<FileStatFingerprint> = {}): FileStatFingerp
 }
 
 await test("BoundedCache enforces FIFO and LRU eviction caps", () => {
-	const fifo = new BoundedCache<string, number>({ maxEntries: 2 });
-	fifo.set("a", 1);
-	fifo.set("b", 2);
-	assert.equal(fifo.get("a"), 1);
-	fifo.set("c", 3);
-	assert.equal(fifo.get("a"), undefined, "FIFO evicts oldest insertion even after read");
-	assert.equal(fifo.get("b"), 2);
-	assert.equal(fifo.get("c"), 3);
-
-	const lru = new BoundedCache<string, number>({ maxEntries: 2, touchOnGet: true });
-	lru.set("a", 1);
-	lru.set("b", 2);
-	assert.equal(lru.get("a"), 1);
-	lru.set("c", 3);
-	assert.equal(lru.get("a"), 1, "LRU keeps recently read entry");
-	assert.equal(lru.get("b"), undefined, "LRU evicts least recently used entry");
-	assert.equal(lru.get("c"), 3);
-	assert.equal(lru.size, 2);
+	for (const [touchOnGet, expected] of [
+		[false, [undefined, 2, 3]],
+		[true, [1, undefined, 3]],
+	] as const) {
+		const cache = new BoundedCache<string, number>({ maxEntries: 2, touchOnGet });
+		cache.set("a", 1);
+		cache.set("b", 2);
+		assert.equal(cache.get("a"), 1);
+		cache.set("c", 3);
+		assert.deepEqual(
+			["a", "b", "c"].map((key) => cache.get(key)),
+			expected,
+		);
+	}
 
 	const nullableKeys = new BoundedCache<string | undefined, number>({ maxEntries: 1 });
 	nullableKeys.set(undefined, 10);
@@ -66,12 +62,10 @@ await test("StatCache validates file metadata, preserves cached undefined, and e
 	cache.set("a", statA, undefined);
 	cache.set("b", statB, "B");
 	assert.deepEqual(cache.get("a", statA), { value: undefined });
-	// Reading "a" refreshed it, so inserting "c" evicts "b".
 	cache.set("c", statC, "C");
 	assert.equal(cache.get("b", statB), undefined);
 	assert.deepEqual(cache.get("a", statA), { value: undefined });
 	assert.deepEqual(cache.get("c", statC), { value: "C" });
-	// Changing size invalidates the cached entry.
 	assert.equal(cache.get("c", fakeStat({ ino: 3, size: 31 })), undefined);
 });
 
@@ -155,30 +149,20 @@ await test("BoundedCache purges expired entries before evicting live ones and re
 	assert.equal(ttlByWeight.get("incoming"), 3);
 	assert.equal(ttlByWeight.size, 2);
 
-	const weighted = new BoundedCache<string, number>({
-		maxEntries: 4,
-		maxWeight: 10,
-		weight: (value) => value,
-	});
-	weighted.set("valid", 3);
-	weighted.set("inf", Number.POSITIVE_INFINITY);
-	weighted.set("ninf", Number.NEGATIVE_INFINITY);
-	weighted.set("nan", Number.NaN);
-	assert.equal(weighted.get("valid"), 3);
-	assert.equal(weighted.get("inf"), undefined);
-	assert.equal(weighted.get("ninf"), undefined);
-	assert.equal(weighted.get("nan"), undefined);
-	assert.equal(weighted.size, 1);
-
-	const unweightedCap = new BoundedCache<string, number>({
-		maxEntries: 4,
-		weight: (value) => value,
-	});
-	unweightedCap.set("nan", Number.NaN);
-	unweightedCap.set("inf", Number.POSITIVE_INFINITY);
-	unweightedCap.set("ok", 0);
-	assert.equal(unweightedCap.size, 1);
-	assert.equal(unweightedCap.get("ok"), 0);
+	for (const options of [{}, { maxWeight: 10 }]) {
+		const cache = new BoundedCache<number, number>({
+			maxEntries: 4,
+			weight: (value) => value,
+			...options,
+		});
+		cache.set(0, 0);
+		for (const weight of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			cache.set(weight, weight);
+			assert.equal(cache.get(weight), undefined);
+		}
+		assert.equal(cache.get(0), 0);
+		assert.equal(cache.size, 1);
+	}
 });
 
 await test("BoundedCache preserves existing entries on rejected replacements and enforces zero/TTL/finite bounds", () => {

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
 	createCodemodeExtension,
+	createReadTool,
 	SessionManager,
 	type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
@@ -16,6 +18,7 @@ import {
 	type ToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { buildAutoRecovery } from "../../src/recovery.ts";
 import { record, requireValue, stringValue } from "../harness.ts";
 import {
 	enableBackgroundCodemode,
@@ -29,7 +32,7 @@ import {
 	toolTurn,
 	type TranscriptMessages,
 } from "../host-helpers.ts";
-import { fixture, nativeCall } from "./native-host-helpers.ts";
+import { fixture, nativeCall, registerPadTool } from "./native-host-helpers.ts";
 
 await test("shutdown before tool_execution_end preserves a pending new_context", async (t) => {
 	const h = await fixture(t, {
@@ -237,7 +240,7 @@ for (const { callEdit, callNamespace } of [
 	});
 }
 
-for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"]) {
+for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"] as const) {
 	await test(`automatic rollover preserves owner question provenance (${outcome})`, async (t) => {
 		const h = await fixture(t, {
 			seed(manager) {
@@ -258,35 +261,41 @@ for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"]) {
 						if (outcome === "error") {
 							throw new Error("OWNER_QUESTION_FAILURE");
 						}
-						if (outcome === "bare") {
-							const details: Record<string, unknown> = {};
-							return {
-								content: [{ type: "text", text: "OWNER_APPROVED_INSPECTION" }],
-								details,
-							};
-						}
 						const question = { id: "inspect", question: "Inspect?" };
+						const details: Record<string, unknown> =
+							outcome === "bare"
+								? {}
+								: {
+										questions: [question],
+										answers: [
+											{
+												...question,
+												answer: "OWNER_APPROVED_INSPECTION",
+												wasCustom: true,
+											},
+										],
+										cancelled: outcome === "cancelled",
+										timedOut: outcome === "timeout",
+									};
 						return {
-							content: [{ type: "text", text: "QUESTION_RECEIPT" }],
-							details: {
-								questions: [question],
-								answers: [
-									{
-										...question,
-										answer: "OWNER_APPROVED_INSPECTION",
-										wasCustom: true,
-									},
-								],
-								cancelled: outcome === "cancelled",
-								timedOut: outcome === "timeout",
-							},
+							content: [
+								{
+									type: "text",
+									text:
+										outcome === "bare"
+											? "OWNER_APPROVED_INSPECTION"
+											: "QUESTION_RECEIPT",
+								},
+							],
+							details,
 						};
 					},
 				});
 				registerDump(pi);
 			},
 		});
-		let nextRequest: string | undefined, chainedRequest: string | undefined;
+		let nextRequest: string | undefined;
+		let chainedRequest: string | undefined;
 		h.faux.setResponses([
 			toolTurn(fauxToolCall("ask_question", {}), fauxToolCall("dump", {})),
 			(ctx) => {
@@ -334,7 +343,6 @@ for (const outcome of ["bare", "answer", "cancelled", "timeout", "error"]) {
 await test("automatic rollover anchors the newer nested owner answer even when Codemode returns no answer", async (t) => {
 	const direct = fauxToolCall("ask_question", {});
 	const h = await fixture(t, {
-		fileExtension: true,
 		keepRecentTokens: 0,
 		async extension(pi) {
 			await createCodemodeExtension()(pi);
@@ -498,20 +506,8 @@ await test("/rollover never asks a provider-summary-capable model for a block", 
 await test("automatic rollover gets a provider summary block and leaves the messages below it unchanged", async (t) => {
 	let piCut: string | undefined;
 	const h = await providerSummaryHost(t, (pi) => {
-		pi.registerTool({
-			name: "pad",
-			label: "pad",
-			description: "Small local result",
-			parameters: { type: "object", properties: {} },
-			async execute() {
-				// A message after every result puts Pi's own cut on a message that is not a reply.
-				pi.sendMessage(
-					{ customType: "progress", content: "progress", display: false },
-					{ deliverAs: "steer" },
-				);
-				return { content: [{ type: "text", text: "pad ".repeat(2_000) }], details: {} };
-			},
-		});
+		// A message after every result puts Pi's own cut on a message that is not a reply.
+		registerPadTool(pi, "pad ".repeat(2_000), { steerProgress: true });
 		pi.on("session_before_compact", (event) => {
 			piCut = event.preparation.firstKeptEntryId;
 		});
@@ -519,8 +515,6 @@ await test("automatic rollover gets a provider summary block and leaves the mess
 	if (h === undefined) {
 		return;
 	}
-	// After the note, small tool turns carry the window into the reminder band and then over the
-	// line, so the reminder lands among the recent messages that the rollover keeps.
 	let turns = 0;
 	h.respond(
 		() =>
@@ -592,8 +586,6 @@ await test("a rollover drafted at the end of a turn gets a provider summary bloc
 	if (h === undefined) {
 		return;
 	}
-	// The window starts at a reset and each receipt is wider than the reminder band, so the
-	// window crosses the line with no input in it and Posthorse drafts the rollover itself.
 	let turns = 0;
 	h.respond(
 		() =>
@@ -619,17 +611,7 @@ await test("a rollover drafted at the end of a turn gets a provider summary bloc
 });
 
 await test("a provider summary block keeps the leading guidance unchanged after mid-window tool activation", async (t) => {
-	const h = await providerSummaryHost(t, (pi) => {
-		pi.registerTool({
-			name: "pad",
-			label: "pad",
-			description: "Small local result",
-			parameters: { type: "object", properties: {} },
-			async execute() {
-				return { content: [{ type: "text", text: "pad ".repeat(2_000) }], details: {} };
-			},
-		});
-	});
+	const h = await providerSummaryHost(t, (pi) => registerPadTool(pi));
 	if (h === undefined) {
 		return;
 	}
@@ -663,17 +645,7 @@ await test("a provider summary block keeps the leading guidance unchanged after 
 });
 
 await test("a budget switch after a provider summary block keeps the signed prefix immutable", async (t) => {
-	const h = await providerSummaryHost(t, (pi) => {
-		pi.registerTool({
-			name: "pad",
-			label: "pad",
-			description: "Small local result",
-			parameters: { type: "object", properties: {} },
-			async execute() {
-				return { content: [{ type: "text", text: "pad ".repeat(2_000) }], details: {} };
-			},
-		});
-	});
+	const h = await providerSummaryHost(t, (pi) => registerPadTool(pi));
 	if (h === undefined) {
 		return;
 	}
@@ -747,20 +719,61 @@ await test("edited image recovery points to the replacement rather than the raw 
 	assert.equal(pointer, editId);
 });
 
+await test("native read ranges follow validated arguments and preserve JSON selections", async (t) => {
+	const h = await fixture(t, { fileTools: true });
+	writeFileSync(
+		join(h.cwd, "lines.json"),
+		JSON.stringify(
+			Array.from({ length: 40 }, (_, i) => i),
+			null,
+			2,
+		),
+	);
+	const json = "json" in createReadTool(h.cwd).parameters.properties;
+	const variants = [
+		{ offset: 20, limit: 2 },
+		{ offset: "20", limit: "2" },
+		{ offset: 20, limit: 2, json: null },
+		...(json ? [{ offset: 20, limit: 2, json: {} }] : []),
+	];
+	for (const args of variants) {
+		const call = fauxToolCall("read", { path: "lines.json", ...args });
+		const receipt = await nativeCall(h, call);
+		assert.equal(receipt.isError, false, textOf(receipt));
+		const branch = h.sessionManager.getBranch();
+		const start = branch.findLastIndex(
+			(entry) =>
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				entry.message.content.some(
+					(part) => part.type === "toolCall" && part.id === call.id,
+				),
+		);
+		assert.ok(start >= 0);
+		const entries = branch.slice(start);
+		const result = buildAutoRecovery(
+			entries,
+			h.sessionManager
+				.buildSessionProjection()
+				.entries.filter(({ sourceEntry }) =>
+					entries.some(({ id }) => id === sourceEntry.id),
+				),
+			12_000,
+			{ cwd: h.cwd, ownerQuestionRegistered: false },
+		);
+		assert.match(
+			result.handoff,
+			"json" in args && args.json !== null
+				? /lines\.json \(read\)/u
+				: /lines\.json \(read L20-21\)/u,
+		);
+	}
+});
+
 await test("non-provider-summary rollover with a retained tail anchors post-rollover guidance switches cleanly", async (t) => {
 	const h = await fixture(t, {
 		keepRecentTokens: 20_000,
-		extension(pi) {
-			pi.registerTool({
-				name: "pad",
-				label: "pad",
-				description: "Moderate output",
-				parameters: { type: "object", properties: {} },
-				async execute() {
-					return { content: [{ type: "text", text: "pad ".repeat(4_000) }], details: {} };
-				},
-			});
-		},
+		extension: (pi) => registerPadTool(pi, "pad ".repeat(4_000)),
 	});
 	const requests: TranscriptMessages[] = [];
 	const recordTurn = (response: AssistantMessage) => (ctx: TranscriptContext) => {

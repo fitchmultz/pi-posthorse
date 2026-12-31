@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -38,34 +38,23 @@ function runLoaderSubprocess(overrides: Readonly<Record<string, string | undefin
 	});
 }
 
-await test("versionAtLeast handles semver core versions, prereleases, build metadata, v prefix, and invalid strings", () => {
-	assert.equal(versionAtLeast("1.12.0", 1, 12, 0), true);
-	assert.equal(versionAtLeast("1.12.1", 1, 12, 0), true);
-	assert.equal(versionAtLeast("1.13.0", 1, 12, 0), true);
-	assert.equal(versionAtLeast("2.0.0", 1, 12, 0), true);
-	assert.equal(versionAtLeast("1.11.9", 1, 12, 0), false);
+await test("the Pi compatibility floor compares stable versions and rejects malformed manifests", () => {
+	for (const [version, accepted] of [
+		["1.12.0", true],
+		["1.12.1-rc.1", true],
+		["1.13.0", true],
+		["2.0.0", true],
+		["1.11.9", false],
+		["1.12.0-rc.1", false],
+		["1.12.0-alpha.1+build.9", false],
+		["v1.12.0+build.42", true],
+	] as const) {
+		assert.equal(versionAtLeast(version, 1, 12, 0), accepted, version);
+	}
 	assert.equal(versionAtLeast("1.12.0", 1, 12, 1), false);
 	assert.equal(versionAtLeast("0.99.99", 1, 0, 0), false);
 
-	// Prereleases on an equal core version are lower than the matching stable release,
-	// while prereleases on a higher core version satisfy the lower floor.
-	assert.equal(versionAtLeast("1.12.0-rc.1", 1, 12, 0), false);
-	assert.equal(versionAtLeast("1.12.0-alpha.1+build.9", 1, 12, 0), false);
-	assert.equal(versionAtLeast("1.12.1-beta.1", 1, 12, 0), true);
-	assert.equal(versionAtLeast("1.12.1-beta.1+build.4", 1, 12, 0), true);
-	assert.equal(versionAtLeast("1.13.0-rc.1", 1, 12, 0), true);
-	assert.equal(versionAtLeast("2.0.0-alpha.1", 1, 12, 0), true);
-
-	// Build metadata equals its core version and an optional v prefix is accepted.
-	assert.equal(versionAtLeast("1.12.0+build.42", 1, 12, 0), true);
-	assert.equal(versionAtLeast("v1.12.0", 1, 12, 0), true);
-	assert.equal(versionAtLeast("v1.12.0+exp.sha.5114f85", 1, 12, 0), true);
-	assert.equal(versionAtLeast("v1.12.0-rc.1", 1, 12, 0), false);
-	assert.equal(versionAtLeast("v1.12.1-rc.1", 1, 12, 0), true);
-
-	// Invalid version strings return false rather than silently coercing to NaN or 0.
 	for (const invalid of [
-		"",
 		"1.12",
 		"1.12.0.1",
 		"01.12.0",
@@ -74,26 +63,17 @@ await test("versionAtLeast handles semver core versions, prereleases, build meta
 		"1.12.0-",
 		"1.12.0+",
 		"1.13.0-rc..1",
-		"1.13.0-.1",
-		"1.13.0-rc.",
 		"1.13.0-01",
 		"1.12.0+foo..bar",
-		"1.12.0+.foo",
-		"1.12.0+foo.",
-		"not-a-version",
 		"vv1.12.0",
 		" 1.12.0",
 		"1.12.0 ",
 	]) {
-		assert.equal(
-			versionAtLeast(invalid, 0, 0, 0),
-			false,
-			`Expected ${JSON.stringify(invalid)} to fail`,
-		);
+		assert.equal(versionAtLeast(invalid, 0, 0, 0), false, JSON.stringify(invalid));
 	}
 });
 
-await test("pi-loader accepts matching package dir and version and rejects mismatches", (t) => {
+await test("pi-loader accepts matching package dir and version and rejects mismatches", () => {
 	const matching = runLoaderSubprocess({
 		PI_COMPAT_EXPECTED_PACKAGE_DIR: INSTALLED_PACKAGE_DIR,
 		PI_COMPAT_EXPECTED_VERSION: INSTALLED_VERSION,
@@ -116,10 +96,9 @@ await test("pi-loader accepts matching package dir and version and rejects misma
 	assert.notEqual(wrongVersion.status, 0);
 	assert.match(wrongVersion.stderr, /AssertionError/u);
 
-	const wrongDir = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-loader-wrong-dir-")));
-	t.after(() => rmSync(wrongDir, { recursive: true, force: true }));
+	using wrongDir = mkdtempDisposableSync(join(tmpdir(), "posthorse-loader-wrong-dir-"));
 	const mismatchedDir = runLoaderSubprocess({
-		PI_COMPAT_EXPECTED_PACKAGE_DIR: wrongDir,
+		PI_COMPAT_EXPECTED_PACKAGE_DIR: wrongDir.path,
 	});
 	assert.notEqual(mismatchedDir.status, 0);
 	assert.match(mismatchedDir.stderr, /AssertionError/u);

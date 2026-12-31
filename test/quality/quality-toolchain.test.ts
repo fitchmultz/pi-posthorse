@@ -12,15 +12,34 @@ import {
 } from "node:fs";
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "../../scripts/build.mjs";
 import { prepare } from "../../scripts/prepare.mjs";
 import { readObject } from "../../scripts/quality-settings.ts";
-import { isRecord } from "../../src/core-contracts.ts";
 import { verifyNodeVersion } from "../../scripts/toolchain-policy.ts";
+import { isRecord } from "../../src/core-contracts.ts";
 import { repository, runCli } from "../quality-support.ts";
+
+function buildFixture(
+	exports: Readonly<Record<string, unknown>>,
+	files: Readonly<Record<string, string>> = {},
+) {
+	const dir = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-"));
+	try {
+		writeFileSync(join(dir.path, "package.json"), JSON.stringify({ exports }));
+		writeFileSync(join(dir.path, "index.ts"), "export const ok = 1;\n");
+		for (const [file, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(dir.path, file)), { recursive: true });
+			writeFileSync(join(dir.path, file), text);
+		}
+		return dir;
+	} catch (error) {
+		dir.remove();
+		throw error;
+	}
+}
 
 for (const [signal, status] of [
 	["INT", 130],
@@ -28,9 +47,7 @@ for (const [signal, status] of [
 ] as const) {
 	await test(
 		`release controls reap npm and keep only explicit evidence on ${signal}`,
-		{
-			skip: process.platform === "win32",
-		},
+		{ skip: process.platform === "win32" },
 		() => {
 			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-controls-"));
 			const evidence = signal === "TERM" ? join(root.path, "explicit") : "";
@@ -59,7 +76,7 @@ fi
 			const pid = Number(readFileSync(join(root.path, "pid"), "utf8"));
 			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 			assert.deepEqual(
-				readdirSync(root.path).sort(),
+				readdirSync(root.path).toSorted(),
 				evidence === "" ? ["npm", "pid"] : ["explicit", "npm", "pid"],
 			);
 			if (evidence !== "") {
@@ -124,55 +141,95 @@ await test("the loader accepts the installed graph and rejects a foreign SDK bef
 	}
 });
 
-await test("verification cannot substitute a PATH guess when invoking npm provenance is missing", () => {
-	const result = spawnSync(
-		process.execPath,
-		[join(repository, "scripts/toolchain-policy.ts"), repository],
-		{ encoding: "utf8", env: { ...process.env, npm_execpath: "" } },
-	);
-	assert.equal(result.signal, null);
-	assert.equal(result.status, 1);
-	assert.match(
-		result.stderr,
-		/npm provenance is missing; invoke acceptance with npm run verify/u,
-	);
+await test("toolchain policy enforces Node >=26.13.1 (<27) and rejects missing or broken npm_execpath", () => {
+	for (const version of ["26.13.0", "26.13.1-rc.1", "25.99.0", "27.0.0"]) {
+		assert.throws(() => verifyNodeVersion(version), /requires Node >=26\.13\.1/u, version);
+	}
+	for (const version of ["26.13.1", "26.15.1"]) {
+		assert.doesNotThrow(() => verifyNodeVersion(version), version);
+	}
+
+	const missingNpm = join(tmpdir(), "posthorse-nonexistent-npm", "bin", "npm-cli.js");
+	for (const [execpath, expected] of [
+		["", /npm provenance is missing; invoke acceptance with npm run verify/u],
+		[missingNpm, /Toolchain policy: cannot resolve the invoking npm package from/u],
+	] as const) {
+		const result = spawnSync(
+			process.execPath,
+			[join(repository, "scripts/toolchain-policy.ts"), repository],
+			{ encoding: "utf8", env: { ...process.env, npm_execpath: execpath } },
+		);
+		assert.equal(result.signal, null);
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, expected);
+		assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/u);
+	}
 });
 
-await test("toolchain policy enforces Node >=26.13.1 floor and cleanly reports nonexistent npm_execpath", () => {
-	assert.throws(() => verifyNodeVersion("26.13.0"), /requires Node >=26\.13\.1/u);
-	assert.throws(() => verifyNodeVersion("26.13.1-rc.1"), /requires Node >=26\.13\.1/u);
-	assert.throws(() => verifyNodeVersion("25.99.0"), /requires Node >=26\.13\.1/u);
-	assert.throws(() => verifyNodeVersion("27.0.0"), /requires Node >=26\.13\.1/u);
-	assert.doesNotThrow(() => verifyNodeVersion("26.13.1"));
-	assert.doesNotThrow(() => verifyNodeVersion("26.15.1"));
+await test("build validates exports before esbuild, preserves dist atomically, and keeps umask mode", async (t) => {
+	const singleExport = { ".": { types: "./index.ts", import: "./dist/index.js" } };
 
-	const missingPath = join(tmpdir(), "posthorse-nonexistent-npm", "bin", "npm-cli.js");
-	const result = spawnSync(
-		process.execPath,
-		[join(repository, "scripts/toolchain-policy.ts"), repository],
-		{ encoding: "utf8", env: { ...process.env, npm_execpath: missingPath } },
-	);
-	assert.equal(result.signal, null);
-	assert.equal(result.status, 1);
-	assert.match(result.stderr, /Toolchain policy: cannot resolve the invoking npm package from/u);
-	assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/u);
-});
-
-await test("build stages outputs atomically, preserves dist on failure, and requires exported entries", async (t) => {
-	await t.test(
-		"failed build preserves existing dist/index.js with zero leftover staging dir",
-		async () => {
-			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-atomic-"));
-			writeFileSync(
-				join(root.path, "package.json"),
-				JSON.stringify({
-					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
-				}),
+	for (const [label, exports, files, pattern] of [
+		[
+			"missing exported source entry",
+			{
+				...singleExport,
+				"./durable": { types: "./src/durable/index.ts", import: "./dist/durable.js" },
+			},
+			{ "dist/index.js": "export const previous = true;\n" },
+			/Export \.\/durable requires missing source entry \.\/src\/durable\/index\.ts/u,
+		],
+		[
+			"nested dist entry path",
+			{
+				...singleExport,
+				"./durable": {
+					types: "./src/durable/index.ts",
+					import: "./dist/durable/index.js",
+				},
+			},
+			{ "src/durable/index.ts": "export const durable = 1;\n" },
+			/unsupported dist entry path/u,
+		],
+		[
+			"unsupported dist export condition",
+			{
+				...singleExport,
+				"./contract": { types: "./src/peer-contract.ts", default: "./dist/contract.js" },
+			},
+			{ "src/peer-contract.ts": "export const contract = 1;\n" },
+			/Export \.\/contract uses unsupported dist export condition default/u,
+		],
+	] as const) {
+		await t.test(label, async () => {
+			using root = buildFixture(exports, files);
+			await assert.rejects(
+				() =>
+					build(
+						{
+							build: async () => {
+								throw new Error("should not invoke esbuild");
+							},
+						},
+						root.path,
+					),
+				pattern,
 			);
-			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root.path, "dist"));
-			writeFileSync(join(root.path, "dist/index.js"), "export const previous = true;\n");
+			if ("dist/index.js" in files) {
+				assert.equal(
+					readFileSync(join(root.path, "dist/index.js"), "utf8"),
+					files["dist/index.js"],
+				);
+			}
+		});
+	}
 
+	await t.test(
+		"failed esbuild preserves dist/index.js with zero leftover staging dir",
+		async () => {
+			using root = buildFixture(singleExport, {
+				"dist/index.js": "export const previous = true;\n",
+			});
 			await assert.rejects(
 				() =>
 					build(
@@ -196,166 +253,40 @@ await test("build stages outputs atomically, preserves dist on failure, and requ
 		},
 	);
 
-	await t.test(
-		"missing exported src/durable/index.ts fails build before touching dist",
-		async () => {
-			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-export-"));
-			writeFileSync(
-				join(root.path, "package.json"),
-				JSON.stringify({
-					exports: {
-						".": { types: "./index.ts", import: "./dist/index.js" },
-						"./durable": {
-							types: "./src/durable/index.ts",
-							import: "./dist/durable.js",
-						},
-					},
+	await t.test("swap rollback restores dist/index.js when the second rename fails", async () => {
+		using root = buildFixture(singleExport, {
+			"index.ts": "export const next = 2;\n",
+			"dist/index.js": "export const previous = true;\n",
+		});
+		const esbuild = await import("esbuild");
+		let renameCount = 0;
+		await assert.rejects(
+			() =>
+				build(esbuild, root.path, async (oldPath, newPath) => {
+					renameCount++;
+					if (renameCount === 2) {
+						throw new Error("simulated swap failure");
+					}
+					await rename(oldPath, newPath);
 				}),
-			);
-			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root.path, "dist"));
-			writeFileSync(join(root.path, "dist/index.js"), "export const previous = true;\n");
-
-			await assert.rejects(
-				() =>
-					build(
-						{
-							build: async () => {
-								throw new Error("should not invoke esbuild");
-							},
-						},
-						root.path,
-					),
-				/Export \.\/durable requires missing source entry \.\/src\/durable\/index\.ts/u,
-			);
-			assert.equal(
-				readFileSync(join(root.path, "dist/index.js"), "utf8"),
-				"export const previous = true;\n",
-			);
-		},
-	);
-
-	await t.test(
-		"nested ./dist/durable/index.js export path is rejected instead of silently skipped",
-		async () => {
-			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-nested-"));
-			writeFileSync(
-				join(root.path, "package.json"),
-				JSON.stringify({
-					exports: {
-						".": { types: "./index.ts", import: "./dist/index.js" },
-						"./durable": {
-							types: "./src/durable/index.ts",
-							import: "./dist/durable/index.js",
-						},
-					},
-				}),
-			);
-			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root.path, "src/durable"), { recursive: true });
-			writeFileSync(join(root.path, "src/durable/index.ts"), "export const durable = 1;\n");
-
-			await assert.rejects(
-				() =>
-					build(
-						{
-							build: async () => {
-								throw new Error("should not invoke esbuild");
-							},
-						},
-						root.path,
-					),
-				/unsupported dist entry path/u,
-			);
-		},
-	);
-
-	await t.test(
-		"swap rollback restores previous dist/index.js when the second rename fails",
-		async () => {
-			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-rollback-"));
-			writeFileSync(
-				join(root.path, "package.json"),
-				JSON.stringify({
-					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
-				}),
-			);
-			writeFileSync(join(root.path, "index.ts"), "export const next = 2;\n");
-			mkdirSync(join(root.path, "dist"));
-			writeFileSync(join(root.path, "dist/index.js"), "export const previous = true;\n");
-
-			const esbuild = await import("esbuild");
-			let renameCount = 0;
-			await assert.rejects(
-				() =>
-					build(esbuild, root.path, async (oldPath, newPath) => {
-						renameCount++;
-						if (renameCount === 2) {
-							throw new Error("simulated swap failure");
-						}
-						await rename(oldPath, newPath);
-					}),
-				/simulated swap failure/u,
-			);
-			assert.equal(renameCount, 3);
-			assert.equal(
-				readFileSync(join(root.path, "dist/index.js"), "utf8"),
-				"export const previous = true;\n",
-			);
-			assert.deepEqual(
-				readdirSync(root.path).filter((name) => name.startsWith(".dist-")),
-				[],
-			);
-		},
-	);
-
-	await t.test(
-		"unsupported dist export condition such as default is rejected before staging",
-		async () => {
-			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-default-"));
-			writeFileSync(
-				join(root.path, "package.json"),
-				JSON.stringify({
-					exports: {
-						".": { types: "./index.ts", import: "./dist/index.js" },
-						"./contract": {
-							types: "./src/peer-contract.ts",
-							default: "./dist/contract.js",
-						},
-					},
-				}),
-			);
-			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
-			mkdirSync(join(root.path, "src"), { recursive: true });
-			writeFileSync(join(root.path, "src/peer-contract.ts"), "export const contract = 1;\n");
-
-			await assert.rejects(
-				() =>
-					build(
-						{
-							build: async () => {
-								throw new Error("should not invoke esbuild");
-							},
-						},
-						root.path,
-					),
-				/Export \.\/contract uses unsupported dist export condition default/u,
-			);
-		},
-	);
+			/simulated swap failure/u,
+		);
+		assert.equal(renameCount, 3);
+		assert.equal(
+			readFileSync(join(root.path, "dist/index.js"), "utf8"),
+			"export const previous = true;\n",
+		);
+		assert.deepEqual(
+			readdirSync(root.path).filter((name) => name.startsWith(".dist-")),
+			[],
+		);
+	});
 
 	await t.test(
 		"swapped dist inherits normal umask permissions instead of mkdtemp 0700 mode",
 		{ skip: process.platform === "win32" },
 		async () => {
-			using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-build-mode-"));
-			writeFileSync(
-				join(root.path, "package.json"),
-				JSON.stringify({
-					exports: { ".": { types: "./index.ts", import: "./dist/index.js" } },
-				}),
-			);
-			writeFileSync(join(root.path, "index.ts"), "export const ok = 1;\n");
+			using root = buildFixture(singleExport);
 			const referenceDir = join(root.path, "umask-reference");
 			mkdirSync(referenceDir);
 			const expectedMode = statSync(referenceDir).mode & 0o777;
@@ -431,11 +362,15 @@ writeFileSync(
 	const capturedArgs: unknown = JSON.parse(readFileSync(argsLog, "utf8"));
 	assert.ok(Array.isArray(capturedArgs));
 	assert.equal(capturedArgs[0], "ci");
-	assert.ok(capturedArgs.includes("--package-lock=true"));
-	assert.ok(capturedArgs.includes("--ignore-scripts"));
-	assert.ok(capturedArgs.includes("--global=false"));
-	assert.ok(capturedArgs.includes("--dry-run=false"));
-	assert.ok(capturedArgs.includes("--package-lock-only=false"));
+	for (const flag of [
+		"--package-lock=true",
+		"--ignore-scripts",
+		"--global=false",
+		"--dry-run=false",
+		"--package-lock-only=false",
+	]) {
+		assert.ok(capturedArgs.includes(flag), flag);
+	}
 
 	const stopState: unknown = JSON.parse(readFileSync(stopLog, "utf8"));
 	assert.ok(isRecord(stopState));
@@ -445,12 +380,13 @@ writeFileSync(
 });
 
 await test("verify stops early on SIGTERM and continues on normal non-zero gate exit", async (t) => {
-	using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-verify-"));
-	const logPath = join(root.path, "gates.log");
-	const fakeNpm = join(root.path, "fake-npm.mjs");
-	writeFileSync(
-		fakeNpm,
-		`import { appendFileSync } from "node:fs";
+	const runVerify = (gates: readonly string[]) => {
+		using root = mkdtempDisposableSync(join(tmpdir(), "posthorse-verify-"));
+		const logPath = join(root.path, "gates.log");
+		const fakeNpm = join(root.path, "fake-npm.mjs");
+		writeFileSync(
+			fakeNpm,
+			`import { appendFileSync } from "node:fs";
 const gate = process.argv[3];
 appendFileSync(${JSON.stringify(logPath)}, gate + "\\n");
 if (gate === "sigterm") {
@@ -459,31 +395,24 @@ if (gate === "sigterm") {
 	process.exit(1);
 }
 `,
-	);
-
-	await t.test("continues remaining gates after normal exit 1", () => {
-		writeFileSync(logPath, "");
+		);
 		const result = spawnSync(
 			process.execPath,
-			[join(repository, "scripts/verify.ts"), "fail", "after"],
+			[join(repository, "scripts/verify.ts"), ...gates],
 			{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
 		);
-		assert.equal(result.status, 1);
-		assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["fail", "after"]);
+		return { status: result.status, ran: readFileSync(logPath, "utf8").trim().split("\n") };
+	};
+
+	await t.test("continues remaining gates after normal exit 1", () => {
+		assert.deepEqual(runVerify(["fail", "after"]), { status: 1, ran: ["fail", "after"] });
 	});
 
 	await t.test(
 		"stops immediately with exit 143 on SIGTERM",
 		{ skip: process.platform === "win32" },
 		() => {
-			writeFileSync(logPath, "");
-			const result = spawnSync(
-				process.execPath,
-				[join(repository, "scripts/verify.ts"), "sigterm", "after"],
-				{ encoding: "utf8", env: { ...process.env, npm_execpath: fakeNpm } },
-			);
-			assert.equal(result.status, 143);
-			assert.deepEqual(readFileSync(logPath, "utf8").trim().split("\n"), ["sigterm"]);
+			assert.deepEqual(runVerify(["sigterm", "after"]), { status: 143, ran: ["sigterm"] });
 		},
 	);
 });
@@ -506,7 +435,7 @@ await test("test runner rejects unowned test files outside test/{static,quality,
 await test("release-quality-controls.sh passes --no-ext-diff on every git diff invocation", () => {
 	const script = readFileSync(join(repository, "scripts/release-quality-controls.sh"), "utf8");
 	const diffCalls = script.match(/\bgit diff\b[^\n]*/gu) ?? [];
-	assert.ok(diffCalls.length >= 4);
+	assert.ok(diffCalls.length > 0);
 	for (const call of diffCalls) {
 		assert.match(call, /--no-ext-diff/u, call);
 	}

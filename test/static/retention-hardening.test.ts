@@ -48,6 +48,28 @@ function notesCall(
 	];
 }
 
+function notesTouchEffect(
+	id: string,
+	root: string,
+	path: string,
+	kind: "read" | "write",
+	rootToolCallId = id,
+): EntryLike {
+	return {
+		type: "custom",
+		id: `${id}-effect`,
+		customType: NOTES_TOUCH,
+		data: {
+			version: 1,
+			owner: { id: "session", timestamp: "2026-12-29T00:00:00Z" },
+			scope: { root, scope: "" },
+			rootToolCallId,
+			toolCallId: id,
+			files: [{ root, scope: "", path, kind }],
+		},
+	};
+}
+
 function scan(entries: readonly EntryLike[]) {
 	return collectTouches(
 		entries.map((entry) => ({
@@ -155,19 +177,7 @@ await test("a scoped live reference and its recorded read describe one note", ()
 		{ op: "read", scope, path },
 		`Read-only live reference: notes read ${JSON.stringify({ scope, path })}\nTask body.`,
 	);
-	const effect: EntryLike = {
-		type: "custom",
-		id: "scoped-effect",
-		customType: NOTES_TOUCH,
-		data: {
-			version: 1,
-			owner: { id: "session", timestamp: "2026-12-29T00:00:00Z" },
-			scope: { root: scope, scope: "" },
-			rootToolCallId: "scoped",
-			toolCallId: "scoped",
-			files: [{ root: scope, scope: "", path, kind: "read" }],
-		},
-	};
+	const effect = notesTouchEffect("scoped", scope, path, "read");
 	const lines = (noteView([call, effect, result]).section(4_000) ?? "")
 		.split("\n")
 		.filter((line) => line.startsWith("- Referenced note (read):"));
@@ -220,19 +230,8 @@ await test("a complete retained note read survives later reads but not a later r
 			headerLength: header.length,
 		},
 	});
-	const effect = (id: string, kind: "read" | "write", rootToolCallId = id): EntryLike => ({
-		type: "custom",
-		id: `${id}-effect`,
-		customType: NOTES_TOUCH,
-		data: {
-			version: 1,
-			owner: { id: "session", timestamp: "2026-12-29T00:00:00Z" },
-			scope: { root, scope: "" },
-			rootToolCallId,
-			toolCallId: id,
-			files: [{ root, scope: "", path, kind }],
-		},
-	});
+	const effect = (id: string, kind: "read" | "write", rootToolCallId = id): EntryLike =>
+		notesTouchEffect(id, root, path, kind, rootToolCallId);
 	const nested: EntryLike = {
 		type: "message",
 		id: "nested-result",

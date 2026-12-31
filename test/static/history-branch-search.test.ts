@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type {
-	EntryLike,
-	HistoryHit,
-	MessageLike,
-	ProjectedEntry,
-} from "../../src/core-contracts.ts";
-import { historyHit, toWindowedEntry, windowProjection } from "../../src/history-entries.ts";
+import type { EntryLike, MessageLike, ProjectedEntry } from "../../src/core-contracts.ts";
+import { historyHit, toWindowedEntry } from "../../src/history-entries.ts";
 import { historyMatches, type HistorySource } from "../../src/history-search.ts";
 
 const image = { type: "image", mimeType: "image/png", data: "AA==" };
@@ -110,178 +105,104 @@ const entries: readonly EntryLike[] = [
 	{ type: "message", message: { role: "user", content: "missing id needle" } },
 ];
 const scope = { dir: "/tmp/unused-posthorse-scope", cwd: "/tmp/unused-posthorse-scope" };
-function source(projection: () => readonly ProjectedEntry[] = () => []): HistorySource {
+function source(
+	branch: readonly EntryLike[] = entries,
+	projection: readonly ProjectedEntry[] = [],
+): HistorySource {
 	return {
 		launchScope: scope,
 		agentDir: () => "/tmp",
 		projectScope: () => scope,
-		projection,
-		branch: () => entries,
-		entry: (id) => entries.find((entry) => entry.id === id),
+		projection: () => projection,
+		branch: () => branch,
+		entry: (id) => branch.find((entry) => entry.id === id),
 	};
-}
-function expectedHits(query: string, limit = 50) {
-	const project = windowProjection();
-	const states = entries.map((entry) => project(entry));
-	const groups: [HistoryHit[], HistoryHit[]] = [[], []];
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		const state = states[index];
-		if (entry === undefined || state === undefined) {
-			continue;
-		}
-		const item = toWindowedEntry(entry, state);
-		if (item === undefined) {
-			continue;
-		}
-		const hit = historyHit(item, query);
-		if (hit !== undefined && groups[hit.priority].length <= limit) {
-			groups[hit.priority].push(hit);
-		}
-	}
-	return groups.flat();
 }
 const fail = (message: string): never => {
 	throw new Error(message);
 };
 
-await test("active branch search keeps exact hits across simple, label, and Unicode queries", async () => {
-	const branchSource = source();
-	for (const query of [
-		"needle",
-		"notes.md",
-		"image",
-		"image/png",
-		"line1",
-		"quote",
-		"say",
-		"execution",
-		"arguments",
-		"call",
-		"id",
-		"tool",
-		"read",
-		"notes",
-		"error",
-		"quota",
-		"system",
-		"docs",
-		"model",
-		"context",
-		"pi",
-		"excluded",
-		"cat",
-		"secret",
-		"digest",
-		"branched",
-		"custom",
-		"status",
-		"owner",
-		"question",
-		"hold",
-		"publish",
-		"trimmed",
-		"parent",
-		"task",
-		"unknown",
-		"no-such-text",
-		"i",
-		"sail",
-		"kelvin",
-		"istanbul",
-		"é",
-		"İSTANBUL",
-		"[user] needle",
-		'say "needle"',
-		"Tool: read",
-		"Call ID: call-1",
-		"1 image",
-		"parent task",
-		"absent".repeat(20_000),
+await test("active branch search ranks and matches rendered text", async () => {
+	for (const [query, ids] of [
+		[
+			"needle",
+			[
+				"trim",
+				"nested",
+				"custom",
+				"bash",
+				"result",
+				"assistant",
+				"task",
+				"user",
+				"fork",
+				"digest",
+			],
+		],
+		["notes.md", ["bash", "assistant", "user"]],
+		["image/png", ["custom", "result", "user"]],
+		["1 image", ["custom", "result", "user"]],
+		["execution arguments", ["assistant"]],
+		["Call ID: call-1", ["result", "assistant"]],
+		["Tool: read", ["result"]],
+		["excluded from model context by pi", ["quiet"]],
+		["parent task", ["task"]],
+		["system prompt docs", ["system"]],
+		["[user] needle", ["task", "user"]],
+		["İSTANBUL", ["assistant"]],
+		["istanbul", []],
+		["kelvin", ["assistant"]],
+		["ſail", ["assistant"]],
+		["sail", []],
+		["missing id needle", []],
 	] as const) {
 		const actual = await historyMatches(
-			branchSource,
+			source(),
 			{ op: "search", query, limit: 50 },
 			undefined,
 			fail,
 		);
-		assert.deepEqual(actual.hits, expectedHits(query.toLowerCase()), query);
+		assert.deepEqual(
+			actual.hits.map((hit) => hit.id),
+			ids,
+			query,
+		);
 		assert.equal(actual.skipped, 0, query);
 	}
 });
 
-await test("active branch search counts matches already in context with the same hits", async () => {
-	const projected: ProjectedEntry[] = [{ sourceEntry: userEntry, messages: [userMessage] }];
-	const actual = await historyMatches(
-		source(() => projected),
-		{ op: "search", query: "needle", limit: 50 },
-		undefined,
-		fail,
-	);
-	assert.equal(actual.skipped, 1);
-	assert.equal(
-		actual.hits.some((hit) => hit.id === "user"),
-		false,
-	);
-});
-
-await test("empty originals and clearing edits are not vacuously skipped against non-empty visible text", async () => {
-	const emptyOriginal: EntryLike = {
+await test("visible matches are counted and empty text is compared against the projected text", async () => {
+	const empty: EntryLike = {
 		type: "message",
 		id: "empty-user",
 		message: { role: "user", content: "" },
 	};
-	const nonEmptyReplacement: MessageLike = { role: "user", content: "updated body" };
-	const clearingEdit: EntryLike = {
+	const clear: EntryLike = {
 		type: "context_edit",
 		id: "clear-edit",
 		targetId: "empty-user",
 		replacement: { content: "" },
 	};
-	const customEntries: readonly EntryLike[] = [emptyOriginal, clearingEdit];
-	const customSource = (projected: readonly ProjectedEntry[]): HistorySource => ({
-		launchScope: scope,
-		agentDir: () => "/tmp",
-		projectScope: () => scope,
-		projection: () => projected,
-		branch: () => customEntries,
-		entry: (id) => customEntries.find((entry) => entry.id === id),
-	});
-
-	// Visible projection has non-empty text: empty original and clearing edit must NOT be skipped.
-	const nonEmptyVisible = await historyMatches(
-		customSource([{ sourceEntry: emptyOriginal, messages: [nonEmptyReplacement] }]),
-		{ op: "search", query: "user", limit: 10 },
-		undefined,
-		fail,
-	);
-	assert.equal(nonEmptyVisible.skipped, 0);
-	assert.deepEqual(
-		nonEmptyVisible.hits.map((hit) => hit.id),
-		["empty-user"],
-	);
-
-	const editMatch = await historyMatches(
-		customSource([{ sourceEntry: emptyOriginal, messages: [nonEmptyReplacement] }]),
-		{ op: "search", query: "context_edit", limit: 10 },
-		undefined,
-		fail,
-	);
-	assert.equal(editMatch.skipped, 0);
-	assert.deepEqual(
-		editMatch.hits.map((hit) => hit.id),
-		["clear-edit"],
-	);
-
-	// Visible projection is ALSO empty: empty original IS visible and skipped.
-	const emptyVisible = await historyMatches(
-		customSource([{ sourceEntry: emptyOriginal, messages: [{ role: "user", content: "" }] }]),
-		{ op: "search", query: "user", limit: 10 },
-		undefined,
-		fail,
-	);
-	assert.equal(emptyVisible.skipped, 1);
-	assert.deepEqual(emptyVisible.hits, []);
+	for (const [query, entry, message, skipped, ids] of [
+		["needle", userEntry, userMessage, 1, []],
+		["user", empty, { role: "user", content: "updated body" }, 0, ["empty-user"]],
+		["context_edit", empty, { role: "user", content: "updated body" }, 0, ["clear-edit"]],
+		["user", empty, { role: "user", content: "" }, 1, []],
+	] as const) {
+		const branch = entry === userEntry ? [entry] : [entry, clear];
+		const actual = await historyMatches(
+			source(branch, [{ sourceEntry: entry, messages: [message] }]),
+			{ op: "search", query },
+			undefined,
+			fail,
+		);
+		assert.equal(actual.skipped, skipped, query);
+		assert.deepEqual(
+			actual.hits.map((hit) => hit.id),
+			ids,
+			query,
+		);
+	}
 });
 
 await test("mixed assistant messages starting with a recovery call retain priority 0 on label-only matches", () => {

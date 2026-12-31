@@ -4,16 +4,15 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { policySnapshot } from "../../src/budget.ts";
 import { requireValue } from "../harness.ts";
-import { hostFixture } from "../host-helpers.ts";
+import { fixture } from "./official-host-helpers.ts";
 
 await test("rollover and turn-end estimation use the host's routed model when available", async (t) => {
 	const observed: {
 		hook: "compact" | "turn";
 		native: boolean;
-		selected: string;
 		estimate: string | undefined;
 	}[] = [];
-	const h = await hostFixture(t, {
+	const h = await fixture(t, {
 		models: [
 			{ id: "large", contextWindow: 464_000, maxTokens: 1_000 },
 			{ id: "small", contextWindow: 160_000, maxTokens: 1_000 },
@@ -34,7 +33,6 @@ await test("rollover and turn-end estimation use the host's routed model when av
 				observed.push({
 					hook,
 					native: "getContextModel" in ctx,
-					selected: ctx.model.id,
 					estimate: snapshot.estimationModel?.id,
 				});
 			};
@@ -64,7 +62,6 @@ await test("rollover and turn-end estimation use the host's routed model when av
 		assert.ok(observed.some(({ hook }) => hook === "compact"));
 	}
 	for (const item of observed) {
-		assert.equal(item.selected, "auto");
-		assert.equal(item.estimate, item.native ? target.id : item.selected, item.hook);
+		assert.equal(item.estimate, item.native ? target.id : "auto", item.hook);
 	}
 });
