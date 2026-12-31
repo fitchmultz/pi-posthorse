@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./core-contracts.ts";
 import type { PolicyContext } from "./contracts.ts";
@@ -71,12 +72,30 @@ function modalityTokens({ usage }: Assistant): number | undefined {
 		0,
 	);
 }
-function comparable(previous: Assistant, next: Assistant): boolean {
+type ReceiptIdentity = Pick<Assistant, "provider" | "api" | "model">;
+function comparable(previous: ReceiptIdentity, next: ReceiptIdentity): boolean {
 	return (
 		previous.provider === next.provider &&
 		previous.model === next.model &&
 		previous.api === next.api
 	);
+}
+
+/** A receipt measures its own model's replay, not a different target model's. */
+function measuredAssistant(
+	assistant: Assistant,
+	target: ReceiptIdentity | undefined,
+): Assistant | undefined {
+	return promptTokens(assistant) > 0 && (target === undefined || comparable(assistant, target))
+		? assistant
+		: undefined;
+}
+
+function physicalReceiptIdentity(model: Model<Api> | undefined): ReceiptIdentity | undefined {
+	// Older hosts expose only the selection; the virtual catalog ID is not a receipt identity.
+	return model === undefined || model.api === "pi-virtual"
+		? undefined
+		: { provider: model.provider, api: model.api, model: model.id };
 }
 
 type Span = {
@@ -161,7 +180,9 @@ function measureSpans(
 	entries: Projection,
 	weights: number[],
 	mediaTokens: readonly number[],
+	model: Model<Api> | undefined,
 ): void {
+	const target = physicalReceiptIdentity(model);
 	const firstInput = entries.findIndex(({ messages }) =>
 		messages.some((message) => message.role !== "system"),
 	);
@@ -193,7 +214,7 @@ function measureSpans(
 		}
 		const assistant = messages.find(completedAssistant);
 		if (assistant !== undefined) {
-			const measured = promptTokens(assistant) > 0 ? assistant : undefined;
+			const measured = measuredAssistant(assistant, target);
 			if (measured !== undefined) {
 				prefixMediaTokens = chargeSpan(weights, span, measured, index, prefixMediaTokens);
 			}
@@ -290,6 +311,7 @@ export function retentionCosts(
 			entries,
 			content,
 			fallback.map((cost) => cost.media),
+			model,
 		);
 	}
 	return entries.map((entry, index) => {

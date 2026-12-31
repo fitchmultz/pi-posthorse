@@ -514,6 +514,54 @@ await test("a provider or model change starts a new prompt baseline", () => {
 	}
 });
 
+await test("fallback prices the recent clip for the target model after a switch", (t) => {
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	const source = {
+		...fauxProvider().getModel(),
+		provider: "google",
+		api: "google-generative-ai",
+		id: "gemini-4-neon",
+	};
+	const target = { ...source, id: "gemini-2.5-pro" };
+	const [clip] = clips;
+	assert.ok(clip);
+	const video = message("video", {
+		role: "user",
+		content: [{ ...clip, options: { ...clip.options, endSec: 110, fps: 1 } }],
+	});
+	const receipt = {
+		...reply(31_300, 0, 0),
+		provider: source.provider,
+		api: source.api,
+		model: source.id,
+	};
+	const answer = message("answer", {
+		...receipt,
+		usage: { ...receipt.usage, inputTokensByModality: { video: 30_800 } },
+	});
+	const rows = [message("intro", { role: "user", content: "Inspect the clip." }), video, answer];
+	const switched = [
+		...rows,
+		{ id: "switch", type: "model_change", provider: target.provider, modelId: target.id },
+	];
+	const costs = (history: Rows, model: PolicyContext["estimationModel"]) => {
+		const { entries } = buildSessionProjection(readBranch(history));
+		return requireValue(retentionCosts(entries, model).find(({ media }) => media));
+	};
+	assert.equal(costs(rows, source).content, 30_800);
+	assert.equal(recover(rows, 30_000, video.id, source)?.firstKeptEntryId, answer.id);
+	const unresolved = { ...source, id: "auto", api: "pi-virtual" };
+	assert.equal(costs(rows, unresolved).content, 30_800);
+
+	const repriced = costs(switched, target);
+	const [videoMessage] = repriced.entry.messages;
+	assert.ok(videoMessage);
+	const targetEstimate = tokenEstimates.content(videoMessage, target);
+	assert.ok(targetEstimate < 30_000);
+	assert.equal(repriced.content, targetEstimate);
+	assert.equal(recover(switched, 30_000, video.id, target)?.firstKeptEntryId, video.id);
+});
+
 await test("a measured modality jump evicts consumed media even when total prompt usage shrinks", () => {
 	const next = reply(1_000, 0, 0);
 	const earlier = reply(400_000, 0, 0);

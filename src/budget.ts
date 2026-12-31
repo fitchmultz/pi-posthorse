@@ -47,7 +47,7 @@ export type Budget = {
 };
 /** A synchronous evaluation owns one snapshot; never carry it across an await. */
 export function policySnapshot(
-	ctx: ExtensionContext,
+	ctx: ExtensionContext & { readonly getContextModel?: () => PolicyContext["estimationModel"] },
 	getPolicy: PolicyReader,
 	livePolicy?: CompactionPolicy,
 	resolvers?: PolicySnapshotResolvers,
@@ -64,7 +64,7 @@ export function policySnapshot(
 	let tools: GuidanceTools | undefined;
 	const host: PolicyContext = {
 		...(isToolOnlyHost(ctx) ? { toolHostOnly: true } : {}),
-		estimationModel: ctx.model,
+		estimationModel: ctx.getContextModel === undefined ? ctx.model : ctx.getContextModel(),
 		getCompactionSettings: () => {
 			settings ??= { ...(livePolicy ?? getPolicy(ctx)) };
 			return settings;
