@@ -10,8 +10,8 @@ const CI = ".github/workflows/ci.yml";
 const RELEASE = ".github/workflows/npm-release.yml";
 const VERSION = ".github/workflows/npm-version.yml";
 const QUALIFICATION = ".github/workflows/release-qualification.yml";
-const SHARED_REPO = "fitchmultz/.github/";
-const SHARED_WORKFLOWS = `${SHARED_REPO}.github/workflows/`;
+const SHARED_REPO = "fitchmultz/.github";
+const SHARED_WORKFLOWS = `${SHARED_REPO}/.github/workflows/`;
 const PI_SCOPE = "@earendil-works/";
 const PI_CODING_AGENT = "@earendil-works/pi-coding-agent";
 const REQUIRED_PI_PACKAGES: readonly string[] = [
@@ -59,6 +59,20 @@ function stepEntries(job: unknown): readonly [number, unknown][] {
 	const steps = field(job, "steps");
 	return Array.isArray(steps) ? [...steps.entries()] : [];
 }
+// GitHub repository identities are case-insensitive. Paths and refs are not.
+function sharedReference(value: unknown): string | undefined {
+	if (
+		typeof value !== "string" ||
+		value.slice(0, SHARED_REPO.length).toLowerCase() !== SHARED_REPO
+	) {
+		return;
+	}
+	const suffix = value.slice(SHARED_REPO.length);
+	if (suffix === "" || suffix.startsWith("/") || suffix.startsWith("@")) {
+		return SHARED_REPO + suffix;
+	}
+	return;
+}
 function sharedJobProblems(file: string, name: string, job: unknown, uses: string): string[] {
 	const path = `${file}:jobs.${name}`;
 	const [workflowName] = uses.split("@", 1);
@@ -96,8 +110,8 @@ function sharedJobs(config: Configuration, file: string, requireShared = true): 
 	let shared = 0;
 	const problems: string[] = [];
 	for (const [name, job] of Object.entries(jobs)) {
-		const uses = field(job, "uses");
-		if (typeof uses !== "string" || !uses.startsWith(SHARED_WORKFLOWS)) {
+		const uses = sharedReference(field(job, "uses"));
+		if (uses === undefined || !uses.startsWith(SHARED_WORKFLOWS)) {
 			continue;
 		}
 		shared++;
@@ -127,7 +141,7 @@ function checkActionUses(path: string, uses: unknown, shared: SharedWorkflowCall
 		return [];
 	}
 	const sha = ACTION_SHA_REF.exec(uses)?.[1];
-	const firstParty = uses.startsWith(SHARED_REPO);
+	const firstParty = sharedReference(uses) !== undefined;
 	if (sha === undefined) {
 		const kind = firstParty ? "shared automation" : "third-party action";
 		return [
@@ -188,7 +202,7 @@ function automationCheckout(config: Configuration, file: string, expectedRef: st
 	let checkouts = 0;
 	for (const [name, job] of jobEntries(config)) {
 		for (const [index, step] of stepEntries(job)) {
-			if (field(step, "with", "repository") === "fitchmultz/.github") {
+			if (sharedReference(field(step, "with", "repository")) === SHARED_REPO) {
 				checkouts++;
 				problems.push(
 					...mismatch(

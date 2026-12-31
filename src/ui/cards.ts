@@ -1,6 +1,6 @@
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
-import { formatCount, isRecord } from "../core-contracts.ts";
+import { formatCount, isRecord, unknownArray } from "../core-contracts.ts";
 import {
 	displayOf,
 	displaySummary,
@@ -500,11 +500,10 @@ export function toolCards(
 					isError: context.isError,
 					isPartial,
 					expanded,
-					imageCount: Array.isArray(content)
-						? content.filter(
-								(part: unknown) => isRecord(part) && part["type"] === "image",
-							).length
-						: 0,
+					imageCount:
+						unknownArray(content)?.filter(
+							(part) => isRecord(part) && part["type"] === "image",
+						).length ?? 0,
 					showImages: context.showImages,
 					expandHint: context.keyHint("app.tools.expand", "to expand"),
 				},

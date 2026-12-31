@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "./core-contracts.ts";
+import { isRecord, unknownArray } from "./core-contracts.ts";
 import type { PolicyContext } from "./contracts.ts";
 import { tokenEstimates } from "./host.ts";
 import { journalMedia } from "./message-text.ts";
@@ -162,7 +162,7 @@ function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
 		entry.messages.some(
 			(message) =>
 				message.role === "assistant" &&
-				Array.isArray(message.content) &&
+				unknownArray(message.content) !== undefined &&
 				message.content.some((part) => isRecord(part) && blockHasOpaqueSignature(part)),
 		)
 	);
@@ -241,7 +241,7 @@ function resetsUsage(type: string, afterInput: boolean): boolean {
 function validContent(message: AgentMessage): AgentMessage {
 	const invalid = (part: unknown) => !isRecord(part) || typeof part["type"] !== "string";
 	if (message.role === "assistant") {
-		if (!Array.isArray(message.content)) {
+		if (unknownArray(message.content) === undefined) {
 			return { ...message, content: [] };
 		}
 		return message.content.some(invalid)

@@ -564,6 +564,39 @@ await test("configuration policy validates workflow pinning, release qualificati
 		}
 	});
 
+	await t.test("mixed-case repository names still use the planned automation revision", () => {
+		const project = configurationFixture();
+		try {
+			change(
+				project.root,
+				CI,
+				["jobs", "qualify", "steps", 0, "with", "repository"],
+				"Fitchmultz/.GitHub",
+			);
+			const setPrepare = (sha: string) =>
+				change(
+					project.root,
+					RELEASE,
+					["jobs", "prepare", "uses"],
+					`Fitchmultz/.GitHub/.github/workflows/npm-release-prepare.yml@${sha}`,
+				);
+			setPrepare(NEXT_REF);
+			assert.match(
+				checkConfiguration(project.root)[0] ?? "",
+				/pin one identical.*jobs\.prepare/u,
+			);
+			setPrepare(PINNED_REF);
+			assert.deepEqual(checkConfiguration(project.root), []);
+			change(project.root, RELEASE, ["jobs", "prepare", "with", "automation-ref"], NEXT_REF);
+			assert.match(
+				checkConfiguration(project.root)[0] ?? "",
+				/jobs\.prepare\.with\.automation-ref/u,
+			);
+		} finally {
+			project.dispose();
+		}
+	});
+
 	await t.test("shared actions must match the qualification and release workflows", () => {
 		const project = configurationFixture();
 		try {
@@ -572,7 +605,7 @@ await test("configuration policy validates workflow pinning, release qualificati
 					project.root,
 					QUALIFICATION,
 					["jobs", "quality", "steps", 0, "uses"],
-					`fitchmultz/.github/.github/actions/setup@${sha}`,
+					`Fitchmultz/.GitHub/.github/actions/setup@${sha}`,
 				);
 				const problems = checkConfiguration(project.root);
 				if (sha === PINNED_REF) {
