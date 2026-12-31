@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cloudflare Workers can now bundle `pi-posthorse/durable` from Git with install scripts disabled.
+
 ## 0.10.120 - 2026-12-31
 
 <!-- npm-release:unreleased:start -->

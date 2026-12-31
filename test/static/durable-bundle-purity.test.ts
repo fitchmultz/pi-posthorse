@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	cpSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { parseSync } from "oxc-parser";
 
@@ -148,6 +157,41 @@ await test("fresh in-memory durable and contract bundles have zero coding-agent,
 			),
 	);
 	assert.deepEqual(contractViolations, []);
+});
+
+await test("a Worker can bundle the public Durable factory from a source-only package", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "posthorse-worker-package-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const pkg = join(dir, "node_modules/pi-posthorse");
+	cpSync(join(REPO_ROOT, "src"), join(pkg, "src"), { recursive: true });
+	copyFileSync(join(REPO_ROOT, "package.json"), join(pkg, "package.json"));
+
+	const outfile = join(dir, "worker.mjs");
+	const result = await esbuild.build({
+		absWorkingDir: dir,
+		stdin: {
+			resolveDir: dir,
+			contents: `
+				import { createPosthorseDurableExtension } from "pi-posthorse/durable";
+				export const extensionName = createPosthorseDurableExtension().name;
+			`,
+		},
+		outfile,
+		bundle: true,
+		format: "esm",
+		platform: "browser",
+		conditions: ["workerd", "worker", "browser"],
+		nodePaths: [join(REPO_ROOT, "node_modules")],
+		metafile: true,
+	});
+	assert.ok(result.metafile.inputs["node_modules/pi-posthorse/src/durable/index.ts"]);
+	const bundle: unknown = await import(pathToFileURL(outfile).href);
+	assert.ok(typeof bundle === "object" && bundle !== null && "extensionName" in bundle);
+	assert.equal(bundle.extensionName, "posthorse");
+	assert.equal(
+		import.meta.resolve("pi-posthorse/durable"),
+		pathToFileURL(join(REPO_ROOT, "dist/durable.js")).href,
+	);
 });
 
 await test("src/durable and roam sources contain zero forbidden runtime imports", () => {
