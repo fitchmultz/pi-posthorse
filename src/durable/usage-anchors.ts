@@ -17,39 +17,37 @@ type Anchor = {
 	readonly measured: number;
 };
 
-function compatibleAnchors(
-	anchors: readonly Anchor[],
+// Entry IDs in (after, through] measured a different version of a prefix.
+type Exclusion = { readonly after: EntryId; readonly through: EntryId };
+
+function excludeChangedPrefixes(
 	entry: EntryRecord,
 	revisions: readonly EditRevision[],
 	messages: readonly DurableMessage[],
-): Anchor[] {
-	// Both lists are newest first. Compare each projected version at most once.
-	let revision = 0;
-	let matches = true;
-	return anchors.filter(({ at }) => {
-		const before = revision;
-		for (
-			let edit = revisions[revision];
-			edit !== undefined && edit.at >= at;
-			edit = revisions[revision]
+	newest: EntryId,
+	oldest: EntryId,
+	exclusions: Exclusion[],
+): void {
+	let through = revisions[0]?.at;
+	for (let index = 1; through !== undefined && through >= oldest; index++) {
+		const older = revisions[index];
+		const after = older?.at ?? entry.id;
+		if (
+			after < newest &&
+			!sameContextContribution(messages, applyEntryContribution(entry, older?.edit))
 		) {
-			revision++;
+			exclusions.push({ after, through });
 		}
-		if (revision !== before) {
-			matches = sameContextContribution(
-				messages,
-				applyEntryContribution(entry, revisions[revision]?.edit),
-			);
-		}
-		return matches;
-	});
+		through = older?.at;
+	}
 }
 
 /** Bind a provider measurement to its original message and the effective
  * contribution of every prefix entry touched by a later edit. */
 export class UsageAnchors {
 	readonly #edits = new Map<EntryId, EditRevision[]>();
-	#anchors: Anchor[] = [];
+	readonly #anchors: Anchor[] = [];
+	readonly #exclusions: Exclusion[] = [];
 	#first: EntryId | undefined;
 
 	remember(entry: EntryRecord): void {
@@ -84,8 +82,19 @@ export class UsageAnchors {
 		const revisions = this.#edits.get(entry.id);
 		this.discard(entry.id);
 		const messages = override ?? applyEntryContribution(entry, revisions?.[0]?.edit);
-		if (override === undefined && revisions !== undefined && this.#anchors.length > 0) {
-			this.#anchors = compatibleAnchors(this.#anchors, entry, revisions, messages);
+		if (override === undefined && revisions !== undefined) {
+			const newest = this.#anchors[0];
+			const oldest = this.#anchors.at(-1);
+			if (newest !== undefined && oldest !== undefined) {
+				excludeChangedPrefixes(
+					entry,
+					revisions,
+					messages,
+					newest.at,
+					oldest.at,
+					this.#exclusions,
+				);
+			}
 		}
 		return { messages, edited: override === undefined && revisions !== undefined };
 	}
@@ -116,11 +125,42 @@ export class UsageAnchors {
 	}
 
 	get verified(): Anchor | undefined {
-		return this.#edits.size === 0 ? this.#anchors[0] : undefined;
+		return this.#edits.size === 0 ? this.#latestCompatible() : undefined;
 	}
 
 	atWindowStart(): Anchor | undefined {
 		// Remaining targets never contributed to this active window.
-		return this.#anchors[0];
+		return this.#latestCompatible();
+	}
+
+	#latestCompatible(): Anchor | undefined {
+		if (this.#exclusions.length === 0) {
+			return this.#anchors[0];
+		}
+		this.#exclusions.sort((left, right) => right.through - left.through);
+		let index = 0;
+		let after: EntryId | undefined;
+		for (const anchor of this.#anchors) {
+			for (
+				let exclusion = this.#exclusions[index];
+				exclusion !== undefined && exclusion.through >= anchor.at;
+				exclusion = this.#exclusions[index]
+			) {
+				if (after === undefined || exclusion.after < after) {
+					after = exclusion.after;
+				}
+				index++;
+			}
+			// Every exclusion seen reaches this candidate's ID from above. Only
+			// the lowest lower bound matters, even when exclusions overlap.
+			if (after === undefined || anchor.at <= after) {
+				return anchor;
+			}
+		}
+		// The scan found no survivor; all future candidates are older than
+		// these resolved edits' targets and cannot be covered by them.
+		this.#anchors.length = 0;
+		this.#exclusions.length = 0;
+		return undefined;
 	}
 }

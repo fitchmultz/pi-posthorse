@@ -3,7 +3,8 @@ import { test, type TestContext } from "node:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ContextEdit, EntryDraft, Tx } from "@earendil-works/pi-durable";
 import { activeContextUsage } from "../../src/durable/core.ts";
-import { hostContextPrimitives } from "../../src/durable/host.ts";
+import { forEstimate, hostContextPrimitives } from "../../src/durable/host.ts";
+import type { DurableMessage } from "../../src/durable/types.ts";
 import { peerSkipReason } from "../pi-loader.ts";
 
 if (peerSkipReason !== undefined) {
@@ -40,7 +41,8 @@ if (peerSkipReason !== undefined) {
 		const root = await harness.root(context, {
 			agent: { model: { provider: "faux", modelId: "faux-1" } },
 		});
-		function estimate(this: void, messages: readonly Message[]) {
+		function estimate(this: void, projection: readonly DurableMessage[]) {
+			const messages = projection.map(forEstimate);
 			return (
 				estimators.calculateReplayContextTokens?.(messages, estimateOptions) ??
 				messages.reduce(
@@ -55,6 +57,7 @@ if (peerSkipReason !== undefined) {
 		}
 		return {
 			root,
+			write,
 			edit: (edit: ContextEdit) => write({ kind: "test.context-edit", edits: [edit] }),
 			estimate,
 			async run(this: void, content: string) {
@@ -260,28 +263,43 @@ if (peerSkipReason !== undefined) {
 		assert.equal(await usage(1), latest.measured);
 	});
 
-	await test("Durable occupancy reads each page once across multiple edited targets", async (t) => {
-		const { root, edit, run, usage } = await fixture(t);
+	await test("Durable occupancy keeps valid measurements across a batch of older edits", async (t) => {
+		const { root, edit, estimate, run, usage, write } = await fixture(t);
+		const earlier = await run("measured before the edited prefix");
 		const originals = await root.commit(async (tx) => {
-			const entries = [];
-			for (let index = 0; index < 8; index++) {
+			const edits: ContextEdit[] = [];
+			for (let index = 0; index < 32; index++) {
 				const message = user(`original ${index}`);
 				const entry = await tx.appendEntry(root.id, {
 					kind: "test.original",
 					model: [message],
 				});
-				entries.push({ id: entry.id, message });
+				edits.push({ target: entry.id, action: "replace", messages: [message] });
 			}
 			for (let index = 0; index < 512; index++) {
 				await tx.appendEntry(root.id, { kind: "test.display" });
 			}
-			return entries;
+			return edits;
 		}, context);
+		for (let index = 0; index < 31; index++) {
+			await run(`measure after the prefix ${index}`);
+		}
 		const { measured } = await run("measure the originals");
 		assert.equal(await usage(1), measured);
-		for (const { id, message } of originals) {
-			await edit({ action: "replace", target: id, messages: [message] });
-			assert.equal(await usage(3), measured);
-		}
+		const first = originals[0];
+		assert.ok(first);
+		await edit(first);
+		assert.equal(await usage(3), measured);
+		await write({ kind: "test.context-edit", edits: originals.slice(1) });
+		assert.equal(await usage(3), measured);
+
+		await write({
+			kind: "test.context-edit",
+			edits: originals.map(({ target }) => ({ target, action: "omit" })),
+		});
+		const suffix = (await root.context(context)).messages.slice(2);
+		const expected = earlier.measured + estimate(suffix);
+		assert.notEqual(expected, measured);
+		assert.equal(await usage(3), expected);
 	});
 }
