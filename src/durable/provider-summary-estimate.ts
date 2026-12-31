@@ -1,6 +1,10 @@
-import type { Api, Context, Model, TranscriptContext } from "@earendil-works/pi-ai";
-import { isRecord } from "../core-contracts.ts";
+import type { Api, Context, Message, Model, TranscriptContext } from "@earendil-works/pi-ai";
+import { matchesModel, messageProviderSummary } from "./host.ts";
 import type { PosthorseDurablePrimitives } from "./types.ts";
+
+export const STAND_IN_PREFIX = "Summary of the earlier conversation:\n\n";
+export const STAND_IN_UNAVAILABLE =
+	"The earlier conversation was summarized. Its summary is not available to this model.";
 
 function isSummaryResolver(
 	value: unknown,
@@ -8,19 +12,46 @@ function isSummaryResolver(
 	return typeof value === "function";
 }
 
+function storedStandIn(
+	context: TranscriptContext,
+	summary: NonNullable<ReturnType<typeof messageProviderSummary>>,
+): readonly Message[] {
+	const [lead, ...rest] = context.messages;
+	if (lead === undefined) {
+		return context.messages;
+	}
+	const plainLead = { ...lead };
+	Reflect.deleteProperty(plainLead, "providerSummary");
+	const text = summary.block["content"];
+	return [
+		plainLead,
+		...rest,
+		{
+			role: "user",
+			content:
+				typeof text === "string" && text.length > 0
+					? `${STAND_IN_PREFIX}${text}`
+					: STAND_IN_UNAVAILABLE,
+			timestamp: summary.timestamp ?? lead.timestamp,
+		},
+	];
+}
+
 /** Price the same summary representation that Fitch sends to the selected model. */
 export function hostSummaryEstimate(
 	host: object,
 	normalizeContext: (context: Context) => TranscriptContext,
+	supportsStoredSummary = false,
 ): Pick<PosthorseDurablePrimitives, "projectProviderSummary"> {
-	const resolve: unknown = Reflect.get(host, "resolveProviderSummary");
-	if (!isSummaryResolver(resolve)) {
+	const capability: unknown = Reflect.get(host, "resolveProviderSummary");
+	const resolve = isSummaryResolver(capability) ? capability : undefined;
+	if (resolve === undefined && !supportsStoredSummary) {
 		return {};
 	}
 	return {
 		projectProviderSummary(model, messages) {
-			const lead = messages[0];
-			if (lead?.role !== "system" || !isRecord(Reflect.get(lead, "providerSummary"))) {
+			const summary = messageProviderSummary(messages[0]);
+			if (summary === undefined || matchesModel(summary, model)) {
 				return messages;
 			}
 			const firstKept = messages.findIndex((message) => message.role !== "system");
@@ -29,12 +60,12 @@ export function hostSummaryEstimate(
 			const underlying: unknown = Reflect.get(model, "underlyingProvider");
 			const writer =
 				typeof underlying === "string" ? { ...model, provider: underlying } : model;
-			const projected = resolve(writer, context);
-			if (projected === context) {
-				return messages;
-			}
+			const projected =
+				resolve !== undefined
+					? resolve(writer, context).messages
+					: storedStandIn(context, summary);
 			return [
-				...projected.messages,
+				...projected,
 				...messages
 					.slice(split)
 					.filter(

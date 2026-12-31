@@ -671,14 +671,12 @@ function compatibleLegacyReceipt(
 	return undefined;
 }
 
-function hasMatchingToolSummary(lead: DurableMessage | undefined, model: Model<Api>): boolean {
+export function messageProviderSummary(
+	lead: DurableMessage | undefined,
+): SummaryPayload | undefined {
 	const summary: unknown = lead?.role === "system" && Reflect.get(lead, "providerSummary");
-	return (
-		isSummaryPayload(
-			summary,
-			isRecord(summary) && summary["scope"] === "window" ? "window" : "prefix",
-		) && matchesModel(summary, model)
-	);
+	const mode = isRecord(summary) && summary["scope"] === "window" ? "window" : "prefix";
+	return isSummaryPayload(summary, mode) ? summary : undefined;
 }
 
 function legacyCatalogBudget(
@@ -687,7 +685,8 @@ function legacyCatalogBudget(
 	model: Model<Api>,
 ): ContextToolBudget {
 	return (messages, receiptIndex, isEarlierReceipt) => {
-		if (hasMatchingToolSummary(messages[0], model)) {
+		const summary = messageProviderSummary(messages[0]);
+		if (summary !== undefined && matchesModel(summary, model)) {
 			return { messages, receiptIndex };
 		}
 		if (support === "changes" && keepsNativeAnthropicTools(messages, transcript)) {

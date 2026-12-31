@@ -17,15 +17,23 @@ if (peerSkipReason !== undefined) {
 	const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } = ai;
 	const { calculateContextTokens, estimateMessageTokens } =
 		await import("@earendil-works/pi-ai/utils/estimate");
+	const piModels = await import("@earendil-works/pi-ai/models");
+	const modelOperations = await import("@earendil-works/pi-ai/utils/model-operations");
 	const transcript = await import("@earendil-works/pi-ai/utils/transcript");
 	const durable = await import("@earendil-works/pi-durable");
 	const { CompactionEntry, createRegistry, defineExtension, defineTool, Harness, MemoryStorage } =
 		durable;
 	const usageMatcher = hostUsageMatcher(durable);
+	const host = hostContextPrimitives(durable, estimateMessageTokens, transcript, piModels);
+	const { providerSummaryScope } = hostContextPrimitives(modelOperations, estimateMessageTokens);
 	const estimators = {
-		...hostContextPrimitives(durable, estimateMessageTokens, transcript, ai),
+		...host,
 		...usageMatcher,
-		...hostSummaryEstimate(ai, transcript.normalizeContext),
+		...hostSummaryEstimate(
+			durable,
+			transcript.normalizeContext,
+			(host.providerSummaryScope ?? providerSummaryScope) !== undefined,
+		),
 	};
 	const standIn: unknown = Reflect.get(ai, "getProviderSummaryStandIn");
 
@@ -225,7 +233,7 @@ if (peerSkipReason !== undefined) {
 					model: model.id,
 					scope: "prefix",
 					block: { type: "compaction", content: "Stored provider summary" },
-				},
+				} as const,
 			},
 			turn,
 			add,

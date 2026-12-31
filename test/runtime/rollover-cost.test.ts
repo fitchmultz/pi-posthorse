@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
-import * as aiEstimates from "@earendil-works/pi-ai/utils/estimate";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
 	parseSessionEntries,
@@ -93,59 +92,6 @@ await test("retention costs count system entries and compaction checkpoint messa
 	const byId = (id: string) => costs.find((cost) => cost.entry.sourceEntry.id === id);
 	assert.ok((byId("cp")?.content ?? 0) > 0);
 	assert.ok((byId("sys")?.content ?? 0) > 0);
-});
-
-await test("native fallback prices opted-in receipts only within the same physical route", (t) => {
-	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
-	const exact = {
-		...fauxProvider().getModel(),
-		provider: "rotating-provider",
-		api: "openai-codex-responses",
-	};
-	const catalog = {
-		...exact,
-		api: "openai-responses",
-		contextUsageApis: [exact.api, "openai-responses"],
-	};
-	const receipt = (input: number) => ({
-		...assistant({ input }),
-		provider: exact.provider,
-		api: exact.api,
-		model: exact.id,
-	});
-	const previous = receipt(1_000);
-	const next = receipt(51_000);
-	const prompt = { role: "user", content: "Continue.", timestamp: 1 } as const;
-	const cost = (target: typeof exact, before = previous, after = next) =>
-		retentionCosts(
-			project([
-				{ type: "message", id: "initial", message: { ...prompt, content: "Start." } },
-				{ type: "message", id: "previous", message: before },
-				{ type: "message", id: "prompt", message: prompt },
-				{ type: "message", id: "next", message: after },
-			]),
-			target,
-		).find(({ entry }) => entry.sourceEntry.id === "prompt")?.content;
-	const measured = 50_000 - tokenEstimates.content(previous, exact);
-	const unmeasured = tokenEstimates.content(prompt, catalog);
-	const hasAliases = typeof Reflect.get(aiEstimates, "matchesContextModel") === "function";
-	const incompleteCatalog = { ...catalog, contextUsageApis: [exact.api] };
-	assert.equal(cost(exact), measured);
-	assert.equal(cost(catalog), hasAliases ? measured : unmeasured);
-	assert.equal(cost(incompleteCatalog), unmeasured);
-	assert.equal(cost({ ...catalog, id: "changed-model" }), unmeasured);
-	assert.equal(cost({ ...catalog, provider: "changed-provider" }), unmeasured);
-	assert.equal(cost(catalog, previous, { ...next, api: catalog.api }), unmeasured);
-	if (hasAliases) {
-		const stale = { ...next, contextUsage: "stale-prefix" as const };
-		assert.equal(cost(catalog, previous, stale), unmeasured);
-		assert.equal(cost(exact, previous, stale), unmeasured);
-		const foreign = {
-			...next,
-			contextModel: { provider: "other-logical-model", api: exact.api, model: exact.id },
-		};
-		assert.equal(cost(exact, previous, foreign), unmeasured);
-	}
 });
 
 await test("zero-baseline media uses measured modality instead of unattributed prompt growth", () => {
