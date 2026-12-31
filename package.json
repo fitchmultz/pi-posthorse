@@ -122,7 +122,8 @@
 		}
 	},
 	"overrides": {
-		"minimatch": "11.0.31"
+		"minimatch": "11.0.31",
+		"ws": "8.23.4"
 	},
 	"engines": {
 		"node": ">=24 <25 || >=26.13.1"
