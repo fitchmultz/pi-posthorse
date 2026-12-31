@@ -309,9 +309,12 @@ await test("live Harness editContext omit removes the omitted user input from pl
 		);
 		await omitSub.wait(BACKGROUND_CONTEXT);
 		const afterOmit = await usage();
-		// Mirroring Durable's estimateContext: an edit targeting an older entry does not discard
-		// valid measured usage from a newer unedited assistant entry.
-		assert.equal(afterOmit, beforeOmit);
+		const projected = (await root.context(BACKGROUND_CONTEXT)).messages;
+		assert.equal(
+			afterOmit,
+			projected.reduce((sum, message) => sum + estimateMessageTokens(message), 0),
+		);
+		assert.ok(afterOmit < beforeOmit);
 		const replayed: Message[] = [];
 		const host = {
 			estimateMessageTokens,
@@ -329,8 +332,7 @@ await test("live Harness editContext omit removes the omitted user input from pl
 			BACKGROUND_CONTEXT,
 		);
 		assert.equal(replayUsage, afterOmit);
-		assert.equal(replayed.length, 1);
-		assert.equal(replayed[0]?.role, "assistant");
+		assert.deepEqual(replayed, projected);
 
 		const compactTaskId = await root.compact(undefined, BACKGROUND_CONTEXT);
 		await harness.waitForTask(compactTaskId, BACKGROUND_CONTEXT);

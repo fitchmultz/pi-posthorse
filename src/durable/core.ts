@@ -1,7 +1,6 @@
 import type { Api, Message, Model, Models } from "@earendil-works/pi-ai";
 import type {
 	Agent,
-	ContextEdit,
 	ConversationId,
 	Cursor,
 	EntryId,
@@ -28,7 +27,6 @@ import {
 } from "../peer-contract.ts";
 import { createDurableHistoryTool } from "./history.ts";
 import {
-	applyEntryContribution,
 	configuredDurableModels,
 	durableBudget,
 	durableToolStatus,
@@ -37,7 +35,6 @@ import {
 	forEstimate,
 	formatDurableToolReference,
 	pairToolResults,
-	rememberEdits,
 	resolveAgentCompaction,
 	resolveAgentModel,
 	resolveContextWindow,
@@ -60,6 +57,7 @@ import type {
 	PosthorseExtension,
 	PosthorseToolRegistration,
 } from "./types.ts";
+import { UsageAnchors } from "./usage-anchors.ts";
 
 const RESET_PARAMETERS = {
 	type: "object",
@@ -309,20 +307,6 @@ function assistantToolIds(messages: readonly DurableMessage[]): readonly string[
 	);
 }
 
-function measuredAnchor(
-	messages: readonly DurableMessage[],
-	measure: (message: DurableMessage) => number,
-) {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		const measured = message === undefined ? 0 : measure(message);
-		if (measured > 0) {
-			return { index, measured };
-		}
-	}
-	return;
-}
-
 /** Match Durable's compaction estimate: only usage measured after the latest head
  * includes its reset or summary. Older retained messages contribute estimates only. */
 export async function activeContextUsage(
@@ -331,64 +315,71 @@ export async function activeContextUsage(
 	primitives: TokenEstimates,
 	model?: Model<Api> | null,
 ): Promise<number> {
-	const edits = new Map<EntryId, ContextEdit>();
+	const anchors = new UsageAnchors();
 	const usage = usageEstimate(primitives, model);
-	const tail: { readonly id: EntryId; readonly messages: readonly DurableMessage[] }[] = [];
+	const tail: {
+		readonly id: EntryId;
+		readonly messages: readonly DurableMessage[];
+		readonly edited?: EntryRecord;
+	}[] = [];
 	let head: EntryRecord | undefined;
 	let lead: readonly DurableMessage[] = [];
 	let summary: ReturnType<typeof storedProviderSummary>;
-	function total(): number {
+	function total(anchor: UsageAnchors["verified"]): number {
 		const boundaryEntry = summary?.boundaryEntry;
-		const projected = [...lead];
-		if (summary !== undefined && boundaryEntry === head?.id) {
-			projected.push(summary.boundary);
-		}
-		for (const { id, messages } of tail.toReversed()) {
-			projected.push(...messages);
+		const projected = anchor === undefined ? [...lead] : [];
+		const end = anchor?.tailIndex ?? tail.length - 1;
+		const start = anchor?.index ?? 0;
+		for (let index = end; index >= 0; index--) {
+			const item = tail[index];
+			if (item === undefined) {
+				continue;
+			}
+			const { id, messages, edited } = item;
+			if (edited !== undefined) {
+				usage.recordEditedCalls(edited, messages);
+			}
+			projected.push(...(index === end && start > 0 ? messages.slice(start) : messages));
 			if (summary !== undefined && id === boundaryEntry) {
 				projected.push(summary.boundary);
 			}
 		}
-		return usage.total(projected);
+		return usage.total(projected, anchor?.measured);
 	}
 	let cursor: Cursor | undefined;
 	do {
 		const page = await tx.scanEntries({ conversationId, order: "descending" }, 256, cursor);
 		for (const entry of page.items) {
 			if (head?.head !== undefined && entry.id < head.head) {
-				return total();
+				return total(anchors.atWindowStart());
 			}
-			rememberEdits(entry, edits);
-			const edit = edits.get(entry.id);
-			edits.delete(entry.id);
-			if (entry.head !== undefined) {
-				if (head !== undefined) {
-					continue;
+			anchors.remember(entry);
+			if (entry.head === undefined) {
+				const contribution = anchors.contribute(entry);
+				const { messages, edited } = contribution;
+				if (head === undefined) {
+					anchors.consider(entry, contribution, tail.length, usage.measure);
 				}
+				tail.push({ id: entry.id, messages, ...(edited ? { edited: entry } : {}) });
+			} else if (head === undefined) {
 				head = entry;
+				anchors.boundWindow(entry.head);
 				summary = storedProviderSummary(entry);
-				lead = summary?.messages ?? applyEntryContribution(entry, edit);
-				continue;
+				lead = anchors.contribute(entry, summary?.messages).messages;
+				if (summary !== undefined && summary.boundaryEntry === entry.id) {
+					lead = [...lead, summary.boundary];
+				}
+			} else {
+				anchors.discard(entry.id);
 			}
-			const messages = applyEntryContribution(entry, edit);
-			if (edit !== undefined) {
-				usage.recordEditedCalls(entry, messages);
-			}
-			const anchor = head === undefined ? measuredAnchor(messages, usage.measure) : undefined;
+			const anchor = anchors.verified;
 			if (anchor !== undefined) {
-				return usage.total(
-					[
-						...messages.slice(anchor.index),
-						...tail.toReversed().flatMap((item) => item.messages),
-					],
-					anchor.measured,
-				);
+				return total(anchor);
 			}
-			tail.push({ id: entry.id, messages });
 		}
 		cursor = page.next;
 	} while (cursor !== undefined);
-	return total();
+	return total(anchors.atWindowStart());
 }
 
 function capacityModeLines(budget: DurableBudget, used: number | undefined): readonly string[] {

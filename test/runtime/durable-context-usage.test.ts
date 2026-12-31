@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import type { Message } from "@earendil-works/pi-ai";
+import type { ContextEdit, EntryDraft, Tx } from "@earendil-works/pi-durable";
+import { activeContextUsage } from "../../src/durable/core.ts";
+import { hostContextPrimitives } from "../../src/durable/host.ts";
+import { peerSkipReason } from "../pi-loader.ts";
+
+if (peerSkipReason !== undefined) {
+	await test("Durable context usage", (t) => t.skip(peerSkipReason));
+} else {
+	const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/context");
+	const { createModels, fauxAssistantMessage, fauxProvider } =
+		await import("@earendil-works/pi-ai");
+	const { calculateContextTokens, estimateMessageTokens } =
+		await import("@earendil-works/pi-ai/utils/estimate");
+	const durable = await import("@earendil-works/pi-durable");
+	const { createRegistry, Harness, MemoryStorage } = durable;
+	const estimators = hostContextPrimitives(durable, estimateMessageTokens);
+
+	const large = "large input ".repeat(12_000);
+
+	function user(content: string) {
+		return { role: "user", content, timestamp: 1 } as const;
+	}
+
+	async function fixture(t: TestContext) {
+		const faux = fauxProvider({ models: [{ id: "faux-1", contextWindow: 272_000 }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		const model = models.getModel("faux", "faux-1");
+		assert.ok(model);
+		const estimateOptions = { model };
+		const harness = await Harness.open(
+			new MemoryStorage(),
+			{ models, registry: createRegistry(), settings: { compaction: { enabled: false } } },
+			context,
+		);
+		t.after(() => harness.close(context));
+		const root = await harness.root(context, {
+			agent: { model: { provider: "faux", modelId: "faux-1" } },
+		});
+		function estimate(this: void, messages: readonly Message[]) {
+			return (
+				estimators.calculateReplayContextTokens?.(messages, estimateOptions) ??
+				messages.reduce(
+					(sum, message) => sum + estimators.estimateMessageTokens(message, model),
+					0,
+				)
+			);
+		}
+		async function write(entry: EntryDraft) {
+			const submission = await root.submit({ type: "write", entry }, context);
+			assert.equal((await submission.wait(context)).status, "done");
+		}
+		return {
+			root,
+			edit: (edit: ContextEdit) => write({ kind: "test.context-edit", edits: [edit] }),
+			estimate,
+			async run(this: void, content: string) {
+				faux.setResponses([fauxAssistantMessage("answer")]);
+				const submission = await root.submit({ type: "input", content }, context);
+				assert.equal((await submission.wait(context)).status, "done");
+				const { entries } = await root.context(context);
+				const input = entries.findLast((entry) => entry.kind === "pi.user");
+				const answer = entries.findLast((entry) => entry.kind === "pi.assistant");
+				const message = answer?.model?.[0];
+				assert.ok(input && answer && message?.role === "assistant");
+				return { input, answer, message, measured: calculateContextTokens(message.usage) };
+			},
+			async usage(this: void, expectedPages?: number) {
+				let pages = 0;
+				const used = await root.commit(async (tx) => {
+					const scan = tx.scanEntries.bind(tx);
+					t.mock.method(tx, "scanEntries", (...args: Parameters<Tx["scanEntries"]>) => {
+						pages++;
+						return scan(...args);
+					});
+					return activeContextUsage(
+						tx,
+						root.id,
+						{ calculateContextTokens, ...estimators },
+						model,
+					);
+				}, context);
+				if (expectedPages !== undefined) {
+					assert.equal(pages, expectedPages);
+				}
+				return used;
+			},
+			async replay(this: void) {
+				return estimate((await root.context(context)).messages);
+			},
+		};
+	}
+
+	await test("Durable occupancy estimates the active projection after a measured prefix changes", async (t) => {
+		for (const action of ["omit", "replace", "replace assistant"] as const) {
+			await t.test(action, async (scenario) => {
+				const { edit, replay, run, usage } = await fixture(scenario);
+				const { input, answer, message, measured } = await run(
+					action === "omit" ? large : "small",
+				);
+				assert.equal(await usage(1), measured);
+				if (action === "omit") {
+					await edit({ action, target: input.id });
+				} else if (action === "replace") {
+					await edit({ action, target: input.id, messages: [user(large)] });
+				} else {
+					await edit({
+						action: "replace",
+						target: answer.id,
+						messages: [{ ...message, content: [{ type: "text", text: large }] }],
+					});
+				}
+				const projected = await replay();
+				assert.notEqual(projected, measured);
+				assert.equal(await usage(), projected);
+			});
+		}
+	});
+
+	await test("Durable occupancy still uses measurements outside the changed prefix", async (t) => {
+		const { root, edit, estimate, run, usage } = await fixture(t);
+		const first = await run("first turn");
+		const second = await run(large);
+		await edit({ action: "omit", target: second.input.id });
+		assert.ok(second.measured > first.measured + 10_000);
+		assert.equal(await usage(), first.measured + estimate([second.message]));
+		const latest = await run("new measurement");
+		const suffix = await root.commit(
+			(tx) => tx.appendEntry(root.id, { kind: "test.suffix", model: [user(large)] }),
+			context,
+		);
+		await edit({ action: "omit", target: suffix.id });
+		assert.equal(await usage(1), latest.measured);
+	});
+
+	await test("Durable occupancy validates edits against the assistant's measured version", async (t) => {
+		const { root, edit, estimate, replay, run, usage } = await fixture(t);
+		const original = user("original");
+		const entry = await root.commit(
+			(tx) => tx.appendEntry(root.id, { kind: "test.original", model: [original] }),
+			context,
+		);
+		// Verify that the normal measured path stops within one page, but that
+		// proving an edit to this older prefix reaches the target.
+		await root.commit(async (tx) => {
+			for (let index = 0; index < 256; index++) {
+				await tx.appendEntry(root.id, { kind: "test.display" });
+			}
+		}, context);
+		const assistant = await run("measure the original");
+		assert.equal(await usage(1), assistant.measured);
+		await edit({ action: "replace", target: entry.id, messages: [user(large)] });
+		const expanded = await run("measure the expansion");
+		await edit({ action: "replace", target: entry.id, messages: [original] });
+		assert.ok(expanded.measured > assistant.measured + 10_000);
+		assert.notEqual(await replay(), expanded.measured);
+		assert.equal(
+			await usage(2),
+			assistant.measured + estimate((await root.context(context)).messages.slice(-2)),
+		);
+	});
+
+	await test("Durable occupancy does not read through a reset to prove edits to discarded context", async (t) => {
+		const { root, edit, run, usage } = await fixture(t);
+		const old = await run(large);
+		await root.reset("new window", context);
+		const latest = await run("measure after reset");
+		const { entries } = await root.context(context);
+		await root.commit(async (tx) => {
+			for (let index = entries.length; index < 255; index++) {
+				await tx.appendEntry(root.id, { kind: "test.display" });
+			}
+		}, context);
+		await edit({ action: "omit", target: old.input.id });
+		assert.equal(await usage(1), latest.measured);
+	});
+}
