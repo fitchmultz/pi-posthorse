@@ -512,7 +512,10 @@ function prepareRollover(
 	return {
 		kind: "draft",
 		value: {
-			...recovery,
+			handoff: recovery.handoff,
+			firstKeptEntryId: recovery.firstKeptEntryId,
+			providerSummary: recovery.providerSummary,
+			fileLists: recovery.fileLists,
 			tokensBefore: event.preparation.tokensBefore,
 			reason: event.reason === "manual" ? "rollover" : event.reason,
 		},

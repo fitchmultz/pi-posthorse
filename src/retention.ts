@@ -303,8 +303,9 @@ export function automaticRecovery(
 		capacity.reservePending === false
 			? costs.length
 			: pendingMediaStart(costs, tailEntries, paired);
-	const mandatory = costs.slice(pending).reduce((sum, cost) => sum + cost.replay, 0);
-	const budget = recoveryBudget(capacity, mandatory);
+	const mandatory = costs.slice(pending);
+	const mandatoryTokens = mandatory.reduce((sum, cost) => sum + cost.replay, 0);
+	const budget = recoveryBudget(capacity, mandatoryTokens);
 	if (budget === undefined) {
 		return undefined;
 	}
@@ -346,9 +347,23 @@ export function automaticRecovery(
 		firstKeptEntryId: retained.firstKeptEntryId,
 		fileLists,
 		providerSummary,
-		roomBeforeHandoff:
-			budget.room -
-			retained.tokens -
-			(providerSummary === undefined ? 0 : PROVIDER_SUMMARY_TOKENS),
+		get roomBeforeHandoff() {
+			// Preserve the mandatory reserve for choosing the draft. Charge steering only for
+			// the replay: without a provider block, old Responses signatures are stripped.
+			const strippedTokens =
+				providerSummary === undefined
+					? mandatory.reduce(
+							(sum, cost) =>
+								sum + (cost.opaque ? cost.replay - cost.strippedReplay : 0),
+							0,
+						)
+					: 0;
+			return (
+				budget.room +
+				strippedTokens -
+				retained.tokens -
+				(providerSummary === undefined ? 0 : PROVIDER_SUMMARY_TOKENS)
+			);
+		},
 	};
 }

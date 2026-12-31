@@ -16,15 +16,21 @@ import { overflow } from "./official-host-helpers.ts";
 
 const CHANNEL = "pi-posthorse:steering-budget";
 
-for (const media of [false, true]) {
-	await test(`announces the eager draft's net steering room before Pi polls steering (mandatory media: ${media ? "yes" : "no"})`, async (t) => {
+for (const [label, media, signature] of [
+	["ordinary tail", false, undefined],
+	["mandatory media", true, undefined],
+	["mandatory media with stripped Responses signature", true, "S".repeat(40_000)],
+] as const) {
+	await test(`announces the eager draft's net steering room before Pi polls steering (${label})`, async (t) => {
 		const signals: unknown[] = [];
 		const signalCountsAtTurnEnd: number[] = [];
 		const policy = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
 		let operational: number | undefined;
 		let retainedTokens: number | undefined;
 		let pendingCount: number | undefined;
-		const { session, faux, sessionManager } = await fixture(t, {
+		let replayedSignature: string | undefined;
+		let retainedMarkerTokens: number | undefined;
+		const { session, faux, sessionManager, modelRuntime } = await fixture(t, {
 			...policy,
 			contextWindow: 100_000,
 			getPolicy: () => policy,
@@ -43,7 +49,23 @@ for (const media of [false, true]) {
 						// Simulate the provider reporting high input usage. The retained tool pair
 						// itself is small, so it must be priced instead of the discretionary cap.
 						const usage = { ...message.usage, input: 90_000, totalTokens: 90_000 };
-						return { message: { ...message, usage } };
+						return {
+							message: {
+								...message,
+								api: "openai-responses",
+								content: [
+									{
+										type: "thinking",
+										thinking: "Inspect the output.",
+										...(signature === undefined
+											? {}
+											: { thinkingSignature: signature }),
+									},
+									...message.content,
+								],
+								usage,
+							},
+						};
 					}
 					return;
 				});
@@ -85,18 +107,47 @@ for (const media of [false, true]) {
 						guidance: "effective",
 						pendingMessages: event.context.pendingMessages,
 					}).operational;
-					retainedTokens = [event.message, ...event.toolResults].reduce(
-						(sum, message) => sum + estimateTokens(message),
-						0,
-					);
 				});
 			},
 			afterExtension(pi) {
 				pi.on("turn_end", () => {
 					signalCountsAtTurnEnd.push(signals.length);
 				});
+				pi.on("context_with_system", ({ messages }) => {
+					const assistant = messages.find(
+						(message) =>
+							message.role === "assistant" &&
+							message.content.some(
+								(part) => part.type === "toolCall" && part.name === "dump",
+							),
+					);
+					const receipt = messages.find(
+						(message) => message.role === "toolResult" && message.toolName === "dump",
+					);
+					const marker = messages.find(
+						(message) =>
+							message.role === "custom" &&
+							message.content === "[Retained pre-rollover tail]",
+					);
+					if (
+						assistant?.role === "assistant" &&
+						receipt !== undefined &&
+						marker !== undefined
+					) {
+						retainedTokens = estimateTokens(assistant) + estimateTokens(receipt);
+						const thought = assistant.content.find((part) => part.type === "thinking");
+						replayedSignature = thought?.thinkingSignature;
+						retainedMarkerTokens = estimateTokens(marker);
+					}
+				});
 			},
 		});
+		// Fitch Pi trusts the measured usage only when the assistant and active model APIs match.
+		// Keep the model identity real and answer every request through the offline fixture.
+		const fauxModel = faux.getModel();
+		session.agent.state.model = { ...fauxModel, api: "openai-responses" };
+		session.agent.streamFunction = (_model, context, options) =>
+			modelRuntime.streamSimple(fauxModel, context, options);
 		const sessionId = sessionManager.getSessionId();
 		assert.deepEqual(signals, [{ type: "ready", sessionId }]);
 		faux.setResponses([
@@ -123,6 +174,12 @@ for (const media of [false, true]) {
 		const kept = sessionManager.getEntry(requireValue(eager.firstKeptEntryId));
 		assert.equal(kept?.type, "message");
 		assert.equal(kept.message.role, "assistant");
+		assert.equal(
+			kept.message.content.find((part) => part.type === "thinking")?.thinkingSignature,
+			signature,
+		);
+		assert.equal(replayedSignature, undefined);
+		assert.equal(retainedMarkerTokens, 7);
 		assert.equal(pendingCount, 1);
 		assert.deepEqual(signalCountsAtTurnEnd, [2, 3, 4]);
 		assert.deepEqual(signals, [
