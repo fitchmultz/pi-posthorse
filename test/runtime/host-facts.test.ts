@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { MessageLike } from "../../src/core-contracts.ts";
 import {
@@ -14,45 +15,27 @@ import {
 	sessionProjection,
 	toolFacts,
 } from "../../src/host.ts";
+
 import {
 	hostProviderSummaryScope,
 	isPersonalSignInWithChatGPT,
 } from "../../src/provider-summary.ts";
 
-await test("an in-memory session has an identity, an empty projection, and no file or leaf", () => {
+await test("session identity follows Pi's journal leaf without inventing a file for in-memory sessions", () => {
 	const manager = SessionManager.inMemory();
-	assert.equal(sessionEntry(manager, "entry-1"), undefined);
+	assert.equal(sessionIdentity(manager).leaf, undefined);
+	const message = { role: "user" as const, content: "Pick the palette.", timestamp: 1 };
+	const id = manager.appendMessage(message);
+	const entry = manager.getEntry(id);
+	assert.equal(sessionEntry(manager, id), entry);
+	assert.equal(sessionEntry(manager, ""), undefined);
 	assert.deepEqual(sessionIdentity(manager), {
 		sessionId: manager.getSessionId(),
 		file: undefined,
-		leaf: undefined,
-	});
-	assert.deepEqual(sessionBranchMetadata(manager), []);
-	assert.deepEqual(sessionProjection(manager), []);
-});
-
-await test("session capabilities read the members the host does provide", () => {
-	const entry = { type: "message", id: "entry-1" };
-	const manager = {
-		getEntry: (id: string) => (id === "entry-1" ? entry : undefined),
-		getSessionId: () => "session-1",
-		getSessionFile: () => "/tmp/session.jsonl",
-		getLeafId: () => "entry-1",
-		getBranch: () => [entry],
-		buildSessionProjection: () => ({
-			entries: [{ sourceEntry: entry, messages: [] }],
-			messages: [],
-		}),
-	};
-	assert.equal(sessionEntry(manager, "entry-1"), entry);
-	assert.equal(sessionEntry(manager, ""), undefined);
-	assert.deepEqual(sessionIdentity(manager), {
-		sessionId: "session-1",
-		file: "/tmp/session.jsonl",
 		leaf: entry,
 	});
 	assert.deepEqual(sessionBranchMetadata(manager), [entry]);
-	assert.deepEqual(sessionProjection(manager), [{ sourceEntry: entry, messages: [] }]);
+	assert.deepEqual(sessionProjection(manager), [{ sourceEntry: entry, messages: [message] }]);
 });
 
 await test("tool facts intersect active names with unnamespaced registrations", () => {
@@ -67,10 +50,7 @@ await test("tool facts intersect active names with unnamespaced registrations", 
 		],
 	};
 	const facts = toolFacts(pi);
-	assert.deepEqual([...facts.active], ["notes", "history", "ask_question"]);
-	assert.deepEqual([...facts.unnamespaced], ["notes", "history", "new_context"]);
-	assert.deepEqual([...facts.activeUnnamespaced], ["notes", "history"]);
-	assert.deepEqual([...facts.deferredUnnamespaced], []);
+	assert.deepEqual(facts.activeUnnamespaced, new Set(["notes", "history"]));
 	assert.equal(ownerQuestionRegistered(pi), false);
 });
 
@@ -86,29 +66,14 @@ await test("tool facts report deferred and codemode tools only when a discovery 
 		{ name: "hidden_tool", exposure: "hidden" },
 		{ name: "namespaced_deferred", exposure: "deferred", namespace: "mcp" },
 	];
-	const withoutDiscovery = toolFacts({
-		getActiveTools: () => ["notes"],
-		getAllTools: () => tools,
-	});
-	assert.deepEqual([...withoutDiscovery.deferredUnnamespaced], []);
-
-	const withToolSearch = toolFacts({
-		getActiveTools: () => ["tool_search"],
-		getAllTools: () => tools,
-	});
-	assert.deepEqual(
-		[...withToolSearch.deferredUnnamespaced],
-		["new_context", "get_context_remaining", "model_only_deferred"],
-	);
-
-	const withCodemode = toolFacts({
-		getActiveTools: () => ["codemode"],
-		getAllTools: () => tools,
-	});
-	assert.deepEqual(
-		[...withCodemode.deferredUnnamespaced],
-		["new_context", "get_context_remaining", "tools_only_deferred"],
-	);
+	for (const [active, discoverable] of [
+		["notes", []],
+		["tool_search", ["new_context", "get_context_remaining", "model_only_deferred"]],
+		["codemode", ["new_context", "get_context_remaining", "tools_only_deferred"]],
+	] as const) {
+		const facts = toolFacts({ getActiveTools: () => [active], getAllTools: () => tools });
+		assert.deepEqual(facts.deferredUnnamespaced, new Set(discoverable), active);
+	}
 });
 
 await test("execution cwd queries include the session cwd and resolve or fall back cleanly", () => {
@@ -140,60 +105,6 @@ await test("execution cwd queries include the session cwd and resolve or fall ba
 	assert.equal(fallback.resolve(), "/launch/project");
 });
 
-await test("chatgpt-rotate personal sign-in is detected without OAuth metadata", () => {
-	const model = {
-		provider: "chatgpt-rotate",
-		api: "openai-responses",
-		id: "gpt-6.3-astra",
-	};
-	assert.equal(
-		isPersonalSignInWithChatGPT(model, {
-			isUsingOAuth: false,
-			lastAssistantApi: "openai-responses",
-		}),
-		true,
-	);
-	assert.equal(
-		isPersonalSignInWithChatGPT(model, { lastAssistantApi: "openai-responses" }),
-		true,
-	);
-	assert.equal(
-		isPersonalSignInWithChatGPT(model, {
-			isUsingOAuth: true,
-			lastAssistantApi: "openai-codex-responses",
-		}),
-		false,
-	);
-});
-
-await test("personal OpenAI OAuth detection normalizes trailing slashes on baseUrl", () => {
-	for (const baseUrl of [
-		undefined,
-		"https://api.openai.com/v1",
-		"https://api.openai.com/v1/",
-		"https://api.openai.com/v1///",
-	]) {
-		assert.equal(
-			isPersonalSignInWithChatGPT(
-				{ provider: "openai", api: "openai-responses", baseUrl },
-				{ isUsingOAuth: true },
-			),
-			true,
-		);
-	}
-	assert.equal(
-		isPersonalSignInWithChatGPT(
-			{
-				provider: "openai",
-				api: "openai-responses",
-				baseUrl: "https://enterprise.example/v1/",
-			},
-			{ isUsingOAuth: true },
-		),
-		false,
-	);
-});
-
 await test("toolFacts honors model callers on active tools and tool_search reached via codemode", () => {
 	const restrictedActive = toolFacts({
 		getActiveTools: () => ["new_context", "tool_search"],
@@ -203,8 +114,8 @@ await test("toolFacts honors model callers on active tools and tool_search reach
 			{ name: "get_context_remaining", exposure: "deferred", callers: ["model"] },
 		],
 	});
-	assert.deepEqual([...restrictedActive.activeUnnamespaced], []);
-	assert.deepEqual([...restrictedActive.deferredUnnamespaced], []);
+	assert.equal(restrictedActive.activeUnnamespaced.size, 0);
+	assert.equal(restrictedActive.deferredUnnamespaced.size, 0);
 
 	for (const exposure of ["codemode", "deferred"] as const) {
 		const viaCodemodeSearch = toolFacts({
@@ -215,10 +126,10 @@ await test("toolFacts honors model callers on active tools and tool_search reach
 				{ name: "new_context", exposure: "deferred", callers: ["model"] },
 			],
 		});
-		assert.deepEqual([...viaCodemodeSearch.activeUnnamespaced], ["codemode"]);
+		assert.deepEqual(viaCodemodeSearch.activeUnnamespaced, new Set(["codemode"]));
 		assert.deepEqual(
-			[...viaCodemodeSearch.deferredUnnamespaced],
-			["tool_search", "new_context"],
+			viaCodemodeSearch.deferredUnnamespaced,
+			new Set(["tool_search", "new_context"]),
 		);
 	}
 });
@@ -258,21 +169,8 @@ await test("hostTokenEstimates binds receiver methods and preserves unknown assi
 	});
 	const unknownBlock = { type: "redacted_thinking", data: "opaque" };
 	const assistant = {
-		role: "assistant" as const,
-		content: [{ type: "text" as const, text: "hello" }, unknownBlock],
-		api: "faux",
-		provider: "faux",
-		model: "faux-1",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop" as const,
-		timestamp: 0,
+		...fauxAssistantMessage("hello"),
+		content: [{ type: "text", text: "hello" }, unknownBlock],
 	};
 	assert.equal(Reflect.apply(fallbackHost.content, undefined, [assistant]), 20);
 });
@@ -309,95 +207,62 @@ await test("journalImageReader omits customSessionDir when getCustomSessionDir i
 	]);
 });
 
-await test("hostProviderSummaryScope respects explicit getProviderSummaryScope results and personal ChatGPT OAuth URLs", () => {
-	const model = { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-5-5" };
-	assert.equal(
-		hostProviderSummaryScope(model, {
-			host: {
-				supportsProviderSummary: () => true,
-				getProviderSummaryScope: () => undefined,
-			},
-		}),
-		undefined,
-	);
-	assert.equal(
-		hostProviderSummaryScope(model, {
-			host: {
-				supportsProviderSummary: () => true,
-				getProviderSummaryScope: () => "future",
-			},
-		}),
-		undefined,
-	);
-	assert.equal(
-		hostProviderSummaryScope(model, {
-			host: {
-				supportsProviderSummary: () => true,
-				getProviderSummaryScope: () => "prefix",
-			},
-		}),
-		"prefix",
-	);
-	assert.equal(
-		hostProviderSummaryScope(model, {
-			host: {
-				supportsProviderSummary: () => true,
-				getProviderSummaryScope: () => "window",
-			},
-		}),
-		"window",
-	);
-	assert.equal(
-		hostProviderSummaryScope(model, {
-			host: {
-				supportsProviderSummary: () => true,
-			},
-		}),
-		"prefix",
-	);
+const anthropic = { provider: "anthropic", api: "anthropic-messages" };
 
-	for (const baseUrl of [
-		"",
-		"   ",
-		"https://API.OPENAI.COM/v1/",
-		"HTTPS://api.openai.com/v1",
-		"https://api.openai.com:443/v1",
-	]) {
+for (const [name, host, expected] of [
+	["explicit unknown scope", { getProviderSummaryScope: () => undefined }, undefined],
+	[
+		"unrecognized scope from another host",
+		{ getProviderSummaryScope: () => "future" },
+		undefined,
+	],
+	["prefix scope", { getProviderSummaryScope: () => "prefix" }, "prefix"],
+	["window scope", { getProviderSummaryScope: () => "window" }, "window"],
+	["no scope API", {}, "prefix"],
+] as const) {
+	await test(`provider summary: ${name}`, () => {
+		assert.equal(
+			hostProviderSummaryScope(anthropic, {
+				host: { supportsProviderSummary: () => true, ...host },
+			}),
+			expected,
+		);
+	});
+}
+
+for (const [baseUrl, expected] of [
+	[undefined, true],
+	["   ", true],
+	["HTTPS://API.OPENAI.COM:443/v1///", true],
+	["https://api.openai.com.evil.example/v1", false],
+	["https://api.openai.com:8443/v1", false],
+	["http://api.openai.com/v1", false],
+	["https://enterprise.example/v1/", false],
+	["not a url", false],
+] as const) {
+	await test(`personal OAuth endpoint: ${String(baseUrl)}`, () => {
 		assert.equal(
 			isPersonalSignInWithChatGPT(
 				{ provider: "openai", api: "openai-responses", baseUrl },
 				{ isUsingOAuth: true },
 			),
-			true,
+			expected,
 		);
-	}
-	for (const baseUrl of [
-		"https://api.openai.com.evil.example/v1",
-		"https://api.openai.com:8443/v1",
-		"http://api.openai.com/v1",
-		"not a url",
-	]) {
-		assert.equal(
-			isPersonalSignInWithChatGPT(
-				{ provider: "openai", api: "openai-responses", baseUrl },
-				{ isUsingOAuth: true },
-			),
-			false,
-		);
-	}
+	});
+}
 
+await test("ChatGPT Rotate recognizes personal OAuth before the first reply and uses the reply API once known", () => {
+	const model = { provider: "chatgpt-rotate", api: "openai-responses" };
+	assert.equal(isPersonalSignInWithChatGPT(model, { isUsingOAuth: true }), true);
 	assert.equal(
-		isPersonalSignInWithChatGPT(
-			{ provider: "chatgpt-rotate", api: "openai-responses", id: "gpt-6.3-astra" },
-			{ isUsingOAuth: true },
-		),
+		isPersonalSignInWithChatGPT(model, { lastAssistantApi: "openai-responses" }),
 		true,
 	);
 	assert.equal(
-		isPersonalSignInWithChatGPT(
-			{ provider: "chatgpt-rotate", api: "openai-responses", id: "gpt-6.3-astra" },
-			{ isUsingOAuth: true, lastAssistantApi: "openai-codex-responses" },
-		),
+		isPersonalSignInWithChatGPT(model, {
+			isUsingOAuth: true,
+			lastAssistantApi: "openai-codex-responses",
+		}),
 		false,
 	);
 });

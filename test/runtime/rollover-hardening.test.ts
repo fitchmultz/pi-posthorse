@@ -1,153 +1,44 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
-import { createEventBus, estimateTokens, SessionManager } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { createPosthorse } from "../../index.ts";
-import { buildGuidance, fitsActiveWindow, pageCapacity } from "../../src/budget.ts";
-import type { PolicyContext } from "../../src/contracts.ts";
 import {
-	BOUNDARY_TYPE,
 	AUTO_HANDOFF_PREFIX,
-	REMINDER_TYPE,
-	RESET_DEFERRED_TYPE,
+	BOUNDARY_TYPE,
 	RETAINED_MARKER_PREFIX,
 	RETAINED_TAIL_TYPE,
 	posthorseDetails,
 	unknownArray,
 } from "../../src/core-contracts.ts";
-import { wrapGuidanceSection } from "../../src/guidance-placement.ts";
-import { RECOVERY_EVIDENCE_EVENT, observeSessionStart } from "../../src/host.ts";
+import { RECOVERY_EVIDENCE_EVENT } from "../../src/host.ts";
+import { executeFixtureTool, record, requireValue } from "../harness.ts";
+import { FIXTURE_PNG } from "../host-helpers.ts";
 import {
-	createReminderLookup,
-	reminderFilter,
-	SUPPRESSED_REMINDER_TYPE,
-} from "../../src/reminders.ts";
-import {
-	executeFixtureTool,
-	fixturePolicy,
-	loadFixture,
-	record,
-	requireValue,
-} from "../harness.ts";
-import { setup } from "../posthorse-helpers.ts";
+	assistant,
+	boundary,
+	policy,
+	prepareEvent,
+	rolloverFixture,
+	system,
+	user,
+} from "./rollover-test-helpers.ts";
 
-const policy = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 };
-const system = { role: "system", content: "prompt", sections: {}, timestamp: 0 } as const;
-const user = (timestamp: number) =>
-	({ role: "user", content: `request ${timestamp}`, timestamp }) as const;
-const assistant = (timestamp: number) => ({
-	...fauxAssistantMessage(`reply ${timestamp}`),
-	timestamp,
-});
-
-async function fixture() {
-	const { context: base } = await setup();
-	const events = createEventBus();
-	const { extension, runtime } = await loadFixture((pi) =>
-		createPosthorse(fixturePolicy)({ ...pi, events }),
-	);
-	const manager = SessionManager.inMemory();
-	const notices: unknown[] = [];
-	const sent: unknown[] = [];
-	const context = {
-		...base,
-		hasUI: true,
-		sessionManager: manager,
-		ui: { notify: (message: string) => notices.push(message) },
-		getContextUsage: () => ({ contextWindow: 100_000, tokens: 85_000, percent: 85 }),
-	};
-	runtime.getActiveTools = () => [];
-	runtime.getAllTools = () => [];
-	runtime.sendMessage = (message) => {
-		sent.push(message);
-	};
-	runtime.appendEntry = (type, data) => {
-		manager.appendCustomEntry(type, data);
-	};
-	const prepare = requireValue(extension.handlers.get("session_before_compact")?.[0]);
-	const turn = requireValue(extension.handlers.get("turn_end")?.[0]);
-	const contextHooks = requireValue(extension.handlers.get("context_with_system"));
-	return {
-		events,
-		extension,
-		runtime,
-		manager,
-		context,
-		notices,
-		sent,
-		prepare,
-		turn,
-		contextHooks,
-	};
-}
-
-type Fixture = Awaited<ReturnType<typeof fixture>>;
-function boundary(f: Fixture) {
-	return {
-		outcome: "completed",
-		message: assistant(9),
-		toolResults: [],
-		entries: [],
-		continue: true,
-		context: {
-			contextEntries: f.manager.buildSessionProjection().entries,
-			pendingMessages: [],
-		},
-	};
-}
-function prepareEvent(f: Fixture) {
-	return {
-		reason: "threshold",
-		signal: new AbortController().signal,
-		branchEntries: f.manager.getBranch(),
-		preparation: { settings: policy, tokensBefore: 85_000 },
-	};
-}
-function seedFresh(f: Fixture) {
+await test("aborting fallback recovery drops a prepared boundary and suppresses concurrent errors", async (t) => {
+	const f = await rolloverFixture(t);
 	f.manager.appendMessage(user(1));
 	const marker = f.manager.appendCustomEntry(BOUNDARY_TYPE, {});
 	f.manager.appendCompaction("Recovery", marker, 85_000, posthorseDetails("threshold"));
 	f.manager.appendMessage(assistant(4));
-}
-
-await test("a preceding compaction draft or error outcome prevents a checkpoint reminder", async () => {
-	const f = await fixture();
-	const ctx = {
-		...f.context,
-		getContextUsage: () => ({ contextWindow: 100_000, tokens: 80_000, percent: 80 }),
-	};
 	const event = boundary(f);
-	for (const changed of [
-		{
-			...event,
-			entries: [{ type: "compaction", summary: "already drafted", firstKeptEntryId: null }],
-		},
-		{ ...event, outcome: "error" },
-	]) {
-		assert.equal(await f.turn(changed, ctx), undefined);
-		assert.deepEqual(f.sent, []);
-	}
-	await f.turn(event, ctx);
-	assert.equal(f.sent.length, 1);
-});
+	assert.ok(Array.isArray(record(await f.turn(event, f.context))["entries"]));
 
-await test("abort during fallback recovery discards a valid draft and silences a concurrent error", async () => {
-	const f = await fixture();
-	seedFresh(f);
-	const event = boundary(f);
-	assert.ok(
-		Array.isArray(record(await f.turn(event, f.context))["entries"]),
-		"its fresh window can draft rollover",
-	);
 	const controller = new AbortController();
-	let observed = false;
-	const unsubscribe = f.events.on(RECOVERY_EVIDENCE_EVENT, () => {
-		observed = true;
-		controller.abort();
-	});
+	const unsubscribe = f.events.on(RECOVERY_EVIDENCE_EVENT, () => controller.abort());
+	t.after(unsubscribe);
 	assert.equal(await f.turn(event, { ...f.context, signal: controller.signal }), undefined);
-	assert.equal(observed, true);
+	assert.equal(controller.signal.aborted, true);
 	unsubscribe();
+
 	const failing = new AbortController();
 	f.runtime.getActiveTools = () => {
 		failing.abort();
@@ -158,219 +49,150 @@ await test("abort during fallback recovery discards a valid draft and silences a
 	assert.deepEqual(f.sent, []);
 });
 
-await test("prepareRollover delegates disabled events and reads deferred branch metadata", async (t) => {
-	const f = await fixture();
+await test("automatic compaction honors event settings and reads live metadata with deferred images", async (t) => {
+	const f = await rolloverFixture(t);
 	f.manager.appendMessage(user(1));
-	const event = prepareEvent(f);
-	assert.equal(
-		await f.prepare(
-			{
-				...event,
-				preparation: { ...event.preparation, settings: { ...policy, enabled: false } },
-			},
-			f.context,
-		),
-		undefined,
-	);
-	const readBranch = t.mock.method(f.manager, "getBranch");
-	const result = await f.prepare(
-		{
-			...event,
-			get branchEntries(): never {
-				throw new Error("must use deferred journal metadata");
-			},
+	const prepared = prepareEvent(f);
+	const event = {
+		...prepared,
+		get branchEntries(): never {
+			throw new Error("the prepared snapshot must not load image payloads");
 		},
-		f.context,
-	);
-	assert.notEqual(record(result)["compaction"], undefined);
+	};
+	const getBranch = t.mock.method(f.manager, "getBranch");
+	const disabled = {
+		...prepared,
+		preparation: { ...prepared.preparation, settings: { ...policy, enabled: false } },
+	};
+	assert.equal(await f.prepare(disabled, f.context), undefined);
+	assert.equal(getBranch.mock.callCount(), 0);
+	getBranch.mock.resetCalls();
+
+	const draft = record(record(await f.prepare(event, f.context))["compaction"]);
+	assert.match(String(draft["summary"]), /request 1/u);
 	assert.ok(
-		readBranch.mock.calls.some(({ arguments: args }) => {
-			const options = Array.from<unknown>(args)[1];
-			return options !== undefined && record(options)["images"] === "defer";
-		}),
+		getBranch.mock.calls.some(({ arguments: args }) =>
+			Array.from<unknown>(args).some(
+				(arg) =>
+					typeof arg === "object" && arg !== null && record(arg)["images"] === "defer",
+			),
+		),
 	);
 });
 
-await test("a missing boundary leaf after append cancels compaction even when diagnostics throw", async (t) => {
-	for (const leaf of [null, ""]) {
-		const f = await fixture();
-		f.manager.appendMessage(user(1));
-		const append = t.mock.method(f.runtime, "appendEntry", () => {});
-		t.mock.method(f.manager, "getLeafId", () => leaf);
-		const event = prepareEvent(f);
-		assert.deepEqual(await f.prepare(event, f.context), { cancel: true });
-		assert.deepEqual(append.mock.calls[0]?.arguments, [BOUNDARY_TYPE, {}]);
-		assert.match(String(f.notices[0]), /did not persist the context boundary/u);
-		assert.deepEqual(
-			await f.prepare(event, {
-				...f.context,
-				ui: {
-					notify: () => {
-						throw new Error("UI closed");
-					},
+await test("automatic compaction cancels if no boundary was persisted, even when notifying fails", async (t) => {
+	const f = await rolloverFixture(t);
+	const event = prepareEvent(f);
+	f.runtime.appendEntry = () => {};
+	assert.deepEqual(await f.prepare(event, f.context), { cancel: true });
+	assert.match(requireValue(f.notices.at(0)).message, /did not persist the context boundary/u);
+	assert.deepEqual(
+		await f.prepare(event, {
+			...f.context,
+			ui: {
+				notify: () => {
+					throw new Error("UI closed");
 				},
-			}),
-			{ cancel: true },
-		);
-		assert.deepEqual(
-			await f.prepare(event, {
-				...f.context,
-				get hasUI(): never {
-					throw new Error("UI state closed");
-				},
-			}),
-			{ cancel: true },
-		);
-		assert.equal(
-			f.manager.getBranch().some((entry) => entry.type === "compaction"),
-			false,
-		);
-	}
+			},
+		}),
+		{ cancel: true },
+	);
 });
 
-await test("automatic compaction cancels on a branch read failure even with a usable event snapshot", async (t) => {
-	const f = await fixture();
+await test("automatic compaction cancels on a journal read failure without trusting the event snapshot", async (t) => {
+	const f = await rolloverFixture(t);
 	f.manager.appendMessage(user(1));
 	const event = prepareEvent(f);
-	const projected = f.manager.buildSessionProjection();
-	t.mock.method(f.manager, "buildSessionProjection", () => projected);
+	const leaf = f.manager.getLeafId();
 	t.mock.method(f.manager, "getBranch", () => {
 		throw new Error("journal branch unavailable");
 	});
-	const append = t.mock.method(f.runtime, "appendEntry");
-	let fallbackReads = 0;
-	const result = await f.prepare(
-		{
-			...event,
-			get branchEntries() {
-				fallbackReads++;
-				return event.branchEntries;
-			},
-		},
-		f.context,
-	);
-	assert.deepEqual(result, { cancel: true });
-	assert.equal(fallbackReads, 0);
-	assert.equal(append.mock.callCount(), 0);
+	assert.deepEqual(await f.prepare(event, f.context), { cancel: true });
+	assert.equal(f.manager.getLeafId(), leaf, "no boundary marker was appended");
 	assert.deepEqual(f.notices, [
-		"Posthorse automatic rollover cancelled: journal branch unavailable",
+		{
+			message: "Posthorse automatic rollover cancelled: journal branch unavailable",
+			level: "error",
+		},
 	]);
 });
 
-await test("automatic compaction uses the event snapshot when there is no branch accessor", async () => {
-	const f = await fixture();
-	f.manager.appendMessage(user(1));
-	const event = prepareEvent(f);
-	Object.defineProperty(f.manager, "getBranch", { value: undefined });
-	assert.notEqual(record(await f.prepare(event, f.context))["compaction"], undefined);
-});
-
-await test("new_context rejects a request after an independent foreground tool failed", async () => {
-	const f = await fixture();
-	const ctx = { ...f.context, getSystemPrompt: () => "s".repeat(420_000) };
+await test("system prompt overhead blocks unsafe automatic recovery and nonempty reset handoffs", async (t) => {
+	const f = await rolloverFixture(t);
+	const context = { ...f.context, getSystemPrompt: () => "s".repeat(420_000) };
+	await executeFixtureTool(f.extension, "new_context", {}, context);
 	await assert.rejects(
-		executeFixtureTool(f.extension, "new_context", { handoff: "too large" }, ctx, { id: "a" }),
+		executeFixtureTool(f.extension, "new_context", { handoff: "will not fit" }, context),
 		/limit 0/u,
 	);
-	await assert.rejects(
-		executeFixtureTool(f.extension, "new_context", {}, ctx, { id: "b" }),
-		/cancelled the new_context request/u,
+	assert.deepEqual(await f.prepare(prepareEvent(f), context), { cancel: true });
+	assert.equal(f.notices[0]?.level, "error");
+	assert.match(
+		requireValue(f.notices.at(0)).message,
+		/automatic rollover cancelled.*reserveTokens.*tool.*system prompt/iu,
 	);
 });
 
-await test("explicit reset deferral preserves continuation and avoids disabled-reserve advice", async () => {
-	const f = await fixture();
-	const ctx = { ...f.context, getCompactionSettings: () => ({ ...policy, enabled: false }) };
-	await executeFixtureTool(f.extension, "new_context", { handoff: "continue" }, ctx, {
-		id: "reset",
-	});
-	const event = { ...boundary(f), toolResults: [{ toolCallId: "reset", isError: false }] };
-	const result = record(
-		await f.turn(event, { ...ctx, getSystemPrompt: () => "s".repeat(420_000) }),
-	);
-	assert.equal(result["continue"], true);
-	const [entry] = requireValue(unknownArray(result["entries"]));
-	assert.equal(record(entry)["customType"], RESET_DEFERRED_TYPE);
-	assert.doesNotMatch(String(record(entry)["content"]), /reserveTokens/u);
-});
-
-await test("reminder projection leaves flagged and legacy summary prefixes intact", async () => {
-	const f = await fixture();
-	f.manager.appendMessage(user(1));
-	f.manager.appendMessage(assistant(2));
-	f.manager.appendCustomMessageEntry(REMINDER_TYPE, "stale reminder", true, {
-		windowId: "initial",
-		contextWindow: 100_000,
-		reserveTokens: 99,
-	});
-	f.manager.appendMessage(user(4));
-	const prefix = [system, ...f.manager.buildSessionProjection().messages];
-	f.manager.appendMessage(assistant(5));
-	const filter = requireValue(f.contextHooks[1]);
-	for (const event of [{ truncated: true }, { scope: "prefix" }, {}]) {
-		assert.equal(await filter({ ...event, messages: prefix }, f.context), undefined);
+await test("an empty-window fallback preserves read and modified file metadata", async (t) => {
+	const f = await rolloverFixture(t);
+	f.manager.appendCompaction("earlier", null, 100, posthorseDetails("threshold"));
+	const calls = [
+		{ name: "read", path: "src/app.ts" },
+		{ name: "edit", path: "src/fix.ts" },
+	].map(({ name, path }) => ({ type: "toolCall" as const, id: name, name, arguments: { path } }));
+	f.manager.appendMessage(fauxAssistantMessage(calls, { stopReason: "toolUse" }));
+	for (const call of calls) {
+		f.manager.appendMessage({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 2,
+		});
 	}
-	assert.equal(
-		f.manager
-			.getBranch()
-			.some(
-				(entry) => entry.type === "custom" && entry.customType === SUPPRESSED_REMINDER_TYPE,
-			),
-		false,
+	const entries = requireValue(
+		unknownArray(record(await f.turn(boundary(f), f.context))["entries"]),
 	);
+	const details = record(record(entries.at(-1))["details"]);
+	assert.equal(details["reason"], "threshold");
+	assert.deepEqual(details["readFiles"], [join(f.context.cwd, "src/app.ts")]);
+	assert.deepEqual(details["modifiedFiles"], [join(f.context.cwd, "src/fix.ts")]);
 });
 
-await test("journal duplicate matching ignores sent, suppressed and dropped copies, normalizes content, and cannot throw on non-JSON details", async () => {
-	const f = await fixture();
-	const seen = { reserveTokens: 99, contextWindow: 100_000, windowId: "initial" };
-	const first = f.manager.appendCustomMessageEntry(REMINDER_TYPE, "same", true, seen);
-	f.manager.appendMessage(assistant(2));
-	const suppressed = f.manager.appendCustomMessageEntry(REMINDER_TYPE, "same", true, seen);
-	f.manager.appendCustomEntry(SUPPRESSED_REMINDER_TYPE, { version: 1, entryIds: [suppressed] });
-	const dropped = f.manager.appendCustomMessageEntry(REMINDER_TYPE, "same", true, seen);
-	const last = f.manager.appendCustomMessageEntry(REMINDER_TYPE, "same", true, seen);
-	const details = {
-		windowId: "initial",
-		contextWindow: 100_000,
-		reserveTokens: 99,
-		unserializable: 1n,
-	};
-	const tail = {
-		role: "custom",
-		customType: REMINDER_TYPE,
-		content: [{ type: "text", text: "same" }],
-		details,
-	};
-	const messages = [system, assistant(2), tail];
-	const host: PolicyContext = f.context;
-	const result = reminderFilter(messages, f.context, host, createReminderLookup());
-	assert.equal(result.removable(tail, 2), true);
-	assert.deepEqual(result.newlySuppressedIds, [last]);
-	assert.notEqual(last, first);
-	assert.notEqual(last, dropped);
-	f.runtime.appendEntry = () => {
-		throw new Error("journal unavailable");
-	};
-	const filter = requireValue(f.contextHooks[1]);
-	const filtered = record(
-		await filter(
-			{ messages },
-			{
-				...f.context,
-				ui: {
-					notify: () => {
-						throw new Error("UI closed");
-					},
-				},
-			},
+await test("an empty-window fallback reports oversized pending media without drafting a rollover", async (t) => {
+	const f = await rolloverFixture(t);
+	f.manager.appendCompaction("earlier", null, 100, posthorseDetails("threshold"));
+	f.manager.appendMessage(
+		fauxAssistantMessage(
+			[{ type: "toolCall", id: "read", name: "read", arguments: { path: "img.png" } }],
+			{ stopReason: "toolUse" },
 		),
 	);
-	assert.deepEqual(filtered["messages"], messages.slice(0, 2));
+	f.manager.appendMessage({
+		role: "toolResult",
+		toolCallId: "read",
+		toolName: "read",
+		content: Array.from({ length: 30 }, () => FIXTURE_PNG),
+		isError: false,
+		timestamp: 2,
+	});
+	const context = {
+		...f.context,
+		model: { ...f.context.model, contextWindow: 27_384 },
+		getContextUsage: () => ({ tokens: 12_000, contextWindow: 27_384, percent: 44 }),
+	};
+	assert.equal(await f.turn(boundary(f), context), undefined);
+	assert.equal(f.notices[0]?.level, "error");
+	assert.match(
+		requireValue(f.notices.at(0)).message,
+		/Pending media cannot fit in a fresh context/u,
+	);
 });
 
-await test("retained Responses reasoning is stripped after a prepended notice without losing redaction or adding a dangling marker", async () => {
+await test("retained Responses reasoning is stripped after a prepended notice without losing redaction or adding a dangling marker", async (t) => {
 	for (const visible of [false, true]) {
-		const f = await fixture();
+		const f = await rolloverFixture(t);
 		f.manager.appendMessage(user(1));
 		const kept = f.manager.appendMessage({
 			...assistant(2),
@@ -415,108 +237,4 @@ await test("retained Responses reasoning is stripped after a prepended notice wi
 			visible ? [{ type: "thinking", thinking: "reasoning", redacted: true }] : undefined,
 		);
 	}
-});
-
-await test("guidance parsing ignores unclosed fences and recognizes inline spans, repeated sections and a final newline", () => {
-	const base: PolicyContext = {
-		getContextUsage: () => ({ contextWindow: 100_000, tokens: 80_000, percent: 80 }),
-		getCompactionSettings: () => policy,
-		getSystemPrompt: () => "",
-	};
-	const guidance = wrapGuidanceSection(buildGuidance(base));
-	const tokens = estimateTokens({ ...system, content: guidance });
-	const line = 100_000 - policy.reserveTokens + 1;
-	const capacity = (prompt: string) =>
-		pageCapacity({ ...base, getSystemPrompt: () => prompt }, () => 0);
-	const tools = "<tools>\n- read\n</tools>";
-	for (const prompt of [
-		`\`\`\`literal\`\`\` example\n\n${guidance}\n\n\`\`\`\nexample\n\`\`\``,
-		`${tools}\n\n${guidance}\n\n${tools}`,
-		`${tools}\n\n${guidance}\n\n<addendum>\nQuoted close:\n</tools>\n\nDone.\n</addendum>`,
-		`${guidance}\n`,
-	]) {
-		assert.equal(capacity(prompt), line - 80_000);
-	}
-	assert.equal(capacity(`Prompt\n\n\`\`\`markdown\n\n${guidance}`), line - 80_000 - tokens);
-});
-
-await test("capacity evaluation snapshots the prompt once and distinguishes negative usage, unknown capacity and invalid reserve", async () => {
-	const f = await fixture();
-	let promptReads = 0;
-	const context = {
-		...f.context,
-		getContextUsage: () => ({ contextWindow: 100_000, tokens: -500, percent: -0.5 }),
-		getSystemPrompt: () => {
-			promptReads++;
-			return system.content;
-		},
-	};
-	const report = await executeFixtureTool(f.extension, "get_context_remaining", {}, context);
-	assert.match(
-		report.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""),
-		/not known until the next model response/u,
-	);
-	promptReads = 0;
-	const host: PolicyContext = context;
-	assert.equal(fitsActiveWindow(host, 0, 0, "continue"), true);
-	assert.equal(promptReads, 1);
-	const invalid = buildGuidance({
-		...host,
-		getCompactionSettings: () => ({ ...policy, reserveTokens: NaN }),
-	});
-	assert.match(invalid, /compaction settings are invalid/u);
-	assert.match(invalid, /Configured context capacity: 100,000 tokens/u);
-	assert.match(
-		buildGuidance({ ...host, getContextUsage: () => undefined }),
-		/Configured context capacity is unknown/u,
-	);
-});
-
-await test("partial, projected-prefix, settled, and tool-only contexts cannot replace prepared tool costs", async () => {
-	const f = await fixture();
-	f.runtime.getActiveTools = () => ["codemode", "extra"];
-	const start = requireValue(f.extension.handlers.get("before_agent_start")?.[0]);
-	const prepare = requireValue(f.contextHooks[0]);
-	const tool = { name: "codemode", description: "d".repeat(400_000), parameters: {} };
-	const cheap = { ...system, toolsAdded: [{ ...tool, description: "cheap" }] };
-	const expensive = { ...system, toolsAdded: [tool] };
-	const reset = async () => {
-		for (const handler of requireValue(f.extension.handlers.get("turn_start"))) {
-			await handler({}, f.context);
-		}
-		return executeFixtureTool(f.extension, "new_context", { handoff: "continue" }, f.context);
-	};
-	await start({ systemPromptOptions: { hiddenTools: ["extra"] } }, f.context);
-	await prepare({ messages: [expensive] }, f.context);
-	await assert.rejects(reset(), /limit 0/u);
-	for (const event of [
-		{ truncated: true, messages: [cheap] },
-		{ scope: "prefix", messages: [cheap] },
-		{ messages: [user(1)] },
-	]) {
-		await prepare(event, f.context);
-		await assert.rejects(reset(), /limit 0/u);
-	}
-	await start(
-		{ systemPromptOptions: { sections: { codemode: "instructions" }, hiddenTools: [] } },
-		f.context,
-	);
-	await prepare({ messages: [cheap] }, f.context);
-	await assert.rejects(reset(), /limit 0/u);
-
-	const toolHost = { ...f.context, sessionManager: SessionManager.inMemory() };
-	observeSessionStart({ toolHost: true }, toolHost);
-	await start({ systemPromptOptions: { hiddenTools: ["extra"] } }, f.context);
-	await prepare({ messages: [cheap] }, toolHost);
-	await assert.rejects(reset(), /limit 0/u);
-
-	for (const handler of requireValue(f.extension.handlers.get("agent_settled"))) {
-		await handler({}, f.context);
-	}
-	await prepare({ messages: [cheap] }, f.context);
-	await assert.rejects(reset(), /limit 0/u);
-
-	await start({ systemPromptOptions: { hiddenTools: ["extra"] } }, f.context);
-	await prepare({ messages: [cheap] }, f.context);
-	await assert.doesNotReject(reset());
 });

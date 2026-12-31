@@ -13,24 +13,48 @@ import {
 } from "../../src/retained-tail.ts";
 import { automaticRecovery } from "../../src/retention.ts";
 import { requireValue } from "../harness.ts";
+import { branchContext, setup } from "../posthorse-helpers.ts";
+
+function retentionCapacity(options: {
+	readonly keepRecentTokens: number;
+	readonly reserveTokens?: number;
+	readonly tokens?: number;
+	readonly firstKeptEntryId?: string | undefined;
+	readonly reservePending?: boolean;
+	readonly providerSummary?: "prefix" | "window";
+}) {
+	const tokens = options.tokens ?? 1_000;
+	return {
+		host: {
+			getCompactionSettings: () => ({
+				enabled: true,
+				reserveTokens: options.reserveTokens ?? 10_000,
+				keepRecentTokens: options.keepRecentTokens,
+			}),
+			getContextUsage: () => ({ contextWindow: 100_000, tokens, percent: tokens / 1_000 }),
+			getSystemPrompt: () => "",
+		},
+		toolTokens: 0,
+		...(options.firstKeptEntryId === undefined
+			? {}
+			: { firstKeptEntryId: options.firstKeptEntryId }),
+		...(options.reservePending === undefined ? {} : { reservePending: options.reservePending }),
+		...(options.providerSummary === undefined
+			? {}
+			: { providerSummary: options.providerSummary }),
+	};
+}
 
 await test("recovery reserves steering room for a provider block only when requesting one", () => {
 	const manager = SessionManager.inMemory();
 	const user = manager.appendMessage({ role: "user", content: "Inspect.", timestamp: 1 });
 	const entries = manager.getBranch();
 	const projected = buildSessionProjection(entries).entries;
-	const capacity = {
-		host: {
-			getCompactionSettings: () => ({
-				enabled: true,
-				reserveTokens: 16_384,
-				keepRecentTokens: 100,
-			}),
-			getContextUsage: () => ({ contextWindow: 100_000, tokens: 90_000, percent: 90 }),
-			getSystemPrompt: () => "",
-		},
-		toolTokens: 0,
-	};
+	const capacity = retentionCapacity({
+		keepRecentTokens: 100,
+		reserveTokens: 16_384,
+		tokens: 90_000,
+	});
 	const ordinary = requireValue(automaticRecovery(entries, projected, capacity, false));
 	const summarized = requireValue(
 		automaticRecovery(entries, projected, { ...capacity, providerSummary: "window" }, false),
@@ -86,19 +110,7 @@ await test("retention preserves exactly the first safe suffix with balanced tool
 		const recovery = automaticRecovery(
 			entries,
 			buildSessionProjection(entries).entries,
-			{
-				host: {
-					getCompactionSettings: () => ({
-						enabled: true,
-						reserveTokens: 10_000,
-						keepRecentTokens: 20_000,
-					}),
-					getSystemPrompt: () => "",
-					getContextUsage: () => ({ contextWindow: 100_000, tokens: 1_000, percent: 1 }),
-				},
-				firstKeptEntryId: ids[0],
-				toolTokens: 0,
-			},
+			retentionCapacity({ keepRecentTokens: 20_000, firstKeptEntryId: ids[0] }),
 			false,
 		);
 		assert.equal(recovery?.firstKeptEntryId, ids[start], sequence);
@@ -136,24 +148,11 @@ await test("a reused call ID cannot satisfy a dangling call across a receipt or 
 			automaticRecovery(
 				entries,
 				buildSessionProjection(entries).entries,
-				{
-					host: {
-						getCompactionSettings: () => ({
-							enabled: true,
-							reserveTokens: 10_000,
-							keepRecentTokens: 20_000,
-						}),
-						getSystemPrompt: () => "",
-						getContextUsage: () => ({
-							contextWindow: 100_000,
-							tokens: 1_000,
-							percent: 1,
-						}),
-					},
+				retentionCapacity({
+					keepRecentTokens: 20_000,
 					firstKeptEntryId: first,
-					toolTokens: 0,
 					reservePending: false,
-				},
+				}),
 				false,
 			)?.firstKeptEntryId,
 			next ?? last,
@@ -207,7 +206,7 @@ await test("foreign system sections cannot stand in for a retained custom messag
 	}
 });
 
-await test("retained image rewrites build the collision index once per projection", (t) => {
+await test("retained image rewrites build the collision index once per projection and recompute after reset", () => {
 	const manager = SessionManager.inMemory();
 	const image = {
 		role: "user" as const,
@@ -216,50 +215,90 @@ await test("retained image rewrites build the collision index once per projectio
 	};
 	const id = manager.appendMessage(image);
 	manager.appendCompaction("Earlier", id, 2_000);
+	let projectionCalls = 0;
+	let messageReads = 0;
+	const ctx = {
+		sessionManager: {
+			getSessionId: manager.getSessionId.bind(manager),
+			getSessionFile: manager.getSessionFile.bind(manager),
+			getLeafId: manager.getLeafId.bind(manager),
+			getEntry: manager.getEntry.bind(manager),
+			getBranch: manager.getBranch.bind(manager),
+			buildSessionProjection: () => {
+				projectionCalls += 1;
+				const projected = manager.buildSessionProjection();
+				return {
+					...projected,
+					entries: projected.entries.map((entry) => ({
+						sourceEntry: entry.sourceEntry,
+						get messages() {
+							messageReads += 1;
+							return entry.messages;
+						},
+					})),
+				};
+			},
+		},
+	};
 	const lookup = createRetainedTailLookup();
-	const group = t.mock.method(Map, "groupBy");
 	const messages = [
 		{ role: "compactionSummary", summary: "Earlier" },
 		{ ...image, content: [{ ...image.content[0], data: "resized" }] },
 	];
 	const options = { stale: () => false, staleKey: "current" };
-	assert.equal(lookup.find(messages, 0, { sessionManager: manager }, options), 2);
-	assert.equal(lookup.find(messages, 0, { sessionManager: manager }, options), 2);
-	assert.equal(group.mock.callCount(), 1);
+	assert.equal(lookup.find(messages, 0, ctx, options), 2);
+	const readsAfterFirst = messageReads;
+	assert.equal(projectionCalls, 1);
+	assert.ok(readsAfterFirst > 0);
+	assert.equal(lookup.find(messages, 0, ctx, options), 2);
+	assert.equal(projectionCalls, 1);
+	assert.equal(messageReads, readsAfterFirst);
 	lookup.reset();
-	assert.equal(lookup.find(messages, 0, { sessionManager: manager }, options), 2);
-	assert.equal(group.mock.callCount(), 2);
+	assert.equal(lookup.find(messages, 0, ctx, options), 2);
+	assert.equal(projectionCalls, 2);
+	assert.ok(messageReads > readsAfterFirst);
 });
 
-await test("the journal tail is the entries between the kept id and the latest compaction", () => {
-	const branch = [
-		{ type: "message", id: "a" },
-		{ type: "message", id: "b" },
-		{ type: "compaction", id: "c", firstKeptEntryId: "b" },
-		{ type: "message", id: "d" },
-	];
-	assert.deepEqual([...(journalRetainedIds(branch) ?? [])], ["b"]);
-});
-
-await test("a tail that cannot be located reports no retained ids", () => {
-	const message = { type: "message", id: "a" };
-	assert.equal(journalRetainedIds([message]), undefined);
-	assert.equal(
-		journalRetainedIds([message, { type: "compaction", id: "c", firstKeptEntryId: null }]),
-		undefined,
-	);
-	assert.equal(
-		journalRetainedIds([message, { type: "compaction", id: "c", firstKeptEntryId: "" }]),
-		undefined,
-	);
-	assert.equal(
-		journalRetainedIds([message, { type: "compaction", id: "c", firstKeptEntryId: "missing" }]),
-		undefined,
-	);
-	assert.equal(
-		journalRetainedIds([{ type: "compaction", id: "c", firstKeptEntryId: "a" }, message]),
-		undefined,
-	);
+await test("journalRetainedIds returns entries between firstKeptEntryId and latest compaction, or undefined when unlocatable", () => {
+	const msgA = { type: "message", id: "a" };
+	const msgB = { type: "message", id: "b" };
+	const cases = [
+		[
+			"valid retained slice",
+			[
+				msgA,
+				msgB,
+				{ type: "compaction", id: "c", firstKeptEntryId: "b" },
+				{ type: "message", id: "d" },
+			],
+			["b"],
+		],
+		["no compaction", [msgA], undefined],
+		[
+			"null firstKeptEntryId",
+			[msgA, { type: "compaction", id: "c", firstKeptEntryId: null }],
+			undefined,
+		],
+		[
+			"empty firstKeptEntryId",
+			[msgA, { type: "compaction", id: "c", firstKeptEntryId: "" }],
+			undefined,
+		],
+		[
+			"missing firstKeptEntryId",
+			[msgA, { type: "compaction", id: "c", firstKeptEntryId: "missing" }],
+			undefined,
+		],
+		[
+			"firstKeptEntryId after compaction",
+			[{ type: "compaction", id: "c", firstKeptEntryId: "a" }, msgA],
+			undefined,
+		],
+	] as const;
+	for (const [label, branch, expected] of cases) {
+		const actual = journalRetainedIds(branch);
+		assert.deepEqual(actual === undefined ? undefined : [...actual], expected, label);
+	}
 });
 
 await test("an empty Pi projection never guesses the end of a retained tail from journal positions", () => {
@@ -345,34 +384,43 @@ await test("same-content receipts still belong to their own tool calls and outco
 	);
 });
 
-await test("the tail end lands after the last certified retained message", () => {
+await test("retainedTailEnd lands after the certified tail, skips interleaved messages, and rejects uncertified tails", () => {
 	const record = { role: "compactionSummary", summary: "record" };
 	const first = { role: "user", content: [{ type: "text", text: "First." }] };
 	const second = { role: "assistant", content: [{ type: "text", text: "Second." }] };
-	const retained = [first, second];
-	const messages = [
-		{ role: "system", content: "guidance" },
-		record,
-		first,
-		second,
-		{ role: "user", content: [{ type: "text", text: "Newer." }] },
-	];
-	assert.equal(retainedTailEnd(messages, 1, retained), 4);
-	assert.equal(retainedTailEnd(messages, 1, []), 2);
-});
-
-await test("an interleaved message does not move the record inside the retained tail", () => {
-	const record = { role: "compactionSummary", summary: "record" };
-	const first = { role: "user", content: [{ type: "text", text: "First." }] };
-	const second = { role: "assistant", content: [{ type: "text", text: "Second." }] };
+	const newer = { role: "user", content: [{ type: "text", text: "Newer." }] };
 	const foreign = { role: "custom", customType: "directory-snapshot", content: "snapshot" };
-	const messages = [record, first, foreign, second, { role: "user", content: "Newer." }];
-	// The interleaved snapshot stays inside the tail slice; the record still follows the tail.
-	assert.equal(retainedTailEnd(messages, 0, [first, second]), 4);
-	// A system presentation of a retained message matches; an appended foreign message is
-	// not swallowed into the tail, which position counting alone cannot tell apart.
-	const remapped = [record, { ...first, role: "system" }, second, foreign];
-	assert.equal(retainedTailEnd(remapped, 0, [first, second]), 3);
+	const edited = { role: "user", content: [{ type: "text", text: "Edited." }] };
+	const missing = { role: "assistant", content: [{ type: "text", text: "Missing." }] };
+	const cases = [
+		[
+			"after last certified message",
+			[{ role: "system", content: "guidance" }, record, first, second, newer],
+			1,
+			[first, second],
+			4,
+		],
+		["empty retained tail", [{ role: "system", content: "guidance" }, record, first], 1, [], 2],
+		[
+			"interleaved message inside tail",
+			[record, first, foreign, second, newer],
+			0,
+			[first, second],
+			4,
+		],
+		[
+			"system presentation without swallowing trailing foreign message",
+			[record, { ...first, role: "system" }, second, foreign],
+			0,
+			[first, second],
+			3,
+		],
+		["edited and missing tail", [record, edited, newer], 0, [first, missing], undefined],
+		["missing retained message after record", [record], 0, [first], undefined],
+	] as const;
+	for (const [label, messages, summaryIndex, retained, expected] of cases) {
+		assert.equal(retainedTailEnd(messages, summaryIndex, retained), expected, label);
+	}
 });
 
 await test("an opaque system patch preserves its timestamp and journal order", () => {
@@ -430,18 +478,6 @@ await test("an opaque system patch preserves its timestamp and journal order", (
 		retainedTailEnd([record, { role: "system", content: "foreign" }], 0, [snapshot]),
 		undefined,
 	);
-});
-
-await test("a tail that cannot be certified by identity reports no end", () => {
-	const record = { role: "compactionSummary", summary: "record" };
-	const first = { role: "user", content: [{ type: "text", text: "First." }] };
-	const edited = { role: "user", content: [{ type: "text", text: "Edited." }] };
-	const missing = { role: "assistant", content: [{ type: "text", text: "Missing." }] };
-	assert.equal(
-		retainedTailEnd([record, edited, { role: "user", content: "Newer." }], 0, [first, missing]),
-		undefined,
-	);
-	assert.equal(retainedTailEnd([record], 0, [first]), undefined);
 });
 
 await test("retained-tail correlation survives context image resizing, omission notices, and video notice rewrites", () => {
@@ -622,4 +658,46 @@ await test("a codemode receipt belongs to the nested calls it recorded", () => {
 	};
 	assert.equal(retainedTailEnd([summary, synthetic, structuredClone(receipt)], 0, [receipt]), 3);
 	assert.ok(!sameRetainedMessage(receipt, { ...receipt, nestedCalls: undefined }));
+});
+
+await test("prepareRollover reuses the projection cache for an unchanged leaf", async () => {
+	const { handlers, context } = await setup();
+	const entry = {
+		type: "message",
+		id: "user-1",
+		parentId: null,
+		timestamp: "2026-12-26T00:00:00Z",
+		message: { role: "user", content: "keep working on the projection cache" },
+	};
+	const branch = [entry];
+	const projected = [{ sourceEntry: entry, messages: [entry.message] }];
+	const base = branchContext(context, { branch });
+	let projectionCalls = 0;
+	const ctx = {
+		...base,
+		sessionManager: {
+			...base.sessionManager,
+			buildSessionProjection: () => {
+				projectionCalls += 1;
+				return { entries: projected, messages: [] };
+			},
+		},
+	};
+	const handler = requireValue(handlers.get("session_before_compact"));
+	const event = {
+		type: "session_before_compact",
+		reason: "threshold",
+		branchEntries: branch,
+		signal: new AbortController().signal,
+		preparation: {
+			settings: { ...ctx.getCompactionSettings(), keepRecentTokens: 0 },
+			tokensBefore: 100,
+		},
+	};
+	const first = handler(event, ctx);
+	assert.equal(projectionCalls, 1);
+	assert.ok(first !== undefined);
+	const second = handler(event, ctx);
+	assert.equal(projectionCalls, 1, "same leaf must reuse the cached projection");
+	assert.deepEqual(second, first);
 });

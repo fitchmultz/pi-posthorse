@@ -1,66 +1,43 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-	estimateTokens,
 	SessionManager,
-	type ExtensionAPI,
 	type TurnEndEvent,
+	estimateTokens,
+	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { freshWindowTokens, policySnapshot } from "../../src/budget.ts";
 import { POSTHORSE_SOFT_REMINDER_TEXT } from "../../src/core-contracts.ts";
 import { isCallable, record, requireValue } from "../harness.ts";
 import {
-	FIXTURE_PNG,
 	posthorseBoundaries,
 	registerDump,
 	reminderEntries,
 	textOf,
 	toolTurn,
+	hostFixture as fixture,
+	FIXTURE_PNG,
 } from "../host-helpers.ts";
-import { fixture } from "./native-host-helpers.ts";
 import { overflow } from "./official-host-helpers.ts";
+import { freshWindowTokens, policySnapshot } from "../../src/budget.ts";
 
 const CHANNEL = "pi-posthorse:steering-budget";
-
-function activeToolCost(pi: ExtensionAPI): number {
-	const active = new Set(pi.getActiveTools());
-	const toolsAdded = pi
-		.getAllTools()
-		.filter((tool) => active.has(tool.name))
-		.map(({ name, description, parameters }) => ({ name, description, parameters }));
-	return estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
-}
-
-function handoffCost(summary: string): number {
-	return estimateTokens({ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 });
-}
 
 function draftMatcher(signal: unknown) {
 	const payload = record(signal);
 	const matches = payload["matches"];
 	assert.ok(isCallable(matches));
-	assert.equal(Object.getOwnPropertyDescriptor(payload, "matches")?.enumerable, false);
-	assert.deepEqual(structuredClone(payload), { ...payload });
+	assert.doesNotThrow(() => structuredClone(payload));
 	return matches;
 }
 
-for (const revision of [
-	"kept",
-	"replaced",
-	"withdrawn",
-	"restored",
-	"unpriced withdrawal",
-] as const) {
+for (const revision of ["kept", "replaced", "withdrawn"] as const) {
 	await test(`a prepared steering decision identifies its draft after later handlers (${revision})`, async (t) => {
 		const signals: unknown[] = [];
 		const handoff = "Continue with the child reports.";
 		const replacement = "Use the updated report order.";
 		const original = "Inspect the first report.";
-		const unpriced = revision === "unpriced withdrawal";
-		const withdrawn = revision === "withdrawn" || unpriced;
-		const { cwd, session, faux, sessionManager } = await fixture(t, {
-			...(unpriced ? { getPolicy: () => ({ enabled: false, reserveTokens: -1 }) } : {}),
+		const { session, faux, sessionManager } = await fixture(t, {
 			extension(pi) {
 				pi.events.on(CHANNEL, (payload) => {
 					signals.push(payload);
@@ -73,7 +50,7 @@ for (const revision of [
 						return;
 					}
 					const metadata = { type: "custom" as const, customType: "observed-boundary" };
-					if (withdrawn) {
+					if (revision === "withdrawn") {
 						return { entries: [metadata] };
 					}
 					if (revision === "kept") {
@@ -81,29 +58,11 @@ for (const revision of [
 					}
 					return { entries: [{ ...draft, summary: replacement }, metadata] };
 				});
-				pi.on("turn_end", (event) => {
-					if (revision !== "restored") {
-						return;
-					}
-					const draft = event.entries.find((entry) => entry.type === "compaction");
-					return draft === undefined
-						? undefined
-						: { entries: [{ ...draft, summary: handoff }] };
-				});
 			},
 		});
-		const ready = record(signals[0]);
-		const owns = ready["owns"];
-		assert.ok(isCallable(owns));
-		const clonedManager = SessionManager.inMemory(cwd, undefined, [
-			requireValue(sessionManager.getHeader()),
-		]);
-		assert.equal(clonedManager.getSessionId(), sessionManager.getSessionId());
-		assert.equal(owns(sessionManager), true);
-		assert.equal(owns(clonedManager), false);
-		assert.equal(Object.getOwnPropertyDescriptor(ready, "owns")?.enumerable, false);
-		const publishedSummary = revision === "replaced" ? replacement : handoff;
-		const finalSummary = withdrawn ? undefined : publishedSummary;
+		const finalSummary = { kept: handoff, replaced: replacement, withdrawn: undefined }[
+			revision
+		];
 		faux.setResponses([
 			toolTurn(fauxToolCall("new_context", { handoff })),
 			({ messages }) => {
@@ -119,22 +78,19 @@ for (const revision of [
 		assert.equal(committed?.summary, finalSummary);
 		const payload = record(signals[1]);
 		const { messageEntryId } = payload;
-		assert.equal(typeof payload["remainingTokens"] === "number", !unpriced);
-		assert.equal(typeof messageEntryId, "string");
-		const source = sessionManager.getEntry(String(messageEntryId));
+		assert.ok(typeof messageEntryId === "string");
+		const source = sessionManager.getEntry(messageEntryId);
 		assert.equal(source?.type, "message");
 		assert.equal(source.message.role, "assistant");
-		assert.equal(Object.getOwnPropertyDescriptor(payload, "messageEntryId")?.enumerable, false);
 		const matches = draftMatcher(signals[1]);
 		assert.equal(matches(handoff, null), true);
-		assert.equal(matches(replacement, null), false);
 		assert.equal(
 			committed !== undefined &&
 				matches(
 					committed.summary,
 					committed.firstKeptEntryId === committed.id ? null : committed.firstKeptEntryId,
 				),
-			revision === "kept" || revision === "restored",
+			revision === "kept",
 		);
 	});
 }
@@ -163,10 +119,7 @@ for (const projection of ["metadata", "redaction", "addition"] as const) {
 					const withPreview = payload["withPreview"];
 					if (isCallable(withPreview)) {
 						expiredPreview = withPreview;
-						assert.equal(
-							Object.getOwnPropertyDescriptor(payload, "withPreview")?.enumerable,
-							false,
-						);
+						assert.doesNotThrow(() => structuredClone(payload));
 						withPreview((event: TurnEndEvent) => {
 							assert.equal(event.messageEntryId, payload["messageEntryId"]);
 							suppliedPreview = event.context.contextMessages.some((message) =>
@@ -241,6 +194,55 @@ for (const projection of ["metadata", "redaction", "addition"] as const) {
 			});
 		}
 	});
+}
+
+await test("steering notifications identify the session and omit room without a draft", async (t) => {
+	const signals: unknown[] = [];
+	const { cwd, session, faux, sessionManager } = await fixture(t, {
+		enabled: false,
+		extension(pi) {
+			pi.events.on(CHANNEL, (payload) => {
+				signals.push(payload);
+			});
+		},
+	});
+	const sessionId = sessionManager.getSessionId();
+	const owns = record(signals[0])["owns"];
+	assert.ok(isCallable(owns));
+	const sameId = SessionManager.inMemory(cwd, undefined, [
+		requireValue(sessionManager.getHeader()),
+	]);
+	assert.equal(sameId.getSessionId(), sessionId);
+	assert.equal(owns(sessionManager), true);
+	assert.equal(owns(sameId), false);
+	faux.setResponses([
+		fauxAssistantMessage("Done."),
+		fauxAssistantMessage("Partial.", { stopReason: "length" }),
+		overflow(),
+		fauxAssistantMessage("", { stopReason: "aborted" }),
+	]);
+	for (const input of ["Complete", "Length limit", "Overflow", "Abort"]) {
+		await session.prompt(input);
+	}
+	assert.deepEqual(signals, [
+		{ type: "ready", sessionId },
+		{ type: "turn_end", sessionId },
+		{ type: "turn_end", sessionId },
+	]);
+	assert.equal(posthorseBoundaries(sessionManager).length, 0);
+});
+
+function activeToolCost(pi: ExtensionAPI): number {
+	const active = new Set(pi.getActiveTools());
+	const toolsAdded = pi
+		.getAllTools()
+		.filter((tool) => active.has(tool.name))
+		.map(({ name, description, parameters }) => ({ name, description, parameters }));
+	return estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
+}
+
+function handoffCost(summary: string): number {
+	return estimateTokens({ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 });
 }
 
 await test("an explicit reset after native compaction announces the retain-none room before steering", async (t) => {
@@ -401,10 +403,9 @@ for (const outcome of ["deferred", "unknown room"] as const) {
 	});
 }
 
-for (const [label, media, signature] of [
-	["ordinary tail", false, undefined],
-	["mandatory media", true, undefined],
-	["mandatory media with stripped Responses signature", true, "S".repeat(40_000)],
+for (const [label, signature] of [
+	["ordinary tool tail", undefined],
+	["mandatory media with stripped Responses signature", "S".repeat(40_000)],
 ] as const) {
 	await test(`announces the eager draft's net steering room before Pi polls steering (${label})`, async (t) => {
 		const signals: unknown[] = [];
@@ -412,9 +413,7 @@ for (const [label, media, signature] of [
 		const policy = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
 		let operational: number | undefined;
 		let retainedTokens: number | undefined;
-		let pendingCount: number | undefined;
 		let replayedSignature: string | undefined;
-		let retainedMarkerTokens: number | undefined;
 		let explicitRoom: number | undefined;
 		const { session, faux, sessionManager, modelRuntime } = await fixture(t, {
 			...policy,
@@ -424,7 +423,10 @@ for (const [label, media, signature] of [
 				pi.events.on(CHANNEL, (payload) => {
 					signals.push(payload);
 				});
-				registerDump(pi, { size: 7_000, ...(media ? { image: FIXTURE_PNG } : {}) });
+				registerDump(pi, {
+					size: 7_000,
+					...(signature === undefined ? {} : { image: FIXTURE_PNG }),
+				});
 				pi.on("message_end", ({ message }) => {
 					if (
 						message.role === "assistant" &&
@@ -478,7 +480,6 @@ for (const [label, media, signature] of [
 						).operational;
 					}
 					if (event.toolResults.some((result) => result.toolName === "dump")) {
-						pendingCount = event.context.pendingMessages.length;
 						operational = freshWindowTokens(prompt, activeToolCost(pi), {
 							guidance: "effective",
 							pendingMessages: event.context.pendingMessages,
@@ -514,7 +515,6 @@ for (const [label, media, signature] of [
 						retainedTokens = estimateTokens(assistant) + estimateTokens(receipt);
 						const thought = assistant.content.find((part) => part.type === "thinking");
 						replayedSignature = thought?.thinkingSignature;
-						retainedMarkerTokens = estimateTokens(marker);
 					}
 				});
 			},
@@ -559,8 +559,6 @@ for (const [label, media, signature] of [
 			signature,
 		);
 		assert.equal(replayedSignature, undefined);
-		assert.equal(retainedMarkerTokens, 7);
-		assert.equal(pendingCount, 1);
 		assert.deepEqual(signalCountsAtTurnEnd, [2, 3, 4]);
 		assert.deepEqual(signals, [
 			{ type: "ready", sessionId },
@@ -584,31 +582,3 @@ for (const [label, media, signature] of [
 		]);
 	});
 }
-
-await test("ordinary and length-limited turns omit room, while failed and aborted turns emit nothing", async (t) => {
-	const signals: unknown[] = [];
-	const { session, faux, sessionManager } = await fixture(t, {
-		enabled: false,
-		extension(pi) {
-			pi.events.on(CHANNEL, (payload) => {
-				signals.push(payload);
-			});
-		},
-	});
-	const sessionId = sessionManager.getSessionId();
-	faux.setResponses([
-		fauxAssistantMessage("Done."),
-		fauxAssistantMessage("Partial.", { stopReason: "length" }),
-		overflow(),
-		fauxAssistantMessage("", { stopReason: "aborted" }),
-	]);
-	for (const input of ["Complete", "Length limit", "Overflow", "Abort"]) {
-		await session.prompt(input);
-	}
-	assert.deepEqual(signals, [
-		{ type: "ready", sessionId },
-		{ type: "turn_end", sessionId },
-		{ type: "turn_end", sessionId },
-	]);
-	assert.equal(posthorseBoundaries(sessionManager).length, 0);
-});

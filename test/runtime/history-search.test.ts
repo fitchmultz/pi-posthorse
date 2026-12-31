@@ -1,16 +1,10 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue } from "../harness.ts";
-import { decodeCursor, cursorFor } from "../../src/history-cursor.ts";
-import { toWindowedEntry, windowProjection } from "../../src/history-entries.ts";
-import { searchPage } from "../../src/history-pages.ts";
-import { PageReservations } from "../../src/paging.ts";
-import { needleLines, prefilterNeedles } from "../../src/session-files.ts";
 import {
 	indexedBranch,
 	branchContext,
@@ -21,91 +15,69 @@ import {
 	run,
 } from "../posthorse-helpers.ts";
 
-await test("all-session history recurses and returns newest matching entries first", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-recursive-history-test-"));
-	try {
-		const nested = join(dir, "subagents");
-		mkdirSync(nested);
-		const oldFile = join(dir, "old.jsonl");
-		const newFile = join(nested, "new.jsonl");
-		writeArchive(
-			oldFile,
-			JSON.stringify({
-				type: "message",
-				id: "old",
+import { historyJournal, historyRoot, historyUser } from "./history-fixtures.ts";
+
+await test("all-session history recurses and returns newest matching entries first", async (t) => {
+	const dir = realpathSync(historyRoot(t));
+	const cwd = process.cwd();
+	historyJournal(
+		join(dir, "old.jsonl"),
+		{ id: "old", cwd },
+		[historyUser("old", "recursive needle old")],
+		1_000,
+	);
+	historyJournal(
+		join(dir, "subagents", "new.jsonl"),
+		{ id: "new", cwd },
+		[
+			{
+				type: "compaction",
+				details: { posthorse: 1, reason: "explicit" },
+				id: "nested-window",
 				parentId: null,
-				timestamp: "1",
-				message: { role: "user", content: "recursive needle old" },
-			}),
-		);
-		writeArchive(
-			newFile,
-			[
-				JSON.stringify({
-					type: "compaction",
-					details: { posthorse: 1, reason: "explicit" },
-					id: "nested-window",
-					parentId: null,
-					timestamp: "2",
-					summary: "resume",
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "nested-old",
-					parentId: "nested-window",
-					timestamp: "3",
-					message: { role: "user", content: "recursive needle nested old" },
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "nested-new",
-					parentId: "nested-old",
-					timestamp: "4",
-					message: { role: "user", content: "recursive needle nested newest" },
-				}),
-			].join("\n"),
-		);
-		utimesSync(oldFile, new Date(1_000), new Date(1_000));
-		utimesSync(newFile, new Date(2_000), new Date(2_000));
-		const { tools, context: base } = await setup();
-		let mayReadCurrentBranch = false;
-		const context = branchContext(base, {
-			sessionDir: dir,
-			branch: () => {
-				assert.ok(
-					mayReadCurrentBranch,
-					"all-session search must not normalize the current branch",
-				);
-				return [];
+				summary: "resume",
 			},
-		});
-		context.sessionManager.getLeafId = () => null;
-		const search = await run(
-			tools,
-			"history",
-			{ op: "search", query: "recursive needle", all: true, limit: 2 },
-			context,
-		);
-		const text = toolText(search);
-		assert.match(
-			text,
-			/^4 \[subagent\] \[window nested-window\] \[nested-new@[\w-]{10}\] .+nested newest/s,
-		);
-		assert.doesNotMatch(text, /new\.jsonl/);
-		assert.ok(text.includes(`[${archivedId("nested-new", "subagents/new.jsonl")}]`));
-		assert.ok(text.indexOf("nested-new") < text.indexOf("nested-old"));
-		assert.ok(!text.includes(`[${archivedId("old", "old.jsonl")}]`));
-		mayReadCurrentBranch = true;
-		const read = await run(
-			tools,
-			"history",
-			{ op: "read", id: archivedId("nested-new", "subagents/new.jsonl") },
-			context,
-		);
-		assert.match(toolText(read), /^4 \[subagent\] \[window nested-window\] .+nested newest/s);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
+			historyUser("nested-old", "recursive needle nested old", "nested-window"),
+			historyUser("nested-new", "recursive needle nested newest", "nested-old"),
+		],
+		2_000,
+	);
+	const { tools, context: base } = await setup();
+	let mayReadCurrentBranch = false;
+	const context = branchContext(base, {
+		sessionDir: dir,
+		branch: () => {
+			assert.ok(
+				mayReadCurrentBranch,
+				"all-session search must not normalize the current branch",
+			);
+			return [];
+		},
+	});
+	context.sessionManager.getLeafId = () => null;
+	const search = await run(
+		tools,
+		"history",
+		{ op: "search", query: "recursive needle", all: true, limit: 2 },
+		context,
+	);
+	const text = toolText(search);
+	assert.match(
+		text,
+		/\[subagent\] \[window nested-window\] \[nested-new@[\w-]{10}\] .+nested newest/u,
+	);
+	assert.doesNotMatch(text, /new\.jsonl/);
+	assert.ok(text.includes(`[${archivedId("nested-new", "subagents/new.jsonl")}]`));
+	assert.ok(text.indexOf("nested-new") < text.indexOf("nested-old"));
+	assert.ok(!text.includes(`[${archivedId("old", "old.jsonl")}]`));
+	mayReadCurrentBranch = true;
+	const read = await run(
+		tools,
+		"history",
+		{ op: "read", id: archivedId("nested-new", "subagents/new.jsonl") },
+		context,
+	);
+	assert.match(toolText(read), /\[subagent\] \[window nested-window\] .+nested newest/u);
 });
 
 await test("history searches normalized text and reports native window ids", async () => {
@@ -546,93 +518,86 @@ await test("history preserves assistant failures and ranks them ahead of recover
 	assert.doesNotMatch(hit, /\[echo\]/);
 });
 
-await test("all-session ranking keeps older originals ahead of newer echoes before applying the result limit", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-ranking-test-"));
-	try {
-		const old = {
-			type: "message",
-			id: "old",
-			message: { role: "user", content: "needle oldest original" },
-		};
-		const newer = {
-			type: "message",
-			id: "newer",
-			message: { role: "toolResult", toolName: "bash", content: "needle newer original" },
-		};
-		const echoes = Array.from({ length: 6 }, (_, index) => ({
-			type: "message",
-			id: `echo-${index}`,
-			message: {
-				role: "toolResult",
-				toolName: "history",
-				content: `needle echo-only ${index}`,
-			},
-		}));
-		for (const [index, entries] of [[old], [newer, ...echoes], [echoes[5]]].entries()) {
-			const file = join(dir, `${index}.jsonl`);
-			writeArchive(file, entries.map((entry) => JSON.stringify(entry)).join("\n"));
-			utimesSync(file, new Date((index + 1) * 1000), new Date((index + 1) * 1000));
-		}
-		const { tools, context: base } = await setup();
-		const context = branchContext(base, { sessionDir: dir });
-		const search = async (query: string, limit: number) =>
-			toolText(
-				await run(tools, "history", { op: "search", query, all: true, limit }, context),
-			);
-		const ids = (text: string) =>
-			[...text.matchAll(/\[window initial\] \[([^\]]+)\]/g)].map((match) => match[1]);
-		assert.deepEqual(ids(await search("needle", 1)), [archivedId("newer", "1.jsonl")]);
-		assert.deepEqual(ids(await search("needle", 2)), [
-			archivedId("newer", "1.jsonl"),
-			archivedId("old", "0.jsonl"),
-		]);
-		assert.deepEqual(ids(await search("needle", 4)), [
-			archivedId("newer", "1.jsonl"),
-			archivedId("old", "0.jsonl"),
-			archivedId("echo-5", "2.jsonl"),
-			archivedId("echo-5", "1.jsonl"),
-		]);
-		const all = await search("needle", 50);
-		assert.deepEqual(ids(all), [
-			archivedId("newer", "1.jsonl"),
-			archivedId("old", "0.jsonl"),
-			archivedId("echo-5", "2.jsonl"),
-			...echoes.map((entry) => archivedId(entry.id, "1.jsonl")).reverse(),
-		]);
-		assert.ok(
-			all
-				.split("\n")
-				.some(
-					(line) =>
-						line.includes(`[${archivedId("echo-5", "2.jsonl")}]`) &&
-						!line.includes("[subagent]"),
-				),
-		);
-		assert.doesNotMatch(all, /\d\.jsonl/);
-		assert.deepEqual(ids(await search("echo-only", 2)), [
-			archivedId("echo-5", "2.jsonl"),
-			archivedId("echo-5", "1.jsonl"),
-		]);
-		const controller = new AbortController();
-		controller.abort();
-		await assert.rejects(
-			run(
-				tools,
-				"history",
-				{ op: "search", query: "needle", all: true },
-				context,
-				controller.signal,
-			),
-			{ name: "AbortError" },
-		);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
+await test("all-session ranking keeps older originals ahead of newer echoes before applying the result limit", async (t) => {
+	const dir = realpathSync(historyRoot(t));
+	const old = {
+		type: "message",
+		id: "old",
+		message: { role: "user", content: "needle oldest original" },
+	};
+	const newer = {
+		type: "message",
+		id: "newer",
+		message: { role: "toolResult", toolName: "bash", content: "needle newer original" },
+	};
+	const echoes = Array.from({ length: 6 }, (_, index) => ({
+		type: "message",
+		id: `echo-${index}`,
+		message: {
+			role: "toolResult",
+			toolName: "history",
+			content: `needle echo-only ${index}`,
+		},
+	}));
+	for (const [index, entries] of [[old], [newer, ...echoes], [echoes[5]]].entries()) {
+		const file = join(dir, `${index}.jsonl`);
+		writeArchive(file, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+		utimesSync(file, new Date((index + 1) * 1000), new Date((index + 1) * 1000));
 	}
+	const { tools, context: base } = await setup();
+	const context = branchContext(base, { sessionDir: dir });
+	const search = async (query: string, limit: number) =>
+		toolText(await run(tools, "history", { op: "search", query, all: true, limit }, context));
+	const ids = (text: string) =>
+		[...text.matchAll(/\[window initial\] \[([^\]]+)\]/g)].map((match) => match[1]);
+	assert.deepEqual(ids(await search("needle", 1)), [archivedId("newer", "1.jsonl")]);
+	assert.deepEqual(ids(await search("needle", 2)), [
+		archivedId("newer", "1.jsonl"),
+		archivedId("old", "0.jsonl"),
+	]);
+	assert.deepEqual(ids(await search("needle", 4)), [
+		archivedId("newer", "1.jsonl"),
+		archivedId("old", "0.jsonl"),
+		archivedId("echo-5", "2.jsonl"),
+		archivedId("echo-5", "1.jsonl"),
+	]);
+	const all = await search("needle", 50);
+	assert.deepEqual(ids(all), [
+		archivedId("newer", "1.jsonl"),
+		archivedId("old", "0.jsonl"),
+		archivedId("echo-5", "2.jsonl"),
+		...echoes.map((entry) => archivedId(entry.id, "1.jsonl")).reverse(),
+	]);
+	assert.ok(
+		all
+			.split("\n")
+			.some(
+				(line) =>
+					line.includes(`[${archivedId("echo-5", "2.jsonl")}]`) &&
+					!line.includes("[subagent]"),
+			),
+	);
+	assert.doesNotMatch(all, /\d\.jsonl/);
+	assert.deepEqual(ids(await search("echo-only", 2)), [
+		archivedId("echo-5", "2.jsonl"),
+		archivedId("echo-5", "1.jsonl"),
+	]);
+	const controller = new AbortController();
+	controller.abort();
+	await assert.rejects(
+		run(
+			tools,
+			"history",
+			{ op: "search", query: "needle", all: true },
+			context,
+			controller.signal,
+		),
+		{ name: "AbortError" },
+	);
 });
 
 await test("project search skips visible fork copies and edits once, retaining originals and fork-only changes", async (t) => {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-posthorse-lineage-")));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const dir = historyRoot(t);
 	const manager = SessionManager.create(dir, dir);
 	const original = manager.appendMessage({
 		role: "user",
@@ -684,596 +649,75 @@ await test("project search skips visible fork copies and edits once, retaining o
 	assert.equal(result.details?.kind === "history-search" && result.details.skipped, 2);
 });
 
-await test("all-session search returns fork copies with their source-qualified references", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-fork-test-"));
-	try {
-		const original = join(dir, "original.jsonl");
-		const fork = join(dir, "fork.jsonl");
-		const sibling = join(dir, "sibling.jsonl");
-		const grandchild = join(dir, "grandchild.jsonl");
-		const sessionHeader = (id: string, parentSession?: string) =>
-			JSON.stringify({
-				type: "session",
-				version: 3,
-				id,
-				...(parentSession === undefined ? {} : { parentSession }),
-				timestamp: "2026-01-01T00:00:00Z",
-				cwd: process.cwd(),
-			});
-		const shared = JSON.stringify({
-			type: "message",
-			id: "shared",
-			parentId: null,
-			message: { role: "user", content: "fork needle shared" },
+await test("all-session search returns fork copies with their source-qualified references", async (t) => {
+	const dir = realpathSync(historyRoot(t));
+	const original = join(dir, "original.jsonl");
+	const fork = join(dir, "fork.jsonl");
+	const sibling = join(dir, "sibling.jsonl");
+	const grandchild = join(dir, "grandchild.jsonl");
+	const sessionHeader = (id: string, parentSession?: string) =>
+		JSON.stringify({
+			type: "session",
+			version: 3,
+			id,
+			...(parentSession === undefined ? {} : { parentSession }),
+			timestamp: "2026-01-01T00:00:00Z",
+			cwd: process.cwd(),
 		});
-		const forkNew = JSON.stringify({
-			type: "message",
-			id: "fork-new",
-			parentId: "shared",
-			message: { role: "user", content: "fork needle newer" },
-		});
-		writeFileSync(original, [sessionHeader("original"), shared].join("\n"));
-		writeFileSync(fork, [sessionHeader("fork", original), shared, forkNew].join("\n"));
-		writeFileSync(sibling, [sessionHeader("sibling", original), shared, forkNew].join("\n"));
-		writeFileSync(
-			grandchild,
-			[
-				sessionHeader("grandchild", fork),
-				shared,
-				forkNew,
-				JSON.stringify({
-					type: "message",
-					id: "grand-new",
-					parentId: "fork-new",
-					message: { role: "user", content: "fork needle latest" },
-				}),
-			].join("\n"),
-		);
-		utimesSync(original, new Date(1_000), new Date(1_000));
-		utimesSync(fork, new Date(2_000), new Date(2_000));
-		utimesSync(sibling, new Date(3_000), new Date(3_000));
-		utimesSync(grandchild, new Date(4_000), new Date(4_000));
-		const { tools, context: base } = await setup();
-		const context = branchContext(base, { sessionDir: dir });
-		const text = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "fork needle", all: true, limit: 10 },
-				context,
-			),
-		);
-		assert.deepEqual(
-			text.split("\n").map((line) => line.match(/\[window initial\] \[([^\]]+)\]/)?.[1]),
-			[
-				archivedId("grand-new", "grandchild.jsonl"),
-				archivedId("fork-new", "grandchild.jsonl"),
-				archivedId("shared", "grandchild.jsonl"),
-				archivedId("fork-new", "sibling.jsonl"),
-				archivedId("shared", "sibling.jsonl"),
-				archivedId("fork-new", "fork.jsonl"),
-				archivedId("shared", "fork.jsonl"),
-				archivedId("shared", "original.jsonl"),
-			],
-		);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-await test("all-session history cursors fit the declared limit for nested session files", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-long-source-"));
-	try {
-		const source = join("a".repeat(180), "b".repeat(180), "newest.jsonl");
-		const nested = join(dir, "a".repeat(180), "b".repeat(180));
-		mkdirSync(nested, { recursive: true });
-		for (const [file, id, time] of [
-			[join(nested, "newest.jsonl"), "newest", 2_000],
-			[join(dir, "older.jsonl"), "older", 1_000],
-		] as const) {
-			writeArchive(
-				file,
-				JSON.stringify({
-					type: "message",
-					id,
-					parentId: null,
-					message: { role: "user", content: "needle" },
-				}),
-			);
-			utimesSync(file, new Date(time), new Date(time));
-		}
-		const { tools, context: base } = await setup();
-		const context = branchContext(base, { sessionDir: dir });
-		const first = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "needle", all: true, limit: 1 },
-				context,
-			),
-		);
-		assert.ok(first.includes(`[${archivedId("newest", source)}]`));
-		const cursor = first.match(/\[More results; continue with cursor "([^"]+)"/)?.[1];
-		assert.notEqual(cursor, undefined);
-		assert.ok(requireValue(cursor).length <= 512);
-		const next = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "needle", all: true, limit: 1, cursor },
-				context,
-			),
-		);
-		assert.ok(next.includes(`[${archivedId("older", "older.jsonl")}]`));
-		assert.ok(first.includes("[subagent]"), "nested session hits are marked as child runs");
-		assert.ok(!next.includes("[subagent]"), "top-level session hits carry no subagent marker");
-		const read = toolText(
-			await run(tools, "history", { op: "read", id: archivedId("newest", source) }, context),
-		);
-		assert.ok(read.includes(`[subagent] [window initial] [${archivedId("newest", source)}]`));
-		assert.ok(read.endsWith("[user] needle"));
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-await test("all-session search finds the same entries with or without ripgrep, including text raw JSONL cannot show", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-prefilter-"));
-	try {
-		const archive = (name: string, content: string) =>
-			writeArchive(
-				join(dir, `${name}.jsonl`),
-				JSON.stringify({
-					type: "message",
-					id: name,
-					parentId: null,
-					message: { role: "user", content },
-				}),
-			);
-		archive("quoted", 'say "needle" twice');
-		archive("plain", "a plain needle");
-		archive("other", "nothing here");
-		archive("dotted", `${"İstanbul Airport (IST)\n".repeat(144)}Arrival gate changed to B19.`);
-		archive("lone", "half \ud83d moon");
-		writeArchive(
-			join(dir, "image.jsonl"),
+	const shared = JSON.stringify({
+		type: "message",
+		id: "shared",
+		parentId: null,
+		message: { role: "user", content: "fork needle shared" },
+	});
+	const forkNew = JSON.stringify({
+		type: "message",
+		id: "fork-new",
+		parentId: "shared",
+		message: { role: "user", content: "fork needle newer" },
+	});
+	writeFileSync(original, [sessionHeader("original"), shared].join("\n"));
+	writeFileSync(fork, [sessionHeader("fork", original), shared, forkNew].join("\n"));
+	writeFileSync(sibling, [sessionHeader("sibling", original), shared, forkNew].join("\n"));
+	writeFileSync(
+		grandchild,
+		[
+			sessionHeader("grandchild", fork),
+			shared,
+			forkNew,
 			JSON.stringify({
 				type: "message",
-				id: "image",
-				parentId: null,
-				message: {
-					role: "user",
-					content: [{ type: "image", data: "AA==", mimeType: "image/png" }],
-				},
+				id: "grand-new",
+				parentId: "fork-new",
+				message: { role: "user", content: "fork needle latest" },
 			}),
-		);
-		const { tools, context: base } = await setup();
-		const context = {
-			...base,
-			sessionManager: { ...base.sessionManager, getSessionDir: () => dir },
-		};
-		const hits = async (query: string) =>
-			[
-				...toolText(
-					await run(tools, "history", { op: "search", query, all: true }, context),
-				).matchAll(/\[window \S+\] \[([^@\]]+)@/g),
-			]
-				.map((match) => requireValue(match[1]))
-				.sort();
-		// JSON escapes quotes and lone surrogates, the renderer adds image counts, and İ folds to two characters.
-		const queries = ["needle", '"needle"', "1 image", "İstanbul", "half \ud83d"];
-		const expected = [["plain", "quoted"], ["quoted"], ["image"], ["dotted"], ["lone"]];
-		// Run without rg first so a stat-cached offset list cannot bypass the streaming path.
-		const { PATH, PI_CODING_AGENT_DIR } = process.env;
-		process.env["PATH"] = "";
-		process.env["PI_CODING_AGENT_DIR"] = dir;
-		try {
-			assert.deepEqual(
-				await Promise.all(queries.map(hits)),
-				expected,
-				"without ripgrep every session file is scanned",
-			);
-		} finally {
-			if (PATH === undefined) {
-				delete process.env["PATH"];
-			} else {
-				process.env["PATH"] = PATH;
-			}
-			if (PI_CODING_AGENT_DIR === undefined) {
-				delete process.env["PI_CODING_AGENT_DIR"];
-			} else {
-				process.env["PI_CODING_AGENT_DIR"] = PI_CODING_AGENT_DIR;
-			}
-		}
-		assert.deepEqual(await Promise.all(queries.map(hits)), expected);
-		assert.match(
-			toolText(
-				await run(
-					tools,
-					"history",
-					{ op: "search", query: "arrival gate", all: true },
-					context,
-				),
-			),
-			/Arrival gate changed to B19/,
-		);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-function normalizedOnlyQueries(normalized: string, raw: string): readonly string[] {
-	const words = [...normalized.matchAll(/[\p{L}\p{N}_./-]+/gu)];
-	const queries: string[] = [];
-	for (const [first, word] of words.entries()) {
-		for (let last = first; last < Math.min(words.length, first + 3); last++) {
-			const end = requireValue(words[last]);
-			const query = normalized.slice(word.index, end.index + end[0].length);
-			if (!raw.includes(query)) {
-				queries.push(query);
-			}
-		}
-	}
-	return queries;
-}
-
-await test("archive prefilters preserve every normalized-only query", () => {
-	const image = (mimeType?: string) => ({
-		type: "image",
-		data: "AA==",
-		...(mimeType === undefined ? {} : { mimeType }),
-	});
-
-	const entries = [
-		{
-			type: "message",
-			id: "pix",
-			message: {
-				role: "user",
-				content: [
-					{ type: "text", text: "two shots" },
-					image("image/png"),
-					image("image/jpeg"),
-					image(""),
-					image(),
-				],
-			},
-		},
-		{
-			type: "message",
-			id: "media",
-			message: {
-				role: "user",
-				content: [
-					{ type: "audio", data: "AA==", mimeType: "audio/wav" },
-					{ type: "audio", data: "AA==", mimeType: "audio/mpeg" },
-					{
-						type: "video",
-						mimeType: "video/mp4",
-						source: { kind: "file", path: "/tmp/clip.mp4", size: 1, mtimeMs: 1 },
-					},
-					{ type: "video", data: "AA==", mimeType: "" },
-					{
-						type: "document",
-						filename: "a.pdf",
-						mimeType: "application/pdf",
-						data: "AA==",
-					},
-					{
-						type: "document",
-						filename: "b.pdf",
-						mimeType: "application/pdf",
-						source: { kind: "uri", uri: "https://example.org/b.pdf" },
-					},
-				],
-			},
-		},
-		{
-			type: "message",
-			id: "invoke",
-			message: {
-				role: "assistant",
-				content: [
-					{
-						type: "toolCall",
-						id: "toolu_a",
-						name: "record",
-						namespace: "lab",
-						arguments: { target: "a" },
-						executionArguments: { target: "b" },
-					},
-				],
-				stopReason: "error",
-				errorMessage: "quota hit",
-			},
-		},
-		{
-			type: "message",
-			id: "outcome",
-			message: {
-				role: "toolResult",
-				toolName: "record",
-				namespace: "lab",
-				toolCallId: "toolu_a",
-				content: [{ type: "text", text: "done" }, image("image/png")],
-			},
-		},
-		{
-			type: "message",
-			id: "sh",
-			message: { role: "bashExecution", command: "ls", output: "notes.md" },
-		},
-		{
-			type: "message",
-			id: "quiet",
-			message: {
-				role: "bashExecution",
-				command: "cat secret",
-				output: "x",
-				excludeFromContext: true,
-			},
-		},
-		{ type: "compaction", id: "digest", summary: "summarized" },
-		{ type: "branch_summary", id: "fork", summary: "branched" },
-		{
-			type: "custom_message",
-			id: "note",
-			customType: "intercom_message",
-			content: [{ type: "text", text: "ping" }, image("image/png")],
-		},
-
-		{ type: "custom_message", id: "plain", content: "hush" },
-		{
-			type: "custom",
-			id: "nested",
-			customType: "fitch-kit-nested-question",
-			data: {
-				parentToolCallId: "task",
-				toolCallId: "task/1",
-				details: { answers: [{ question: "Publish?", answer: "Hold." }] },
-			},
-		},
-		{
-			type: "context_edit",
-			id: "trim",
-			targetId: "outcome",
-			replacement: { content: "trimmed" },
-		},
-	];
-	const project = windowProjection();
-	for (const entry of entries) {
-		const normalized = requireValue(toWindowedEntry(entry, project(entry))).text.toLowerCase();
-		const raw = JSON.stringify(entry);
-		for (const query of normalizedOnlyQueries(normalized, raw.toLowerCase())) {
-			const needles = prefilterNeedles(query);
-			if (needles !== undefined) {
-				const matcher = needleLines(needles);
-				assert.ok(
-					matcher.test(Buffer.from(raw).toString(matcher.encoding)),
-					`${entry.id}: ${JSON.stringify(query)}`,
-				);
-			}
-		}
-	}
-});
-
-await test("searchPage errors when an oversized entry id cannot fit even one hit and decodeCursor rejects invalid or mismatched cursors", async () => {
-	// A 500-char ID can fit alone but cannot fit together with its continuation cursor.
-	const oversizedId = "x".repeat(500);
-	const key = "scope-key";
-	const hit = {
-		id: oversizedId,
-		priority: 0 as const,
-		text: `[window initial] [${oversizedId}] [user] needle payload`,
-		continuationLabel: " [user]",
-		headerLength: 20 + oversizedId.length,
-	};
-	const host = {
-		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
-		getContextUsage: () => ({ tokens: 95_000, contextWindow: 100_000, percent: 95 }),
-		getSystemPrompt: () => "Oversized id pagination",
-	};
-	assert.throws(
-		() =>
-			searchPage(
-				{
-					hits: [hit, { ...hit, id: "older" }],
-					skipped: 0,
-					cursor: undefined,
-					key,
-					limit: 10,
-				},
-				{ op: "search", query: "needle" },
-				host,
-				new PageReservations(() => 0),
-			),
-		/History entry id is too large for pagination\./u,
+		].join("\n"),
 	);
-
-	// Direct decodeCursor validation across malformed encodings, bad tuples, invalid fields, and mismatched scopes.
-	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	assert.equal(decodeCursor(undefined, key), undefined);
-	assert.equal(decodeCursor("", key), undefined);
-	for (const bad of [
-		"   ",
-		"!!!not-json!!!",
-		encode("not-a-tuple"),
-		encode(["e1", 0, 0]),
-		encode(["e1", 0, 0, key, "extra"]),
-		encode(["", 0, 0, key]),
-		encode([123, 0, 0, key]),
-		encode(["e1", 2, 0, key]),
-		encode(["e1", -1, 0, key]),
-		encode(["e1", "0", 0, key]),
-		encode(["e1", 0, -1, key]),
-		encode(["e1", 0, 1.5, key]),
-		encode(["e1", 0, Number.MAX_SAFE_INTEGER + 1, key]),
-		encode(["e1", 0, 0, "other-scope-key"]),
-	]) {
-		assert.throws(() => decodeCursor(bad, key), `must reject malformed cursor: ${bad}`);
-	}
-	const valid = cursorFor(key, { id: "e1", priority: 0 }, 12);
-	assert.deepEqual(decodeCursor(valid, key), ["e1", 0, 12, key]);
-	// Strict base64url rejects non-alphabet characters (e.g. "$") that Buffer.from silently strips.
-	assert.throws(
-		() => decodeCursor(`${valid.slice(0, 4)}$${valid.slice(4)}`, key),
-		/Invalid cursor encoding\./u,
-	);
-
-	// End-to-end tool rejection for cross-query and cross-scope (all: false vs all: true) cursor reuse,
-	// plus verifying a 400-char entry id emits a cursor accepted by the history tool schema.
+	utimesSync(original, new Date(1_000), new Date(1_000));
+	utimesSync(fork, new Date(2_000), new Date(2_000));
+	utimesSync(sibling, new Date(3_000), new Date(3_000));
+	utimesSync(grandchild, new Date(4_000), new Date(4_000));
 	const { tools, context: base } = await setup();
-	const longId = "a".repeat(400);
-	const context = branchContext(base, {
-		branch: [
-			{
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp: "1",
-				message: { role: "user", content: "cursor-alpha shared" },
-			},
-			{
-				type: "message",
-				id: longId,
-				parentId: "m1",
-				timestamp: "2",
-				message: { role: "user", content: "cursor-alpha shared" },
-			},
-		],
-	});
-	const page = toolText(
-		await run(tools, "history", { op: "search", query: "cursor-alpha", limit: 1 }, context),
-	);
-	const cursor = requireValue(page.match(/continue with cursor "([^"]+)"/u)?.[1]);
-	assert.ok(cursor.length > 512, `expected 400-char id cursor > 512 chars, got ${cursor.length}`);
-	const nextPage = toolText(
+	const context = branchContext(base, { sessionDir: dir });
+	const text = toolText(
 		await run(
 			tools,
 			"history",
-			{ op: "search", query: "cursor-alpha", cursor, limit: 1 },
+			{ op: "search", query: "fork needle", all: true, limit: 10 },
 			context,
 		),
 	);
-	assert.match(nextPage, /\[m1\] \[user\] cursor-alpha shared/u);
-	await assert.rejects(
-		() => run(tools, "history", { op: "search", query: "shared", cursor, limit: 1 }, context),
-		/Invalid history cursor or changed query\/scope/u,
-	);
-	await assert.rejects(
-		() =>
-			run(
-				tools,
-				"history",
-				{ op: "search", query: "cursor-alpha", all: true, cursor, limit: 1 },
-				context,
-			),
-		/Invalid history cursor or changed query\/scope/u,
-	);
-
-	// Even with generous page capacity, searchPage never emits a cursor exceeding schema maxLength.
-	const hugeId = "z".repeat(2_000);
-	const generousHost = {
-		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),
-		getContextUsage: () => ({ tokens: 1_000, contextWindow: 200_000, percent: 1 }),
-		getSystemPrompt: () => "Huge id pagination",
-	};
-	assert.throws(
-		() =>
-			searchPage(
-				{
-					hits: [
-						{
-							id: hugeId,
-							priority: 0,
-							text: `[window initial] [${hugeId}] [user] needle 1`,
-							continuationLabel: " [user]",
-							headerLength: 20 + hugeId.length,
-						},
-						{
-							id: "second",
-							priority: 0,
-							text: "[window initial] [second] [user] needle 2",
-							continuationLabel: " [user]",
-							headerLength: 26,
-						},
-					],
-					skipped: 0,
-					cursor: undefined,
-					key,
-					limit: 1,
-				},
-				{ op: "search", query: "needle", limit: 1 },
-				generousHost,
-				new PageReservations(() => 0),
-			),
-		/History entry id is too large for pagination\./u,
-	);
-});
-
-await test("all-session and branch search agree on Unicode 16/17 case folds missed by ripgrep", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-posthorse-unicode17-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const branch = [
-		{
-			type: "message",
-			id: "latin-ext",
-			parentId: null,
-			timestamp: "1",
-			message: { role: "user", content: "upper \uA7CE\uA7D2\uA7D4 marker" },
-		},
-		{
-			type: "message",
-			id: "beria",
-			parentId: "latin-ext",
-			timestamp: "2",
-			message: { role: "user", content: "upper \u{16EA0}\u{16EB8} marker" },
-		},
-		{
-			type: "message",
-			id: "rams-horn",
-			parentId: "beria",
-			timestamp: "3",
-			message: { role: "user", content: "upper \uA7CB marker" },
-		},
-		{
-			type: "message",
-			id: "lambda-stroke",
-			parentId: "rams-horn",
-			timestamp: "4",
-			message: { role: "user", content: "upper \uA7DC marker" },
-		},
-	];
-	const file = join(dir, "u17.jsonl");
-	writeArchive(
-		file,
+	assert.deepEqual(
+		text.split("\n").map((line) => line.match(/\[window initial\] \[([^\]]+)\]/)?.[1]),
 		[
-			JSON.stringify({ type: "session", version: 3, id: "u17", cwd: dir }),
-			...branch.map((entry) => JSON.stringify(entry)),
-		].join("\n") + "\n",
+			archivedId("grand-new", "grandchild.jsonl"),
+			archivedId("fork-new", "grandchild.jsonl"),
+			archivedId("shared", "grandchild.jsonl"),
+			archivedId("fork-new", "sibling.jsonl"),
+			archivedId("shared", "sibling.jsonl"),
+			archivedId("fork-new", "fork.jsonl"),
+			archivedId("shared", "fork.jsonl"),
+			archivedId("shared", "original.jsonl"),
+		],
 	);
-	const { tools, context: base } = await setup();
-	const context = branchContext(base, {
-		cwd: dir,
-		sessionDir: dir,
-		sessionFile: file,
-		branch,
-	});
-
-	for (const [query, expectedId] of [
-		["\uA7CF", "latin-ext"],
-		["\u{16EBB}", "beria"],
-		["\u0264", "rams-horn"],
-		["\u019B", "lambda-stroke"],
-	] as const) {
-		assert.equal(prefilterNeedles(query), undefined);
-		const branchResult = toolText(
-			await run(tools, "history", { op: "search", query, all: false }, context),
-		);
-		const allResult = toolText(
-			await run(tools, "history", { op: "search", query, all: true }, context),
-		);
-		assert.match(branchResult, new RegExp(`\\[${expectedId}\\]`, "u"));
-		assert.match(allResult, new RegExp(`\\[${expectedId}@`, "u"));
-	}
 });

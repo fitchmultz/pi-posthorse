@@ -121,7 +121,7 @@ export function lastToolResult(
 	return found;
 }
 
-export interface DumpOptions {
+interface DumpOptions {
 	readonly terminate?: boolean;
 	readonly size?: number | readonly [number, ...number[]];
 	readonly image?: ImageContent;

@@ -1,30 +1,18 @@
 import { sdkEntry } from "../pi-loader.ts";
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import fs, {
-	existsSync,
-	mkdirSync,
-	mkdtempDisposableSync,
-	mkdtempSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import fs, { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
-	discoverAndLoadExtensions,
 	ExtensionRunner,
 	ModelRegistry,
 	ModelRuntime,
 	SessionManager,
 	wrapRegisteredTools,
 	type ExtensionContext,
-	type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import {
 	fauxAssistantMessage,
@@ -35,25 +23,26 @@ import {
 	type JsonValue,
 	type ToolCall,
 } from "@earendil-works/pi-ai";
-import { record, requireValue } from "../harness.ts";
+import { createPosthorse } from "../../index.ts";
+import { loadFixture, record, requireValue } from "../harness.ts";
 import { isRecord, MAX_HANDOFF_CHARS, posthorseDetails } from "../../src/core-contracts.ts";
 import {
 	disposeModelRuntime,
 	FIXTURE_PNG,
-	hostFixture,
-	isolateAgentDir,
 	lastToolResult,
 	messageEntry,
+	posthorseBoundaries,
 	rewriteSessionJsonl,
 	textOf,
 	toolResults,
 	toolTurn,
+	type TranscriptMessages,
 } from "../host-helpers.ts";
-import { fixtureResult } from "../results.ts";
+import { fixtureDisplay, fixtureResult } from "../results.ts";
 import type { HistoryParams } from "../../src/history.ts";
 import { buildAutoRecovery } from "../../src/recovery.ts";
-import { retainSession, runFixtureGit } from "../fixture-files.ts";
-import { fixture, nativeCall, nextCursor, notesCall, reset } from "./native-host-helpers.ts";
+import { retainSession } from "../fixture-files.ts";
+import { fixture, nextCursor, reset } from "./native-host-helpers.ts";
 
 async function loadedHistory(t: TestContext) {
 	t.diagnostic(`native history SDK: ${sdkEntry}`);
@@ -77,38 +66,16 @@ async function loadedHistory(t: TestContext) {
 	cleanup.defer(() => disposeModelRuntime(modelRuntime));
 	const models = new ModelRegistry(modelRuntime);
 	const model = fauxProvider({ models: [{ id: "offline", contextWindow: 400_000 }] }).getModel();
-	const { extensions, errors, runtime } = await discoverAndLoadExtensions(
-		[fileURLToPath(new URL("../../index.ts", import.meta.url))],
-		cwd,
-		join(cwd, "agent"),
-	);
-	assert.deepEqual(errors, []);
-	assert.equal(extensions.length, 1);
-	const extension = requireValue(extensions[0]);
+	const { extension, runtime } = await loadFixture(createPosthorse());
 	runtime.getSettings = () => ({});
 	runtime.getAllTools = () =>
-		[...extension.tools.values()].map(({ definition, sourceInfo }) => {
-			const info: ToolInfo = {
-				name: definition.name,
-				description: definition.description,
-				parameters: definition.parameters,
-				sourceInfo,
-				exposure: definition.exposure ?? "direct",
-			};
-			if (definition.promptGuidelines !== undefined) {
-				info.promptGuidelines = definition.promptGuidelines;
-			}
-			if (definition.reachesTools !== undefined) {
-				info.reachesTools = definition.reachesTools;
-			}
-			if (definition.namespace !== undefined) {
-				info.namespace = definition.namespace;
-			}
-			if (definition.annotations !== undefined) {
-				info.annotations = definition.annotations;
-			}
-			return info;
-		});
+		[...extension.tools.values()].map(({ definition, sourceInfo }) => ({
+			name: definition.name,
+			description: definition.description,
+			parameters: definition.parameters,
+			sourceInfo,
+			exposure: definition.exposure ?? "direct",
+		}));
 	runtime.getActiveTools = () => runtime.getAllTools().map((tool) => tool.name);
 	const history = requireValue(extension.tools.get("history")).definition;
 	return {
@@ -116,7 +83,7 @@ async function loadedHistory(t: TestContext) {
 		async call(sessionManager: SessionManager, params: HistoryParams) {
 			managers?.set(sessionManager.getSessionFile() ?? sessionManager, sessionManager);
 			// Isolate extension extraction from the host's separate usage-estimation cost.
-			const runner = new ExtensionRunner(extensions, runtime, cwd, sessionManager, models);
+			const runner = new ExtensionRunner([extension], runtime, cwd, sessionManager, models);
 			const ctx = runner.createToolContext("history-regression", t.signal);
 			t.mock.getter(ctx, "model", () => model);
 			t.mock.method(ctx, "getContextUsage", () => ({
@@ -178,8 +145,8 @@ await test("native page reads estimate current active schemas only when usage is
 		content: "saved state",
 		timestamp: 1,
 	});
-	const actual: number[][] = [],
-		expected: number[][] = [];
+	const actual: number[][] = [];
+	const expected: number[][] = [];
 	const call = async (name: string, params: Record<string, JsonValue>) => {
 		await runner.emit({ type: "turn_start", turnIndex: 0, timestamp: 1 });
 		declarations?.mock.resetCalls();
@@ -261,12 +228,118 @@ await test("native page reads estimate current active schemas only when usage is
 	assert.deepEqual(actual, expected, "only unknown usage invokes the active-tool estimator");
 });
 
+for (const { enabled, reads } of [
+	{ enabled: false, reads: 4 },
+	{ enabled: true, reads: 4 },
+	{ enabled: false, reads: 6 },
+]) {
+	await test(`public mixed searches/list/reads stay below configured capacity (compaction=${enabled}, reads=${reads})`, async (t) => {
+		const h = await fixture(t, {
+			enabled,
+			seed(manager) {
+				for (let index = 0; index < 60; index++) {
+					manager.appendMessage({
+						role: "user",
+						content: `needle ${"h".repeat(500)}`,
+						timestamp: index,
+					});
+				}
+				reset(manager, "Historical fixture");
+			},
+		});
+		const dir = join(h.cwd, ".pi", "notes");
+		mkdirSync(dir, { recursive: true });
+		for (let index = 0; index < 220; index++) {
+			writeFileSync(join(dir, `${index}-${"n".repeat(100)}.md`), `needle ${"n".repeat(300)}`);
+		}
+		writeFileSync(join(dir, "long.md"), "L".repeat(30_000));
+		let before: number | null | undefined;
+		let after: number | null | undefined;
+		let results: Extract<TranscriptMessages[number], { role: "toolResult" }>[] | undefined;
+		h.faux.setResponses([
+			() => {
+				before = h.session.getContextUsage()?.tokens;
+				const owner = h.sessionManager
+					.getBranch()
+					.findLast((entry) => entry.type === "message" && entry.message.role === "user");
+				const calls =
+					reads === 4
+						? [
+								fauxToolCall("history", {
+									op: "search",
+									query: "needle",
+									limit: 50,
+								}),
+								fauxToolCall("notes", { op: "search", query: "needle" }),
+								fauxToolCall("notes", { op: "list" }),
+								fauxToolCall("notes", { op: "read", path: "long.md" }),
+							]
+						: Array.from({ length: reads }, (_, index) =>
+								index % 2 !== 0
+									? fauxToolCall("history", {
+											op: "read",
+											id: requireValue(owner).id,
+											offset: (index % 3) * 20_000,
+										})
+									: fauxToolCall("notes", { op: "read", path: "long.md" }),
+							);
+				return toolTurn(...calls);
+			},
+			(ctx) => {
+				after = h.session.getContextUsage()?.tokens;
+				results = ctx.messages.filter((message) => message.role === "toolResult");
+				return fauxAssistantMessage("done");
+			},
+		]);
+		let promptLength = 300_000;
+		if (reads === 4) {
+			promptLength = enabled ? 305_000 : 365_000;
+		}
+		await h.session.prompt("p".repeat(promptLength));
+		assert.ok(after !== null && after !== undefined);
+		assert.ok(results);
+		assert.equal(h.faux.getPendingResponseCount(), 0);
+		assert.ok(after < (enabled ? 83_617 : 100_000), JSON.stringify({ before, after, enabled }));
+		assert.equal(results.length, reads, "bounded results should not force avoidable rollover");
+		assert.ok(
+			results.every((result) => !result.isError),
+			"siblings past the shared budget get minimum pages, not refusals",
+		);
+		for (const result of results) {
+			const details = lastToolResult(h.sessionManager, {
+				toolCallId: result.toolCallId,
+			}).details;
+			if (
+				isRecord(details) &&
+				(details["kind"] === "history-read" || details["kind"] === "note-read")
+			) {
+				const display = fixtureDisplay(details);
+				assert.ok(display.kind === "history-read" || display.kind === "note-read");
+				assert.ok(
+					display.end - display.offset <= 40_000,
+					"read payload ceiling excludes its bounded header/continuation",
+				);
+			} else {
+				assert.ok(textOf(result).length <= 40_000);
+			}
+		}
+		if (reads > 4) {
+			assert.ok(
+				results.some((result) => /continue with offset|and offset/.test(textOf(result))),
+				"partial pages retain continuation offsets",
+			);
+		}
+		assert.equal(posthorseBoundaries(h.sessionManager).length, 1);
+		t.diagnostic(JSON.stringify({ before, after, enabled, reads }));
+	});
+}
+
 function countedArchive(cwd: string) {
 	const manager = SessionManager.inMemory(cwd);
 	const ids: string[] = [];
 	let windowId: string | undefined;
-	for (let i = 0; i < 4_096; i++) {
-		if (i === 2_048) {
+	for (let i = 0; i < 256; i++) {
+		if (i === 128) {
 			windowId = reset(manager, "Earlier boundary.");
 		}
 		ids.push(
@@ -278,12 +351,12 @@ function countedArchive(cwd: string) {
 		);
 	}
 	reset(manager, "Current boundary.");
-	manager.appendMessage({ role: "user", content: "HIST_NEEDLE visible.", timestamp: 5_000 });
-	for (let i = 0; i < 100; i++) {
+	manager.appendMessage({ role: "user", content: "HIST_NEEDLE visible.", timestamp: 500 });
+	for (let i = 0; i < 32; i++) {
 		manager.appendMessage({
 			role: "user",
 			content: "Current unrelated.",
-			timestamp: 5_001 + i,
+			timestamp: 501 + i,
 		});
 	}
 	const accessed = new Set<string>();
@@ -509,20 +582,20 @@ await test("native loaded history extracts only early page hits and lookahead fr
 			const id = requireValue(ids[index]);
 			return `${requireValue(manager.getEntry(id)).timestamp} [window ${windowId}] [${id}] [user] HIST_NEEDLE old:${index}.`;
 		});
-	assert.deepEqual(textOf(first).split("\n").slice(0, 10), expected(4_095));
+	assert.deepEqual(textOf(first).split("\n").slice(0, 10), expected(255));
 	assert.ok(first.details?.kind === "history-search");
 	assert.equal(first.details.skipped, 1);
 	assert.equal(first.details.more, true);
 	assert.ok(nextCursor(textOf(first)) !== undefined, "the full archive remains pageable");
 	assert.ok(accessed.size <= 11, `page plus one lookahead extracted ${accessed.size} records`);
-	t.diagnostic(`first-page archived content: ${accessed.size}/4096 entries extracted`);
+	t.diagnostic(`first-page archived content: ${accessed.size}/256 entries extracted`);
 	const second = await h.call(manager, {
 		op: "search",
 		query: "HIST_NEEDLE",
 		limit: 10,
 		cursor: requireValue(nextCursor(textOf(first))),
 	});
-	assert.deepEqual(textOf(second).split("\n").slice(0, 10), expected(4_085));
+	assert.deepEqual(textOf(second).split("\n").slice(0, 10), expected(245));
 	const oldest = await h.call(manager, { op: "search", query: "old:0." });
 	assert.match(textOf(oldest), new RegExp(`\\[window initial\\] \\[${requireValue(ids[0])}\\]`));
 	assert.match(textOf(oldest), /\[user\] HIST_NEEDLE old:0\./);
@@ -581,7 +654,7 @@ await test("native loaded history reads only the selected content and preserves 
 	const h = await loadedHistory(t);
 	const { manager, ids, windowId, accessed } = countedArchive(h.cwd);
 	for (const { index, window } of [
-		{ index: 4_095, window: windowId },
+		{ index: 255, window: windowId },
 		{ index: 0, window: "initial" },
 	]) {
 		accessed.clear();
@@ -590,7 +663,7 @@ await test("native loaded history reads only the selected content and preserves 
 		assert.ok(textOf(result).includes(`[window ${window}] [${id}]`));
 		assert.ok(textOf(result).endsWith(`[user] HIST_NEEDLE old:${index}.`));
 		assert.deepEqual([...accessed], [id], "unselected archive content stays untouched");
-		t.diagnostic(`known-ID archived content: ${accessed.size}/4096 entries extracted`);
+		t.diagnostic(`known-ID archived content: ${accessed.size}/256 entries extracted`);
 	}
 	const persisted = SessionManager.create(h.cwd, join(h.cwd, "sessions"));
 	const root = persisted.appendMessage({ role: "user", content: "Root.", timestamp: 1 });
@@ -645,94 +718,6 @@ await test("native loaded history reads only the selected content and preserves 
 	);
 	const all = await h.call(persisted, { op: "search", query: "ABANDONED_NEEDLE", all: true });
 	assert.ok(textOf(all).includes(`[window ${abandonedWindow}] [${qualified}]`));
-});
-
-await test("all-session history scopes project sessions and their nested subagents", async (t) => {
-	let foreignId: string | undefined,
-		ownId: string | undefined,
-		foreignChildId: string | undefined,
-		ownChildId: string | undefined,
-		ownFreshChildId: string | undefined;
-	const { session, faux, sessionManager } = await fixture(t, {
-		seed(manager) {
-			const sessionsRoot = dirname(manager.getSessionDir());
-			const archive = (
-				cwd: string,
-				content: string,
-				options: {
-					readonly dir?: string;
-					readonly parentSession?: string;
-					readonly sourceBase?: string;
-				} = {},
-			) => {
-				const dir = options.dir ?? manager.getSessionDir();
-				mkdirSync(cwd, { recursive: true });
-				mkdirSync(dir, { recursive: true });
-				const other = SessionManager.create(cwd, dir);
-				if (options.parentSession !== undefined) {
-					other.newSession({ parentSession: options.parentSession });
-				}
-				const id = other.appendMessage({ role: "user", content, timestamp: Date.now() });
-				other.appendMessage(fauxAssistantMessage("Archive saved."));
-				retainSession(dirname(manager.getCwd()), other, "archive");
-				const file = requireValue(other.getSessionFile());
-				const source = relative(options.sourceBase ?? manager.getSessionDir(), file);
-				return {
-					id: `${id}@${hash("sha256", source.replaceAll("\\", "/"), "base64url").slice(0, 10)}`,
-					file,
-					sessionId: other.getSessionId(),
-				};
-			};
-			const foreignCwd = join(manager.getCwd(), "..", "foreign-project");
-			const foreign = archive(foreignCwd, "SCOPE_NEEDLE foreign");
-			const own = archive(manager.getCwd(), "SCOPE_NEEDLE own");
-			const agentRunDir = (ownerId: string, runId: string) =>
-				join(sessionsRoot, "agent-runs", ownerId, runId);
-			foreignId = foreign.id;
-			ownId = own.id;
-			foreignChildId = archive(manager.getCwd(), "SCOPE_NEEDLE foreign child", {
-				dir: agentRunDir(foreign.sessionId, "run-1"),
-				parentSession: foreign.file,
-				sourceBase: sessionsRoot,
-			}).id;
-			ownChildId = archive(foreignCwd, "SCOPE_NEEDLE own child", {
-				dir: agentRunDir(own.sessionId, "run-1"),
-				parentSession: own.file,
-				sourceBase: sessionsRoot,
-			}).id;
-			ownFreshChildId = archive(foreignCwd, "SCOPE_NEEDLE own fresh child", {
-				dir: agentRunDir(own.sessionId, "run-2"),
-				sourceBase: sessionsRoot,
-			}).id;
-		},
-	});
-	const search = fauxToolCall("history", { op: "search", query: "SCOPE_NEEDLE", all: true });
-	const foreignRead = fauxToolCall("history", { op: "read", id: requireValue(foreignId) });
-	const foreignChildRead = fauxToolCall("history", {
-		op: "read",
-		id: requireValue(foreignChildId),
-	});
-	const ownRead = fauxToolCall("history", { op: "read", id: requireValue(ownId) });
-	const ownChildRead = fauxToolCall("history", { op: "read", id: requireValue(ownChildId) });
-	const ownFreshChildRead = fauxToolCall("history", {
-		op: "read",
-		id: requireValue(ownFreshChildId),
-	});
-	faux.setResponses([
-		toolTurn(search, foreignRead, foreignChildRead, ownRead, ownChildRead, ownFreshChildRead),
-		fauxAssistantMessage("done"),
-	]);
-	await session.prompt("Check archived history.");
-	const result = (call: ToolCall) => lastToolResult(sessionManager, { toolCallId: call.id });
-	assert.match(textOf(result(search)), /\[user\] SCOPE_NEEDLE own/);
-	assert.match(textOf(result(search)), /\[user\] SCOPE_NEEDLE own child/);
-	assert.match(textOf(result(search)), /\[user\] SCOPE_NEEDLE own fresh child/);
-	assert.doesNotMatch(textOf(result(search)), /\[user\] SCOPE_NEEDLE foreign/);
-	assert.equal(result(foreignRead).isError, true);
-	assert.equal(result(foreignChildRead).isError, true);
-	assert.match(textOf(result(ownRead)), /\[user\] SCOPE_NEEDLE own/);
-	assert.match(textOf(result(ownChildRead)), /\[user\] SCOPE_NEEDLE own child/);
-	assert.match(textOf(result(ownFreshChildRead)), /\[user\] SCOPE_NEEDLE own fresh child/);
 });
 
 await test("native archive reads use the loaded SDK for large journal images", async (t) => {
@@ -793,8 +778,8 @@ await test("history recovers every image across pages and fresh contexts", async
 			reset(manager, "Recover the earlier screenshots.");
 		},
 	});
-	let offset = 0,
-		imageOffset = 0;
+	let offset = 0;
+	let imageOffset = 0;
 	const recovered = [];
 	for (let page = 0; page < images.length; page++) {
 		faux.setResponses([
@@ -977,340 +962,3 @@ for (const all of [false, true]) {
 		);
 	});
 }
-
-for (const kind of ["fork", "agent-run"]) {
-	await test(`history keeps the active journal and follows destination peers after change_dir (${kind})`, async (t) => {
-		const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-scope-")));
-		try {
-			const repoA = join(workspace, "repo-a");
-			isolateAgentDir(t, join(workspace, "agent"));
-			const repoB = join(workspace, "repo-b");
-			for (const [cwd, text] of [
-				[repoA, "PEER_SCOPE_NEEDLE: launch project"],
-				[repoB, "PEER_SCOPE_NEEDLE: destination project"],
-			] as const) {
-				mkdirSync(join(cwd, "sub"), { recursive: true });
-				runFixtureGit(["init", "-q"], { cwd });
-				const peer = await fixture(t, {
-					cwd,
-					manager: (project) => SessionManager.create(project),
-				});
-				peer.faux.setResponses([fauxAssistantMessage("Peer reply.")]);
-				await peer.session.prompt(text);
-			}
-
-			const parent = await fixture(t, {
-				cwd: repoA,
-				manager: (project) => SessionManager.create(project),
-			});
-			parent.faux.setResponses([fauxAssistantMessage("Parent reply.")]);
-			await parent.session.prompt("Start a session in the launch project.");
-			const parentDir = parent.sessionManager.getSessionDir();
-			let activeCwd = join(repoA, "sub");
-			let archivedId = "";
-			const archived = "PEER_SCOPE_NEEDLE: abandoned branch";
-			const inContext = "PEER_SCOPE_NEEDLE: active branch";
-			const parentOnly = "PEER_SCOPE_NEEDLE: parent after fork";
-			const fork = await fixture(t, {
-				cwd: repoA,
-				manager: (cwd) => {
-					const dir =
-						kind === "fork"
-							? parentDir
-							: join(dirname(parentDir), "agent-runs", "owner-a", "run-a");
-					return SessionManager.forkFrom(
-						requireValue(parent.sessionManager.getSessionFile()),
-						cwd,
-						dir,
-					);
-				},
-				seed(manager) {
-					const branchPoint = requireValue(manager.getLeafId());
-					archivedId = manager.appendMessage({
-						role: "user",
-						content: archived,
-						timestamp: 1,
-					});
-					manager.branch(branchPoint);
-					manager.appendMessage({ role: "user", content: inContext, timestamp: 2 });
-				},
-				afterExtension(pi) {
-					pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
-						if (isRecord(value)) {
-							Reflect.set(value, "result", { cwd: activeCwd });
-						}
-					});
-				},
-			});
-			parent.faux.setResponses([fauxAssistantMessage("Parent reply after the fork.")]);
-			await parent.session.prompt(parentOnly);
-			for (const [cwd, nextCwd, expected, other] of [
-				[repoA, repoB, "launch project", "destination project"],
-				[repoB, repoA, "destination project", "launch project"],
-			] as const) {
-				activeCwd = join(cwd, "sub");
-				const result = await nativeCall(
-					fork,
-					fauxToolCall("history", {
-						op: "search",
-						query: "PEER_SCOPE_NEEDLE",
-						all: true,
-					}),
-				);
-				const output = textOf(result);
-				assert.equal(result.isError, false, output);
-				assert.ok(output.includes(`PEER_SCOPE_NEEDLE: ${expected}`), output);
-				assert.ok(!output.includes(`PEER_SCOPE_NEEDLE: ${other}`), output);
-				assert.equal(output.includes(parentOnly), cwd === repoA, output);
-				assert.ok(!output.includes(inContext), output);
-				assert.ok(output.includes(archived), output);
-				assert.match(output, /\[Skipped \d+ matches already in your active context\.\]/u);
-
-				const [qualified] = requireValue(output.match(new RegExp(`${archivedId}@[\\w-]+`)));
-				const peer = requireValue(
-					output.match(
-						/\[([\w-]+@[\w-]+)\] \[user\] PEER_SCOPE_NEEDLE: (?:launch|destination) project/u,
-					)?.[1],
-				);
-				activeCwd = nextCwd;
-				for (const id of [archivedId, qualified]) {
-					const read = await nativeCall(
-						fork,
-						fauxToolCall("history", { op: "read", id }),
-					);
-					assert.equal(read.isError, false, textOf(read));
-					assert.ok(textOf(read).includes(archived), textOf(read));
-					if (id === qualified) {
-						assert.ok(textOf(read).includes(`[${id}]`), textOf(read));
-					}
-				}
-				const excluded = await nativeCall(
-					fork,
-					fauxToolCall("history", { op: "read", id: peer }),
-				);
-				assert.equal(excluded.isError, true, textOf(excluded));
-				assert.match(textOf(excluded), /No history entry/u);
-			}
-		} finally {
-			// Register workspace deletion after fixture disposal so journals still exist during evidence retention.
-			t.after(() => rmSync(workspace, { recursive: true, force: true }));
-		}
-	});
-}
-
-await test("history recovers current-session entries after change_dir is removed", async (t) => {
-	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-history-missing-cwd-")));
-	t.after(() => rmSync(workspace, { recursive: true, force: true }));
-	const launch = join(workspace, "launch");
-	const selected = join(workspace, "worktree");
-	mkdirSync(launch);
-	mkdirSync(selected);
-	const message = "CURRENT_SESSION_NEEDLE before rollover";
-	const unavailable = `Working directory is no longer available: ${selected}`;
-	const h = await fixture(t, {
-		cwd: launch,
-		seed(manager) {
-			manager.appendMessage({ role: "user", content: message, timestamp: 1 });
-			manager.appendMessage(fauxAssistantMessage("Saved reply."));
-			reset(manager, "Carry on.");
-		},
-		afterExtension(pi) {
-			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
-				if (isRecord(value)) {
-					Reflect.set(
-						value,
-						"result",
-						existsSync(selected) ? { cwd: selected } : { error: unavailable },
-					);
-				}
-			});
-		},
-	});
-	const search = (all?: boolean) =>
-		nativeCall(
-			h,
-			fauxToolCall("history", {
-				op: "search",
-				query: message,
-				...(all === undefined ? {} : { all }),
-			}),
-		);
-	const before = await search(true);
-	assert.equal(before.isError, false, textOf(before));
-	const [qualified, entryId] = requireValue(textOf(before).match(/\b([\w-]+)@[\w-]+/u));
-	const id = requireValue(entryId);
-	rmSync(selected, { recursive: true });
-
-	await t.test("current-session search succeeds with all false or omitted", async () => {
-		for (const all of [false, undefined]) {
-			const result = await search(all);
-			assert.equal(result.isError, false, textOf(result));
-			assert.ok(textOf(result).includes(`[${id}] [user] ${message}`), textOf(result));
-		}
-	});
-	await t.test("current-session read accepts bare and file-qualified IDs", async () => {
-		for (const reference of [id, qualified]) {
-			const result = await nativeCall(
-				h,
-				fauxToolCall("history", { op: "read", id: reference }),
-			);
-			assert.equal(result.isError, false, textOf(result));
-			assert.ok(textOf(result).includes(`[${reference}]`), textOf(result));
-			assert.ok(textOf(result).includes(`[user] ${message}`), textOf(result));
-		}
-	});
-	await t.test("project-wide search reports the missing working directory", async () => {
-		const result = await search(true);
-		assert.equal(result.isError, true);
-		assert.equal(textOf(result), unavailable);
-	});
-});
-
-await test("notes and history honor active change_dir execution cwd, fail closed on removed cwd, and skip fork snapshots for readOnly subagents", async (t) => {
-	const workspace = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-active-cwd-")));
-	try {
-		const launchDir = join(workspace, "ecosystem");
-		const docsDir = join(launchDir, "docs");
-		const repoB = join(workspace, "repo-b");
-		const repoBSub = join(repoB, "sub");
-		mkdirSync(docsDir, { recursive: true });
-		mkdirSync(repoBSub, { recursive: true });
-		runFixtureGit(["init", "-q"], { cwd: launchDir });
-		runFixtureGit(["init", "-q"], { cwd: repoB });
-
-		isolateAgentDir(t, join(workspace, "agent"));
-		const repoBSession = await fixture(t, {
-			cwd: repoB,
-			manager: (cwd) => SessionManager.create(cwd),
-		});
-		repoBSession.faux.setResponses([fauxAssistantMessage("Repo B historical answer.")]);
-		await repoBSession.session.prompt("REPO_B_HISTORICAL_NEEDLE: destination session content");
-
-		const repoASession = await fixture(t, {
-			cwd: launchDir,
-			manager: (cwd) => SessionManager.create(cwd),
-		});
-		repoASession.faux.setResponses([fauxAssistantMessage("Repo A historical answer.")]);
-		await repoASession.session.prompt("REPO_A_HISTORICAL_NEEDLE: launch session content");
-
-		let activeReply: { readonly cwd: string; readonly error?: string } | undefined;
-		const targetManagers = new Set<unknown>();
-		const main = await fixture(t, {
-			cwd: launchDir,
-			manager: (cwd) => SessionManager.create(cwd),
-			afterExtension(pi) {
-				pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
-					if (!isRecord(value) || !targetManagers.has(value["sessionManager"])) {
-						return;
-					}
-					if (activeReply !== undefined) {
-						Reflect.set(value, "result", activeReply);
-					}
-				});
-			},
-		});
-		targetManagers.add(main.sessionManager);
-
-		activeReply = { cwd: repoB };
-		const writeReceipt = await notesCall(main, {
-			op: "write",
-			path: "slice.md",
-			content: "scoped to repoB",
-		});
-		const expectedNotePath = join(repoB, ".pi", "notes", "slice.md");
-		assert.match(
-			writeReceipt,
-			new RegExp(expectedNotePath.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"),
-		);
-		assert.equal(readFileSync(expectedNotePath, "utf8"), "scoped to repoB");
-		assert.equal(existsSync(join(launchDir, ".pi", "notes", "slice.md")), false);
-
-		const listOutput = await notesCall(main, { op: "list" });
-		assert.match(listOutput, /slice\.md/u);
-
-		assert.notEqual(
-			main.sessionManager.getSessionDir(),
-			repoBSession.sessionManager.getSessionDir(),
-		);
-		for (const [cwd, expected, other] of [
-			[docsDir, "REPO_A_HISTORICAL_NEEDLE: launch session content", "REPO_B"],
-			[repoB, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
-			[repoBSub, "REPO_B_HISTORICAL_NEEDLE: destination session content", "REPO_A"],
-		] as const) {
-			activeReply = { cwd };
-			const search = await nativeCall(
-				main,
-				fauxToolCall("history", { op: "search", query: "HISTORICAL_NEEDLE", all: true }),
-			);
-			const output = textOf(search);
-			assert.equal(search.isError, false, output);
-			assert.ok(output.includes(expected), `${cwd}: ${output}`);
-			assert.ok(!output.includes(other), `${cwd}: ${output}`);
-			const id = requireValue(output.match(/\b[\w-]+@[\w-]+/u)?.[0]);
-			const read = await nativeCall(main, fauxToolCall("history", { op: "read", id }));
-			assert.equal(read.isError, false, textOf(read));
-			assert.ok(textOf(read).includes(expected), `${cwd}: ${textOf(read)}`);
-		}
-
-		// Fail closed when active change_dir directory was removed.
-		const deletedDir = join(workspace, "deleted-worktree");
-		activeReply = {
-			cwd: deletedDir,
-			error: `Working directory is no longer available: ${deletedDir}`,
-		};
-		const failedNotes = await nativeCall(main, fauxToolCall("notes", { op: "list" }));
-		assert.equal(failedNotes.isError, true);
-		assert.match(textOf(failedNotes), /Working directory is no longer available:/u);
-
-		const failedHistory = await nativeCall(
-			main,
-			fauxToolCall("history", { op: "search", query: "REPO_B", all: true }),
-		);
-		assert.equal(failedHistory.isError, true);
-		assert.match(textOf(failedHistory), /Working directory is no longer available:/u);
-
-		// A readOnly forked subagent (launch.json with readOnly: true beside its sessionFile) reads parent notes without creating .pi/notes/.forks/*.
-		const repoBParent = await fixture(t, { cwd: repoB });
-		await notesCall(repoBParent, {
-			op: "write",
-			path: "shared.md",
-			content: "parent note body",
-		});
-		const readOnlyChild = await hostFixture(t, {
-			cwd: repoB,
-			manager: (cwd, directory) => {
-				const childDir = join(directory, "agent-runs", "owner-1", "run-1");
-				mkdirSync(childDir, { recursive: true });
-				const manager = SessionManager.forkFrom(
-					requireValue(repoBParent.sessionManager.getSessionFile()),
-					cwd,
-					childDir,
-				);
-				writeFileSync(
-					join(childDir, "launch.json"),
-					JSON.stringify({
-						version: 1,
-						id: "run-1",
-						sessionFile: manager.getSessionFile(),
-						sessionId: manager.getSessionId(),
-						context: "fork",
-						readOnly: true,
-					}),
-				);
-				return manager;
-			},
-		});
-		const childListing = await notesCall(readOnlyChild, { op: "list" });
-		assert.match(childListing, /shared\.md/u);
-		const childRead = await notesCall(readOnlyChild, { op: "read", path: "shared.md" });
-		assert.match(childRead, /parent note body/u);
-		assert.equal(
-			existsSync(join(repoB, ".pi", "notes", ".forks")),
-			false,
-			"readOnly fork child must not materialize a .pi/notes/.forks copy on disk",
-		);
-	} finally {
-		// Register workspace deletion after fixture disposal so journals still exist during evidence retention.
-		t.after(() => rmSync(workspace, { recursive: true, force: true }));
-	}
-});

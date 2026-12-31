@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { TestContext } from "node:test";
+import type { ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	fauxAssistantMessage,
 	fauxToolCall,
@@ -26,10 +28,77 @@ process.prependOnceListener("exit", () => environment.dispose());
 
 export const fixture: typeof hostFixture = hostFixture;
 
+export type ExecutionCwdReply = {
+	readonly cwd?: string;
+	readonly error?: string;
+};
+
+/**
+ * Runs a test body with an isolated temp root whose cleanup is registered after the body returns,
+ * so FIFO `t.after` hooks dispose SDK fixtures and retain evidence before removing the directory.
+ */
+export async function withTempDir<T>(
+	t: TestContext,
+	prefix: string,
+	run: (root: string) => Promise<T>,
+): Promise<T> {
+	const dir = mkdtempDisposableSync(join(tmpdir(), prefix));
+	try {
+		return await run(realpathSync(dir.path));
+	} finally {
+		t.after(() => dir.remove());
+	}
+}
+
+export function stubExecutionCwd(
+	pi: Pick<ExtensionAPI, "events">,
+	resolve: (query: Record<string, unknown>) => ExecutionCwdReply | undefined,
+): void {
+	pi.events.on("pi-change-working-dir:resolve-execution-cwd", (value) => {
+		if (!isRecord(value)) {
+			return;
+		}
+		const reply = resolve(value);
+		if (reply !== undefined) {
+			Reflect.set(value, "result", reply);
+		}
+	});
+}
+
+export function registerPadTool(
+	pi: ExtensionAPI,
+	text: string = "pad ".repeat(2_000),
+	options: { readonly steerProgress?: boolean } = {},
+): void {
+	pi.registerTool({
+		name: "pad",
+		label: "pad",
+		description: "Small local result",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			if (options.steerProgress === true) {
+				pi.sendMessage(
+					{ customType: "progress", content: "progress", display: false },
+					{ deliverAs: "steer" },
+				);
+			}
+			return { content: [{ type: "text", text }], details: {} };
+		},
+	});
+}
+
 export function nextCursor(text: string): string | undefined {
 	return text.match(
 		/\[More results; continue with cursor "([^"]+)" and the same query\/scope\.\]$/,
 	)?.[1];
+}
+
+export function noteFilePath(output: string): string {
+	return requireValue(/^File: ([^\n]+)/u.exec(output)?.[1], "note file path");
+}
+
+export function noteDirPath(listing: string): string {
+	return requireValue(/^Notes directory: ([^\n]+)/u.exec(listing)?.[1], "notes directory");
 }
 
 export function reset(manager: SessionManager, handoff: string): string {

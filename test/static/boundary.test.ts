@@ -14,94 +14,46 @@ import {
 } from "../../src/boundary.ts";
 
 const automaticSummary = `${AUTO_HANDOFF_PREFIX}\nRecovered inputs.`;
-const block = { providerSummary: { block: { text: "one line" } } };
 
-await test("a native compaction is not a Posthorse window but starts a guidance epoch", () => {
-	const plain = classifyBoundary({ type: "compaction", id: "c1", summary: "Native summary" });
-	assert.deepEqual(plain, {
-		kind: "native",
-		window: false,
-		chainsAncestry: false,
-		freshGuidance: true,
-	});
-	assert.equal(isWindow({ type: "compaction", id: "c1" }), false);
-	const blocked = classifyBoundary({
-		type: "compaction",
-		id: "c2",
-		summary: "Native summary",
-		...block,
-	});
-	assert.equal(blocked?.freshGuidance, false);
-});
-
-await test("automatic, explicit, and unrecognized Posthorse compactions stay distinct", () => {
-	const automatic = classifyBoundary({
-		type: "compaction",
-		id: "c1",
-		summary: automaticSummary,
-		details: { posthorse: 1, reason: "threshold" },
-	});
-	assert.deepEqual(automatic, {
-		kind: "automatic",
-		window: true,
-		chainsAncestry: true,
-		freshGuidance: true,
-	});
-	const unmarked = classifyBoundary({
-		type: "compaction",
-		id: "c2",
-		summary: "Handoff",
-		details: { posthorse: 1, reason: "threshold" },
-	});
-	assert.equal(unmarked?.chainsAncestry, false);
-	assert.deepEqual(
-		classifyBoundary({
+await test("persisted compactions distinguish native, automatic, manual rollover, and reset windows", () => {
+	for (const [reason, kind, window, ancestry] of [
+		[undefined, "native", false, false],
+		["threshold", "automatic", true, true],
+		["overflow", "automatic", true, true],
+		["rollover", "rollover", true, true],
+		["explicit", "explicit", true, false],
+		["schedule", "posthorse", true, false],
+	] as const) {
+		const entry = {
 			type: "compaction",
-			id: "c3",
 			summary: automaticSummary,
-			details: { posthorse: 1, reason: "explicit" },
-		}),
-		{ kind: "explicit", window: true, chainsAncestry: false, freshGuidance: true },
-	);
-	assert.deepEqual(
-		classifyBoundary({
-			type: "compaction",
-			id: "c4",
-			summary: "Future reason",
-			details: { posthorse: 1, reason: "schedule" },
-		}),
-		{ kind: "posthorse", window: true, chainsAncestry: false, freshGuidance: true },
-	);
-});
-
-await test("manual rollover chains recovery and refreshes guidance without counting as rapid automatic rollover", () => {
-	const manual = {
-		type: "compaction",
-		summary: automaticSummary,
-		details: { posthorse: 1, reason: "rollover" },
-	};
-	assert.deepEqual(classifyBoundary(manual), {
-		kind: "rollover",
-		window: true,
-		chainsAncestry: true,
-		freshGuidance: true,
-	});
-	assert.equal(chainsAncestry({ ...manual, summary: "Foreign handoff" }), false);
-	assert.equal(startsFreshGuidanceEpoch({ ...manual, ...block }), false);
-	for (const reason of ["threshold", "overflow"]) {
-		const automatic = { ...manual, details: { posthorse: 1, reason } };
-		assert.equal(rapidAutomaticRollover([automatic]), true);
-		assert.equal(rapidAutomaticRollover([automatic, manual]), false);
+			details: reason === undefined ? undefined : { posthorse: 1, reason },
+		};
+		assert.deepEqual(
+			classifyBoundary(entry),
+			{
+				kind,
+				window,
+				chainsAncestry: ancestry,
+				freshGuidance: true,
+			},
+			kind,
+		);
+		assert.equal(chainsAncestry({ ...entry, summary: "Foreign handoff" }), false);
+		assert.equal(startsFreshGuidanceEpoch({ ...entry, providerSummary: { block: {} } }), false);
 	}
-});
-
-await test("ordinary entries are not boundaries", () => {
-	const message = { type: "message", id: "m1" };
+	const message = { type: "message" };
 	assert.equal(classifyBoundary(message), undefined);
-	assert.equal(classifyBoundary(), undefined);
 	assert.equal(isWindow(message), false);
 	assert.equal(chainsAncestry(), false);
 	assert.equal(startsFreshGuidanceEpoch(message), false);
+});
+
+await test("only an object provider block carries forward the guidance epoch", () => {
+	assert.equal(hasProviderSummaryBlock({ block: { text: "summary" } }), true);
+	for (const invalid of [undefined, null, {}, { block: null }, { block: "text" }]) {
+		assert.equal(hasProviderSummaryBlock(invalid), false);
+	}
 });
 
 await test("the applied boundary is the compaction with a visible tail", () => {
@@ -151,60 +103,48 @@ await test("malformed firstKeptEntryId pointing at itself or later entries canno
 			boundary: entries[1],
 		});
 	}
-	assert.equal(hasProviderSummaryBlock({ block: { text: "ok" } }), true);
-	for (const invalid of [undefined, null, {}, { block: null }, { block: "text" }]) {
-		assert.equal(hasProviderSummaryBlock(invalid), false);
-	}
 });
 
-await test("rapidAutomaticRollover counts only completed visible assistant turns", () => {
+await test("rapid automatic rollover counts only completed visible assistant turns since the latest compaction", () => {
 	const automatic = {
 		type: "compaction",
-		id: "c1",
 		summary: automaticSummary,
 		details: { posthorse: 1, reason: "threshold" },
 	};
-	const failedTurns = (stopReason: "error" | "aborted") =>
-		Array.from({ length: 20 }, (_, index) => ({
-			type: "message",
-			id: `${stopReason}-${index}`,
-			message: { role: "assistant", stopReason },
-		}));
-	assert.equal(rapidAutomaticRollover([automatic, ...failedTurns("error")]), true);
-	assert.equal(rapidAutomaticRollover([automatic, ...failedTurns("aborted")]), true);
-
-	const excludedTurns = Array.from({ length: 20 }, (_, index) => ({
+	const completed = Array.from({ length: 20 }, (_, index) => ({
 		type: "message",
-		id: `excluded-${index}`,
-		message: { role: "assistant", stopReason: "stop", excludeFromContext: true },
-	}));
-	assert.equal(rapidAutomaticRollover([automatic, ...excludedTurns]), true);
-
-	const completedTurns = Array.from({ length: 20 }, (_, index) => ({
-		type: "message",
-		id: `a-${index}`,
+		id: `assistant-${index}`,
 		message: { role: "assistant", stopReason: "stop" },
 	}));
-	assert.equal(rapidAutomaticRollover([automatic, ...completedTurns]), false);
-
-	// Omitting one or more assistant entries via context_edit drops the visible count below 20.
-	const omissions = completedTurns.map((entry, index) => ({
-		type: "context_edit",
-		id: `omit-${index}`,
-		targetId: entry.id,
-		replacement: null,
-	}));
-	assert.equal(rapidAutomaticRollover([automatic, ...completedTurns, ...omissions]), true);
-
-	// A later context_edit replacement supersedes an earlier omission for the same target.
-	const restorations = completedTurns.map((entry, index) => ({
-		type: "context_edit",
-		id: `restore-${index}`,
-		targetId: entry.id,
-		replacement: { content: "restored" },
-	}));
+	const [first] = completed;
+	assert.ok(first);
+	for (const message of [
+		{ role: "assistant", stopReason: "error" },
+		{ role: "assistant", stopReason: "aborted" },
+		{ ...first.message, excludeFromContext: true },
+	]) {
+		assert.equal(
+			rapidAutomaticRollover([automatic, { ...first, message }, ...completed.slice(1)]),
+			true,
+		);
+	}
+	const branch = [automatic, ...completed];
+	const omit = { type: "context_edit", targetId: first.id, replacement: null };
+	assert.equal(rapidAutomaticRollover(branch), false);
+	assert.equal(rapidAutomaticRollover([...branch, omit]), true);
 	assert.equal(
-		rapidAutomaticRollover([automatic, ...completedTurns, ...omissions, ...restorations]),
+		rapidAutomaticRollover([
+			...branch,
+			omit,
+			{ ...omit, replacement: { content: "restored" } },
+		]),
+		false,
+	);
+	assert.equal(
+		rapidAutomaticRollover([
+			automatic,
+			{ ...automatic, details: { posthorse: 1, reason: "rollover" } },
+		]),
 		false,
 	);
 });

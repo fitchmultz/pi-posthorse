@@ -1,1331 +1,247 @@
-import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import fsPromises from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test, mock } from "node:test";
+import assert from "node:assert/strict";
+import { basename, dirname, join } from "node:path";
+import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { shortKey } from "../../src/message-text.ts";
-import { scopedSessionFiles } from "../../src/session-files.ts";
 import { requireValue } from "../harness.ts";
+import { archivedId, run, toolText } from "../posthorse-helpers.ts";
 import {
-	type TestContext,
-	emptyProjection,
-	setup,
-	toolText,
-	archivedId,
-	run,
-} from "../posthorse-helpers.ts";
+	archiveHistory,
+	historyJournal,
+	historyLayout,
+	historyUser,
+	projectHits,
+} from "./history-fixtures.ts";
 
-await test("all-session history discovers project agent-runs children, excludes other projects, and works from child sessions", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-agent-runs-"));
-	const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
-	process.env["PI_CODING_AGENT_DIR"] = root;
-	try {
-		const sessionsRoot = join(root, "sessions");
-		const projectCwd = join(root, "work", "proj");
-		const otherCwd = join(root, "work", "other");
-		const worktreeCwd = join(root, "worktrees", "proj", "feat");
-		const projectDirName = `--${projectCwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`;
-		const otherDirName = `--${otherCwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`;
-		const projectDir = join(sessionsRoot, projectDirName);
-		const otherDir = join(sessionsRoot, otherDirName);
-		const agentRunsDir = join(sessionsRoot, "agent-runs");
-		mkdirSync(projectDir, { recursive: true });
-		mkdirSync(otherDir, { recursive: true });
+function scopeJournal(file: string, id: string, cwd: string, parentSession?: string): string {
+	return historyJournal(
+		file,
+		{ id, cwd, ...(parentSession === undefined ? {} : { parentSession }) },
+		[historyUser(`e-${id}`, `scope needle ${id}`)],
+	);
+}
 
-		const writeSession = (
-			file: string,
-			session: {
-				readonly id: string;
-				readonly cwd: string;
-				readonly parentSession?: string;
-			},
-			entry: { readonly id: string; readonly content: string; readonly timestamp: string },
-			mtime: number,
-		) => {
-			mkdirSync(join(file, ".."), { recursive: true });
-			writeFileSync(
-				file,
-				[
-					JSON.stringify({
-						type: "session",
-						version: 3,
-						id: session.id,
-						timestamp: entry.timestamp,
-						cwd: session.cwd,
-						...(session.parentSession === undefined
-							? {}
-							: { parentSession: session.parentSession }),
-					}),
-					JSON.stringify({
-						type: "message",
-						id: entry.id,
-						parentId: null,
-						timestamp: entry.timestamp,
-						message: { role: "user", content: entry.content },
-					}),
-				].join("\n") + "\n",
-			);
-			utimesSync(file, new Date(mtime), new Date(mtime));
-		};
+function hitId(hits: string, session: string): string {
+	const line = requireValue(
+		hits.split("\n").find((candidate) => candidate.endsWith(`scope needle ${session}`)),
+		session,
+	);
+	return requireValue(/\[(e-[^\]]+@[^\]]+)\]/u.exec(line)?.[1], line);
+}
 
-		const mainAFile = join(projectDir, "2026-01-01T00-00-00-000Z_main-a.jsonl");
-		const mainBFile = join(projectDir, "2026-01-02T00-00-00-000Z_main-b.jsonl");
-		const foreignInProjectDir = join(projectDir, "2026-01-03T00-00-00-000Z_foreign-main.jsonl");
-		const otherProjectMain = join(otherDir, "2026-01-04T00-00-00-000Z_other-main.jsonl");
-		const forkedChildFile = join(
-			agentRunsDir,
-			"main-a",
-			"run-fork",
-			"2026-01-05T00-00-00-000Z_child-fork.jsonl",
-		);
-		const freshChildFile = join(
-			agentRunsDir,
-			"main-b",
-			"run-fresh",
-			"2026-01-06T00-00-00-000Z_child-fresh.jsonl",
-		);
-		const foreignChildFile = join(
-			agentRunsDir,
-			"foreign-main",
-			"run-foreign",
-			"2026-01-07T00-00-00-000Z_child-foreign.jsonl",
-		);
-		const otherProjectChildFile = join(
-			agentRunsDir,
-			"other-main",
-			"run-other",
-			"2026-01-08T00-00-00-000Z_child-other.jsonl",
-		);
-
-		writeSession(
-			mainAFile,
-			{ id: "main-a", cwd: projectCwd },
-			{ id: "e-main-a", content: "RUN_NEEDLE main a", timestamp: "2026-01-01T00:00:00Z" },
-			1_000,
-		);
-		writeSession(
-			mainBFile,
-			{ id: "main-b", cwd: projectCwd },
-			{
-				id: "e-main-b",
-				content: "RUN_NEEDLE sibling main",
-				timestamp: "2026-01-02T00:00:00Z",
-			},
-			2_000,
-		);
-		writeSession(
-			foreignInProjectDir,
-			{ id: "foreign-main", cwd: otherCwd },
-			{
-				id: "e-foreign-main",
-				content: "RUN_NEEDLE foreign main",
-				timestamp: "2026-01-03T00:00:00Z",
-			},
-			3_000,
-		);
-		writeSession(
-			otherProjectMain,
-			{ id: "other-main", cwd: otherCwd },
-			{
-				id: "e-other-main",
-				content: "RUN_NEEDLE other project",
-				timestamp: "2026-01-04T00:00:00Z",
-			},
-			4_000,
-		);
-		// Forked child running in a worktree cwd, inheriting project via native SessionHeader.parentSession.
-		writeSession(
-			forkedChildFile,
-			{ id: "child-fork", cwd: worktreeCwd, parentSession: mainAFile },
-			{
-				id: "e-child-fork",
-				content: "RUN_NEEDLE forked child",
-				timestamp: "2026-01-05T00:00:00Z",
-			},
-			5_000,
-		);
-		// Fresh pi-subagents child (no parentSession) in a worktree cwd, owned by sibling main-b.
-		writeSession(
-			freshChildFile,
-			{ id: "child-fresh", cwd: worktreeCwd },
-			{
-				id: "e-child-fresh",
-				content: "RUN_NEEDLE fresh child",
-				timestamp: "2026-01-06T00:00:00Z",
-			},
-			6_000,
-		);
-		// Foreign child whose own cwd happens to match projectCwd must stay excluded.
-		writeSession(
-			foreignChildFile,
-			{ id: "child-foreign", cwd: projectCwd, parentSession: foreignInProjectDir },
-			{
-				id: "e-child-foreign",
-				content: "RUN_NEEDLE foreign child",
-				timestamp: "2026-01-07T00:00:00Z",
-			},
-			7_000,
-		);
-		// Child belonging to a different project's main session must stay excluded.
-		writeSession(
-			otherProjectChildFile,
-			{ id: "child-other", cwd: projectCwd, parentSession: otherProjectMain },
-			{
-				id: "e-child-other",
-				content: "RUN_NEEDLE other child",
-				timestamp: "2026-01-08T00:00:00Z",
-			},
-			8_000,
-		);
-
-		const { tools, context: base } = await setup();
-		const contextFor = (options: {
-			readonly cwd: string;
-			readonly sessionDir: string;
-			readonly sessionFile: string;
-			readonly header: {
-				readonly id: string;
-				readonly cwd: string;
-				readonly parentSession?: string;
-			};
-		}): TestContext => ({
-			...base,
-			cwd: options.cwd,
-			sessionManager: {
-				...base.sessionManager,
-				getHeader: () => ({
-					type: "session",
-					version: 3,
-					timestamp: "2026-01-01T00:00:00Z",
-					...options.header,
-				}),
-				getSessionId: () => options.header.id,
-				getSessionDir: () => options.sessionDir,
-				getSessionFile: () => options.sessionFile,
-				getBranch: () => [],
-				buildSessionProjection: emptyProjection,
-			},
-		});
-
-		const mainContext = contextFor({
-			cwd: projectCwd,
-			sessionDir: projectDir,
-			sessionFile: mainAFile,
-			header: { id: "main-a", cwd: projectCwd },
-		});
-		const mainSearch = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "RUN_NEEDLE", all: true, limit: 20 },
-				mainContext,
-			),
-		);
-		const mainExpectedSibling = archivedId("e-main-b", "2026-01-02T00-00-00-000Z_main-b.jsonl");
-		const expectedForkChild = archivedId(
-			"e-child-fork",
-			"agent-runs/main-a/run-fork/2026-01-05T00-00-00-000Z_child-fork.jsonl",
-		);
-		const expectedFreshChild = archivedId(
-			"e-child-fresh",
-			"agent-runs/main-b/run-fresh/2026-01-06T00-00-00-000Z_child-fresh.jsonl",
-		);
-		assert.ok(mainSearch.includes(`[window initial] [${mainExpectedSibling}]`), mainSearch);
-		assert.ok(
-			mainSearch.includes(`[subagent] [window initial] [${expectedForkChild}]`),
-			mainSearch,
-		);
-		assert.ok(
-			mainSearch.includes(`[subagent] [window initial] [${expectedFreshChild}]`),
-			mainSearch,
-		);
-		assert.doesNotMatch(mainSearch, /foreign (main|child)|other (project|child)/);
-
-		const readForkChild = toolText(
-			await run(tools, "history", { op: "read", id: expectedForkChild }, mainContext),
-		);
-		assert.match(readForkChild, /\[subagent\] \[window initial\].*RUN_NEEDLE forked child$/);
-		const readFreshChild = toolText(
-			await run(tools, "history", { op: "read", id: expectedFreshChild }, mainContext),
-		);
-		assert.match(readFreshChild, /\[subagent\] \[window initial\].*RUN_NEEDLE fresh child$/);
-		await assert.rejects(
-			run(
-				tools,
-				"history",
-				{
-					op: "read",
-					id: archivedId(
-						"e-child-other",
-						"agent-runs/other-main/run-other/2026-01-08T00-00-00-000Z_child-other.jsonl",
-					),
-				},
-				mainContext,
-			),
-			/No history entry/,
-		);
-		await assert.rejects(
-			run(
-				tools,
-				"history",
-				{
-					op: "read",
-					id: archivedId(
-						"e-child-foreign",
-						"agent-runs/foreign-main/run-foreign/2026-01-07T00-00-00-000Z_child-foreign.jsonl",
-					),
-				},
-				mainContext,
-			),
-			/No history entry/,
-		);
-
-		// `pi --session <file>` defaults to the worktree sessions directory even for a child journal.
-		const sessionManager = SessionManager.open(forkedChildFile);
-		assert.equal(
-			sessionManager.getSessionDir(),
-			SessionManager.create(worktreeCwd).getSessionDir(),
-		);
-		assert.notEqual(sessionManager.getSessionDir(), join(agentRunsDir, "main-a", "run-fork"));
-		assert.equal(sessionManager.getSessionFile(), forkedChildFile);
-		const forkedChildContext = { ...base, cwd: worktreeCwd, sessionManager };
-		const childSearch = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "RUN_NEEDLE", all: true, limit: 20 },
-				forkedChildContext,
-			),
-		);
-		assert.ok(childSearch.includes(`[${mainExpectedSibling}]`), childSearch);
-		assert.ok(childSearch.includes(`[${expectedFreshChild}]`), childSearch);
-		assert.doesNotMatch(childSearch, /foreign (main|child)|other (project|child)/);
-		assert.match(
-			toolText(
-				await run(
-					tools,
-					"history",
-					{ op: "read", id: mainExpectedSibling },
-					forkedChildContext,
-				),
-			),
-			/RUN_NEEDLE sibling main$/,
-		);
-
-		// A fresh child session without parentSession resolves its project dir and sibling agent runs.
-		const freshChildInProjFile = join(
-			agentRunsDir,
-			"main-b",
-			"run-fresh-proj",
-			"2026-01-06T12-00-00-000Z_child-fresh-proj.jsonl",
-		);
-		writeSession(
-			freshChildInProjFile,
-			{ id: "child-fresh-proj", cwd: projectCwd },
-			{
-				id: "e-child-fresh-proj",
-				content: "RUN_NEEDLE fresh child in proj",
-				timestamp: "2026-01-06T12:00:00Z",
-			},
-			6_500,
-		);
-		const freshChildContext = contextFor({
-			cwd: projectCwd,
-			sessionDir: join(agentRunsDir, "main-b", "run-fresh-proj"),
-			sessionFile: freshChildInProjFile,
-			header: { id: "child-fresh-proj", cwd: projectCwd },
-		});
-		const freshChildSearch = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "RUN_NEEDLE", all: true, limit: 20 },
-				freshChildContext,
-			),
-		);
-		assert.ok(freshChildSearch.includes(`[${mainExpectedSibling}]`), freshChildSearch);
-		assert.ok(freshChildSearch.includes(`[${expectedForkChild}]`), freshChildSearch);
-		assert.doesNotMatch(freshChildSearch, /foreign (main|child)|other (project|child)/);
-	} finally {
-		if (previousAgentDir === undefined) {
-			delete process.env["PI_CODING_AGENT_DIR"];
-		} else {
-			process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
-		}
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-await test("all-session history keeps run ancestry when reading a fork inside the run tree by file key", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-runtree-fork-"));
-	const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
-	process.env["PI_CODING_AGENT_DIR"] = root;
-	try {
-		const sessionsRoot = join(root, "sessions");
-		const projectCwd = join(root, "work", "proj");
-		const runCwd = join(root, "worktrees", "proj", "feat");
-		const encode = (cwd: string) =>
-			`--${cwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`;
-		const projectDir = join(sessionsRoot, encode(projectCwd));
-		const agentRunsDir = join(sessionsRoot, "agent-runs");
-		const writeSession = (
-			file: string,
-			session: {
-				readonly id: string;
-				readonly cwd: string;
-				readonly parentSession?: string;
-			},
-			entry: { readonly id: string; readonly content: string },
-			mtime: number,
-		) => {
-			mkdirSync(join(file, ".."), { recursive: true });
-			writeFileSync(
-				file,
-				[
-					JSON.stringify({
-						type: "session",
-						version: 3,
-						id: session.id,
-						timestamp: "2026-01-01T00:00:00Z",
-						cwd: session.cwd,
-						...(session.parentSession === undefined
-							? {}
-							: { parentSession: session.parentSession }),
-					}),
-					JSON.stringify({
-						type: "message",
-						id: entry.id,
-						parentId: null,
-						timestamp: "2026-01-01T00:00:00Z",
-						message: { role: "user", content: entry.content },
-					}),
-				].join("\n") + "\n",
-			);
-			utimesSync(file, new Date(mtime), new Date(mtime));
-		};
-
-		const mainAFile = join(projectDir, "2026-01-01T00-00-00-000Z_main-a.jsonl");
-		const mainBFile = join(projectDir, "2026-01-01T01-00-00-000Z_main-b.jsonl");
-		const freshRunFile = join(
-			agentRunsDir,
-			"main-a",
-			"run-fresh",
-			"2026-01-02T00-00-00-000Z_fresh-parent.jsonl",
-		);
-		const forkFile = join(
-			agentRunsDir,
-			"main-a",
-			"run-fresh",
-			"2026-01-03T00-00-00-000Z_fork-child.jsonl",
-		);
-		writeSession(
-			mainAFile,
-			{ id: "main-a", cwd: projectCwd },
-			{ id: "e-main-a", content: "RUNTREE_NEEDLE main a" },
-			1_000,
-		);
-		writeSession(
-			mainBFile,
-			{ id: "main-b", cwd: projectCwd },
-			{ id: "e-main-b", content: "RUNTREE_NEEDLE main b" },
-			1_100,
-		);
-		writeSession(
-			freshRunFile,
-			{ id: "fresh-parent", cwd: runCwd },
-			{ id: "e-fresh-parent", content: "RUNTREE_NEEDLE fresh parent" },
-			2_000,
-		);
-		writeSession(
-			forkFile,
-			{ id: "fork-child", cwd: runCwd, parentSession: freshRunFile },
-			{ id: "e-fork-child", content: "RUNTREE_NEEDLE fork child" },
-			3_000,
-		);
-
-		// A secondary project session resolves the keyed fork through full fallback discovery.
-		const forkSource = "agent-runs/main-a/run-fresh/2026-01-03T00-00-00-000Z_fork-child.jsonl";
-		const found: string[] = [];
-		for await (const item of scopedSessionFiles({
-			dir: projectDir,
-			cwd: projectCwd,
-			currentFile: mainBFile,
-			currentSessionId: "main-b",
-			fileKey: shortKey(forkSource),
-		})) {
-			found.push(item.source);
-		}
-		assert.deepEqual(found, [forkSource]);
-
-		const { tools, context: base } = await setup();
-		const mainContext: TestContext = {
-			...base,
-			cwd: projectCwd,
-			sessionManager: {
-				...base.sessionManager,
-				getHeader: () => ({
-					type: "session",
-					version: 3,
-					id: "main-a",
-					timestamp: "2026-01-01T00:00:00Z",
-					cwd: projectCwd,
-				}),
-				getSessionId: () => "main-a",
-				getSessionDir: () => projectDir,
-				getSessionFile: () => mainAFile,
-				getBranch: () => [],
-				buildSessionProjection: emptyProjection,
-			},
-		};
-		const hits = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "RUNTREE_NEEDLE", all: true, limit: 20 },
-				mainContext,
-			),
-		);
-		assert.match(hits, /RUNTREE_NEEDLE fresh parent/u);
-		assert.match(hits, /RUNTREE_NEEDLE fork child/u);
-		const forkRef = requireValue(/\[(e-fork-child@[^\]]+)\]/u.exec(hits)?.[1]);
-		assert.match(
-			toolText(await run(tools, "history", { op: "read", id: forkRef }, mainContext)),
-			/RUNTREE_NEEDLE fork child$/u,
-		);
-	} finally {
-		if (previousAgentDir === undefined) {
-			delete process.env["PI_CODING_AGENT_DIR"];
-		} else {
-			process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
-		}
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-await test("all-session history keeps run ancestry when reading a sibling journal forked from an agent run by file key", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-sibling-run-fork-"));
-	const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
-	process.env["PI_CODING_AGENT_DIR"] = root;
-	try {
-		const sessionsRoot = join(root, "sessions");
-		const projectCwd = join(root, "work", "proj");
-		const runCwd = join(root, "worktrees", "proj", "feat");
-		const encode = (cwd: string) =>
-			`--${cwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`;
-		const projectDir = join(sessionsRoot, encode(projectCwd));
-		const siblingDir = join(sessionsRoot, encode(runCwd));
-		const agentRunsDir = join(sessionsRoot, "agent-runs");
-		const writeSession = (
-			file: string,
-			session: {
-				readonly id: string;
-				readonly cwd: string;
-				readonly parentSession?: string;
-			},
-			entry: { readonly id: string; readonly content: string },
-			mtime: number,
-		) => {
-			mkdirSync(join(file, ".."), { recursive: true });
-			writeFileSync(
-				file,
-				[
-					JSON.stringify({
-						type: "session",
-						version: 3,
-						id: session.id,
-						timestamp: "2026-01-01T00:00:00Z",
-						cwd: session.cwd,
-						...(session.parentSession === undefined
-							? {}
-							: { parentSession: session.parentSession }),
-					}),
-					JSON.stringify({
-						type: "message",
-						id: entry.id,
-						parentId: null,
-						timestamp: "2026-01-01T00:00:00Z",
-						message: { role: "user", content: entry.content },
-					}),
-				].join("\n") + "\n",
-			);
-			utimesSync(file, new Date(mtime), new Date(mtime));
-		};
-
-		const mainFile = join(projectDir, "2026-01-01T00-00-00-000Z_main-a.jsonl");
-		const freshRunFile = join(
-			agentRunsDir,
-			"main-a",
-			"run-fresh",
-			"2026-01-02T00-00-00-000Z_fresh-parent.jsonl",
-		);
-		const siblingFile = join(siblingDir, "2026-01-03T00-00-00-000Z_sibling-fork.jsonl");
-		writeSession(
-			mainFile,
-			{ id: "main-a", cwd: projectCwd },
-			{ id: "e-main-a", content: "SIBLING_RUN_NEEDLE main" },
-			1_000,
-		);
-		writeSession(
-			freshRunFile,
-			{ id: "fresh-parent", cwd: runCwd },
-			{ id: "e-fresh-parent", content: "SIBLING_RUN_NEEDLE fresh parent" },
-			2_000,
-		);
-		writeSession(
-			siblingFile,
-			{ id: "sibling-fork", cwd: runCwd, parentSession: freshRunFile },
-			{ id: "e-sibling-fork", content: "SIBLING_RUN_NEEDLE sibling fork" },
-			3_000,
-		);
-
-		const { tools, context: base } = await setup();
-		const mainContext: TestContext = {
-			...base,
-			cwd: projectCwd,
-			sessionManager: {
-				...base.sessionManager,
-				getHeader: () => ({
-					type: "session",
-					version: 3,
-					id: "main-a",
-					timestamp: "2026-01-01T00:00:00Z",
-					cwd: projectCwd,
-				}),
-				getSessionId: () => "main-a",
-				getSessionDir: () => projectDir,
-				getSessionFile: () => mainFile,
-				getBranch: () => [],
-				buildSessionProjection: emptyProjection,
-			},
-		};
-		const hits = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "SIBLING_RUN_NEEDLE", all: true, limit: 20 },
-				mainContext,
-			),
-		);
-		assert.match(hits, /SIBLING_RUN_NEEDLE fresh parent/u);
-		assert.match(hits, /SIBLING_RUN_NEEDLE sibling fork/u);
-		const forkRef = requireValue(/\[(e-sibling-fork@[^\]]+)\]/u.exec(hits)?.[1]);
-		assert.match(
-			toolText(await run(tools, "history", { op: "read", id: forkRef }, mainContext)),
-			/SIBLING_RUN_NEEDLE sibling fork$/u,
-		);
-	} finally {
-		if (previousAgentDir === undefined) {
-			delete process.env["PI_CODING_AGENT_DIR"];
-		} else {
-			process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
-		}
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-await test("all-session history anchors project scope on immutable session header cwd after change_dir", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-header-cwd-"));
-	try {
-		const sessionsRoot = join(root, "sessions");
-		const projectCwd = join(root, "work", "proj");
-		const subdirCwd = join(projectCwd, "subdir");
-		const projectDir = join(sessionsRoot, "--work-proj--");
-		const agentRunsDir = join(sessionsRoot, "agent-runs");
-		mkdirSync(projectDir, { recursive: true });
-
-		const siblingFile = join(projectDir, "2026-01-01T00-00-00-000Z_main-1.jsonl");
-		const subdirFile = join(projectDir, "2026-01-02T00-00-00-000Z_subdir-session.jsonl");
-		const childFile = join(
-			agentRunsDir,
-			"main-1",
-			"run-1",
-			"2026-01-03T00-00-00-000Z_child-1.jsonl",
-		);
-		mkdirSync(join(childFile, ".."), { recursive: true });
-		writeFileSync(
-			siblingFile,
-			[
-				JSON.stringify({ type: "session", version: 3, id: "main-1", cwd: projectCwd }),
-				JSON.stringify({
-					type: "message",
-					id: "sib-1",
-					parentId: null,
-					message: { role: "user", content: "CWD_NEEDLE project sibling" },
-				}),
-			].join("\n") + "\n",
-		);
-		writeFileSync(
-			subdirFile,
-			[
-				JSON.stringify({ type: "session", version: 3, id: "subdir-1", cwd: subdirCwd }),
-				JSON.stringify({
-					type: "message",
-					id: "sub-1",
-					parentId: null,
-					message: { role: "user", content: "CWD_NEEDLE subdir session" },
-				}),
-			].join("\n") + "\n",
-		);
-		writeFileSync(
-			childFile,
-			[
-				JSON.stringify({
-					type: "session",
-					version: 3,
-					id: "child-1",
-					cwd: subdirCwd,
-					parentSession: siblingFile,
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "ch-1",
-					parentId: null,
-					message: { role: "user", content: "CWD_NEEDLE child run" },
-				}),
-			].join("\n") + "\n",
-		);
-		// Also verify dangling and cyclic parentSession headers fail safely without crashing.
-		writeFileSync(
-			join(projectDir, "2026-01-04T00-00-00-000Z_dangling.jsonl"),
-			[
-				JSON.stringify({
-					type: "session",
-					version: 3,
-					id: "dangling",
-					cwd: projectCwd,
-					parentSession: join(projectDir, "deleted-parent.jsonl"),
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "dang-1",
-					parentId: null,
-					message: { role: "user", content: "CWD_NEEDLE dangling parent" },
-				}),
-			].join("\n") + "\n",
-		);
-		const cycleA = join(projectDir, "2026-01-05T00-00-00-000Z_cycle-a.jsonl");
-		const cycleB = join(projectDir, "2026-01-06T00-00-00-000Z_cycle-b.jsonl");
-		writeFileSync(
-			cycleA,
-			[
-				JSON.stringify({
-					type: "session",
-					version: 3,
-					id: "cycle-a",
-					cwd: projectCwd,
-					parentSession: cycleB,
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "cyc-a",
-					parentId: null,
-					message: { role: "user", content: "CWD_NEEDLE cycle a" },
-				}),
-			].join("\n") + "\n",
-		);
-		writeFileSync(
-			cycleB,
-			[
-				JSON.stringify({
-					type: "session",
-					version: 3,
-					id: "cycle-b",
-					cwd: projectCwd,
-					parentSession: cycleA,
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "cyc-b",
-					parentId: null,
-					message: { role: "user", content: "CWD_NEEDLE cycle b" },
-				}),
-			].join("\n") + "\n",
-		);
-
-		const { tools, context: base } = await setup();
-		const afterChangeDir: TestContext = {
-			...base,
-			cwd: subdirCwd,
-			sessionManager: {
-				...base.sessionManager,
-				getHeader: () => ({
-					type: "session",
-					version: 3,
-					id: "current-main",
-					timestamp: "2026-01-07T00:00:00Z",
-					cwd: projectCwd,
-				}),
-				getSessionDir: () => projectDir,
-				getSessionFile: () =>
-					join(projectDir, "2026-01-07T00-00-00-000Z_current-main.jsonl"),
-				getBranch: () => [],
-				buildSessionProjection: emptyProjection,
-			},
-		};
-		const hits = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "CWD_NEEDLE", all: true, limit: 20 },
-				afterChangeDir,
-			),
-		);
-		assert.match(hits, /CWD_NEEDLE project sibling/);
-		assert.match(hits, /CWD_NEEDLE child run/);
-		assert.match(hits, /CWD_NEEDLE dangling parent/);
-		assert.doesNotMatch(hits, /CWD_NEEDLE subdir session/);
-		assert.doesNotMatch(hits, /CWD_NEEDLE cycle [ab]/);
-
-		// Without a session header, ephemeral sessions fall back to ctx.cwd.
-		const ephemeral: TestContext = {
-			...afterChangeDir,
-			sessionManager: {
-				...afterChangeDir.sessionManager,
-				getHeader: () => null,
-				getSessionFile: () => undefined,
-			},
-		};
-		const ephemeralHits = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "CWD_NEEDLE", all: true, limit: 20 },
-				ephemeral,
-			),
-		);
-		assert.match(ephemeralHits, /CWD_NEEDLE subdir session/);
-		assert.doesNotMatch(ephemeralHits, /CWD_NEEDLE project sibling/);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-await test("all-session history walks parentSession chains across canonical checkouts and worktrees without scanning unrelated transcripts", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-worktree-forks-"));
-	try {
-		const sessionsRoot = join(root, "sessions");
-		const encodeDir = (cwd: string) =>
-			join(sessionsRoot, `--${cwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`);
-		const canonicalCwd = join(root, "Users", "dev", "Projects", "AI", "pi-ecosystem", "proj");
-		const wtACwd = join(root, "Users", "dev", "Projects", "worktrees", "proj", "feat-a");
-		const wtBCwd = join(root, "Users", "dev", "Projects", "worktrees", "proj", "feat-b");
-		const otherCwd = join(root, "Users", "dev", "Projects", "AI", "pi-ecosystem", "unrelated");
-		const otherWtCwd = join(
-			root,
-			"Users",
-			"dev",
-			"Projects",
-			"worktrees",
-			"unrelated",
-			"feat-u",
-		);
-
-		const canonicalDir = encodeDir(canonicalCwd);
-		const wtADir = encodeDir(wtACwd);
-		const wtBDir = encodeDir(wtBCwd);
-		const otherDir = encodeDir(otherCwd);
-		const otherWtDir = encodeDir(otherWtCwd);
-		const agentRunsDir = join(sessionsRoot, "agent-runs");
-
-		const writeJournal = (
-			file: string,
-			header: { readonly id: string; readonly cwd: string; readonly parentSession?: string },
-			entry: { readonly id: string; readonly text: string; readonly padBytes?: number },
-			mtime: number,
-		) => {
-			mkdirSync(join(file, ".."), { recursive: true });
-			const padding = entry.padBytes === undefined ? "" : `${"x".repeat(entry.padBytes)}\n`;
-			writeFileSync(
-				file,
-				[
-					JSON.stringify({
-						type: "session",
-						version: 3,
-						timestamp: "2026-02-01T00:00:00Z",
-						...header,
-					}),
-					...(padding === ""
-						? []
-						: [
-								JSON.stringify({
-									type: "message",
-									id: `${entry.id}-pad`,
-									parentId: null,
-									message: { role: "assistant", content: padding },
-								}),
-							]),
-					JSON.stringify({
-						type: "message",
-						id: entry.id,
-						parentId: null,
-						timestamp: "2026-02-01T00:00:00Z",
-						message: { role: "user", content: entry.text },
-					}),
-				].join("\n") + "\n",
-			);
-			utimesSync(file, new Date(mtime), new Date(mtime));
-		};
-
-		const main1File = join(canonicalDir, "2026-02-01T00-00-00-000Z_main-1.jsonl");
-		const main2File = join(canonicalDir, "2026-02-02T00-00-00-000Z_main-2.jsonl");
-		const foreignInCanonical = join(
-			canonicalDir,
-			"2026-02-02T12-00-00-000Z_foreign-in-canonical.jsonl",
-		);
-		const forkAFile = join(wtADir, "2026-02-03T00-00-00-000Z_fork-wt-a.jsonl");
-		const forkBFile = join(wtBDir, "2026-02-04T00-00-00-000Z_fork-wt-b.jsonl");
-		const forkOfForeignFile = join(wtADir, "2026-02-04T12-00-00-000Z_fork-foreign.jsonl");
-		const wtAChildFile = join(
-			agentRunsDir,
-			"fork-wt-a",
-			"run-1",
-			"2026-02-05T00-00-00-000Z_wt-a-child.jsonl",
-		);
-		const otherMainFile = join(otherDir, "2026-02-06T00-00-00-000Z_other-main.jsonl");
-		const otherForkFile = join(otherWtDir, "2026-02-07T00-00-00-000Z_other-fork.jsonl");
-
-		writeJournal(
-			main1File,
-			{ id: "main-1", cwd: canonicalCwd },
-			{ id: "e-main-1", text: "WORKTREE_LINEAGE_NEEDLE canonical main 1" },
-			1_000,
-		);
-		writeJournal(
-			main2File,
-			{ id: "main-2", cwd: canonicalCwd },
-			{ id: "e-main-2", text: "WORKTREE_LINEAGE_NEEDLE canonical main 2" },
-			2_000,
-		);
-		writeJournal(
-			foreignInCanonical,
-			{ id: "foreign-in-canonical", cwd: otherCwd },
-			{ id: "e-foreign-canon", text: "WORKTREE_LINEAGE_NEEDLE foreign in canonical" },
-			2_500,
-		);
-		writeJournal(
-			forkAFile,
-			{ id: "fork-wt-a", cwd: wtACwd, parentSession: main1File },
-			{ id: "e-fork-a", text: "WORKTREE_LINEAGE_NEEDLE worktree fork a" },
-			3_000,
-		);
-		writeJournal(
-			forkBFile,
-			{ id: "fork-wt-b", cwd: wtBCwd, parentSession: forkAFile },
-			{ id: "e-fork-b", text: "WORKTREE_LINEAGE_NEEDLE worktree grandchild b" },
-			4_000,
-		);
-		writeJournal(
-			forkOfForeignFile,
-			{ id: "fork-foreign", cwd: wtACwd, parentSession: foreignInCanonical },
-			{ id: "e-fork-foreign", text: "WORKTREE_LINEAGE_NEEDLE fork of foreign" },
-			4_500,
-		);
-		writeJournal(
-			wtAChildFile,
-			{ id: "wt-a-child", cwd: wtACwd },
-			{ id: "e-wt-a-child", text: "WORKTREE_LINEAGE_NEEDLE fresh subagent of fork a" },
-			5_000,
-		);
-		// Unrelated project journals pad past the 4 KiB header window so any full-transcript read is observable.
-		writeJournal(
-			otherMainFile,
-			{ id: "other-main", cwd: otherCwd },
-			{
-				id: "e-other-main",
-				text: "WORKTREE_LINEAGE_NEEDLE unrelated main",
-				padBytes: 64 * 1024,
-			},
-			6_000,
-		);
-		writeJournal(
-			otherForkFile,
-			{ id: "other-fork", cwd: otherWtCwd, parentSession: otherMainFile },
-			{
-				id: "e-other-fork",
-				text: "WORKTREE_LINEAGE_NEEDLE unrelated fork",
-				padBytes: 64 * 1024,
-			},
-			7_000,
-		);
-
-		const { tools, context: base } = await setup();
-		const makeContext = (options: {
-			readonly cwd: string;
-			readonly sessionDir: string;
-			readonly sessionFile: string;
-			readonly id: string;
-			readonly parentSession?: string;
-		}): TestContext => ({
-			...base,
-			cwd: options.cwd,
-			sessionManager: {
-				...base.sessionManager,
-				getHeader: () => ({
-					type: "session",
-					version: 3,
-					id: options.id,
-					timestamp: "2026-02-01T00:00:00Z",
-					cwd: options.cwd,
-					...(options.parentSession === undefined
-						? {}
-						: { parentSession: options.parentSession }),
-				}),
-				getSessionId: () => options.id,
-				getSessionDir: () => options.sessionDir,
-				getSessionFile: () => options.sessionFile,
-				getBranch: () => [],
-				buildSessionProjection: emptyProjection,
-			},
-		});
-
-		// Spy on FileHandle.createReadStream() to prove unrelated project transcripts are never streamed by sessionLines
-		// (readSessionHeader only performs bounded 4 KiB positioned handle.read() probes on fork candidates).
-		const openedBySessionLines: string[] = [];
-		const realOpen = fsPromises.open.bind(fsPromises);
-		const openSpy = mock.method(
-			fsPromises,
-			"open",
-			async (...args: Parameters<typeof fsPromises.open>) => {
-				const openedPath = String(args[0]);
-				const handle = await realOpen(...args);
-				const realCreateReadStream = handle.createReadStream.bind(handle);
-				mock.method(
-					handle,
-					"createReadStream",
-					(...streamArgs: Parameters<typeof handle.createReadStream>) => {
-						openedBySessionLines.push(openedPath);
-						return realCreateReadStream(...streamArgs);
-					},
-				);
-				return handle;
-			},
-		);
-		syncBuiltinESMExports();
-		try {
-			const fromMain1 = makeContext({
-				cwd: canonicalCwd,
-				sessionDir: canonicalDir,
-				sessionFile: main1File,
-				id: "main-1",
-			});
-			const main1Hits = toolText(
-				await run(
-					tools,
-					"history",
-					{ op: "search", query: "WORKTREE_LINEAGE_NEEDLE", all: true, limit: 20 },
-					fromMain1,
-				),
-			);
-			assert.match(main1Hits, /canonical main 1/u);
-			assert.match(main1Hits, /canonical main 2/u);
-			assert.match(main1Hits, /worktree fork a/u);
-			assert.match(main1Hits, /worktree grandchild b/u);
-			assert.match(main1Hits, /fresh subagent of fork a/u);
-			assert.doesNotMatch(
-				main1Hits,
-				/foreign in canonical|fork of foreign|unrelated (main|fork)/u,
-			);
-			assert.equal(
-				openedBySessionLines.some(
-					(path) => path === otherMainFile || path === otherForkFile,
-				),
-				false,
-				"unrelated projects' transcripts must never be opened for archive line scanning",
-			);
-
-			// Sibling canonical session main-2 also discovers descendant worktree forks of main-1.
-			const fromMain2 = makeContext({
-				cwd: canonicalCwd,
-				sessionDir: canonicalDir,
-				sessionFile: main2File,
-				id: "main-2",
-			});
-			const main2Hits = toolText(
-				await run(
-					tools,
-					"history",
-					{ op: "search", query: "WORKTREE_LINEAGE_NEEDLE", all: true, limit: 20 },
-					fromMain2,
-				),
-			);
-			assert.match(main2Hits, /worktree grandchild b/u);
-			assert.match(main2Hits, /fresh subagent of fork a/u);
-
-			// Grandchild worktree fork walks parentSession across sibling --...-- dirs back to canonical sessions.
-			const fromForkB = makeContext({
-				cwd: wtBCwd,
-				sessionDir: wtBDir,
-				sessionFile: forkBFile,
-				id: "fork-wt-b",
-				parentSession: forkAFile,
-			});
-			const forkBHits = toolText(
-				await run(
-					tools,
-					"history",
-					{ op: "search", query: "WORKTREE_LINEAGE_NEEDLE", all: true, limit: 20 },
-					fromForkB,
-				),
-			);
-			assert.match(forkBHits, /canonical main 1/u);
-			assert.match(forkBHits, /canonical main 2/u);
-			assert.match(forkBHits, /worktree fork a/u);
-			assert.match(forkBHits, /fresh subagent of fork a/u);
-			assert.doesNotMatch(
-				forkBHits,
-				/foreign in canonical|fork of foreign|unrelated (main|fork)/u,
-			);
-
-			// Entry IDs printed in canonical search can be read from worktree fork and vice versa.
-			const forkBRef = requireValue(/\[(e-fork-b@[^\]]+)\]/u.exec(main1Hits)?.[1]);
-			const main2Ref = requireValue(/\[(e-main-2@[^\]]+)\]/u.exec(forkBHits)?.[1]);
-			const childRef = requireValue(/\[(e-wt-a-child@[^\]]+)\]/u.exec(main1Hits)?.[1]);
-			assert.match(
-				toolText(await run(tools, "history", { op: "read", id: forkBRef }, fromMain1)),
-				/worktree grandchild b$/u,
-			);
-			assert.match(
-				toolText(await run(tools, "history", { op: "read", id: main2Ref }, fromForkB)),
-				/canonical main 2$/u,
-			);
-			assert.match(
-				toolText(await run(tools, "history", { op: "read", id: childRef }, fromMain1)),
-				/fresh subagent of fork a$/u,
-			);
-
-			// Fresh subagent of worktree fork-wt-a resolves back to canonical + worktree family.
-			const fromWtAChild = makeContext({
-				cwd: wtACwd,
-				sessionDir: join(agentRunsDir, "fork-wt-a", "run-1"),
-				sessionFile: wtAChildFile,
-				id: "wt-a-child",
-			});
-			const childHits = toolText(
-				await run(
-					tools,
-					"history",
-					{ op: "search", query: "WORKTREE_LINEAGE_NEEDLE", all: true, limit: 20 },
-					fromWtAChild,
-				),
-			);
-			assert.match(childHits, /canonical main 1/u);
-			assert.match(childHits, /canonical main 2/u);
-			assert.match(childHits, /worktree grandchild b/u);
-			assert.doesNotMatch(childHits, /unrelated (main|fork)/u);
-		} finally {
-			openSpy.mock.restore();
-			syncBuiltinESMExports();
-		}
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-await test("all-session history tags [subagent] only for genuine agent-runs and nested subagent journals, never sibling worktree main sessions", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-subagent-provenance-"));
-	try {
-		const sessionsRoot = join(root, "sessions");
-		const canonicalCwd = join(root, "Users", "dev", "Projects", "AI", "pi-ecosystem", "proj");
-		const wtCwd = join(root, "Users", "dev", "Projects", "worktrees", "proj", "feat");
-		const canonicalDir = join(
-			sessionsRoot,
-			`--${canonicalCwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`,
-		);
-		const wtDir = join(
-			sessionsRoot,
-			`--${wtCwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-")}--`,
-		);
-		const agentRunsDir = join(sessionsRoot, "agent-runs");
-
-		const writeJournal = (
-			file: string,
-			header: { readonly id: string; readonly cwd: string; readonly parentSession?: string },
-			entryId: string,
-			text: string,
-			mtime: number,
-		) => {
-			mkdirSync(join(file, ".."), { recursive: true });
-			writeFileSync(
-				file,
-				[
-					JSON.stringify({
-						type: "session",
-						version: 3,
-						timestamp: "2026-02-10T00:00:00Z",
-						...header,
-					}),
-					JSON.stringify({
-						type: "message",
-						id: entryId,
-						parentId: null,
-						timestamp: "2026-02-10T00:00:00Z",
-						message: { role: "user", content: text },
-					}),
-				].join("\n") + "\n",
-			);
-			utimesSync(file, new Date(mtime), new Date(mtime));
-		};
-
-		const canonicalFile = join(canonicalDir, "2026-02-10T00-00-00-000Z_canon.jsonl");
-		const worktreeMainFile = join(wtDir, "2026-02-10T01-00-00-000Z_wt-main.jsonl");
-		const agentRunChildFile = join(
-			agentRunsDir,
-			"canon",
-			"run-1",
-			"2026-02-10T02-00-00-000Z_agent-child.jsonl",
-		);
-		const nestedInWtFile = join(
-			wtDir,
-			"subagents",
-			"2026-02-10T03-00-00-000Z_nested-subagent.jsonl",
-		);
-
-		writeJournal(
-			canonicalFile,
-			{ id: "canon", cwd: canonicalCwd },
-			"e-canon",
-			"PROVENANCE_NEEDLE canonical main",
-			1_000,
-		);
-		writeJournal(
-			worktreeMainFile,
-			{ id: "wt-main", cwd: wtCwd, parentSession: canonicalFile },
-			"e-wt-main",
-			"PROVENANCE_NEEDLE worktree main",
-			2_000,
-		);
-		writeJournal(
-			agentRunChildFile,
-			{ id: "agent-child", cwd: wtCwd, parentSession: canonicalFile },
-			"e-agent-child",
-			"PROVENANCE_NEEDLE agent-runs child",
-			3_000,
-		);
-		writeJournal(
-			nestedInWtFile,
-			{ id: "nested-subagent", cwd: wtCwd, parentSession: worktreeMainFile },
-			"e-nested-sub",
-			"PROVENANCE_NEEDLE nested subagent",
-			4_000,
-		);
-
-		const { tools, context: base } = await setup();
-		const canonicalContext: TestContext = {
-			...base,
-			cwd: canonicalCwd,
-			sessionManager: {
-				...base.sessionManager,
-				getHeader: () => ({
-					type: "session",
-					version: 3,
-					id: "canon",
-					timestamp: "2026-02-10T00:00:00Z",
-					cwd: canonicalCwd,
-				}),
-				getSessionId: () => "canon",
-				getSessionDir: () => canonicalDir,
-				getSessionFile: () => canonicalFile,
-				getBranch: () => [],
-				buildSessionProjection: emptyProjection,
-			},
-		};
-
-		const searchText = toolText(
-			await run(
-				tools,
-				"history",
-				{ op: "search", query: "PROVENANCE_NEEDLE", all: true, limit: 10 },
-				canonicalContext,
-			),
-		);
-		const lines = searchText.split("\n");
-		const lineFor = (entryPrefix: string) =>
-			requireValue(
-				lines.find((line) => line.includes(`[${entryPrefix}@`)),
-				entryPrefix,
-			);
-
-		// Worktree main session lives in a sibling directory (source contains path.sep) and MUST NOT be tagged [subagent].
-		assert.doesNotMatch(lineFor("e-canon"), /\[subagent\]/u);
-		assert.doesNotMatch(lineFor("e-wt-main"), /\[subagent\]/u);
-		// Genuine agent-runs and nested subagent journals MUST be tagged [subagent].
-		assert.match(lineFor("e-agent-child"), /\[subagent\]/u);
-		assert.match(lineFor("e-nested-sub"), /\[subagent\]/u);
-
-		const wtMainId = requireValue(/\[(e-wt-main@[^\]]+)\]/u.exec(searchText)?.[1]);
-		const agentChildId = requireValue(/\[(e-agent-child@[^\]]+)\]/u.exec(searchText)?.[1]);
-		const nestedSubId = requireValue(/\[(e-nested-sub@[^\]]+)\]/u.exec(searchText)?.[1]);
-
-		assert.doesNotMatch(
-			toolText(await run(tools, "history", { op: "read", id: wtMainId }, canonicalContext)),
-			/\[subagent\]/u,
-		);
-		assert.match(
-			toolText(
-				await run(tools, "history", { op: "read", id: agentChildId }, canonicalContext),
-			),
-			/\[subagent\] \[window initial\]/u,
-		);
-		assert.match(
-			toolText(
-				await run(tools, "history", { op: "read", id: nestedSubId }, canonicalContext),
-			),
-			/\[subagent\] \[window initial\]/u,
-		);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-await test("a main session forked from a child run can search and read its sibling runs", async (t) => {
-	const root = mkdtempSync(join(tmpdir(), "pi-posthorse-root-agent-run-"));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	const project = join(root, "project");
+await test("project history includes owned children from main and resumed child sessions; foreign runs cannot be searched or read", async (t) => {
+	const { root, cwd, dir, projectDir, runs } = historyLayout(t);
+	const other = join(root, "other");
 	const worktree = join(root, "worktree");
-	const sessions = join(root, "sessions");
-	const projectDir = join(sessions, "main");
-	const runDir = (owner: string, runId: string) => join(sessions, "agent-runs", owner, runId);
-	const journal = (cwd: string, dir: string, label: string) => {
-		const manager = SessionManager.create(cwd, dir);
+	const main = scopeJournal(join(dir, "main.jsonl"), "main", cwd);
+	scopeJournal(join(dir, "sibling.jsonl"), "sibling", cwd);
+	const fork = scopeJournal(join(runs, "main", "fork", "forked.jsonl"), "forked", worktree, main);
+	const fresh = scopeJournal(join(runs, "sibling", "fresh", "fresh.jsonl"), "fresh", worktree);
+	const misplaced = scopeJournal(join(dir, "foreign.jsonl"), "foreign", other);
+	const otherMain = scopeJournal(join(projectDir(other), "other.jsonl"), "other-main", other);
+	for (const [owner, file] of [
+		["foreign", misplaced],
+		["other-main", otherMain],
+	] as const) {
+		scopeJournal(join(runs, owner, "run", "hidden.jsonl"), `hidden-${owner}`, cwd, file);
+	}
+
+	const { tools, context, select } = await archiveHistory(root);
+	const canonical = select(main, { id: "main", cwd });
+	const hits = await projectHits(tools, canonical);
+	assert.match(hits, /scope needle sibling/u);
+	assert.doesNotMatch(hits, /scope needle (?:hidden-|foreign|other-main)/u);
+	for (const id of ["forked", "fresh"]) {
+		const entry = hitId(hits, id);
+		const line = requireValue(
+			hits.split("\n").find((candidate) => candidate.includes(`[${entry}]`)),
+		);
+		assert.match(line, /\[subagent\] \[window/u);
+		assert.match(
+			toolText(await run(tools, "history", { op: "read", id: entry }, canonical)),
+			/\[subagent\] \[window/u,
+		);
+	}
+	for (const owner of ["foreign", "other-main"]) {
+		const id = archivedId(`e-hidden-${owner}`, `agent-runs/${owner}/run/hidden.jsonl`);
+		await assert.rejects(
+			run(tools, "history", { op: "read", id }, canonical),
+			/No history entry/u,
+		);
+	}
+	const resumedFork = {
+		...context,
+		cwd: worktree,
+		agentDir: root,
+		sessionManager: SessionManager.open(fork, projectDir(worktree)),
+	};
+	for (const [ctx, expectedChild] of [
+		[resumedFork, "fresh"],
+		[select(fresh, { id: "fresh", cwd: worktree }), "forked"],
+	] as const) {
+		const resumed = await projectHits(tools, ctx);
+		assert.match(resumed, /scope needle sibling/u);
+		hitId(resumed, expectedChild);
+		assert.doesNotMatch(resumed, /scope needle (?:hidden-|foreign|other-main)/u);
+	}
+	assert.match(
+		toolText(
+			await run(tools, "history", { op: "read", id: hitId(hits, "sibling") }, resumedFork),
+		),
+		/scope needle sibling$/u,
+	);
+});
+
+await test("forked descendants inside and outside agent-runs keep ancestry on cold source-qualified reads", async (t) => {
+	const { root, cwd, dir, projectDir, runs } = historyLayout(t);
+	const worktree = join(root, "worktree");
+	scopeJournal(join(dir, "owner.jsonl"), "owner", cwd);
+	const sibling = scopeJournal(join(dir, "sibling.jsonl"), "sibling", cwd);
+	const runDir = join(runs, "owner", "run");
+	const parent = scopeJournal(join(runDir, "parent.jsonl"), "parent", worktree);
+	const scenarios = [
+		[runDir, "run-fork", "agent-runs/owner/run/run-fork.jsonl"],
+		[
+			projectDir(worktree),
+			"sibling-fork",
+			`${basename(projectDir(worktree))}/sibling-fork.jsonl`,
+		],
+	] as const;
+	for (const [directory, id] of scenarios) {
+		scopeJournal(join(directory, `${id}.jsonl`), id, worktree, parent);
+	}
+	const { tools, select } = await archiveHistory(root);
+	const ctx = select(sibling, { id: "sibling", cwd });
+	for (const [, session, source] of scenarios) {
+		const output = toolText(
+			await run(
+				tools,
+				"history",
+				{ op: "read", id: archivedId(`e-${session}`, source) },
+				ctx,
+			),
+		);
+		assert.ok(output.endsWith(`scope needle ${session}`), output);
+	}
+	const hits = await projectHits(tools, ctx);
+	for (const session of ["parent", "run-fork", "sibling-fork"]) {
+		hitId(hits, session);
+	}
+});
+
+await test("history scopes from the launch header unless the session has no header", async (t) => {
+	const { root, cwd, dir, runs } = historyLayout(t);
+	const subdir = join(cwd, "subdir");
+	const main = scopeJournal(join(dir, "main.jsonl"), "main", cwd);
+	scopeJournal(join(dir, "subdir.jsonl"), "subdir", subdir);
+	scopeJournal(join(runs, "main", "run", "child.jsonl"), "child", subdir, main);
+	scopeJournal(join(dir, "dangling.jsonl"), "dangling", cwd, join(dir, "deleted-parent.jsonl"));
+	const cycleA = join(dir, "cycle-a.jsonl");
+	const cycleB = scopeJournal(join(dir, "cycle-b.jsonl"), "cycle-b", cwd, cycleA);
+	scopeJournal(cycleA, "cycle-a", cwd, cycleB);
+	const { tools, select } = await archiveHistory(root);
+	const changed = select(join(dir, "current.jsonl"), { id: "current", cwd }, subdir);
+	const hits = await projectHits(tools, changed);
+	for (const session of ["main", "child", "dangling"]) {
+		hitId(hits, session);
+	}
+	assert.doesNotMatch(hits, /scope needle (?:subdir|cycle)/u);
+	const ephemeral = {
+		...changed,
+		sessionManager: {
+			...changed.sessionManager,
+			getHeader: () => null,
+			getSessionFile: () => undefined,
+		},
+	};
+	const ephemeralHits = await projectHits(tools, ephemeral);
+	hitId(ephemeralHits, "subdir");
+	assert.doesNotMatch(ephemeralHits, /scope needle main/u);
+});
+
+await test("cross-worktree forks and owned runs can search and read the same lineage with accurate provenance", async (t) => {
+	const { root, cwd, dir, projectDir, runs } = historyLayout(t);
+	const worktreeA = join(root, "worktree-a");
+	const worktreeB = join(root, "worktree-b");
+	const other = join(root, "other");
+	const main = scopeJournal(join(dir, "main.jsonl"), "main", cwd);
+	const sibling = scopeJournal(join(dir, "sibling.jsonl"), "sibling", cwd);
+	const a = scopeJournal(join(projectDir(worktreeA), "a.jsonl"), "a", worktreeA, main);
+	const b = scopeJournal(join(projectDir(worktreeB), "b.jsonl"), "b", worktreeB, a);
+	const child = scopeJournal(join(runs, "a", "run", "child.jsonl"), "child", worktreeA);
+	scopeJournal(join(dirname(a), "subagents", "nested.jsonl"), "nested", worktreeA, a);
+	const foreign = scopeJournal(join(dir, "foreign.jsonl"), "foreign", other);
+	scopeJournal(join(dirname(a), "foreign-fork.jsonl"), "foreign-fork", worktreeA, foreign);
+	const { tools, select } = await archiveHistory(root);
+	const fromSibling = select(sibling, { id: "sibling", cwd });
+	const siblingHits = await projectHits(tools, fromSibling);
+	const cases = [
+		["b", false],
+		["child", true],
+		["nested", true],
+	] as const;
+	for (const [session, subagent] of cases) {
+		const id = hitId(siblingHits, session);
+		const line = requireValue(
+			siblingHits.split("\n").find((candidate) => candidate.includes(`[${id}]`)),
+		);
+		const read = toolText(await run(tools, "history", { op: "read", id }, fromSibling));
+		assert.equal(line.includes("[subagent] [window"), subagent, line);
+		assert.equal(read.includes("[subagent] [window"), subagent, read);
+		assert.ok(read.endsWith(`scope needle ${session}`), read);
+	}
+	for (const [ctx, additionallyVisible] of [
+		[select(b, { id: "b", cwd: worktreeB, parentSession: a }), "child"],
+		[select(child, { id: "child", cwd: worktreeA }), "b"],
+	] as const) {
+		const hits = await projectHits(tools, ctx);
+		for (const session of ["main", "sibling", "a", additionallyVisible]) {
+			hitId(hits, session);
+		}
+		assert.doesNotMatch(hits, /scope needle foreign/u);
+		assert.match(
+			toolText(await run(tools, "history", { op: "read", id: hitId(hits, "sibling") }, ctx)),
+			/scope needle sibling$/u,
+		);
+	}
+	assert.doesNotMatch(siblingHits, /scope needle foreign/u);
+});
+
+await test("a native main session forked from a child run can search and read its sibling runs", async (t) => {
+	const { root, cwd, dir, runs } = historyLayout(t);
+	const worktree = join(root, "worktree");
+	const journal = (launchCwd: string, sessionDir: string, label: string) => {
+		const manager = SessionManager.create(launchCwd, sessionDir);
 		const id = manager.appendMessage({
 			role: "user",
-			content: `ROOT_ARC_NEEDLE ${label}`,
+			content: `scope needle ${label}`,
 			timestamp: 1,
 		});
 		manager.appendMessage(fauxAssistantMessage("done"));
 		return { id, file: requireValue(manager.getSessionFile()) };
 	};
-	const child = journal(worktree, runDir("main-a", "first"), "root child");
-	const sibling = journal(worktree, runDir("main-a", "second"), "other child");
-	journal(worktree, runDir("other-owner", "third"), "foreign child");
-	journal(project, projectDir, "project sibling");
-	const manager = SessionManager.forkFrom(child.file, project, projectDir);
-	manager.appendMessage({ role: "user", content: "ROOT_ARC_NEEDLE current main", timestamp: 3 });
+	const child = journal(worktree, join(runs, "main-a", "first"), "root child");
+	const sibling = journal(worktree, join(runs, "main-a", "second"), "other child");
+	journal(worktree, join(runs, "other-owner", "third"), "foreign child");
+	journal(cwd, dir, "project sibling");
+	const manager = SessionManager.forkFrom(child.file, cwd, dir);
+	manager.appendMessage({ role: "user", content: "scope needle current main", timestamp: 3 });
 	manager.appendCompaction("new window", null, 1000);
 
-	const { tools, context: base } = await setup();
-	const context = { ...base, cwd: project, sessionManager: manager };
-	const hits = toolText(
-		await run(tools, "history", { op: "search", query: "ROOT_ARC_NEEDLE", all: true }, context),
+	const { tools, context } = await archiveHistory(root);
+	const ctx = { ...context, cwd, agentDir: root, sessionManager: manager };
+	const hits = await projectHits(tools, ctx);
+	for (const label of ["project sibling", "root child", "other child", "current main"]) {
+		assert.ok(hits.includes(`scope needle ${label}`), hits);
+	}
+	assert.doesNotMatch(hits, /scope needle foreign child/u);
+	const line = requireValue(
+		hits.split("\n").find((hit) => hit.endsWith("scope needle other child")),
 	);
-	assert.match(hits, /ROOT_ARC_NEEDLE project sibling/u);
-	assert.match(hits, /ROOT_ARC_NEEDLE root child/u);
-	assert.match(hits, /ROOT_ARC_NEEDLE other child/u);
-	assert.match(hits, /ROOT_ARC_NEEDLE current main/u);
-	assert.doesNotMatch(hits, /ROOT_ARC_NEEDLE foreign child/u);
-	const id = requireValue(
-		hits
-			.split("\n")
-			.find((line) => line.includes("ROOT_ARC_NEEDLE other child"))
-			?.match(/\[([^\]]+@[^\]]+)\]/u)?.[1],
-	);
+	const id = requireValue(/\[([^\]]+@[^\]]+)\]/u.exec(line)?.[1]);
 	assert.ok(id.startsWith(`${sibling.id}@`));
 	assert.match(
-		toolText(await run(tools, "history", { op: "read", id }, context)),
-		/ROOT_ARC_NEEDLE other child$/u,
+		toolText(await run(tools, "history", { op: "read", id }, ctx)),
+		/scope needle other child$/u,
 	);
 });

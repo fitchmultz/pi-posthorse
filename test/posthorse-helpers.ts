@@ -1,13 +1,13 @@
 import { strict as assert } from "node:assert";
 import { hash } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxProvider } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	deepFreeze,
 	executeFixtureTool,
+	fixtureAgentDir,
 	fixturePolicy,
 	loadFixture,
 	requireValue,
@@ -67,11 +67,13 @@ export type TestContext = {
 /** Fixture branches put nothing in the model's active context unless a test projects entries. */
 export const emptyProjection = (): { entries: []; messages: [] } => ({ entries: [], messages: [] });
 
-function sessionIdentity() {
+function sessionIdentity(sessionDir?: string) {
 	const manager = SessionManager.inMemory();
 	return {
 		getHeader: () => manager.getHeader(),
 		getSessionId: () => manager.getSessionId(),
+		getSessionDir: () =>
+			sessionDir ?? join(fixtureAgentDir, "sessions", manager.getSessionId()),
 		getLeafId(this: Pick<TestContext["sessionManager"], "getBranch">): string | null {
 			const leaf = this.getBranch().at(-1);
 			const id = leaf === undefined ? undefined : record(leaf)["id"];
@@ -89,7 +91,7 @@ function sessionIdentity() {
 /** Unit branches have implicit ancestry; supply the same by-id access as SessionManager. */
 export function indexedBranch(
 	branch: readonly Readonly<Record<string, unknown>>[],
-): Omit<TestContext["sessionManager"], "buildSessionProjection" | "getSessionDir"> {
+): Omit<TestContext["sessionManager"], "buildSessionProjection"> {
 	// Own normalized entries and keep their identity stable, like SessionManager's by-id index.
 	const normalized = new WeakMap<object, Record<string, unknown>>();
 	const link = () =>
@@ -132,16 +134,14 @@ export function branchContext(
 ): TestContext {
 	const branch = options.branch ?? [];
 	const getBranch = typeof branch === "function" ? branch : () => branch;
-	const sessionDir = options.sessionDir ?? options.cwd ?? join(tmpdir(), "missing");
 	return {
 		...base,
 		...(options.cwd === undefined ? {} : { cwd: options.cwd }),
 		sessionManager: {
-			...sessionIdentity(),
+			...sessionIdentity(options.sessionDir ?? options.cwd),
 			getSessionFile: () => options.sessionFile,
 			buildSessionProjection: emptyProjection,
 			getBranch,
-			getSessionDir: () => sessionDir,
 		},
 	};
 }
@@ -247,9 +247,7 @@ export async function setup(): Promise<Fixture> {
 		model: { ...fauxProvider().getModel(), contextWindow: 100_000 },
 		sessionManager: {
 			...indexedBranch([]),
-			getSessionFile: (): string | undefined => undefined,
 			buildSessionProjection: emptyProjection,
-			getSessionDir: () => tmpdir(),
 		},
 		getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
 		getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384 }),

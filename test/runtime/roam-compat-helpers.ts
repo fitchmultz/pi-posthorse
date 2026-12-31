@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { cp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -38,40 +39,21 @@ export async function teardownRoamTest(
 	bounded: ReturnType<typeof createBoundedContext>,
 	tempRoot: string,
 ): Promise<void> {
-	let firstError: Error | undefined;
-	const capture = (error: unknown): void => {
-		if (firstError === undefined) {
-			firstError = error instanceof Error ? error : new Error(String(error));
+	await using cleanup = new AsyncDisposableStack();
+	cleanup.defer(() => rm(tempRoot, { recursive: true, force: true }));
+	cleanup.defer(bounded.dispose);
+	for (const resource of [server, harness]) {
+		if (resource === undefined) {
+			continue;
 		}
-	};
-	const harnessTeardown = createBoundedContext(TEARDOWN_TIMEOUT_MS);
-	try {
-		try {
-			await harness?.close(harnessTeardown.context);
-		} catch (error) {
-			capture(error);
-		}
-	} finally {
-		harnessTeardown.dispose();
-	}
-	const serverTeardown = createBoundedContext(TEARDOWN_TIMEOUT_MS);
-	try {
-		try {
-			await server?.close(serverTeardown.context);
-		} catch (error) {
-			capture(error);
-		}
-	} finally {
-		serverTeardown.dispose();
-	}
-	bounded.dispose();
-	try {
-		await rm(tempRoot, { recursive: true, force: true });
-	} catch (error) {
-		capture(error);
-	}
-	if (firstError !== undefined) {
-		throw firstError;
+		cleanup.defer(async () => {
+			const deadline = createBoundedContext(TEARDOWN_TIMEOUT_MS);
+			try {
+				await resource.close(deadline.context);
+			} finally {
+				deadline.dispose();
+			}
+		});
 	}
 }
 
@@ -99,6 +81,35 @@ async function loadRoam() {
 }
 
 export type Roam = Awaited<ReturnType<typeof loadRoam>>;
+
+export async function startRoamHarness(
+	roam: Roam,
+	t: TestContext,
+	additionalPlugins: readonly string[] = [],
+): Promise<{ server: TestServer; harness: TestHarness; ctx: typeof BACKGROUND_CONTEXT }> {
+	const tempRoot = await mkdtemp(join(tmpdir(), "posthorse-roam-test-"));
+	const plugin = join(tempRoot, "posthorse");
+	const bounded = createBoundedContext();
+	const ctx = bounded.context;
+	const { testServer, testHarness, TEST_MODEL_PROVIDER, builtInPlugin } = roam.testing;
+	const opened: { server?: TestServer; harness?: TestHarness } = {};
+	t.after(() => teardownRoamTest(opened.harness, opened.server, bounded, tempRoot));
+	await stagePluginCopy(plugin);
+	const server = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, ctx);
+	opened.server = server;
+	const harness = await testHarness(
+		server,
+		{
+			plugins: [
+				plugin,
+				...["providers", "mentions", ...additionalPlugins].map(builtInPlugin),
+			],
+		},
+		ctx,
+	);
+	opened.harness = harness;
+	return { server, harness, ctx };
+}
 
 export async function test(
 	name: string,

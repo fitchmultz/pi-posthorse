@@ -4,6 +4,7 @@ import type { ExtensionFactory, SessionManager } from "@earendil-works/pi-coding
 import { fauxAssistantMessage, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	hostFixture,
+	isolateNativeEnvironment,
 	lastToolResult,
 	posthorseBoundaries,
 	type HostFixture,
@@ -11,6 +12,9 @@ import {
 } from "../host-helpers.ts";
 import { isCallable, record } from "../harness.ts";
 import { RECOVERY_EVIDENCE_EVENT } from "../../src/host.ts";
+
+const environment = isolateNativeEnvironment();
+process.prependOnceListener("exit", () => environment.dispose());
 
 export function overflow(): AssistantMessage {
 	return fauxAssistantMessage("", {

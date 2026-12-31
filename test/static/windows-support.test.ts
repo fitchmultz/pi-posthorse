@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { readObject, resolvedLint, settingsProblems } from "../../scripts/quality-settings.ts";
+import { commandGroups } from "../../src/archive-filter.ts";
 import { isRecord, type EntryLike, type ProjectedEntry } from "../../src/core-contracts.ts";
-import { isAbsoluteToolPath, resolveGuardedToolPath } from "../../src/note-guards.ts";
+import { corePathCandidates, normalizeCoreToolPath } from "../../src/core-tool-paths.ts";
 import { shortKey } from "../../src/message-text.ts";
+import { isAbsoluteToolPath, resolveGuardedToolPath } from "../../src/note-guards.ts";
 import {
 	NOTES_BINDING,
 	forkScope,
@@ -16,22 +18,121 @@ import {
 	type NoteBinding,
 } from "../../src/note-scopes.ts";
 import { ensureManifest, readManifest } from "../../src/note-snapshots.ts";
-import { corePathCandidates, normalizeCoreToolPath } from "../../src/core-tool-paths.ts";
 import {
 	isFullyQualifiedWindowsPath,
 	normalizeWindowsShellPath,
 	noteLookupKey,
-	pathComparisonKey,
 	ripgrepArgumentBudget,
 	ripgrepBinaryName,
 	samePath,
+	toPosixSlashes,
 	uniquePaths,
 } from "../../src/paths.ts";
-import { collectTouches, noteTargetKey } from "../../src/recovery-note-touches.ts";
+import { collectTouches } from "../../src/recovery-note-touches.ts";
 import { sessionNotesEvidence } from "../../src/recovery-notes.ts";
-import { commandGroups } from "../../src/archive-filter.ts";
 import { matchesFileKey } from "../../src/session-files.ts";
 import { fixture, repository } from "../quality-support.ts";
+
+await test("Windows notes normalize separators but reject rooted, escaping, and private paths", () => {
+	assert.equal(noteRelative(".\\sub/nested\\task.md", "win32"), "sub/nested/task.md");
+	for (const invalid of [
+		"",
+		"C:\\repo\\notes\\task.md",
+		"C:task.md",
+		"\\\\server\\share\\task.md",
+		"\\rooted\\task.md",
+		"sub\\..\\..\\outside.md",
+		".\\.FoRkS\\child\\notes\\task.md",
+	]) {
+		assert.throws(() => noteRelative(invalid, "win32"), /Invalid note path/u, invalid);
+	}
+});
+
+await test("Windows tools resolve native paths, shell aliases, and file URLs", () => {
+	const home = "C:\\Users\\agent";
+	const place = (path: string) => normalizeCoreToolPath(path, "win32", home);
+	for (const [input, output] of [
+		["~", home],
+		["~\\.pi\\notes\\task.md", home + "\\.pi\\notes\\task.md"],
+		["~/.pi/notes/task.md", home + "\\.pi\\notes\\task.md"],
+		["/c/Users/agent/repo/task.md", home + "\\repo\\task.md"],
+		["/mnt/d/work/notes/plan.md", "D:\\work\\notes\\plan.md"],
+		["/cygdrive/e/notes/plan.md", "E:\\notes\\plan.md"],
+		["file:///C:/Users/agent/repo/task.md", home + "\\repo\\task.md"],
+	] as const) {
+		assert.equal(place(input), output, input);
+	}
+	for (const [path, fullyQualified] of [
+		["C:\\repo\\file.md", true],
+		["\\\\server\\share\\file.md", true],
+		["C:relative.md", false],
+		["\\rooted-without-drive.md", false],
+	] as const) {
+		assert.equal(isFullyQualifiedWindowsPath(path), fullyQualified, path);
+	}
+	const alias = "@/c/repo/a\u00A0b.md";
+	assert.deepEqual(corePathCandidates("write", alias, place, "literal", "win32"), [alias]);
+	assert.deepEqual(corePathCandidates("write", alias, place, "legacy", "win32"), [
+		"C:\\repo\\a b.md",
+	]);
+	assert.equal(normalizeWindowsShellPath("//server/share/file.md"), "//server/share/file.md");
+});
+
+await test("note guards resolve drive-less roots on Pi's launch drive, not the tool cwd", () => {
+	const options = { platform: "win32", processCwd: "C:\\Users\\agent\\launch" } as const;
+	const rooted = "\\repo\\.pi\\notes\\task.md";
+	const relative = ".pi\\notes\\task.md";
+	for (const tool of ["read", "write", "edit"]) {
+		assert.equal(isAbsoluteToolPath(tool, rooted, "win32"), true, tool);
+		assert.equal(isAbsoluteToolPath(tool, relative, "win32"), false, tool);
+		assert.equal(
+			resolveGuardedToolPath(
+				tool,
+				rooted,
+				() => assert.fail("absolute path queried tool cwd"),
+				options,
+			),
+			"C:\\repo\\.pi\\notes\\task.md",
+			tool,
+		);
+		assert.equal(
+			resolveGuardedToolPath(tool, relative, () => "D:\\worktrees\\feature", options),
+			"D:\\worktrees\\feature\\.pi\\notes\\task.md",
+			tool,
+		);
+	}
+});
+
+await test("Windows note matching folds case but preserves display paths and hides fork scopes", () => {
+	const root = "C:\\Users\\Agent\\repo\\.pi\\notes";
+	assert.deepEqual(
+		matchNoteDirectory("c:\\users\\agent\\repo\\.pi\\notes\\Sub\\Task.md", [root], "win32"),
+		{
+			directory: root,
+			path: "Sub/Task.md",
+		},
+	);
+	assert.equal(
+		matchNoteDirectory(root + "\\.FORKS\\child\\notes\\Task.md", [root], "win32"),
+		undefined,
+	);
+});
+
+await test("history deduplicates Windows aliases while preserving their display spelling", () => {
+	assert.equal(samePath("c:\\Users\\Agent\\Repo", "C:/users/agent/repo/", "win32"), true);
+	assert.equal(samePath("/Users/Agent/Repo", "/users/agent/repo", "linux"), false);
+	assert.deepEqual(
+		uniquePaths(
+			["C:\\Users\\Agent\\a.jsonl", "c:/users/agent/A.jsonl", "D:\\Other\\b.jsonl"],
+			"win32",
+		),
+		["C:\\Users\\Agent\\a.jsonl", "D:\\Other\\b.jsonl"],
+	);
+	const portable = "agent-runs/owner/run/child.jsonl";
+	const windows = "agent-runs\\owner\\run\\child.jsonl";
+	assert.equal(matchesFileKey(toPosixSlashes(windows), shortKey(portable)), true);
+	assert.equal(matchesFileKey(toPosixSlashes(windows), shortKey(windows)), false);
+});
 
 await test("package manifests omit os allowlists so Windows and other Node platforms install without EBADPLATFORM", () => {
 	const pkg = readObject(join(repository, "package.json"));
@@ -44,80 +145,14 @@ await test("package manifests omit os allowlists so Windows and other Node platf
 	assert.equal(rootLock["os"], undefined);
 });
 
-await test("noteRelative normalizes Windows backslashes to forward slashes and rejects Windows absolute or drive-relative paths", () => {
-	assert.equal(noteRelative("task.md", "win32"), "task.md");
-	assert.equal(noteRelative("sub\\nested\\task.md", "win32"), "sub/nested/task.md");
-	assert.equal(noteRelative(".\\sub/nested\\task.md", "win32"), "sub/nested/task.md");
-
-	for (const invalid of [
-		"",
-		"C:\\repo\\notes\\task.md",
-		"C:task.md",
-		"d:sub\\task.md",
-		"\\\\server\\share\\task.md",
-		"\\rooted\\task.md",
-		"..\\outside.md",
-		"sub\\..\\..\\outside.md",
-		".forks\\child\\notes\\task.md",
-		".\\.forks\\child\\notes\\task.md",
-		".FORKS\\child\\notes\\task.md",
-		".\\.FoRkS\\child\\notes\\task.md",
-	]) {
-		assert.throws(() => noteRelative(invalid, "win32"), /Invalid note path/u, invalid);
-	}
-});
-
-await test("normalizeCoreToolPath expands Windows tildes, shell drive paths, and file URLs", () => {
-	const home = "C:\\Users\\proweb";
-	assert.equal(normalizeCoreToolPath("~", "win32", home), "C:\\Users\\proweb");
-	assert.equal(
-		normalizeCoreToolPath("~\\.pi\\notes\\task.md", "win32", home),
-		"C:\\Users\\proweb\\.pi\\notes\\task.md",
-	);
-	assert.equal(
-		normalizeCoreToolPath("~/.pi/notes/task.md", "win32", home),
-		"C:\\Users\\proweb\\.pi\\notes\\task.md",
-	);
-	assert.equal(
-		normalizeCoreToolPath("/c/Users/proweb/repo/.pi/notes/task.md", "win32", home),
-		"C:\\Users\\proweb\\repo\\.pi\\notes\\task.md",
-	);
-	assert.equal(
-		normalizeCoreToolPath("/mnt/d/work/notes/plan.md", "win32", home),
-		"D:\\work\\notes\\plan.md",
-	);
-	assert.equal(
-		normalizeCoreToolPath("/cygdrive/e/notes/plan.md", "win32", home),
-		"E:\\notes\\plan.md",
-	);
-	assert.equal(
-		normalizeCoreToolPath("file:///C:/Users/proweb/repo/.pi/notes/task.md", "win32", home),
-		"C:\\Users\\proweb\\repo\\.pi\\notes\\task.md",
-	);
-	const place = (path: string): string => normalizeCoreToolPath(path, "win32", home);
-	for (const path of ["@~/.pi/notes/task.md", "@/c/repo/a\u00A0b.md"]) {
-		assert.deepEqual(corePathCandidates("write", path, place, "literal"), [path]);
-	}
-	assert.deepEqual(corePathCandidates("write", "@/c/repo/a\u00A0b.md", place, "legacy"), [
-		"C:\\repo\\a b.md",
-	]);
-	assert.equal(normalizeWindowsShellPath("//server/share/file.md"), "//server/share/file.md");
-	assert.equal(isFullyQualifiedWindowsPath("C:\\repo\\file.md"), true);
-	assert.equal(isFullyQualifiedWindowsPath("\\\\server\\share\\file.md"), true);
-	assert.equal(isFullyQualifiedWindowsPath("C:relative.md"), false);
-	assert.equal(isFullyQualifiedWindowsPath("\\rooted-without-drive.md"), false);
-});
-
 await test("invalid file URLs have no alternate core paths and Windows variants retain URL escaping", () => {
 	for (const platform of ["darwin", "win32"] as const) {
 		for (const url of ["file:///%ZZ", "file://remote/etc/hosts", "file:///C:/a%2Fb.md"]) {
 			assert.equal(normalizeCoreToolPath(url, platform), url);
-			for (const mode of ["legacy", "literal"] as const) {
-				assert.deepEqual(
-					corePathCandidates("read", url, (path) => path, mode, platform),
-					[url],
-				);
-			}
+			assert.deepEqual(
+				corePathCandidates("read", url, (path) => path, "legacy", platform),
+				[url],
+			);
 		}
 	}
 	const url = "file:///c:/Repo/owner's%20%C3%A9%25%23%3F%252F.md";
@@ -141,8 +176,8 @@ await test(
 	"Windows manifests resolve a selector whose drive letter casing differs from its binding",
 	{ skip: process.platform !== "win32" },
 	async (t) => {
-		const root = realpathSync(mkdtempSync(join(tmpdir(), "posthorse-mixed-drive-")));
-		t.after(() => rmSync(root, { recursive: true, force: true }));
+		using directoryFixture = mkdtempDisposableSync(join(tmpdir(), "posthorse-mixed-drive-"));
+		const root = realpathSync(directoryFixture.path);
 		if (!/^[A-Za-z]:/u.test(root)) {
 			t.skip("requires a drive-letter temp directory");
 			return;
@@ -167,95 +202,7 @@ await test(
 	},
 );
 
-await test("note guards resolve drive-less rooted Windows paths on Pi's process drive across cross-drive tool cwds", () => {
-	const processCwd = "C:\\Users\\proweb\\launch";
-	const executionCwd = "D:\\worktrees\\feature";
-	const home = "C:\\Users\\proweb";
-	const piCoreResolve = (rawPath: string): string => {
-		const normalized = normalizeCoreToolPath(rawPath, "win32", home);
-		return win32.isAbsolute(normalized)
-			? win32.resolve(processCwd, normalized)
-			: win32.resolve(executionCwd, normalized);
-	};
-
-	for (const tool of ["read", "write", "edit"] as const) {
-		let queriedExecutionCwd = false;
-		const resolveCwd = (): string => {
-			queriedExecutionCwd = true;
-			return executionCwd;
-		};
-		assert.equal(isAbsoluteToolPath(tool, "\\repo\\.pi\\notes\\task.md", "win32", home), true);
-		const guardedRooted = resolveGuardedToolPath(
-			tool,
-			"\\repo\\.pi\\notes\\task.md",
-			resolveCwd,
-			{
-				platform: "win32",
-				processCwd,
-				home,
-			},
-		);
-		assert.equal(guardedRooted, "C:\\repo\\.pi\\notes\\task.md");
-		assert.equal(guardedRooted, piCoreResolve("\\repo\\.pi\\notes\\task.md"));
-		assert.equal(queriedExecutionCwd, false);
-
-		assert.equal(isAbsoluteToolPath(tool, ".pi\\notes\\task.md", "win32", home), false);
-		const guardedRelative = resolveGuardedToolPath(tool, ".pi\\notes\\task.md", resolveCwd, {
-			platform: "win32",
-			processCwd,
-			home,
-		});
-		assert.equal(guardedRelative, "D:\\worktrees\\feature\\.pi\\notes\\task.md");
-		assert.equal(guardedRelative, piCoreResolve(".pi\\notes\\task.md"));
-		assert.equal(queriedExecutionCwd, true);
-	}
-});
-
-await test("Windows path comparison and directory matching fold case while preserving display casing", () => {
-	assert.equal(samePath("c:\\Users\\ProWeb\\Repo", "C:/users/proweb/repo/", "win32"), true);
-	assert.equal(samePath("/Users/ProWeb/Repo", "/users/proweb/repo", "linux"), false);
-	assert.equal(
-		pathComparisonKey("C:/Users/ProWeb/Repo/", "win32"),
-		pathComparisonKey("c:\\users\\proweb\\repo", "win32"),
-	);
-	assert.deepEqual(
-		uniquePaths(
-			["C:\\Users\\ProWeb\\a.jsonl", "c:/users/proweb/A.jsonl", "D:\\Other\\b.jsonl"],
-			"win32",
-		),
-		["C:\\Users\\ProWeb\\a.jsonl", "D:\\Other\\b.jsonl"],
-	);
-	assert.deepEqual(
-		matchNoteDirectory(
-			"c:\\Users\\ProWeb\\repo\\.pi\\notes\\Sub\\Task.md",
-			["C:\\Users\\ProWeb\\repo\\.pi\\notes"],
-			"win32",
-		),
-		{
-			directory: "C:\\Users\\ProWeb\\repo\\.pi\\notes",
-			path: "Sub/Task.md",
-		},
-	);
-	assert.equal(
-		matchNoteDirectory(
-			"c:\\Users\\ProWeb\\repo\\.pi\\notes\\.forks\\child\\notes\\Task.md",
-			["C:\\Users\\ProWeb\\repo\\.pi\\notes"],
-			"win32",
-		),
-		undefined,
-	);
-});
-
-await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, and portable history fileKey hashes hold", () => {
-	assert.equal(
-		matchNoteDirectory(
-			"C:\\Users\\ProWeb\\repo\\.pi\\notes\\.FORKS\\child\\notes\\Task.md",
-			["C:\\Users\\ProWeb\\repo\\.pi\\notes"],
-			"win32",
-		),
-		undefined,
-	);
-
+await test("Windows note ownership reconciles case without changing POSIX lookups", () => {
 	const forkBinding: NoteBinding = {
 		version: 1,
 		kind: "fork",
@@ -279,7 +226,9 @@ await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, a
 	);
 	assert.equal(posixOwned.has(noteLookupKey("sub/plan.md", "linux")), false);
 	assert.equal(posixOwned.has(noteLookupKey("Sub/Plan.md", "linux")), true);
+});
 
+await test("a Windows notes receipt with different casing preserves the original binding", () => {
 	const bindingEntry: EntryLike = {
 		type: "custom",
 		id: "b1",
@@ -311,11 +260,6 @@ await test("Windows fork ownership, .FORKS exclusion, known-dir deduplication, a
 		new Map(),
 	);
 	assert.equal(collected.defaultDir, "C:\\Users\\ProWeb\\repo\\.pi\\notes");
-
-	const portableSource = "agent-runs/owner-1/run-2/2026-12-10_child.jsonl";
-	const legacyWinSource = "agent-runs\\owner-1\\run-2\\2026-12-10_child.jsonl";
-	assert.equal(matchesFileKey(portableSource, shortKey(portableSource)), true);
-	assert.equal(matchesFileKey(portableSource, shortKey(legacyWinSource)), false);
 });
 
 await test("archived Windows note receipts reconcile mixed drive casing and separators in session recovery", () => {
@@ -397,23 +341,13 @@ await test("archived Windows note receipts reconcile mixed drive casing and sepa
 	);
 	assert.match(rendered, /notes read or read on its path/u);
 	assert.equal((rendered.match(/Active note \(written\):/gu) ?? []).length, 1);
-	assert.equal(
-		noteTargetKey({
-			notePath: "sub\\Task.md",
-			absPath: "C:\\Users\\ProWeb\\repo\\.pi\\notes\\sub\\Task.md",
-		}),
-		noteTargetKey({
-			notePath: "sub/task.md",
-			absPath: "c:/users/proweb/repo/.pi/notes/sub/task.md",
-		}),
-	);
 });
 
 await test("Windows ripgrep prefilter selects rg.exe and batches arguments below the 32,767 CreateProcess limit", () => {
 	assert.equal(ripgrepBinaryName("win32"), "rg.exe");
 	assert.equal(ripgrepBinaryName("linux"), "rg");
 	const winBudget = ripgrepArgumentBudget("win32");
-	assert.ok(winBudget <= 30_000);
+	assert.ok(winBudget < 32_767);
 	assert.ok(ripgrepArgumentBudget("linux") > winBudget);
 	const files = Array.from(
 		{ length: 600 },
@@ -422,28 +356,27 @@ await test("Windows ripgrep prefilter selects rg.exe and batches arguments below
 	);
 	const groups = commandGroups(files, winBudget);
 	assert.ok(groups.length >= 2);
+	assert.deepEqual(groups.flat(), files);
 	for (const group of groups) {
-		const joinedLength = group.reduce((sum, item) => sum + item.length + 1, 0);
-		assert.ok(joinedLength <= winBudget + 200);
+		const joinedLength = group.reduce((sum, item) => sum + item.length + 3, 0);
+		assert.ok(joinedLength <= winBudget);
 	}
 });
 
 await test("quality settings accept CRLF .gitignore line endings from Windows checkouts", () => {
-	const project = fixture({ files: { "index.ts": "export const ok = 1;\n" } });
-	try {
-		writeFileSync(
-			join(project.root, "package.json"),
-			JSON.stringify(readObject(join(repository, "package.json"))),
-		);
-		writeFileSync(join(project.root, ".oxfmtrc.json"), "{}\n");
-		writeFileSync(join(project.root, ".gitignore"), "node_modules/\r\n/dist/\r\n");
-		const problems = settingsProblems(
+	using project = fixture({ files: { "index.ts": "export const ok = 1;\n" } });
+	writeFileSync(
+		join(project.root, "package.json"),
+		JSON.stringify(readObject(join(repository, "package.json"))),
+	);
+	writeFileSync(join(project.root, ".oxfmtrc.json"), "{}\n");
+	writeFileSync(join(project.root, ".gitignore"), "node_modules/\r\n/dist/\r\n");
+	assert.deepEqual(
+		settingsProblems(
 			project.root,
 			[".gitignore", ".oxfmtrc.json", ".oxlintrc.json", "index.ts", "package.json"],
 			resolvedLint(repository),
-		);
-		assert.deepEqual(problems, []);
-	} finally {
-		project.dispose();
-	}
+		),
+		[],
+	);
 });

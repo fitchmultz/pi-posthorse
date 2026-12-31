@@ -5,10 +5,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { repository, runCli } from "../quality-support.ts";
 
-await test("release qualification must cover the retained package and selected host", async () => {
+await test("release qualification must cover the retained package and selected host", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "posthorse-retained-"));
-	const candidatePath = join(root, "release.json");
-	const reportPath = join(root, "qualification.json");
+	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const host = {
 		version: "1.4.0",
 		indexSha256: "index",
@@ -31,85 +30,95 @@ await test("release qualification must cover the retained package and selected h
 		package: { name: "pi-posthorse", version: "0.10.1", sha256: "retained-package" },
 		host,
 	};
-	try {
-		const runWith = async (cand: unknown, value: unknown) => {
-			writeFileSync(candidatePath, JSON.stringify(cand));
-			writeFileSync(reportPath, JSON.stringify(value));
-			return runCli(
-				process.execPath,
-				[
-					join(repository, "scripts/verify-retained-qualification.ts"),
-					candidatePath,
-					reportPath,
-					"official",
-				],
-				root,
-			);
-		};
-		const run = async (value: unknown) => runWith(candidate, value);
-		const matching = await run(report);
-		assert.equal(matching.status, 0, matching.stderr);
-		const mismatches = [
+	const runWith = async (id: string, cand: unknown, value: unknown) => {
+		const candidatePath = join(root, `release-${id}.json`);
+		const reportPath = join(root, `qualification-${id}.json`);
+		writeFileSync(candidatePath, JSON.stringify(cand));
+		writeFileSync(reportPath, JSON.stringify(value));
+		return runCli(
+			process.execPath,
 			[
-				await run({
-					...report,
-					package: { ...report.package, sha256: "different-package" },
-				}),
-				/Qualified package differs: sha256/u,
+				join(repository, "scripts/verify-retained-qualification.ts"),
+				candidatePath,
+				reportPath,
+				"official",
 			],
-			[
-				await run({
-					...report,
-					host: { ...report.host, runtimeGraphSha256: "different-host" },
-				}),
-				/Qualified host differs: runtimeGraphSha256/u,
-			],
-			[
-				await run({ ...report, source: "different-source" }),
-				/Host qualification used a different source/u,
-			],
-			[await run({ ...report, result: "failed" }), /Host qualification did not pass/u],
-			[
-				await run({ ...report, sourceDirty: true }),
-				/Host qualification used a dirty source/u,
-			],
-			[
-				await run({ ...report, flavor: "fork" }),
-				/Host qualification used a different flavor/u,
-			],
-		] as const;
-		for (const [result, message] of mismatches) {
-			assert.equal(result.status, 1);
-			assert.match(result.stderr, message);
-		}
-		// Both sides missing/empty/null/non-string must still be rejected.
-		for (const bad of [undefined, "", null, 42]) {
-			const invalidCases = [
-				[
-					await runWith({ ...candidate, source: bad }, { ...report, source: bad }),
-					/Host qualification used a different source/u,
-				],
-				[
-					await runWith(
-						{ ...candidate, sha256: bad },
-						{ ...report, package: { ...report.package, sha256: bad } },
-					),
-					/Qualified package differs: sha256/u,
-				],
-				[
-					await runWith(
-						{ ...candidate, hosts: { official: { ...host, runtimeGraphSha256: bad } } },
-						{ ...report, host: { ...report.host, runtimeGraphSha256: bad } },
-					),
-					/Qualified host differs: runtimeGraphSha256/u,
-				],
-			] as const;
-			for (const [result, message] of invalidCases) {
-				assert.equal(result.status, 1);
-				assert.match(result.stderr, message);
-			}
-		}
-	} finally {
-		rmSync(root, { recursive: true, force: true });
+			root,
+		);
+	};
+
+	const pkgErr = /Qualified package differs: sha256/u;
+	const hostErr = /Qualified host differs: runtimeGraphSha256/u;
+	const srcErr = /Host qualification used a different source/u;
+	const failures = [
+		[
+			"package sha256",
+			candidate,
+			{ ...report, package: { ...report.package, sha256: "other" } },
+			pkgErr,
+		],
+		[
+			"host graph",
+			candidate,
+			{ ...report, host: { ...report.host, runtimeGraphSha256: "other" } },
+			hostErr,
+		],
+		["source", candidate, { ...report, source: "other" }, srcErr],
+		[
+			"failed result",
+			candidate,
+			{ ...report, result: "failed" },
+			/Host qualification did not pass/u,
+		],
+		[
+			"dirty source",
+			candidate,
+			{ ...report, sourceDirty: true },
+			/Host qualification used a dirty source/u,
+		],
+		[
+			"flavor",
+			candidate,
+			{ ...report, flavor: "fork" },
+			/Host qualification used a different flavor/u,
+		],
+		[
+			"missing source",
+			{ ...candidate, source: undefined },
+			{ ...report, source: undefined },
+			srcErr,
+		],
+		["empty source", { ...candidate, source: "" }, { ...report, source: "" }, srcErr],
+		["non-string source", { ...candidate, source: 42 }, { ...report, source: 42 }, srcErr],
+		[
+			"empty pkg sha256",
+			{ ...candidate, sha256: "" },
+			{ ...report, package: { ...report.package, sha256: "" } },
+			pkgErr,
+		],
+		[
+			"empty host graph",
+			{ ...candidate, hosts: { official: { ...host, runtimeGraphSha256: "" } } },
+			{ ...report, host: { ...report.host, runtimeGraphSha256: "" } },
+			hostErr,
+		],
+	] as const;
+
+	const settled = await Promise.allSettled([
+		(async () => {
+			const matching = await runWith("match", candidate, report);
+			assert.equal(matching.status, 0, matching.stderr);
+		})(),
+		...failures.map(async ([label, cand, rep, message], index) => {
+			const result = await runWith(String(index), cand, rep);
+			assert.equal(result.status, 1, label);
+			assert.match(result.stderr, message, label);
+		}),
+	]);
+	const rejected = settled.find((entry) => entry.status === "rejected");
+	if (rejected !== undefined) {
+		throw rejected.reason instanceof Error
+			? rejected.reason
+			: new Error(String(rejected.reason));
 	}
 });

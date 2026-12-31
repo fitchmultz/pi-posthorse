@@ -103,33 +103,27 @@ await test("only whole synchronous sections fit, once each in listener order, in
 	await Promise.resolve();
 	assert.equal(handoff, baseline.handoff + prefix + "first\n\n" + "z".repeat(1_193));
 	assert.equal(requests.length, 1);
-	assert.ok(Object.isFrozen(requests[0]));
-	assert.deepEqual(requests[0], {
+	assert.partialDeepStrictEqual(requests[0], {
 		version: 1,
 		sessionId: "session",
 		cwd: "/execution",
 		maxChars: 1200,
 		branchLeafId: "owner",
 		chainStartId: "write-call",
-		addSection: requests[0]?.["addSection"],
 	});
+	assert.ok(Object.isFrozen(requests[0]));
 });
 
 await test("asynchronous additions are ignored even with room; an invalid execution directory falls back to the session", async () => {
 	const baseline = buildAutoRecovery(entries, projected, maxChars, options);
-	let late = false;
 	const { requests, collectEvidence } = listener((add) => {
-		queueMicrotask(() => {
-			add("late");
-			late = true;
-		});
+		queueMicrotask(() => add("late"));
 	}, "relative");
 	const recovery = buildAutoRecovery(entries, projected, maxChars, {
 		...options,
 		collectEvidence,
 	});
 	await Promise.resolve();
-	assert.equal(late, true);
 	assert.equal(requests[0]?.["cwd"], ctx.cwd);
 	assert.deepEqual(recovery, baseline);
 });

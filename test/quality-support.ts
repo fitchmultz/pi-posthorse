@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempDisposableSync,
+	readFileSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { readObject } from "../scripts/quality-settings.ts";
@@ -8,22 +14,20 @@ import { isRecord } from "../src/core-contracts.ts";
 import { parseDocument } from "yaml";
 
 export const repository = resolve(import.meta.dirname, "..");
-export interface CliResult {
+interface CliResult {
 	readonly status: number | null;
 	readonly signal: NodeJS.Signals | null;
 	readonly stdout: string;
 	readonly stderr: string;
 }
-export interface FixtureOptions {
+interface FixtureOptions {
 	readonly files: Readonly<Record<string, string>>;
 	readonly compiler?: Readonly<Record<string, unknown>>;
 }
 
-export function fixture(options: FixtureOptions): {
-	readonly root: string;
-	readonly dispose: () => void;
-} {
-	const root = mkdtempSync(join(tmpdir(), "posthorse-quality-"));
+export function fixture(options: FixtureOptions): Disposable & { readonly root: string } {
+	const temp = mkdtempDisposableSync(join(tmpdir(), "posthorse-quality-"));
+	const root = temp.path;
 	try {
 		mkdirSync(join(root, "node_modules"));
 		for (const name of [
@@ -67,14 +71,9 @@ export function fixture(options: FixtureOptions): {
 			mkdirSync(dirname(join(root, file)), { recursive: true });
 			writeFileSync(join(root, file), text);
 		}
-		return {
-			root,
-			dispose: () => {
-				rmSync(root, { recursive: true, force: true });
-			},
-		};
+		return { root, [Symbol.dispose]: () => temp.remove() };
 	} catch (error) {
-		rmSync(root, { recursive: true, force: true });
+		temp.remove();
 		throw error;
 	}
 }

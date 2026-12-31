@@ -5,9 +5,22 @@ import {
 	estimateTokens,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
+import {
+	fauxAssistantMessage,
+	fauxToolCall,
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { freshPayloadChars, policySnapshot } from "../../src/budget.ts";
 import { record, requireValue } from "../harness.ts";
-import { type HostFixture, posthorseBoundaries } from "../host-helpers.ts";
+import {
+	lastToolResult,
+	posthorseBoundaries,
+	textOf,
+	toolTurn,
+	type HostFixture,
+} from "../host-helpers.ts";
 import { fixture } from "./native-host-helpers.ts";
 
 function registerCatalog(
@@ -44,10 +57,8 @@ function registerCatalog(
 }
 
 async function promptCatalog(h: HostFixture) {
-	for (const input of ["first input", "previous input ".repeat(9000)]) {
-		h.faux.setResponses([fauxAssistantMessage("done")]);
-		await h.session.prompt(input);
-	}
+	h.faux.setResponses([fauxAssistantMessage("done")]);
+	await h.session.prompt("first input");
 	let requestTools: ReturnType<typeof getCurrentTools> = [];
 	h.faux.setResponses([
 		(request) => {
@@ -60,6 +71,188 @@ async function promptCatalog(h: HostFixture) {
 	return requireValue(requestTools.find((tool) => tool.name === "catalog"));
 }
 
+await test("namespaced tools count toward the fresh handoff budget", async (t) => {
+	const h = await fixture(t, {
+		contextWindow: 32_768,
+		extension(pi) {
+			pi.registerTool({
+				name: "catalog",
+				namespace: { name: "example" },
+				label: "Catalog",
+				description: "d".repeat(52_000),
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return { content: [{ type: "text", text: "unused" }], details: undefined };
+				},
+			});
+		},
+	});
+	const catalog = h.session.getAllTools().find((tool) => tool.name === "catalog");
+	assert.ok(catalog);
+	h.session.setActiveToolsByName(["new_context", catalog.name]);
+	h.faux.setResponses([
+		toolTurn(fauxToolCall("new_context", { handoff: "h".repeat(20_000) })),
+		fauxAssistantMessage("Done."),
+	]);
+	await h.session.prompt("Save the handoff.");
+	const result = lastToolResult(h.sessionManager, "new_context");
+	assert.equal(
+		result.isError,
+		true,
+		"active namespaced tool declarations must reduce the handoff budget",
+	);
+	assert.match(textOf(result), /Handoff is too large for the active model/);
+	assert.equal(
+		posthorseBoundaries(h.sessionManager).length,
+		0,
+		"a denied handoff must not commit any Posthorse boundary",
+	);
+});
+
+for (const midRunActivate of [false, true]) {
+	await test(`codemode only reserves the declarations present in the provider request (midRunActivate=${midRunActivate})`, async (t) => {
+		const h = await fixture(t, {
+			contextWindow: 27_500,
+			async extension(pi) {
+				await createCodemodeExtension({ mode: "only" })(pi);
+				if (midRunActivate) {
+					pi.registerTool({
+						name: "activate_history",
+						label: "Activate history",
+						description: "Activate history as if it had just been discovered.",
+						parameters: { type: "object", properties: {} },
+						async execute() {
+							pi.setActiveTools([...pi.getActiveTools(), "history"]);
+							return { content: [{ type: "text", text: "done" }], details: {} };
+						},
+					});
+				}
+			},
+		});
+		h.session.setActiveToolsByName(
+			midRunActivate
+				? ["codemode", "new_context", "get_context_remaining", "activate_history"]
+				: ["codemode", "new_context", "get_context_remaining", "notes", "history"],
+		);
+		let limit = 0;
+		const checkLimit = (request: TranscriptContext) => {
+			const toolsAdded = getCurrentTools(request.messages);
+			if (midRunActivate) {
+				assert.ok(h.session.getActiveToolNames().includes("history"));
+				assert.ok(getCurrentSystemPrompt(request.messages).includes("<codemode>"));
+			}
+			assert.deepEqual(
+				toolsAdded.map((tool) => tool.name),
+				midRunActivate ? ["codemode", "history"] : ["codemode"],
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			limit = freshPayloadChars(
+				policySnapshot(ctx, () => h.settingsManager.getCompactionSettings(ctx.model)),
+				estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 }),
+			);
+			return toolTurn(
+				fauxToolCall("codemode", {
+					code: `return await tools.new_context({handoff: "x".repeat(${limit + 1})})`,
+				}),
+			);
+		};
+		h.faux.setResponses([
+			...(midRunActivate
+				? [
+						() =>
+							toolTurn(
+								fauxToolCall("codemode", {
+									code: "return await tools.activate_history({})",
+								}),
+							),
+					]
+				: []),
+			checkLimit,
+			fauxAssistantMessage("Done."),
+		]);
+		await h.session.prompt("Check the handoff limit.");
+		const receipt = textOf(lastToolResult(h.sessionManager, "codemode"));
+		assert.ok(receipt.includes(`limit ${limit.toLocaleString("en-US")}`), receipt);
+	});
+}
+
+await test("new_context reserves the prepared codemode declarations sent to the model", async (t) => {
+	const h = await fixture(t, {
+		contextWindow: 27_500,
+		async extension(pi) {
+			await createCodemodeExtension()(pi);
+			pi.registerTool({
+				name: "structured_probe",
+				label: "Structured probe",
+				description: "Return a structured value so codemode augments its declaration.",
+				parameters: { type: "object", properties: {} },
+				outputSchema: {
+					type: "object",
+					properties: { ok: { type: "boolean" } },
+					required: ["ok"],
+				},
+				async execute() {
+					return {
+						content: [{ type: "text", text: "ok" }],
+						structuredContent: { ok: true },
+						details: {},
+					};
+				},
+			});
+		},
+	});
+	const names = [
+		"codemode",
+		"new_context",
+		"get_context_remaining",
+		"notes",
+		"history",
+		"structured_probe",
+	];
+	h.session.setActiveToolsByName(names);
+	let expectedLimit = 0;
+	h.faux.setResponses([
+		(request) => {
+			const toolsAdded = getCurrentTools(request.messages);
+			assert.match(
+				toolsAdded.find((tool) => tool.name === "structured_probe")?.description ?? "",
+				/Codemode(?:: `tools\.structured_probe\(args\)` resolves to| returns)/u,
+			);
+			const ctx = h.session.extensionRunner.createCommandContext();
+			const budget = policySnapshot(ctx, () =>
+				h.settingsManager.getCompactionSettings(ctx.model),
+			);
+			const prepared = estimateTokens({
+				role: "system",
+				content: "",
+				toolsAdded,
+				timestamp: 0,
+			});
+			const raw = h.session
+				.getAllTools()
+				.filter((tool) => names.includes(tool.name))
+				.map(({ name, description, parameters }) => ({ name, description, parameters }));
+			const unprepared = estimateTokens({
+				role: "system",
+				content: "",
+				toolsAdded: raw,
+				timestamp: 0,
+			});
+			expectedLimit = freshPayloadChars(budget, prepared);
+			const length = expectedLimit + 4;
+			assert.ok(length <= freshPayloadChars(budget, unprepared));
+			return toolTurn(fauxToolCall("new_context", { handoff: "x".repeat(length) }));
+		},
+		fauxAssistantMessage("Finished."),
+	]);
+	await h.session.prompt("Try to reset with a handoff at the fresh-context limit.");
+	assert.equal(lastToolResult(h.sessionManager, "new_context").isError, true);
+	const receipt = textOf(lastToolResult(h.sessionManager, "new_context"));
+	assert.match(receipt, /Handoff is too large for the active model/u);
+	assert.ok(receipt.includes(`limit ${expectedLimit.toLocaleString("en-US")}`), receipt);
+	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
+});
+
 for (const timing of ["before_agent_start", "context_with_system", "model_select"] as const) {
 	for (const size of [2, 2500]) {
 		await test(`/new-context prices a same-name catalog of ${size} items replaced at ${timing}`, async (t) => {
@@ -70,7 +263,7 @@ for (const timing of ["before_agent_start", "context_with_system", "model_select
 					{ id: "small", contextWindow: 76_000, maxTokens: 1000 },
 				],
 				reserveTokens: 64_000,
-				keepRecentTokens: 30_000,
+				keepRecentTokens: 1,
 				async extension(pi) {
 					await createCodemodeExtension()(pi);
 					registerCatalog(pi, initialSize);
@@ -132,7 +325,7 @@ for (const { change, structuredBefore, structuredAfter } of [
 				{ id: "small", contextWindow: 74_000, maxTokens: 1000 },
 			],
 			reserveTokens,
-			keepRecentTokens: 30_000,
+			keepRecentTokens: 1,
 			async extension(pi) {
 				await createCodemodeExtension()(pi);
 				api = pi;
