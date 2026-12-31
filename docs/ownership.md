@@ -133,13 +133,16 @@ turn-end handlers; the eager threshold fallback does not.
 
 On coding-agent hosts, `pi.events` channel `pi-posthorse:steering-budget` emits
 `{ type: "ready", sessionId }` at `session_start`. Extensions subscribe in their factories and
-match the current session ID. Posthorse then emits `{ type: "turn_end", sessionId, remainingTokens? }`
-once per completed, non-aborted boundary, synchronously after its decision and before Pi polls
-steering. The optional count is estimated room after prompt, tools, guidance, pending input,
-margin, mandatory media, the selected retained tail, the actual handoff, and any requested
-provider summary reservation. It is present only for an eager threshold draft; otherwise use
-the ordinary budget.
-This notification is not a commit receipt and does not change Pi's steering or cancellation rules.
+match the current session ID. Posthorse then emits `{ type: "turn_end", sessionId }` once per
+completed, non-aborted turn, synchronously after its decision and before Pi polls steering.
+A prepared draft adds `boundary: "explicit"` for a retain-none `new_context` reset or
+`boundary: "threshold"` for a fresh-window threshold rollover. Both estimate `remainingTokens`
+from that draft, accounting for the prompt, tools, guidance, pending input, safety margin, and
+the actual handoff. The threshold estimate also accounts for mandatory media, the selected tail,
+and any provider summary reservation. If fresh capacity is unknown, the draft carries its
+`boundary` without a count; an estimate for the previous projection does not apply. A deferred
+reset or ordinary turn carries neither field. This notification is not a commit receipt and
+does not change Pi's steering or cancellation rules.
 
 ## Notes and filesystem resources
 

@@ -557,13 +557,17 @@ export function freshWindowTokens(
 	};
 }
 /** Half the fresh capacity after prompt/tool/input overhead remains for continued work. */
+export function freshPayloadLimit(operational: number, cap = MAX_HANDOFF_CHARS): number {
+	return Math.min(cap, Math.max(0, Math.floor(operational / 2)) * 4);
+}
+
 export function freshPayloadChars(
 	ctx: PolicyContext,
 	toolTokens: number,
 	options: FreshOptions = {},
 ): number {
 	const { operational } = freshWindowTokens(ctx, toolTokens, options);
-	return Math.min(options.cap ?? MAX_HANDOFF_CHARS, Math.max(0, Math.floor(operational / 2)) * 4);
+	return freshPayloadLimit(operational, options.cap);
 }
 export function pageCapacity(ctx: PolicyContext, toolTokens: () => number): number {
 	const usage = ctx.getContextUsage();
