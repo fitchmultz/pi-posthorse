@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.10.119 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.10.118 from bbdb27e143e6b64dc20e6486c70ef2d86681c8a5. Includes all changes since v0.10.117; the original release records remain unchanged.
+
+- test: check page pricing against the loaded host's tool declarations (#379) ([c5492da](https://github.com/fitchmultz/pi-posthorse/commit/c5492dae8f8910e40f6924356d59510aa6e82469))
+
+### What's Changed
+
+- Report available steering room when Posthorse rolls over again by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/377
+- Bind rollover and context estimates to the request they describe by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/378
+- Check page pricing against the loaded host’s tool declarations by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/379
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.117...v0.10.119
+
 ## 0.10.118 - 2026-12-31
 
 <!-- npm-release:unreleased:start -->
