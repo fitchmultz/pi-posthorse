@@ -41,11 +41,22 @@ import { endsBeforeJournalAssistant, isTruncatedContext } from "./src/reminders.
 import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
 import { emitSteeringBudget } from "./src/steering-budget.ts";
 
-type RegisteredToolEntry = ToolInfo & Pick<Tool, "description" | "parameters">;
+type RegisteredToolEntry = ToolInfo &
+	Pick<Tool, "description" | "parameters"> & { readonly outputSchema?: unknown };
 
-function registeredToolMap(pi: ExtensionAPI): ReadonlyMap<string, RegisteredToolEntry> {
+function registryVersion(pi: ExtensionAPI & { readonly getToolRegistryVersion?: () => number }) {
+	return pi.getToolRegistryVersion?.();
+}
+
+function registeredToolMap(
+	pi: ExtensionAPI,
+	active: ReadonlySet<string>,
+): ReadonlyMap<string, RegisteredToolEntry> {
 	const byName = new Map<string, RegisteredToolEntry>();
 	for (const tool of pi.getAllTools()) {
+		if (!active.has(tool.name)) {
+			continue;
+		}
 		const entry: RegisteredToolEntry = tool;
 		const existing = byName.get(entry.name);
 		if (
@@ -60,7 +71,7 @@ function registeredToolMap(pi: ExtensionAPI): ReadonlyMap<string, RegisteredTool
 }
 
 function codemodeModelTools(
-	pi: ExtensionAPI,
+	registered: ReadonlyMap<string, RegisteredToolEntry>,
 	tools: Tool[],
 	hiddenAtRunStart: readonly string[],
 	hasCodemodeSection: boolean,
@@ -77,7 +88,6 @@ function codemodeModelTools(
 	if (preparedCodemode === undefined) {
 		return hidden === undefined ? tools : tools.filter((tool) => !hidden.has(tool.name));
 	}
-	const registered = registeredToolMap(pi);
 	const registeredCodemode = registered.get("codemode");
 	const hidesUnannotatedDirect =
 		registeredCodemode !== undefined &&
@@ -123,21 +133,66 @@ function declarationTokens(toolsAdded: Tool[]): number {
 		? 0
 		: estimateTokens({ role: "system", content: "", toolsAdded, timestamp: 0 });
 }
-type PreparedToolCost = { readonly activeTools: string; readonly tokens: number };
-function activeToolsSignature(active: readonly string[]): string {
-	return active.join("\0");
+type RunRegistry = {
+	readonly active: readonly string[];
+	readonly version: number | undefined;
+	readonly registered: ReadonlyMap<string, RegisteredToolEntry>;
+};
+type PreparedTools = {
+	readonly registry: RunRegistry;
+	readonly visible: Tool[];
+	tokens?: number;
+};
+function sameActiveTools(registry: RunRegistry, active: readonly string[]): boolean {
+	return (
+		registry.active.length === active.length &&
+		registry.active.every((name, index) => name === active[index])
+	);
 }
-function activeToolTokens(pi: ExtensionAPI, prepared: PreparedToolCost | undefined): number {
-	const activeList = pi.getActiveTools();
-	const active = new Set(activeList);
+function activeRegistry(
+	pi: ExtensionAPI,
+	active: readonly string[],
+	previous: RunRegistry | undefined,
+	version = previous?.version,
+): RunRegistry {
 	if (
-		prepared !== undefined &&
-		active.has("codemode") &&
-		prepared.activeTools === activeToolsSignature(activeList)
+		previous !== undefined &&
+		previous.version === version &&
+		sameActiveTools(previous, active)
 	) {
-		return prepared.tokens;
+		return previous;
 	}
-	const registered = registeredToolMap(pi);
+	return { active, version, registered: registeredToolMap(pi, new Set(active)) };
+}
+function activeToolTokens(pi: ExtensionAPI, prepared: PreparedTools | undefined): number {
+	const activeList = pi.getActiveTools();
+	if (prepared !== undefined && sameActiveTools(prepared.registry, activeList)) {
+		const { version, registered } = prepared.registry;
+		if (version !== undefined && version === registryVersion(pi)) {
+			prepared.tokens ??= declarationTokens(prepared.visible);
+			return prepared.tokens;
+		}
+		// Official Pi has no registry generation. Price the live schemas only when a budget
+		// needs them, keeping Pi's hidden declarations and unchanged codemode annotations.
+		const live = registeredToolMap(pi, new Set(activeList));
+		return declarationTokens(
+			prepared.visible.map((tool) => {
+				const current = live.get(tool.name);
+				if (current === undefined) {
+					return tool;
+				}
+				const original = registered.get(tool.name);
+				const description =
+					current.description === original?.description &&
+					current.outputSchema === original.outputSchema
+						? tool.description
+						: current.description;
+				return { ...tool, description, parameters: current.parameters };
+			}),
+		);
+	}
+	const active = new Set(activeList);
+	const registered = registeredToolMap(pi, active);
 	const toolsAdded: Tool[] = [];
 	for (const name of active) {
 		const tool = registered.get(name);
@@ -249,11 +304,19 @@ export function createPosthorse(
 				guidance: (target, host) => guidance.resolve(target, host),
 				guidanceTools: () => activeGuidanceTools(pi),
 			});
-		let prepared: PreparedToolCost | undefined;
+		let prepared: PreparedTools | undefined;
+		let registry: RunRegistry | undefined;
 		let promptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 		let settled = false;
 		pi.on("before_agent_start", (event) => {
 			promptOptions = event.systemPromptOptions;
+			// Context handlers can register tools after Pi prepared the request. Only a
+			// generation spanning preparation and the budget read certifies its cost.
+			const active = pi.getActiveTools();
+			const version = registryVersion(pi);
+			registry = active.includes("codemode")
+				? activeRegistry(pi, active, version === undefined ? undefined : registry, version)
+				: undefined;
 			settled = false;
 		});
 		onReadOnlyContext(pi, (event, ctx) => {
@@ -292,11 +355,10 @@ export function createPosthorse(
 					return;
 				}
 			}
+			registry = activeRegistry(pi, active, registry);
 			prepared = {
-				activeTools: activeToolsSignature(active),
-				tokens: declarationTokens(
-					codemodeModelTools(pi, tools, hidden, hasCodemodeSection),
-				),
+				registry,
+				visible: codemodeModelTools(registry.registered, tools, hidden, hasCodemodeSection),
 			};
 		});
 		const toolTokens = () => activeToolTokens(pi, prepared);
@@ -317,6 +379,7 @@ export function createPosthorse(
 		};
 		const resetPrepared = () => {
 			prepared = undefined;
+			registry = undefined;
 			promptOptions = undefined;
 			settled = false;
 		};
