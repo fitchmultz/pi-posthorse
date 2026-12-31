@@ -30,6 +30,7 @@
 		},
 		"./durable": {
 			"types": "./src/durable/index.ts",
+			"workerd": "./src/durable/index.ts",
 			"import": "./dist/durable.js"
 		},
 		"./contract": {
