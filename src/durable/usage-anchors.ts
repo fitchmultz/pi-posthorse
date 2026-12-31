@@ -1,7 +1,20 @@
 import type { ContextEdit, EntryId, EntryRecord } from "@earendil-works/pi-durable";
 import { fastJsonEqual } from "../json-equality.ts";
 import { applyEntryContribution, sameContextContribution } from "./host.ts";
-import type { DurableMessage } from "./types.ts";
+import type { DurableMessage, PosthorseDurablePrimitives } from "./types.ts";
+
+function isContextModelMatcher(
+	value: unknown,
+): value is NonNullable<PosthorseDurablePrimitives["matchesContextModel"]> {
+	return typeof value === "function";
+}
+
+export function hostUsageMatcher(
+	host: object,
+): Pick<PosthorseDurablePrimitives, "matchesContextModel"> {
+	const match: unknown = Reflect.get(host, "matchesContextModel");
+	return isContextModelMatcher(match) ? { matchesContextModel: match } : {};
+}
 
 type EditRevision = { readonly at: EntryId; readonly edit: ContextEdit };
 
@@ -133,9 +146,10 @@ export class UsageAnchors {
 		return this.#latestCompatible();
 	}
 
-	#latestCompatible(): Anchor | undefined {
+	*compatible(): IterableIterator<Anchor> {
 		if (this.#exclusions.length === 0) {
-			return this.#anchors[0];
+			yield* this.#anchors;
+			return;
 		}
 		this.#exclusions.sort((left, right) => right.through - left.through);
 		let index = 0;
@@ -154,8 +168,17 @@ export class UsageAnchors {
 			// Every exclusion seen reaches this candidate's ID from above. Only
 			// the lowest lower bound matters, even when exclusions overlap.
 			if (after === undefined || anchor.at <= after) {
-				return anchor;
+				yield anchor;
 			}
+		}
+	}
+
+	#latestCompatible(): Anchor | undefined {
+		if (this.#exclusions.length === 0) {
+			return this.#anchors[0];
+		}
+		for (const anchor of this.compatible()) {
+			return anchor;
 		}
 		// The scan found no survivor; all future candidates are older than
 		// these resolved edits' targets and cannot be covered by them.

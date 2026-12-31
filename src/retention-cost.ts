@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import * as aiEstimates from "@earendil-works/pi-ai/utils/estimate";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./core-contracts.ts";
 import type { PolicyContext } from "./contracts.ts";
@@ -9,6 +10,22 @@ import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 type Projection = readonly ProjectedSessionEntry[];
+
+type ContextUsageHost = {
+	readonly matchesContextModel?: (message: Assistant, model: Model<Api>) => boolean;
+	readonly hasValidContextUsagePrefix?: (message: Assistant) => boolean;
+};
+function isContextUsageHost(host: unknown): host is ContextUsageHost {
+	return (
+		isRecord(host) &&
+		["matchesContextModel", "hasValidContextUsagePrefix"].every(
+			(key) => host[key] === undefined || typeof host[key] === "function",
+		)
+	);
+}
+const { matchesContextModel, hasValidContextUsagePrefix } = isContextUsageHost(aiEstimates)
+	? aiEstimates
+	: {};
 
 export function completedAssistant(message: AgentMessage): message is Assistant {
 	return (
@@ -73,7 +90,7 @@ function modalityTokens({ usage }: Assistant): number | undefined {
 	);
 }
 type ReceiptIdentity = Pick<Assistant, "provider" | "api" | "model">;
-function comparable(previous: ReceiptIdentity, next: ReceiptIdentity): boolean {
+function samePhysicalRoute(previous: ReceiptIdentity, next: ReceiptIdentity): boolean {
 	return (
 		previous.provider === next.provider &&
 		previous.model === next.model &&
@@ -84,18 +101,30 @@ function comparable(previous: ReceiptIdentity, next: ReceiptIdentity): boolean {
 /** A receipt measures its own model's replay, not a different target model's. */
 function measuredAssistant(
 	assistant: Assistant,
-	target: ReceiptIdentity | undefined,
+	target: Model<Api> | undefined,
+	source: ProjectedSessionEntry["sourceEntry"],
+	beforeCheckpoint: boolean,
 ): Assistant | undefined {
-	return promptTokens(assistant) > 0 && (target === undefined || comparable(assistant, target))
-		? assistant
-		: undefined;
-}
-
-function physicalReceiptIdentity(model: Model<Api> | undefined): ReceiptIdentity | undefined {
-	// Older hosts expose only the selection; the virtual catalog ID is not a receipt identity.
-	return model === undefined || model.api === "pi-virtual"
-		? undefined
-		: { provider: model.provider, api: model.api, model: model.id };
+	// The checkpoint makes retained receipts stale for the current context.
+	// Here they still price their original spans, subject to the edit resets.
+	const receipt =
+		beforeCheckpoint && source.type === "message" && completedAssistant(source.message)
+			? source.message
+			: assistant;
+	if (promptTokens(assistant) <= 0 || hasValidContextUsagePrefix?.(receipt) === false) {
+		return undefined;
+	}
+	if (target === undefined) {
+		return assistant;
+	}
+	const matches =
+		matchesContextModel?.(assistant, target) ??
+		samePhysicalRoute(assistant, {
+			provider: target.provider,
+			api: target.api,
+			model: target.id,
+		});
+	return matches ? assistant : undefined;
 }
 
 type Span = {
@@ -115,7 +144,7 @@ function chargeSpan(
 	prefixMediaTokens: number,
 ): number {
 	const { previous, start, media, last } = span;
-	if (last < start || (previous !== undefined && !comparable(previous, next))) {
+	if (last < start || (previous !== undefined && !samePhysicalRoute(previous, next))) {
 		return prefixMediaTokens;
 	}
 	const inSpan = media >= start;
@@ -182,7 +211,8 @@ function measureSpans(
 	mediaTokens: readonly number[],
 	model: Model<Api> | undefined,
 ): void {
-	const target = physicalReceiptIdentity(model);
+	// Older hosts can expose an unresolved virtual selection instead of a receipt identity.
+	const target = model?.api === "pi-virtual" ? undefined : model;
 	const firstInput = entries.findIndex(({ messages }) =>
 		messages.some((message) => message.role !== "system"),
 	);
@@ -198,12 +228,17 @@ function measureSpans(
 	let prefixLast = -1;
 	let prefixMedia = -1;
 	let prefixMediaTokens = 0;
+	let beforeCheckpoint = boundary !== undefined;
 	for (const [index, { sourceEntry, messages }] of entries.entries()) {
+		const firstAfterCheckpoint = sourceEntry.parentId === boundary;
+		if (firstAfterCheckpoint) {
+			beforeCheckpoint = false;
+		}
 		if (resetsUsage(sourceEntry.type, index > firstInput) || edited.has(sourceEntry.id)) {
 			span = newSpan(index + 1);
 			continue;
 		}
-		if (boundary !== undefined && sourceEntry.parentId === boundary) {
+		if (firstAfterCheckpoint) {
 			span.previous = undefined;
 			span.start = 0;
 			span.last = prefixLast;
@@ -214,7 +249,7 @@ function measureSpans(
 		}
 		const assistant = messages.find(completedAssistant);
 		if (assistant !== undefined) {
-			const measured = measuredAssistant(assistant, target);
+			const measured = measuredAssistant(assistant, target, sourceEntry, beforeCheckpoint);
 			if (measured !== undefined) {
 				prefixMediaTokens = chargeSpan(weights, span, measured, index, prefixMediaTokens);
 			}
