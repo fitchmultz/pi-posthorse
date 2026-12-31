@@ -200,13 +200,14 @@ function boundedTail(
 					costs.slice(index).map(({ entry: retained }) => retained.sourceEntry.id),
 				),
 				requiresAssistantStart,
+				tokens,
 			};
 		}
 		tokens -= weights[index - start] ?? 0;
 	}
 	return pending < costs.length
 		? undefined
-		: { firstKeptEntryId: undefined, ids: new Set(), requiresAssistantStart: false };
+		: { firstKeptEntryId: undefined, ids: new Set(), requiresAssistantStart: false, tokens: 0 };
 }
 function retainedTail(
 	costs: Costs,
@@ -261,12 +262,13 @@ export function recoveryBudget(
 		pendingMessages,
 	}: Pick<RecoveryCapacity, "host" | "toolTokens" | "pendingMessages">,
 	mandatory = 0,
-): { readonly payload: number; readonly limit: number } | undefined {
+): { readonly payload: number; readonly limit: number; readonly room: number } | undefined {
 	const { operational, hard } = freshWindowTokens(host, toolTokens, {
 		pendingMessages,
 		guidance: "effective",
 	});
-	const half = Math.floor((operational - mandatory) / 2) * 4;
+	const room = operational - mandatory;
+	const half = Math.floor(room / 2) * 4;
 	const cap = automaticHandoffCap(host.getContextUsage()?.contextWindow);
 	// Unseen input can use the reserve. Keep room for the record, not discretionary history.
 	const payload = mandatory > 0 ? Math.min((hard - mandatory) * 4, Math.max(cap, half)) : half;
@@ -276,7 +278,7 @@ export function recoveryBudget(
 			"Pending media cannot fit in a fresh context. Use a shorter clip, lower the frame rate or resolution, or send a smaller attachment.",
 		);
 	}
-	return limit < MIN_PAGE_CHARS ? undefined : { payload, limit };
+	return limit < MIN_PAGE_CHARS ? undefined : { payload, limit, room };
 }
 
 export function automaticRecovery(
@@ -290,6 +292,7 @@ export function automaticRecovery(
 			readonly firstKeptEntryId?: string | undefined;
 			readonly providerSummary?: ProviderSummaryRequest | undefined;
 			readonly fileLists: ReconciledFileLists;
+			readonly roomBeforeHandoff: number;
 	  }
 	| undefined {
 	const offset = activeBoundaryIndex(projected) + 1;
@@ -333,14 +336,19 @@ export function automaticRecovery(
 	if (handoff.length > limit) {
 		return undefined;
 	}
+	// A full-window block is useful even when no literal messages fit.
+	const providerSummary =
+		scope === "window" || (scope === "prefix" && retained.requiresAssistantStart)
+			? { instructions: providerSummaryInstructions(primaryNotePath) }
+			: undefined;
 	return {
 		handoff,
 		firstKeptEntryId: retained.firstKeptEntryId,
 		fileLists,
-		// A full-window block is useful even when no literal messages fit.
-		providerSummary:
-			scope === "window" || (scope === "prefix" && retained.requiresAssistantStart)
-				? { instructions: providerSummaryInstructions(primaryNotePath) }
-				: undefined,
+		providerSummary,
+		roomBeforeHandoff:
+			budget.room -
+			retained.tokens -
+			(providerSummary === undefined ? 0 : PROVIDER_SUMMARY_TOKENS),
 	};
 }

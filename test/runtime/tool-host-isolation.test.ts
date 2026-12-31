@@ -193,8 +193,12 @@ await test("tool hosts announce the same authoritative capabilities before and a
 	};
 	const announcements: unknown[] = [];
 	const replies: unknown[] = [];
+	const steering: unknown[] = [];
 	events.on(POSTHORSE_CAPABILITIES_REPLY, (value) => {
 		announcements.push(value);
+	});
+	events.on("pi-posthorse:steering-budget", (value) => {
+		steering.push(value);
 	});
 	const request = (requestId: string) =>
 		events.emit(POSTHORSE_CAPABILITIES_REQUEST, {
@@ -220,6 +224,10 @@ await test("tool hosts announce the same authoritative capabilities before and a
 	for (const handler of requireValue(extension.handlers.get("session_start"))) {
 		await handler({ type: "session_start", toolHost: true }, ctx);
 	}
+	for (const handler of requireValue(extension.handlers.get("turn_end"))) {
+		await handler({ type: "turn_end", outcome: "completed" }, ctx);
+	}
+	assert.deepEqual(steering, []);
 	const capabilities = {
 		protocol: POSTHORSE_PEER_PROTOCOL,
 		hostKind: "coding-agent-tool-host",

@@ -39,6 +39,7 @@ import {
 } from "./src/peer-contract.ts";
 import { endsBeforeJournalAssistant, isTruncatedContext } from "./src/reminders.ts";
 import { automaticProviderSummary, registerRollover } from "./src/rollover.ts";
+import { emitSteeringBudget } from "./src/steering-budget.ts";
 
 type RegisteredToolEntry = ToolInfo & Pick<Tool, "description" | "parameters">;
 
@@ -327,6 +328,7 @@ export function createPosthorse(
 			announce(ctx);
 			resetPrepared();
 			if (!isToolOnlyHost(ctx)) {
+				emitSteeringBudget(pi, ctx, { type: "ready" });
 				await notes.get(ctx);
 			}
 		});

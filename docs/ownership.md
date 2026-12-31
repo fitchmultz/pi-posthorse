@@ -129,6 +129,16 @@ Turn-end boundary drafts see the preview available when their handler runs. Late
 replace or remove a draft if they change its evidence. The native compaction hook runs after
 turn-end handlers; the eager threshold fallback does not.
 
+On coding-agent hosts, `pi.events` channel `pi-posthorse:steering-budget` emits
+`{ type: "ready", sessionId }` at `session_start`. Extensions subscribe in their factories and
+match the current session ID. Posthorse then emits `{ type: "turn_end", sessionId, remainingTokens? }`
+once per completed, non-aborted boundary, synchronously after its decision and before Pi polls
+steering. The optional count is estimated room after prompt, tools, guidance, pending input,
+margin, mandatory media, the selected retained tail, the actual handoff, and any requested
+provider summary reservation. It is present only for an eager threshold draft; otherwise use
+the ordinary budget.
+This notification is not a commit receipt and does not change Pi's steering or cancellation rules.
+
 ## Notes and filesystem resources
 
 Project notes are shared across sessions and processes. The host file mutation queue serializes

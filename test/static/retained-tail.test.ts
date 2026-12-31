@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
+import { PROVIDER_SUMMARY_TOKENS } from "../../src/provider-summary.ts";
 import {
 	createRetainedTailLookup,
 	findRetainedTailEnd,
@@ -11,6 +12,38 @@ import {
 	retainedTailEnd,
 } from "../../src/retained-tail.ts";
 import { automaticRecovery } from "../../src/retention.ts";
+import { requireValue } from "../harness.ts";
+
+await test("recovery reserves steering room for a provider block only when requesting one", () => {
+	const manager = SessionManager.inMemory();
+	const user = manager.appendMessage({ role: "user", content: "Inspect.", timestamp: 1 });
+	const entries = manager.getBranch();
+	const projected = buildSessionProjection(entries).entries;
+	const capacity = {
+		host: {
+			getCompactionSettings: () => ({
+				enabled: true,
+				reserveTokens: 16_384,
+				keepRecentTokens: 100,
+			}),
+			getContextUsage: () => ({ contextWindow: 100_000, tokens: 90_000, percent: 90 }),
+			getSystemPrompt: () => "",
+		},
+		toolTokens: 0,
+	};
+	const ordinary = requireValue(automaticRecovery(entries, projected, capacity, false));
+	const summarized = requireValue(
+		automaticRecovery(entries, projected, { ...capacity, providerSummary: "window" }, false),
+	);
+	assert.equal(ordinary.firstKeptEntryId, user);
+	assert.equal(summarized.firstKeptEntryId, user);
+	assert.equal(ordinary.providerSummary, undefined);
+	assert.ok(summarized.providerSummary);
+	assert.equal(
+		ordinary.roomBeforeHandoff - summarized.roomBeforeHandoff,
+		PROVIDER_SUMMARY_TOKENS,
+	);
+});
 
 await test("retention preserves exactly the first safe suffix with balanced tool calls", () => {
 	for (const [sequence, start] of [
