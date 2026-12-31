@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { estimateTokens, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	estimateTokens,
+	SessionManager,
+	type ExtensionAPI,
+	type TurnEndEvent,
+} from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { freshWindowTokens, policySnapshot } from "../../src/budget.ts";
 import { POSTHORSE_SOFT_REMINDER_TEXT } from "../../src/core-contracts.ts";
-import { record, requireValue } from "../harness.ts";
+import { isCallable, record, requireValue } from "../harness.ts";
 import {
 	FIXTURE_PNG,
 	posthorseBoundaries,
@@ -31,18 +36,147 @@ function handoffCost(summary: string): number {
 	return estimateTokens({ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 });
 }
 
-for (const redacted of [false, true]) {
-	await test(`checkpoint reminder uses valid usage for the next request (${redacted ? "redacted receipt" : "unchanged receipt"})`, async (t) => {
+function draftMatcher(signal: unknown) {
+	const payload = record(signal);
+	const matches = payload["matches"];
+	assert.ok(isCallable(matches));
+	assert.equal(Object.getOwnPropertyDescriptor(payload, "matches")?.enumerable, false);
+	assert.deepEqual(structuredClone(payload), { ...payload });
+	return matches;
+}
+
+for (const revision of [
+	"kept",
+	"replaced",
+	"withdrawn",
+	"restored",
+	"unpriced withdrawal",
+] as const) {
+	await test(`a prepared steering decision identifies its draft after later handlers (${revision})`, async (t) => {
+		const signals: unknown[] = [];
+		const handoff = "Continue with the child reports.";
+		const replacement = "Use the updated report order.";
+		const original = "Inspect the first report.";
+		const unpriced = revision === "unpriced withdrawal";
+		const withdrawn = revision === "withdrawn" || unpriced;
+		const { cwd, session, faux, sessionManager } = await fixture(t, {
+			...(unpriced ? { getPolicy: () => ({ enabled: false, reserveTokens: -1 }) } : {}),
+			extension(pi) {
+				pi.events.on(CHANNEL, (payload) => {
+					signals.push(payload);
+				});
+			},
+			afterExtension(pi) {
+				pi.on("turn_end", (event) => {
+					const draft = event.entries.find((entry) => entry.type === "compaction");
+					if (draft === undefined) {
+						return;
+					}
+					const metadata = { type: "custom" as const, customType: "observed-boundary" };
+					if (withdrawn) {
+						return { entries: [metadata] };
+					}
+					if (revision === "kept") {
+						return { entries: [...event.entries, metadata] };
+					}
+					return { entries: [{ ...draft, summary: replacement }, metadata] };
+				});
+				pi.on("turn_end", (event) => {
+					if (revision !== "restored") {
+						return;
+					}
+					const draft = event.entries.find((entry) => entry.type === "compaction");
+					return draft === undefined
+						? undefined
+						: { entries: [{ ...draft, summary: handoff }] };
+				});
+			},
+		});
+		const ready = record(signals[0]);
+		const owns = ready["owns"];
+		assert.ok(isCallable(owns));
+		const clonedManager = SessionManager.inMemory(cwd, undefined, [
+			requireValue(sessionManager.getHeader()),
+		]);
+		assert.equal(clonedManager.getSessionId(), sessionManager.getSessionId());
+		assert.equal(owns(sessionManager), true);
+		assert.equal(owns(clonedManager), false);
+		assert.equal(Object.getOwnPropertyDescriptor(ready, "owns")?.enumerable, false);
+		const publishedSummary = revision === "replaced" ? replacement : handoff;
+		const finalSummary = withdrawn ? undefined : publishedSummary;
+		faux.setResponses([
+			toolTurn(fauxToolCall("new_context", { handoff })),
+			({ messages }) => {
+				assert.ok(
+					messages.some((message) => textOf(message).includes(finalSummary ?? original)),
+				);
+				return fauxAssistantMessage("Done.");
+			},
+		]);
+		await session.prompt(original);
+		assert.equal(faux.state.callCount, 2);
+		const [committed] = posthorseBoundaries(sessionManager);
+		assert.equal(committed?.summary, finalSummary);
+		const payload = record(signals[1]);
+		const { messageEntryId } = payload;
+		assert.equal(typeof payload["remainingTokens"] === "number", !unpriced);
+		assert.equal(typeof messageEntryId, "string");
+		const source = sessionManager.getEntry(String(messageEntryId));
+		assert.equal(source?.type, "message");
+		assert.equal(source.message.role, "assistant");
+		assert.equal(Object.getOwnPropertyDescriptor(payload, "messageEntryId")?.enumerable, false);
+		const matches = draftMatcher(signals[1]);
+		assert.equal(matches(handoff, null), true);
+		assert.equal(matches(replacement, null), false);
+		assert.equal(
+			committed !== undefined &&
+				matches(
+					committed.summary,
+					committed.firstKeptEntryId === committed.id ? null : committed.firstKeptEntryId,
+				),
+			revision === "kept" || revision === "restored",
+		);
+	});
+}
+
+for (const projection of ["metadata", "redaction", "addition"] as const) {
+	await test(`turn-end pricing borrows the earlier draft preview only during publication (${projection})`, async (t) => {
+		const redacted = projection === "redaction";
+		const appended = projection === "addition";
 		let preEditTokens: number | null | undefined;
 		let nextTokens: number | null | undefined;
 		let suppliedReminder = false;
 		let suppliedReceipt = false;
+		let suppliedPreview = false;
+		let expiredPreview: unknown;
 		const { session, faux, sessionManager } = await fixture(t, {
 			contextWindow: 200_000,
 			reserveTokens: 64_000,
 			keepRecentTokens: 30_000,
 			extension(pi) {
 				registerDump(pi, { size: 520_000 });
+				pi.events.on(CHANNEL, (signal) => {
+					const payload = record(signal);
+					if (payload["type"] !== "turn_end" || suppliedPreview) {
+						return;
+					}
+					const withPreview = payload["withPreview"];
+					if (isCallable(withPreview)) {
+						expiredPreview = withPreview;
+						assert.equal(
+							Object.getOwnPropertyDescriptor(payload, "withPreview")?.enumerable,
+							false,
+						);
+						withPreview((event: TurnEndEvent) => {
+							assert.equal(event.messageEntryId, payload["messageEntryId"]);
+							suppliedPreview = event.context.contextMessages.some((message) =>
+								textOf(message).includes(
+									redacted ? "REDACTED" : "Appended context",
+								),
+							);
+						});
+					}
+				});
 				pi.on("turn_end", (event, ctx) => {
 					const dump = event.toolResults.findIndex(
 						(result) => result.toolName === "dump",
@@ -60,6 +194,13 @@ for (const redacted of [false, true]) {
 							type: "context_edit",
 							targetId: requireValue(event.toolResultEntryIds[dump]),
 							replacement: { content: [{ type: "text", text: "REDACTED" }] },
+						});
+					} else if (appended) {
+						entries.push({
+							type: "custom_message",
+							customType: "context-addition",
+							content: "Appended context",
+							display: false,
 						});
 					}
 					return { entries };
@@ -91,6 +232,14 @@ for (const redacted of [false, true]) {
 		assert.ok(suppliedReceipt);
 		assert.equal(suppliedReminder, !redacted);
 		assert.equal(reminderEntries(sessionManager).length, redacted ? 0 : 1);
+		assert.equal(suppliedPreview, projection !== "metadata");
+		assert.equal(isCallable(expiredPreview), projection !== "metadata");
+		if (projection !== "metadata") {
+			assert.ok(isCallable(expiredPreview));
+			expiredPreview(() => {
+				assert.fail("the producer must release the preview after notification");
+			});
+		}
 	});
 }
 
@@ -248,6 +397,7 @@ for (const outcome of ["deferred", "unknown room"] as const) {
 			{ type: "turn_end", sessionId, ...(deferred ? {} : { boundary: "explicit" }) },
 			{ type: "turn_end", sessionId },
 		]);
+		assert.equal(isCallable(record(signals[1])["matches"]), !deferred);
 	});
 }
 
@@ -398,6 +548,9 @@ for (const [label, media, signature] of [
 		assert.equal(record(requireValue(explicit).details)["reason"], "explicit");
 		assert.ok(eager, "Posthorse committed the eager threshold draft");
 		assert.equal(record(eager.details)["reason"], "threshold");
+		const matches = draftMatcher(signals[2]);
+		assert.equal(matches(eager.summary, eager.firstKeptEntryId), true);
+		assert.equal(matches(eager.summary, null), false);
 		const kept = sessionManager.getEntry(requireValue(eager.firstKeptEntryId));
 		assert.equal(kept?.type, "message");
 		assert.equal(kept.message.role, "assistant");

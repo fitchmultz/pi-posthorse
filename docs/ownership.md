@@ -133,7 +133,9 @@ turn-end handlers; the eager threshold fallback does not.
 
 On coding-agent hosts, `pi.events` channel `pi-posthorse:steering-budget` emits
 `{ type: "ready", sessionId }` at `session_start`. Extensions subscribe in their factories and
-match the current session ID. Posthorse then emits `{ type: "turn_end", sessionId }` once per
+match the current session ID. The ready notification also has a non-enumerable
+`owns(sessionManager)` check to distinguish runtimes sharing a session ID without keeping their
+managers alive. Posthorse then emits `{ type: "turn_end", sessionId }` once per
 completed, non-aborted turn, synchronously after its decision and before Pi polls steering.
 A prepared draft adds `boundary: "explicit"` for a retain-none `new_context` reset or
 `boundary: "threshold"` for a fresh-window threshold rollover. Both estimate `remainingTokens`
@@ -141,8 +143,18 @@ from that draft, accounting for the prompt, tools, guidance, pending input, safe
 the actual handoff. The threshold estimate also accounts for mandatory media, the selected tail,
 and any provider summary reservation. If fresh capacity is unknown, the draft carries its
 `boundary` without a count; an estimate for the previous projection does not apply. A deferred
-reset or ordinary turn carries neither field. This notification is not a commit receipt and
-does not change Pi's steering or cancellation rules.
+reset or ordinary turn carries neither field. A prepared draft also carries a non-enumerable,
+in-process `matches(summary, firstKeptEntryId)` method. It compares the original handoff and
+retained-entry anchor without keeping a reference to the session. Pass `null` for a retain-none
+draft, including when Pi records the committed compaction's own ID as its anchor. A match does
+not certify other projection changes or a commit. The notification does not change Pi's steering
+or cancellation rules.
+
+Turn-end notifications also carry a non-enumerable `messageEntryId` to identify the producing
+turn. When earlier handlers proposed model-visible changes, `withPreview(price)` lets a listener
+price the native preview available to Posthorse during the synchronous notification. It does
+nothing after the notification returns. Keep derived counts, not the borrowed turn or its messages.
+Handlers that run later should prefer their own newer preview.
 
 ## Notes and filesystem resources
 

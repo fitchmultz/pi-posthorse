@@ -73,7 +73,11 @@ import {
 } from "./reminders.ts";
 import { createRetainedTailLookup, type RetainedTailLookup } from "./retained-tail.ts";
 import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
-import { emitSteeringBudget, type PreparedSteeringBudget } from "./steering-budget.ts";
+import {
+	emitSteeringBudget,
+	preparedSteeringBudget,
+	type PreparedSteeringBudget,
+} from "./steering-budget.ts";
 
 function deferredReset(event: TurnEndEvent, host: PolicyContext): BoundaryResult {
 	const content =
@@ -424,12 +428,12 @@ class PreparedTurnCompaction {
 			role: "compactionSummary",
 			summary: compaction.summary,
 		});
-		const room = roomBeforeHandoff - handoffTokens;
-		this.steeringBudget = {
-			type: "turn_end",
-			boundary: kind,
-			...(Number.isFinite(room) ? { remainingTokens: Math.max(0, Math.floor(room)) } : {}),
-		};
+		this.steeringBudget = preparedSteeringBudget(
+			kind,
+			roomBeforeHandoff - handoffTokens,
+			compaction.summary,
+			compaction.firstKeptEntryId,
+		);
 	}
 
 	static explicit(
@@ -745,7 +749,12 @@ export function registerRollover(
 			return prepared?.result;
 		} finally {
 			if (completedTurn(event, ctx)) {
-				emitSteeringBudget(pi, ctx, prepared?.steeringBudget ?? { type: "turn_end" });
+				emitSteeringBudget(
+					pi,
+					ctx,
+					prepared?.steeringBudget ?? { type: "turn_end" },
+					event,
+				);
 			}
 		}
 	});
