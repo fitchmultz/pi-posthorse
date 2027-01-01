@@ -5,7 +5,7 @@ import { buildSessionProjection, parseSessionEntries } from "@earendil-works/pi-
 import type { PolicyContext } from "../../src/contracts.ts";
 import { posthorseDetails } from "../../src/core-contracts.ts";
 import { hostTokenEstimates, tokenEstimates } from "../../src/host.ts";
-import { retentionCosts } from "../../src/retention-cost.ts";
+import { pendingTurnStart, retentionCosts } from "../../src/retention-cost.ts";
 import { automaticRecovery, fitsRecentTail } from "../../src/retention.ts";
 import { requireValue } from "../harness.ts";
 
@@ -604,4 +604,123 @@ await test("preflight protects unsent input past the soft limit and declines an 
 		() => recover([consumed, pending(464_000)], 0),
 		/shorter clip.*frame rate.*resolution.*smaller attachment/,
 	);
+});
+
+await test("skipped assistant turns preserve media span measurements on both native and official fallback paths", (t) => {
+	const model = {
+		...fauxProvider().getModel(),
+		provider: "faux",
+		api: "anthropic-messages",
+		id: "faux-1",
+		contextWindow: 100_000,
+		input: ["text", "image"] satisfies ("text" | "image")[],
+	};
+	const usage = (input: number, output = 10) => ({
+		input,
+		output,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: input + output,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	});
+	const meta = { provider: model.provider, api: model.api, model: model.id };
+	const image = {
+		type: "image" as const,
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII=",
+	};
+	const startRows = [
+		message("start", { role: "user", content: "start", timestamp: 1 }),
+		message("ok", { ...fauxAssistantMessage("ok"), ...meta, usage: usage(10_000) }),
+		message("img", { role: "user", content: [image], timestamp: 2 }),
+	];
+	const finalReply = message("final", {
+		...fauxAssistantMessage("saw image"),
+		...meta,
+		usage: usage(25_000),
+	});
+	const abortedAttempt = message("skipped", {
+		...fauxAssistantMessage(
+			[
+				{
+					...fauxToolCall("inspect", { path: "big.ts", payload: "p".repeat(80_000) }),
+					id: "ab",
+				},
+			],
+			{ stopReason: "aborted", errorMessage: "aborted" },
+		),
+		...meta,
+	});
+	const emptyLengthMeasured = message("skipped", {
+		...fauxAssistantMessage([{ type: "thinking", thinking: "t".repeat(80_000) }], {
+			stopReason: "length",
+		}),
+		...meta,
+		usage: usage(25_000, 20_000),
+	});
+	const emptyLengthUnmeasured = message("skipped", {
+		...fauxAssistantMessage([{ type: "thinking", thinking: "t".repeat(80_000) }], {
+			stopReason: "length",
+		}),
+		...meta,
+		usage: usage(0, 20_000),
+	});
+
+	const check = (label: string) => {
+		const controlCosts = retentionCosts(projectedBranch([...startRows, finalReply]), model);
+		const controlImage = requireValue(
+			controlCosts.find((c) => c.entry.sourceEntry.id === "img"),
+		).content;
+		assert.equal(controlImage, 14_999, `${label} control image`);
+
+		for (const [caseName, rows] of [
+			["aborted between image and final", [...startRows, abortedAttempt, finalReply]],
+			[
+				"empty-length receipt with final reply",
+				[...startRows, emptyLengthMeasured, finalReply],
+			],
+			["empty-length receipt before final reply", [...startRows, emptyLengthMeasured]],
+			[
+				"empty-length without prompt tokens spans across",
+				[...startRows, emptyLengthUnmeasured, finalReply],
+			],
+		] as const) {
+			const costs = retentionCosts(projectedBranch([...rows]), model);
+			const imgCost = requireValue(costs.find((c) => c.entry.sourceEntry.id === "img"));
+			const skippedCost = requireValue(
+				costs.find((c) => c.entry.sourceEntry.id === "skipped"),
+			);
+			assert.equal(imgCost.content, controlImage, `${label}: ${caseName} image weight`);
+			assert.equal(skippedCost.content, 0, `${label}: ${caseName} skipped content`);
+			assert.equal(skippedCost.replay, 0, `${label}: ${caseName} skipped replay`);
+		}
+	};
+
+	check("default");
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+	check("fallback");
+});
+
+await test("pendingTurnStart ignores think-only length turns on both native and fallback paths", (t) => {
+	const rows = [
+		message("old", { role: "user", content: "old", timestamp: 1 }),
+		consumed,
+		message("pending", { role: "user", timestamp: 5, content: clips }),
+		{ type: "custom", id: "guidance", customType: "posthorse-window-guidance", data: {} },
+		message("think-only", {
+			...fauxAssistantMessage([{ type: "thinking", thinking: "t".repeat(12_000) }], {
+				stopReason: "length",
+			}),
+			provider: "google",
+			model: "gemini",
+		}),
+	];
+	const projected = projectedBranch(rows);
+	const expected = projected.findIndex((entry) => entry.sourceEntry.id === "pending");
+	assert.equal(pendingTurnStart(projected), expected, "default pendingTurnStart");
+	assert.equal(requireValue(recover(rows, 0)).firstKeptEntryId, "pending");
+
+	t.mock.property(tokenEstimates, "findPendingTurnStart", undefined);
+	assert.equal(pendingTurnStart(projected), expected, "fallback pendingTurnStart");
+	assert.equal(requireValue(recover(rows, 0)).firstKeptEntryId, "pending");
 });

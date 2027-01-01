@@ -6,7 +6,7 @@ import { activeBoundaryIndex, contextStart } from "./boundary.ts";
 import { freshWindowTokens } from "./budget.ts";
 import {
 	completedAssistant,
-	isCompletedAssistantStop,
+	isSkippedAssistantMessage,
 	pendingTurnStart,
 	retentionCosts,
 	type Costs,
@@ -59,14 +59,15 @@ const CUT_ROLES = new Set([
 function visibleMessages(entry: ProjectionEntry) {
 	return entry.messages.filter((message) => message.role !== "system");
 }
-function isSafeStartMessage(message: ProjectionEntry["messages"][number]): boolean {
-	return message.role === "assistant"
-		? isCompletedAssistantStop(message.stopReason)
-		: CUT_ROLES.has(message.role);
+function replayedMessages(entry: ProjectionEntry) {
+	return entry.messages.filter(
+		(message) => message.role !== "system" && !isSkippedAssistantMessage(message),
+	);
 }
 function safeStart(entry: ProjectionEntry): boolean {
 	return (
-		entry.sourceEntry.type !== "compaction" && visibleMessages(entry).some(isSafeStartMessage)
+		entry.sourceEntry.type !== "compaction" &&
+		replayedMessages(entry).some((message) => CUT_ROLES.has(message.role))
 	);
 }
 /**
@@ -74,7 +75,7 @@ function safeStart(entry: ProjectionEntry): boolean {
  * that message must be a reply the provider completed.
  */
 function assistantStart(entry: ProjectionEntry): boolean {
-	const [first] = visibleMessages(entry);
+	const [first] = replayedMessages(entry);
 	return (
 		entry.sourceEntry.type !== "compaction" && first !== undefined && completedAssistant(first)
 	);
@@ -138,9 +139,9 @@ function pairSuffixMessage(
 		needResult.add(id);
 		matched.clear();
 	} else if (message?.role === "assistant") {
-		if (!isCompletedAssistantStop(message.stopReason)) {
-			// Pi omits aborted and errored assistant attempts from provider requests, so they
-			// neither create dangling calls nor satisfy later tool results.
+		if (isSkippedAssistantMessage(message)) {
+			// Pi omits aborted, errored, and empty-truncated assistant attempts from provider
+			// requests, so they neither create dangling calls nor satisfy later tool results.
 			return true;
 		}
 		for (const part of message.content) {
@@ -155,6 +156,9 @@ function pairSuffixMessage(
 			}
 		}
 	} else if (message !== undefined && CUT_ROLES.has(message.role)) {
+		if (needResult.size > 0) {
+			return false;
+		}
 		matched.clear();
 	}
 	return true;
@@ -233,7 +237,7 @@ function retainedTail(
 			: costs.findIndex(({ entry }) => entry.sourceEntry.id === capacity.firstKeptEntryId);
 	const history = costs.slice(0, pending);
 	const start =
-		!Number.isFinite(keep) || keep <= 0 ? pending : historyCut(history, keep, prepared);
+		!Number.isFinite(keep) || keep <= 0 ? pending : historyCut(costs, history, keep, prepared);
 	return boundedTail(costs, Math.min(start, pending), pending, {
 		maxTokens: Math.max(0, maxTokens),
 		requiresAssistantStart: capacity.providerSummary === "prefix",
@@ -241,32 +245,27 @@ function retainedTail(
 		paired,
 	});
 }
-function isInterruptedAssistantEntry(entry: ProjectionEntry): boolean {
-	const visible = visibleMessages(entry);
-	return (
-		visible.length > 0 &&
-		visible.every(
-			(message) =>
-				message.role === "assistant" && !isCompletedAssistantStop(message.stopReason),
-		)
-	);
+function hasSkippedAssistant(entry: ProjectionEntry): boolean {
+	return entry.messages.some(isSkippedAssistantMessage);
 }
-function historyCut(history: Costs, keep: number, prepared: number): number {
+function historyCut(costs: Costs, history: Costs, keep: number, prepared: number): number {
 	if (prepared < 0) {
 		return projectedCut(history, keep);
 	}
-	const preparedEntry = history[prepared]?.entry;
-	if (preparedEntry !== undefined && isInterruptedAssistantEntry(preparedEntry)) {
-		return projectedCut(history, keep);
+	const cut = projectedCut(history, keep);
+	// A skipped assistant at or after the cut (including when the host rewound past
+	// zero-message metadata before it or priced phantom partial args) invalidates the
+	// host's prepared cut on older/official SDKs.
+	if (costs.slice(Math.min(cut, prepared)).some(({ entry }) => hasSkippedAssistant(entry))) {
+		return cut;
 	}
 	// A provider-aware media cut can be more precise than even a measured fallback.
 	if (history.some((cost) => cost.media)) {
-		const cut = projectedCut(history, keep);
 		// An opaque reply that falls before the media cut cannot inflate the cost
 		// of its suffix: the host's backward scan never needs to price that reply.
 		return history.slice(cut).some((cost) => cost.opaque) ? cut : Math.max(prepared, cut);
 	}
-	return history.some((cost) => cost.opaque) ? projectedCut(history, keep) : prepared;
+	return history.some((cost) => cost.opaque) ? cut : prepared;
 }
 function pendingMediaStart(
 	costs: Costs,

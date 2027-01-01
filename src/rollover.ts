@@ -54,7 +54,7 @@ import {
 import { hasRetainedRolloverMarker } from "./recovery.ts";
 import type { PreparationFileOps, ReconciledFileLists } from "./recovery-working-set.ts";
 import { automaticRecovery } from "./retention.ts";
-import { isCompletedAssistantStop } from "./retention-cost.ts";
+import { isSkippedAssistantMessage } from "./retention-cost.ts";
 import { ResetRequests, type ResetOutcome } from "./reset-requests.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 type RolloverResources = {
@@ -190,9 +190,7 @@ function reorderRetainedTail(
 			: rawRetained;
 	const after = filtered.slice(end);
 	const firstReplayed = retained.find(
-		(message) =>
-			message.role !== "system" &&
-			(message.role !== "assistant" || isCompletedAssistantStop(message.stopReason)),
+		(message) => message.role !== "system" && !isSkippedAssistantMessage(message),
 	);
 	const startsWithAssistant = held === 0 && firstReplayed?.role === "assistant";
 	if (startsWithAssistant) {

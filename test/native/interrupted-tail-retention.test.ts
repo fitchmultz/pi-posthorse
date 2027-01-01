@@ -42,7 +42,10 @@ function assertAbortedPartialToolCall(manager: SessionManager): void {
 
 function registerInspectTool(
 	pi: ExtensionAPI,
-	onExecute?: (args: { path: string; note?: string }, signal?: AbortSignal) => Promise<string>,
+	onExecute?: (
+		args: { path: string; note?: string; payload?: string },
+		signal?: AbortSignal,
+	) => Promise<string>,
 ): void {
 	pi.registerTool({
 		name: "inspect",
@@ -51,6 +54,7 @@ function registerInspectTool(
 		parameters: Type.Object({
 			path: Type.String(),
 			note: Type.Optional(Type.String()),
+			payload: Type.Optional(Type.String()),
 		}),
 		execute: async (_id, params, signal) => ({
 			content: [
@@ -436,3 +440,290 @@ for (const mode of ["prefix", "window"] as const) {
 		await runProviderSummaryAbortCheck(t, mode);
 	});
 }
+
+await test("keepRecentTokens=1 preserves the interrupted prompt when Pi rewinds prepared cut to zero-message window guidance", async (t) => {
+	for (const variant of ["abort-delta", "stream-error", "think-only-length"] as const) {
+		const h = await fixture(t, {
+			contextWindow: 200_000,
+			reserveTokens: 32_000,
+			keepRecentTokens: 1,
+			tokenSize: { min: 1, max: 1 },
+			extension: (pi) => registerInspectTool(pi),
+		});
+		const model = h.faux.getModel();
+		seedNearThreshold(h.sessionManager, model);
+		h.session.refreshContext();
+
+		let abortPromise: Promise<void> | undefined;
+		const unsub =
+			variant === "abort-delta"
+				? h.session.subscribe((event) => {
+						if (
+							abortPromise === undefined &&
+							event.type === "message_update" &&
+							event.assistantMessageEvent.type === "toolcall_delta"
+						) {
+							abortPromise = h.session.abort();
+						}
+					})
+				: () => {};
+
+		if (variant === "abort-delta") {
+			h.faux.setResponses([
+				toolTurn(
+					fauxToolCall("inspect", {
+						path: "alpha.ts",
+						note: "first call with multi-chunk streaming arguments",
+					}),
+					fauxToolCall("inspect", { path: "beta.ts", note: "second call" }),
+				),
+			]);
+		} else if (variant === "stream-error") {
+			h.faux.setResponses([
+				{
+					...fauxAssistantMessage([fauxToolCall("inspect", { path: "partial.ts" })], {
+						stopReason: "error",
+						errorMessage: "upstream stream reset",
+					}),
+					provider: model.provider,
+					model: model.id,
+					api: model.api,
+				},
+			]);
+		} else {
+			h.faux.setResponses([
+				{
+					...fauxAssistantMessage([{ type: "thinking", thinking: "t".repeat(12_000) }], {
+						stopReason: "length",
+					}),
+					provider: model.provider,
+					model: model.id,
+					api: model.api,
+				},
+			]);
+		}
+
+		await h.session.prompt(`ABORT_PROMPT ${"x".repeat(80_000)}`);
+		unsub();
+		if (abortPromise !== undefined) {
+			await abortPromise;
+		}
+		const abortPromptId = requireValue(
+			h.sessionManager
+				.getBranch()
+				.find(
+					(entry) =>
+						entry.type === "message" &&
+						textOf(entry.message).startsWith("ABORT_PROMPT"),
+				),
+		).id;
+
+		let delivered: TranscriptMessages | undefined;
+		h.faux.setResponses([
+			(ctx) => {
+				delivered = structuredClone(ctx.messages);
+				return fauxAssistantMessage("Continued after rollover.");
+			},
+		]);
+		await h.session.prompt("Continue with the previous findings.");
+
+		const boundaries = posthorseBoundaries(h.sessionManager);
+		assert.equal(boundaries.length, 1, `${variant}: single threshold rollover`);
+		const boundary = requireValue(boundaries[0]);
+		assert.equal(
+			boundary.firstKeptEntryId,
+			abortPromptId,
+			`${variant}: guidance rewind must not drop ABORT_PROMPT to posthorse-boundary`,
+		);
+		assert.ok(delivered !== undefined);
+		assertCleanProviderTranscript(delivered, model);
+		assert.ok(delivered.some((msg) => textOf(msg).includes("ABORT_PROMPT")));
+		assert.ok(!delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"));
+		assert.match(boundary.summary, /DISCARDED_OLD_PROMPT/);
+		assert.doesNotMatch(boundary.summary, /ABORT_PROMPT/);
+	}
+});
+
+await test("oversize aborted and errored partial tool calls do not evict earlier valid tool pairs", async (t) => {
+	// 1. Real toolcall_delta abort with >= 80k partial args
+	{
+		const h = await fixture(t, {
+			contextWindow: 100_000,
+			reserveTokens: 16_384,
+			keepRecentTokens: 15_000,
+			tokenSize: { min: 1, max: 1 },
+			extension: (pi) => registerInspectTool(pi),
+		});
+		const model = h.faux.getModel();
+		h.sessionManager.appendMessage({
+			role: "user",
+			content: `OLD_DISCARD ${"o".repeat(260_000)}`,
+			timestamp: 1,
+		});
+		const validCallId = h.sessionManager.appendMessage({
+			...fauxAssistantMessage(
+				[{ ...fauxToolCall("inspect", { path: "valid.ts" }), id: "valid_1" }],
+				{ stopReason: "toolUse" },
+			),
+			provider: model.provider,
+			model: model.id,
+			api: model.api,
+		});
+		h.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "valid_1",
+			toolName: "inspect",
+			isError: false,
+			content: [{ type: "text", text: "VALID_TOOL_EVIDENCE" }],
+			timestamp: 2,
+		});
+		h.sessionManager.appendMessage({
+			role: "user",
+			content: "RECENT_TASK_ASK",
+			timestamp: 3,
+		});
+		h.session.refreshContext();
+
+		h.faux.setResponses([
+			fauxAssistantMessage(
+				[
+					{
+						...fauxToolCall("inspect", {
+							path: "big.ts",
+							payload: "p".repeat(100_000),
+						}),
+						id: "abort_1",
+					},
+				],
+				{ stopReason: "toolUse" },
+			),
+		]);
+		let abortPromise: Promise<void> | undefined;
+		const unsub = h.session.subscribe((event) => {
+			if (
+				abortPromise === undefined &&
+				event.type === "message_update" &&
+				event.assistantMessageEvent.type === "toolcall_delta"
+			) {
+				const tc = event.assistantMessageEvent.partial.content.find(
+					(block) => block.type === "toolCall",
+				);
+				if (tc !== undefined && JSON.stringify(tc.arguments).length >= 80_000) {
+					abortPromise = h.session.abort();
+				}
+			}
+		});
+		await h.session.prompt("RUN_BIG_CALL");
+		unsub();
+		assert.ok(abortPromise !== undefined);
+		await abortPromise;
+
+		let delivered: TranscriptMessages | undefined;
+		h.faux.setResponses([
+			(ctx) => {
+				delivered = structuredClone(ctx.messages);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await h.session.prompt("SMALL_FOLLOWUP");
+
+		const boundaries = posthorseBoundaries(h.sessionManager);
+		if (boundaries.length > 0) {
+			assert.equal(requireValue(boundaries[0]).firstKeptEntryId, validCallId);
+		}
+		assert.ok(delivered !== undefined);
+		assertCleanProviderTranscript(delivered, model);
+		assert.ok(
+			delivered.some(
+				(msg) =>
+					msg.role === "assistant" &&
+					msg.content.some(
+						(block) => block.type === "toolCall" && block.id === "valid_1",
+					),
+			),
+			"valid tool pair must survive oversize aborted partial args",
+		);
+		assert.ok(delivered.some((msg) => textOf(msg).includes("RECENT_TASK_ASK")));
+	}
+
+	// 2. Oversize aborted/errored partial args (~45k tok) exceeding boundedTail ceiling
+	for (const stopReason of ["aborted", "error"] as const) {
+		const h = await fixture(t, {
+			contextWindow: 100_000,
+			reserveTokens: 16_384,
+			keepRecentTokens: 20_000,
+			extension: (pi) => registerInspectTool(pi),
+		});
+		const model = h.faux.getModel();
+		h.sessionManager.appendMessage({
+			role: "user",
+			content: `OLD ${"o".repeat(200_000)}`,
+			timestamp: 1,
+		});
+		const validCallId = h.sessionManager.appendMessage({
+			...fauxAssistantMessage(
+				[{ ...fauxToolCall("inspect", { path: "valid.ts" }), id: "valid_1" }],
+				{ stopReason: "toolUse" },
+			),
+			provider: model.provider,
+			model: model.id,
+			api: model.api,
+		});
+		h.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "valid_1",
+			toolName: "inspect",
+			isError: false,
+			content: [{ type: "text", text: "VALID_EVIDENCE" }],
+			timestamp: 2,
+		});
+		h.sessionManager.appendMessage({
+			...fauxAssistantMessage(
+				[
+					{
+						...fauxToolCall("inspect", {
+							path: "huge.ts",
+							payload: "p".repeat(180_000),
+						}),
+						id: "huge_partial",
+					},
+				],
+				{ stopReason, errorMessage: stopReason },
+			),
+			provider: model.provider,
+			model: model.id,
+			api: model.api,
+		});
+		h.sessionManager.appendMessage({
+			role: "user",
+			content: "SMALL_USER",
+			timestamp: 3,
+		});
+		h.session.refreshContext();
+
+		let delivered: TranscriptMessages | undefined;
+		h.faux.setResponses([
+			(ctx) => {
+				delivered = structuredClone(ctx.messages);
+				return fauxAssistantMessage("ok");
+			},
+		]);
+		await h.session.prompt("NEXT");
+
+		const boundaries = posthorseBoundaries(h.sessionManager);
+		assert.equal(boundaries.length, 1, `${stopReason}: threshold rollover`);
+		assert.equal(requireValue(boundaries[0]).firstKeptEntryId, validCallId);
+		assert.ok(delivered !== undefined);
+		assertCleanProviderTranscript(delivered, model);
+		assert.ok(
+			delivered.some(
+				(msg) =>
+					msg.role === "assistant" &&
+					msg.content.some(
+						(block) => block.type === "toolCall" && block.id === "valid_1",
+					),
+			),
+			`${stopReason}: valid tool pair must survive 45k phantom args`,
+		);
+	}
+});

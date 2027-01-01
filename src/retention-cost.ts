@@ -9,12 +9,41 @@ import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 type Projection = readonly ProjectedSessionEntry[];
+type AssistantMessageLike = {
+	readonly role: string;
+	readonly stopReason?: string | undefined;
+	readonly content?: unknown;
+};
 
-export function isCompletedAssistantStop(stopReason: string | undefined): boolean {
-	return stopReason !== "error" && stopReason !== "aborted";
+/** Length stops with no tool calls or visible text are kept in the journal but never replayed. */
+export function isEmptyTruncatedAssistant(message: AssistantMessageLike): boolean {
+	if (message.role !== "assistant" || message.stopReason !== "length") {
+		return false;
+	}
+	const content = unknownArray(message.content);
+	if (content === undefined) {
+		return true;
+	}
+	return !content.some(
+		(block) =>
+			isRecord(block) &&
+			(block["type"] === "toolCall" ||
+				(block["type"] === "text" &&
+					typeof block["text"] === "string" &&
+					block["text"].trim() !== "")),
+	);
+}
+/** Aborted, errored, and empty length-truncated assistant attempts are omitted on replay. */
+export function isSkippedAssistantMessage(message: AssistantMessageLike): boolean {
+	return (
+		message.role === "assistant" &&
+		(message.stopReason === "error" ||
+			message.stopReason === "aborted" ||
+			isEmptyTruncatedAssistant(message))
+	);
 }
 export function completedAssistant(message: AgentMessage): message is Assistant {
-	return message.role === "assistant" && isCompletedAssistantStop(message.stopReason);
+	return message.role === "assistant" && !isSkippedAssistantMessage(message);
 }
 function pendingStart(entries: Projection): number {
 	let start = entries.length;
@@ -46,8 +75,24 @@ function ownsResults(assistant: Assistant, results: ReadonlySet<string>): boolea
 		calls.every((call) => results.has(call.id))
 	);
 }
+function entriesWithoutSkippedAssistants(entries: Projection): Projection {
+	if (!entries.some(({ messages }) => messages.some(isSkippedAssistantMessage))) {
+		return entries;
+	}
+	return entries.map((entry) =>
+		entry.messages.some(isSkippedAssistantMessage)
+			? {
+					...entry,
+					messages: entry.messages.filter(
+						(message) => !isSkippedAssistantMessage(message),
+					),
+				}
+			: entry,
+	);
+}
 export function pendingTurnStart(entries: Projection): number {
-	return tokenEstimates.findPendingTurnStart?.(entries) ?? pendingStart(entries);
+	const sanitized = entriesWithoutSkippedAssistants(entries);
+	return tokenEstimates.findPendingTurnStart?.(sanitized) ?? pendingStart(sanitized);
 }
 
 function finiteTokens(value: unknown): number {
@@ -154,6 +199,104 @@ function blockHasOpaqueSignature(block: Assistant["content"][number]): boolean {
 			return block.thoughtSignature !== undefined && block.thoughtSignature !== "";
 	}
 }
+function matchesNativeReceiptModel(
+	message: Assistant,
+	model: PolicyContext["estimationModel"],
+): boolean {
+	if (model === undefined || model.api === "pi-virtual") {
+		return true;
+	}
+	const contextModel: unknown = Reflect.get(message, "contextModel");
+	const receipt: ReceiptIdentity =
+		isRecord(contextModel) &&
+		typeof contextModel["provider"] === "string" &&
+		typeof contextModel["api"] === "string" &&
+		typeof contextModel["model"] === "string"
+			? {
+					provider: contextModel["provider"],
+					api: contextModel["api"],
+					model: contextModel["model"],
+				}
+			: message;
+	const underlying: unknown = Reflect.get(model, "underlyingProvider");
+	const provider = typeof underlying === "string" ? underlying : model.provider;
+	if (receipt.provider !== provider || receipt.model !== model.id) {
+		return false;
+	}
+	if (receipt.api === model.api) {
+		return true;
+	}
+	const contextUsageApis: unknown = Reflect.get(model, "contextUsageApis");
+	return (
+		contextModel === undefined &&
+		Array.isArray(contextUsageApis) &&
+		contextUsageApis.includes(model.api) &&
+		contextUsageApis.includes(receipt.api)
+	);
+}
+function isUsableEmptyLengthReceipt(
+	entry: ProjectedSessionEntry,
+	message: Assistant,
+	model: PolicyContext["estimationModel"],
+	beforeCheckpoint: boolean,
+	edited: ReadonlySet<string>,
+): boolean {
+	if (!isEmptyTruncatedAssistant(message) || !matchesNativeReceiptModel(message, model)) {
+		return false;
+	}
+	const receipt =
+		beforeCheckpoint &&
+		entry.sourceEntry.type === "message" &&
+		!edited.has(entry.sourceEntry.id)
+			? entry.sourceEntry.message
+			: message;
+	return (
+		receipt.role === "assistant" &&
+		promptTokens(receipt) > 0 &&
+		Reflect.get(receipt, "contextUsage") !== "stale-prefix"
+	);
+}
+/**
+ * Strip non-replayed assistant turns before invoking native weights so both installed and
+ * updated forks price them at zero while preserving valid empty-length prompt receipts.
+ */
+function entriesForNativeWeights(
+	entries: Projection,
+	model: PolicyContext["estimationModel"],
+): Projection {
+	if (!entries.some(({ messages }) => messages.some(isSkippedAssistantMessage))) {
+		return entries;
+	}
+	const edited = new Set(
+		entries.flatMap(({ sourceEntry }) =>
+			sourceEntry.type === "context_edit" && typeof sourceEntry.targetId === "string"
+				? [sourceEntry.targetId]
+				: [],
+		),
+	);
+	const boundary = checkpointId(entries);
+	let beforeCheckpoint = boundary !== undefined;
+	return entries.map((entry) => {
+		if (boundary !== undefined && entry.sourceEntry.parentId === boundary) {
+			beforeCheckpoint = false;
+		}
+		if (!entry.messages.some(isSkippedAssistantMessage)) {
+			return entry;
+		}
+		const messages: AgentMessage[] = [];
+		for (const message of entry.messages) {
+			if (!isSkippedAssistantMessage(message)) {
+				messages.push(message);
+			} else if (
+				message.role === "assistant" &&
+				isUsableEmptyLengthReceipt(entry, message, model, beforeCheckpoint, edited)
+			) {
+				messages.push({ ...message, content: [] });
+			}
+		}
+		return { ...entry, messages };
+	});
+}
 /** Opaque provider replay fields that content sizing excludes. */
 function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
 	return (
@@ -161,6 +304,7 @@ function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
 		entry.messages.some(
 			(message) =>
 				message.role === "assistant" &&
+				!isSkippedAssistantMessage(message) &&
 				unknownArray(message.content) !== undefined &&
 				message.content.some((part) => isRecord(part) && blockHasOpaqueSignature(part)),
 		)
@@ -211,9 +355,17 @@ function measureSpans(
 			}
 			span.mediaTokens = prefixMediaTokens;
 		}
-		const assistant = messages.find(completedAssistant);
-		if (assistant !== undefined) {
-			const measured = measuredAssistant(assistant, target);
+		const completed = messages.find(completedAssistant);
+		const receiptAssistant =
+			completed ??
+			messages.find(
+				(message): message is Assistant =>
+					message.role === "assistant" &&
+					isEmptyTruncatedAssistant(message) &&
+					measuredAssistant(message, target) !== undefined,
+			);
+		if (receiptAssistant !== undefined) {
+			const measured = measuredAssistant(receiptAssistant, target);
 			if (measured !== undefined) {
 				prefixMediaTokens = chargeSpan(weights, span, measured, index, prefixMediaTokens);
 			}
@@ -226,7 +378,11 @@ function measureSpans(
 			prefixMedia = index;
 			prefixMediaTokens += tokens;
 		}
-		if (messages.some((message) => message.role !== "system")) {
+		if (
+			messages.some(
+				(message) => message.role !== "system" && !isSkippedAssistantMessage(message),
+			)
+		) {
 			span.last = index;
 			prefixLast = index;
 		}
@@ -272,6 +428,9 @@ function staticCosts(
 	let content = 0;
 	let media = 0;
 	for (const original of entry.messages) {
+		if (isSkippedAssistantMessage(original)) {
+			continue;
+		}
 		const message = validContent(original);
 		const tokens = tokenEstimates.content(message, model);
 		content += tokens;
@@ -301,7 +460,10 @@ export function retentionCosts(
 	entries: Projection,
 	model: PolicyContext["estimationModel"],
 ): Costs {
-	let content = tokenEstimates.computeEntryTokenWeights?.(entries, model);
+	let content = tokenEstimates.computeEntryTokenWeights?.(
+		entriesForNativeWeights(entries, model),
+		model,
+	);
 	let fallback: ReturnType<typeof staticCosts>[] | undefined;
 	if (content === undefined) {
 		fallback = entries.map((entry) => staticCosts(entry, model));
@@ -326,6 +488,9 @@ export function retentionCosts(
 			Math.max(
 				cost,
 				entry.messages.reduce((sum, original) => {
+					if (isSkippedAssistantMessage(original)) {
+						return sum;
+					}
 					const message = validContent(original);
 					return (
 						sum +
