@@ -14,7 +14,6 @@ import {
 	recordTombstoneWitness,
 	referenceSourceEntries,
 	scanSourceEntries,
-	sourceEntries,
 } from "./note-journal-source.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
 import {
@@ -46,7 +45,7 @@ import {
 	type ResolvedNoteScope,
 } from "./note-scopes.ts";
 
-export { mergeNoteEntries, referenceSourceEntries, scanSourceEntries, sourceEntries };
+export { mergeNoteEntries, referenceSourceEntries, scanSourceEntries };
 
 type NotesManager = ExtensionContext["sessionManager"];
 export type NoteSource = NoteJournal & {
@@ -175,7 +174,6 @@ function buildResolverJournalState(
 	entries: readonly EntryLike[],
 	precomputed?: {
 		readonly bindings?: readonly NoteBinding[] | undefined;
-		readonly records?: readonly NoteTouchRecord[] | undefined;
 	},
 ): ResolverJournalState {
 	const bindings = precomputed?.bindings ?? bindingsOf(entries);
@@ -185,7 +183,7 @@ function buildResolverJournalState(
 	}
 	return {
 		entries,
-		records: precomputed?.records ?? touchRecords(entries),
+		records: touchRecords(entries),
 		bindingsByScope,
 	};
 }
@@ -218,7 +216,6 @@ export function createReferenceResolver(
 	entries: readonly EntryLike[],
 	precomputed: {
 		readonly bindings?: readonly NoteBinding[] | undefined;
-		readonly records?: readonly NoteTouchRecord[] | undefined;
 		readonly manifests?: StatCache<ForkBinding> | undefined;
 		readonly loadEntries?: (() => Promise<readonly EntryLike[]>) | undefined;
 		readonly localEntries?: (() => readonly EntryLike[]) | undefined;

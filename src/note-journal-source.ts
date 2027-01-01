@@ -16,7 +16,7 @@ import {
 	type NoteTouchRecord,
 } from "./note-scopes.ts";
 
-export type SourceScan = {
+type SourceScan = {
 	readonly entries: readonly EntryLike[];
 	readonly missing: readonly string[];
 };
@@ -265,13 +265,6 @@ export async function referenceSourceEntries(
 		currentFile = metadata.entries.find((entry) => entry.type === "session")?.parentSession;
 	}
 	return entries;
-}
-/** Read only; opening a SessionManager here could migrate or create an archived source. */
-export async function sourceEntries(
-	file: string | undefined,
-	signal?: AbortSignal,
-): Promise<readonly EntryLike[]> {
-	return (await scanSourceEntries(file, signal)).entries;
 }
 function witnessKey(binding: ForkBinding, pathKey: string): string {
 	return JSON.stringify([
