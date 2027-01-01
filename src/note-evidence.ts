@@ -38,7 +38,6 @@ type NoteEvidence = {
 	/** Keep each source journal's effect order when combining durable provenance. */
 	readonly allEntries: readonly EntryLike[];
 	readonly bindings?: readonly NoteBinding[] | undefined;
-	readonly records?: readonly NoteTouchRecord[] | undefined;
 	readonly projected: readonly ProjectedEntry[];
 	readonly retained: ReadonlySet<string>;
 	readonly directories?: ReadonlySet<string>;
@@ -91,9 +90,6 @@ function visibleTouchRecords(
 	receipts: ReadonlyMap<string, EntryLike>,
 	shown: ReadonlyMap<string | undefined, ScannedNoteEntry>,
 ): readonly NoteTouchRecord[] {
-	if (evidence.records !== undefined) {
-		return evidence.records;
-	}
 	const records: NoteTouchRecord[] = [];
 	for (const entry of evidence.allEntries) {
 		if (

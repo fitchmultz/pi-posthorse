@@ -609,10 +609,7 @@ async function forkBinding(
 	journal: NoteJournal,
 	source: NoteSource,
 	readOnly: boolean,
-	options: {
-		readonly parentHeader?: EntryLike | undefined;
-		readonly lazySource?: boolean | undefined;
-	} = {},
+	parentHeader?: EntryLike,
 ): Promise<ForkBinding> {
 	const entries = mergeNoteEntries(journal.entries, source.entries);
 	const bindings = source.bindings.length === 0 ? journal.bindings : bindingsOf(entries);
@@ -620,23 +617,17 @@ async function forkBinding(
 	const scope = parentBinding(
 		bindings,
 		binding,
-		options.parentHeader ?? source.entries.find((entry) => entry.type === "session"),
+		parentHeader ?? source.entries.find((entry) => entry.type === "session"),
 	);
 	const candidates = seedCandidates(manager, entries, index, scope ?? binding);
 	const toResolve = readOnly ? candidates.filter((candidate) => candidate.cleared) : candidates;
 	const files: SnapshotNote[] = [];
 	const absent: string[] = [];
 	if (toResolve.length > 0) {
-		const loadEntries =
-			options.lazySource === true && source.file !== undefined && scope !== undefined
-				? async (): Promise<readonly EntryLike[]> =>
-						mergeNoteEntries(entries, await referenceSourceEntries(source.file, scope))
-				: undefined;
 		const resolver = createReferenceResolver(entries, {
 			bindings: index.bindings,
 			localEntries: () => entries,
 			sourceFile: source.file,
-			loadEntries,
 		});
 		const addressed = await mapBatch(toResolve, async (candidate) => {
 			try {
@@ -680,13 +671,11 @@ async function resolveStartupSource(
 ): Promise<{
 	readonly source: NoteSource;
 	readonly parentHeader: EntryLike | undefined;
-	readonly lazySource: boolean;
 }> {
 	if (parentSession === undefined) {
 		return {
 			source: { entries: [], bindings: [], file: undefined, missing: [] },
 			parentHeader: undefined,
-			lazySource: false,
 		};
 	}
 	const parentHead = await readSessionHeaderEntry(parentSession);
@@ -694,7 +683,6 @@ async function resolveStartupSource(
 		return {
 			source: { entries: [], bindings: [], file: parentSession, missing: [parentSession] },
 			parentHeader: undefined,
-			lazySource: false,
 		};
 	}
 	const header = parentHead.entry;
@@ -713,7 +701,6 @@ async function resolveStartupSource(
 			return {
 				source: { entries: [], bindings: [], file: parentSession, missing: [] },
 				parentHeader: header,
-				lazySource: true,
 			};
 		}
 	}
@@ -726,7 +713,6 @@ async function resolveStartupSource(
 			missing: scan.missing,
 		},
 		parentHeader: header,
-		lazySource: false,
 	};
 }
 export async function loadNotesBinding(
@@ -756,7 +742,7 @@ export async function loadNotesBinding(
 			created: false,
 		};
 	}
-	const { source, parentHeader, lazySource } = await resolveStartupSource(
+	const { source, parentHeader } = await resolveStartupSource(
 		header.parentSession,
 		root,
 		journal,
@@ -780,7 +766,7 @@ export async function loadNotesBinding(
 				journal,
 				source,
 				await isReadOnlySubagent(manager, owner.id),
-				{ parentHeader, lazySource },
+				parentHeader,
 			)
 		: { version: 1, kind: "project", owner, root, scope: "" };
 	return { binding, source, created: true };
