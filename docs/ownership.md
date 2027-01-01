@@ -174,6 +174,23 @@ The manifest records adopted files; the journal records later writes and deletio
 both preserves provenance. Removing a parent's journal can lose deletion evidence even when
 its manifest survives.
 
+Reference resolution checks disk, the fork manifest, and already-copied entries in the active
+session's own journal before reading an ancestor journal. Ancestor scans for reference resolution
+stop once the provenance chain reaches a terminal project scope (`scope === ""`), because a
+project scope never relies on journal tombstones. A previously observed post-fork tombstone in an
+intermediate fork journal is live-verified on disk by reading only its exact newline-delimited
+JSONL byte range (and 4 KiB headers along intervening forks via `sessionLines`); if any file was
+rewritten or shifted, verification falls back to a full scan. Nearer intermediate fork journal
+scans are deferred while checking nearer scopes on disk first, so a deeper O(1) tombstone
+terminates without streaming nearer journals, while any deeper candidate file or error still
+evaluates every deferred nearer journal first. Proving the absence of a post-fork tombstone for
+an untouched ancestor note in a changed intermediate fork journal still requires scanning that
+intermediate journal, because filesystem `stat` metadata cannot prove that file growth was
+append-only. Fork manifest and scope-inventory caches are bounded per session (128 entries, with
+manifest weight caps), remain validated against live filesystem stats on every lookup, and use
+scan-resistant pinned-front admission during full-project discovery so enumerating an unbounded
+tail of older forks never evicts the resident working set.
+
 Each notes binding belongs to one session and absolute root. A directory-owner reply selects
 that project's root. `notes` resolves the Git layout and directory aliases on every operation;
 only ordinary file tracking can reuse a short-lived lookup. Without a directory owner, resuming
@@ -222,12 +239,18 @@ no path acquires those locks in reverse order.
 Fallback manifest publication, used on filesystems without hard links, claims the destination with
 a directory containing a unique marker, PID and process start time. A dead or recycled PID
 releases the claim; a slow live publisher keeps it, and a live PID without a verified start time
-keeps its claim too. A successful process start lookup is reused for that process. Identity probes
-and retries share a one-second wait budget while ownership makes no progress. Automatic recovery
-removes only claims with a verifiably dead marked owner. An unmarked legacy claim directory is
-never removed automatically; publication fails with the path to remove after confirming no other
-Pi process is publishing that manifest. While holding the claim, the publisher checks again for a
-completed manifest and renames the staged file only when the destination is still absent.
+keeps its claim too. A successful self-identity lookup is reused for that process. Waiters check
+PID liveness without a subprocess and use native `/proc` start times on Linux and Android. Where
+start times require a subprocess, a waiter reuses its last matching process identity across
+handoffs and checks again if ownership stalls. A different process or recorded start time gets
+a fresh lookup. Aborting stops the wait and cancels a probe that no other waiter needs. Retries
+and subprocess probes share a one-second wait budget while ownership makes no progress. A final
+check can observe a release or handoff that raced the deadline and still record the native `/proc`
+identity if it acquires the claim. Automatic recovery takes over only a verified abandoned marker.
+An unmarked legacy claim directory is never removed automatically; publication fails with the path
+to remove after confirming no other Pi process is publishing that manifest. While holding the claim,
+the publisher checks again for a completed manifest and renames the staged file only when the
+destination is still absent.
 
 `notesDir()` moves a checkout-local notes directory outside a Pi package on first use. If the directory reappears, missing files move into the existing store. Conflicting files stay in place and the relocated store takes precedence.
 

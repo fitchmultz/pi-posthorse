@@ -36,7 +36,7 @@ import {
 	unsupportedNoteLink,
 	withAbortableFileMutationQueue,
 } from "./files.ts";
-import { processStart, publisherStart } from "./note-publisher-identity.ts";
+import { hasProcStartTime, processStart, publisherStart } from "./note-publisher-identity.ts";
 import { samePath } from "./paths.ts";
 import {
 	addressIn,
@@ -279,9 +279,20 @@ async function parseManifest(directory: string, path: string): Promise<ForkBindi
 		? binding
 		: undefined;
 }
+function isMissingManifestError(error: unknown): boolean {
+	const code = errorCode(error);
+	return (
+		error instanceof SyntaxError ||
+		code === "ENOENT" ||
+		code === "ENOTDIR" ||
+		code === "EISDIR" ||
+		code === "ELOOP"
+	);
+}
 export async function readManifest(
 	directory: string,
 	cache?: StatCache<ForkBinding>,
+	options: { readonly cacheWrite?: boolean | undefined } = {},
 ): Promise<ForkBinding | undefined> {
 	const path = join(dirname(directory), "manifest.json");
 	try {
@@ -295,19 +306,12 @@ export async function readManifest(
 			return cached.value;
 		}
 		const binding = await parseManifest(directory, path);
-		if (binding !== undefined) {
+		if (binding !== undefined && options.cacheWrite !== false) {
 			cache?.set(directory, info, binding);
 		}
 		return binding;
 	} catch (error) {
-		const code = errorCode(error);
-		if (
-			error instanceof SyntaxError ||
-			code === "ENOENT" ||
-			code === "ENOTDIR" ||
-			code === "EISDIR" ||
-			code === "ELOOP"
-		) {
+		if (isMissingManifestError(error)) {
 			cache?.delete(directory);
 			return;
 		}
@@ -562,36 +566,88 @@ export async function adoptNote(binding: NoteBinding, note: SnapshotNote): Promi
 	return copyNote(note, notePath(binding, note.path), true);
 }
 
-function remainingMs(deadline: number): number {
-	return Math.max(0, Math.ceil(deadline - performance.now()));
+// A suspended owner keeps its claim, but cannot hold our local mutation queue forever.
+const CLAIM_WAIT_MS = 1_000;
+type ClaimWait = {
+	deadline: number;
+	delay: number;
+	ownerToken: string | undefined;
+	verified: { readonly pid: number; readonly start: string } | undefined;
+	readonly signal: AbortSignal | undefined;
+};
+function matchesPublisherStart(recorded: string, live: string, hashed: boolean): boolean {
+	return recorded === (hashed ? hash("sha256", live) : live);
 }
-type ClaimAttempt = { readonly start: string; readonly deadline: number };
+async function recycledPublisher(
+	wait: ClaimWait,
+	pid: number,
+	recorded: string,
+	hashed: boolean,
+	lastBackoff: boolean,
+): Promise<boolean> {
+	const verified = wait.verified;
+	if (
+		!lastBackoff &&
+		verified?.pid === pid &&
+		matchesPublisherStart(recorded, verified.start, hashed)
+	) {
+		// A different marker from the same verified publisher is still a handoff.
+		return false;
+	}
+	const live = await processStart(pid, wait.deadline, wait.signal);
+	if (live === "") {
+		return false;
+	}
+	if (!matchesPublisherStart(recorded, live, hashed)) {
+		return true;
+	}
+	wait.verified = { pid, start: live };
+	return false;
+}
 async function deadPublisher(
 	path: string,
 	pid: number,
 	takeover: string | undefined,
-	attempt: ClaimAttempt,
+	wait: ClaimWait,
+	changedOwner: boolean,
 ): Promise<boolean> {
 	try {
 		process.kill(pid, 0);
 	} catch (error) {
 		return errorCode(error) === "ESRCH";
 	}
+	const subprocess = pid !== process.pid && !hasProcStartTime();
+	const remaining = wait.deadline - performance.now();
+	const lastBackoff = wait.delay >= remaining;
+	if (subprocess) {
+		// Check each new owner for PID reuse, then recheck only in the last
+		// backoff interval if that same owner hasn't released.
+		if (remaining <= 0 || (!changedOwner && !lastBackoff)) {
+			return false;
+		}
+	}
 	// A takeover renames the previous marker, so its new owner's start is in the name.
-	const recorded = takeover ?? (await readClaimIdentity(path));
+	const recorded = takeover ?? (await readClaimIdentity(path, wait.signal));
 	if (recorded === "" || takeover === "unknown") {
 		return false;
 	}
-	const live = pid === process.pid ? attempt.start : await processStart(pid, attempt.deadline);
-	return live !== "" && recorded !== (takeover === undefined ? live : hash("sha256", live));
+	wait.signal?.throwIfAborted();
+	if (subprocess) {
+		return recycledPublisher(wait, pid, recorded, takeover !== undefined, lastBackoff);
+	}
+	const live =
+		pid === process.pid
+			? await publisherStart(wait.deadline, wait.signal)
+			: await processStart(pid, wait.deadline, wait.signal);
+	return live !== "" && !matchesPublisherStart(recorded, live, takeover !== undefined);
 }
-async function readClaimIdentity(path: string): Promise<string> {
+async function readClaimIdentity(path: string, signal?: AbortSignal): Promise<string> {
 	if (!(await lstat(path)).isFile()) {
 		return "";
 	}
 	const { handle } = await openRegularNote(path, true);
 	try {
-		return await handle.readFile("utf8");
+		return await handle.readFile({ encoding: "utf8", signal });
 	} finally {
 		await handle.close();
 	}
@@ -619,13 +675,11 @@ async function isUnmarkedClaim(claim: string): Promise<boolean> {
 // An abandoned marker can still name this live process until recovery replaces it.
 const abandonedOwnerTokens = new Set<string>();
 
-type HeldClaim = { readonly ownerToken: string };
-
 async function recoverClaim(
 	claim: string,
 	owner: string,
-	attempt: ClaimAttempt,
-): Promise<string | HeldClaim | undefined> {
+	wait: ClaimWait,
+): Promise<string | undefined> {
 	const [marker, ...other] = await readdir(claim);
 	if (marker === undefined || other.length !== 0) {
 		return;
@@ -634,36 +688,41 @@ async function recoverClaim(
 	if (match === null) {
 		return;
 	}
-	const previous = join(claim, marker);
-	try {
-		if (
-			abandonedOwnerTokens.has(marker) ||
-			(await deadPublisher(previous, Number(match[1]), match[2], attempt))
-		) {
-			// Exchange the stale marker in place so a loser cannot remove the winner's claim.
-			const start = attempt.start === "" ? "unknown" : hash("sha256", attempt.start);
-			const successor = join(claim, `${owner}-${start}`);
-			await rename(previous, successor);
-			abandonedOwnerTokens.delete(marker);
-			return successor;
-		}
-	} catch (error) {
-		if (!retryableClaimRace(error)) {
-			throw error;
-		}
+	const changedOwner = marker !== wait.ownerToken;
+	if (wait.ownerToken !== undefined && changedOwner) {
+		// A handoff proves progress, including successive claims by the same process.
+		wait.deadline = performance.now() + CLAIM_WAIT_MS;
+		wait.delay = 10;
 	}
-	// The marker was observed even if the owner released it during the probe.
-	return { ownerToken: marker };
+	wait.ownerToken = marker;
+	const previous = join(claim, marker);
+	if (
+		abandonedOwnerTokens.has(marker) ||
+		(await deadPublisher(previous, Number(match[1]), match[2], wait, changedOwner))
+	) {
+		// Exchange the stale marker in place so a loser cannot remove the winner's claim.
+		const start = await publisherStart(wait.deadline, wait.signal);
+		const identity = start === "" ? "unknown" : hash("sha256", start);
+		const successor = join(claim, `${owner}-${identity}`);
+		wait.signal?.throwIfAborted();
+		await rename(previous, successor);
+		abandonedOwnerTokens.delete(marker);
+		return successor;
+	}
+	return undefined;
 }
 
 async function installClaim(
 	claim: string,
 	owner: string,
 	start: string,
+	signal?: AbortSignal,
 ): Promise<string | undefined> {
+	signal?.throwIfAborted();
 	const staged = await mkdtemp(join(dirname(claim), APPEND_METADATA_PREFIX + "stage-"));
 	try {
 		await writeFile(join(staged, owner), start, { flag: "wx" });
+		signal?.throwIfAborted();
 		try {
 			await rename(staged, claim);
 			return join(claim, owner);
@@ -684,7 +743,7 @@ async function installClaim(
 	}
 }
 
-async function tryClaim(claim: string, deadline: number): Promise<string | HeldClaim | undefined> {
+async function tryClaim(claim: string, wait: ClaimWait): Promise<string | undefined> {
 	const owner = `${process.pid}-${randomUUID()}`;
 	const info = await lstat(claim).catch((error: unknown): null | undefined => {
 		if (!windowsClaimContention(error)) {
@@ -702,11 +761,12 @@ async function tryClaim(claim: string, deadline: number): Promise<string | HeldC
 			{ code: "EBUSY" },
 		);
 	}
-	const start = await publisherStart(deadline);
 	try {
-		return info === undefined
-			? await installClaim(claim, owner, start)
-			: await recoverClaim(claim, owner, { start, deadline });
+		if (info !== undefined) {
+			return await recoverClaim(claim, owner, wait);
+		}
+		const start = await publisherStart(wait.deadline, wait.signal);
+		return await installClaim(claim, owner, start, wait.signal);
 	} catch (error) {
 		if (!retryableClaimRace(error)) {
 			throw error;
@@ -715,42 +775,43 @@ async function tryClaim(claim: string, deadline: number): Promise<string | HeldC
 	}
 }
 
-// A suspended owner keeps its claim, but cannot hold our local mutation queue forever.
-const CLAIM_WAIT_MS = 1_000;
 async function waitForClaim<T extends string | false>(
 	claim: string,
-	attempt: (deadline: number) => Promise<T | HeldClaim | undefined>,
+	attempt: (wait: ClaimWait) => Promise<T | undefined>,
 	target?: string,
 	signal?: AbortSignal,
 ): Promise<T> {
-	let deadline = performance.now() + CLAIM_WAIT_MS;
-	let delay = 10;
-	let ownerToken: string | undefined;
+	const wait: ClaimWait = {
+		deadline: performance.now() + CLAIM_WAIT_MS,
+		delay: 10,
+		ownerToken: undefined,
+		verified: undefined,
+		signal,
+	};
+	let recheckedDeadline: number | undefined;
 	for (;;) {
 		signal?.throwIfAborted();
-		const result = await attempt(deadline);
+		const result = await attempt(wait);
 		if (typeof result === "string" || result === false) {
 			return result;
 		}
 		signal?.throwIfAborted();
-		const now = performance.now();
-		if (result !== undefined && result.ownerToken !== ownerToken) {
-			// A handoff proves progress, including successive claims by the same process.
-			if (ownerToken !== undefined) {
-				deadline = now + CLAIM_WAIT_MS;
-				delay = 10;
+		const remaining = wait.deadline - performance.now();
+		if (remaining <= 0) {
+			if (recheckedDeadline !== wait.deadline) {
+				// A vanished marker or a lost installation may hide a handoff.
+				recheckedDeadline = wait.deadline;
+				continue;
 			}
-			ownerToken = result.ownerToken;
-		}
-		if (now >= deadline) {
 			const where = target === undefined ? "" : ` for ${target}`;
 			const message = (await isUnmarkedClaim(claim))
 				? `Publication claim ${claim}${where} has no owner metadata and cannot be verified stale. Confirm no other Pi process is using it, then remove that directory and retry.`
 				: `Timed out waiting for publication claim ${claim}${where}. Wait for the other Pi process to finish and retry.`;
+			signal?.throwIfAborted();
 			throw Object.assign(new Error(message), { code: "EBUSY" });
 		}
-		await setTimeout(Math.min(delay, remainingMs(deadline)), undefined, { signal });
-		delay *= 2;
+		await setTimeout(Math.min(wait.delay, Math.ceil(remaining)), undefined, { signal });
+		wait.delay *= 2;
 	}
 }
 
@@ -784,12 +845,7 @@ export async function withMutationClaim<T>(
 	target?: string,
 	signal?: AbortSignal,
 ): Promise<T> {
-	const marker = await waitForClaim(
-		claim,
-		(deadline) => tryClaim(claim, deadline),
-		target,
-		signal,
-	);
+	const marker = await waitForClaim(claim, (wait) => tryClaim(claim, wait), target, signal);
 	try {
 		signal?.throwIfAborted();
 		return await publish();
@@ -809,14 +865,17 @@ export async function withPublicationClaim(
 		await withMutationClaim(claim, publish, undefined, signal);
 		return true;
 	}
-	const exists = () => lstat(createOnly).catch(ignoreMissingPath);
+	const exists = () => {
+		signal?.throwIfAborted();
+		return lstat(createOnly).catch(ignoreMissingPath);
+	};
 	const marker = await waitForClaim(
 		claim,
-		async (deadline) => {
+		async (wait) => {
 			if (await exists()) {
 				return false;
 			}
-			const result = await tryClaim(claim, deadline);
+			const result = await tryClaim(claim, wait);
 			if (typeof result !== "string" && (await exists())) {
 				return false;
 			}
@@ -825,19 +884,19 @@ export async function withPublicationClaim(
 		createOnly,
 		signal,
 	);
-	if (marker === false) {
-		return false;
-	}
-	try {
-		if (await exists()) {
-			return false;
+	if (marker !== false) {
+		try {
+			if (!(await exists())) {
+				signal?.throwIfAborted();
+				await publish();
+				return true;
+			}
+		} finally {
+			await releaseMutationClaim(claim, marker);
 		}
-		signal?.throwIfAborted();
-		await publish();
-		return true;
-	} finally {
-		await releaseMutationClaim(claim, marker);
 	}
+	signal?.throwIfAborted();
+	return false;
 }
 
 export async function withNoteMutationClaim<T>(
@@ -904,6 +963,7 @@ export async function ensureManifest(
 		await syncDirectory(dirname(path));
 		return;
 	}
+	signal?.throwIfAborted();
 	const existing = await readManifest(directory, cache);
 	if (existing === undefined || !sameOwner(existing.owner, binding.owner)) {
 		throw new Error(`Preserving unexpected notes manifest at ${path}.`);

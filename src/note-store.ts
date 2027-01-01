@@ -17,8 +17,9 @@ import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-sn
 import {
 	createReferenceResolver,
 	loadNotesBinding,
+	mergeNoteEntries,
+	referenceSourceEntries,
 	scanSourceEntries,
-	sourceEntries,
 	type NoteSource,
 } from "./note-provenance.ts";
 import {
@@ -145,9 +146,15 @@ type NoteChange = {
 	readonly target?: string | undefined;
 	readonly alias?: string | undefined;
 };
+export const MAX_CACHED_MANIFESTS = 128;
+const MAX_CACHED_MANIFEST_WEIGHT = 32_768;
 export class SessionNotes {
 	readonly inventory = new NoteInventory();
-	readonly manifests = new StatCache<ForkBinding>(64);
+	readonly manifests = new StatCache<ForkBinding>({
+		maxEntries: MAX_CACHED_MANIFESTS,
+		maxWeight: MAX_CACHED_MANIFEST_WEIGHT,
+		weight: (binding) => 1 + binding.seeds.length + binding.absent.length,
+	});
 	readonly #pi: NotesApi;
 	readonly binding: NoteBinding;
 	readonly #manager: NotesManager;
@@ -172,7 +179,10 @@ export class SessionNotes {
 		this.#manager = manager;
 		this.#source = source;
 		this.#caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
-		this.#owned = ownedPaths(binding, journal.entries, process.platform, this.#caseInsensitive);
+		this.#owned =
+			binding.kind === "project"
+				? new Set()
+				: ownedPaths(binding, journal.entries, process.platform, this.#caseInsensitive);
 		this.scopes = [
 			binding,
 			{ root: binding.root, scope: "" },
@@ -387,40 +397,49 @@ export class SessionNotes {
 			readonly currentEntries?: readonly EntryLike[] | undefined;
 			readonly signal?: AbortSignal | undefined;
 			readonly swallowAncestorErrors?: boolean | undefined;
+			readonly loadAncestorEntries?: (() => Promise<readonly EntryLike[]>) | undefined;
 		} = {},
 	): ResolveReference | undefined {
 		const source = this.binding.kind === "fork" ? this.binding.source : null;
 		if (source === null) {
 			return undefined;
 		}
-		const combineEntries = (live: readonly EntryLike[]): readonly EntryLike[] => [
-			...(options.currentEntries ?? this.entries),
-			...(live.length > 0 ? live : this.#source.entries),
-		];
+		let currentEntries = options.currentEntries;
+		const readCurrentEntries = (): readonly EntryLike[] => {
+			currentEntries ??= this.entries;
+			return currentEntries;
+		};
+		const combineEntries = (live: readonly EntryLike[]): readonly EntryLike[] =>
+			mergeNoteEntries(readCurrentEntries(), live.length > 0 ? live : this.#source.entries);
+		const fetchAncestors =
+			options.loadAncestorEntries ??
+			(async (): Promise<readonly EntryLike[]> =>
+				options.swallowAncestorErrors === true
+					? await this.ancestorEntries(options.signal).catch(() => {
+							options.signal?.throwIfAborted();
+							return [];
+						})
+					: await this.ancestorEntries(options.signal));
 		const loadEntries =
 			options.ancestorEntries !== undefined
 				? undefined
-				: async (): Promise<readonly EntryLike[]> =>
-						combineEntries(
-							options.swallowAncestorErrors === true
-								? await this.ancestorEntries(options.signal).catch(() => {
-										options.signal?.throwIfAborted();
-										return [];
-									})
-								: await this.ancestorEntries(options.signal),
-						);
+				: async (): Promise<readonly EntryLike[]> => combineEntries(await fetchAncestors());
 		const resolver = createReferenceResolver(
 			options.ancestorEntries === undefined ? [] : combineEntries(options.ancestorEntries),
 			{
 				manifests: this.manifests,
 				loadEntries,
+				localEntries:
+					options.ancestorEntries === undefined ? readCurrentEntries : undefined,
+				sourceFile: this.#source.file,
+				signal: options.signal,
 			},
 		);
 		return (path, resolveOptions) => resolver.resolve(source, path, resolveOptions);
 	}
 	async ancestorEntries(signal?: AbortSignal): Promise<readonly EntryLike[]> {
 		return this.binding.kind === "fork" && this.binding.source !== null
-			? sourceEntries(this.#source.file, signal)
+			? referenceSourceEntries(this.#source.file, this.binding.source, signal)
 			: [];
 	}
 	async access(

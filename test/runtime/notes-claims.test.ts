@@ -27,7 +27,12 @@ import {
 	withPublicationClaim,
 	withNoteMutationClaim,
 } from "../../src/note-snapshots.ts";
-import { temporaryNotes, observeNotesFs, notesTempDirectory } from "./notes-test-helpers.ts";
+import {
+	forkBindingOf,
+	notesTempDirectory,
+	observeNotesFs,
+	temporaryNotes,
+} from "./notes-test-helpers.ts";
 
 await test("without hard links an unmarked legacy claim fails closed and a dead marked claim recovers", async (t) => {
 	const root = notesTempDirectory(t);
@@ -234,7 +239,16 @@ await test("without hard links a slow live publisher retains its claim through p
 	const script = `
 		import fs from "node:fs/promises";
 		import { syncBuiltinESMExports } from "node:module";
+		import { join } from "node:path";
 		import { ensureManifest } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+		const [marker] = await fs.readdir(process.argv[2]);
+		const ownerPath = join(process.argv[2], marker);
+		const lstat = fs.lstat;
+		let identityProbes = 0;
+		fs.lstat = (...args) => {
+			if (args[0] === ownerPath) identityProbes++;
+			return lstat(...args);
+		};
 		fs.link = async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); };
 		syncBuiltinESMExports();
 		try {
@@ -242,6 +256,9 @@ await test("without hard links a slow live publisher retains its claim through p
 			console.log("published");
 		} catch (error) {
 			if (error.code !== "EBUSY" || !error.message.includes("Timed out")) throw error;
+			if (process.platform === "darwin" && (identityProbes === 0 || identityProbes > 2)) {
+				throw new Error("Repeated subprocess identity probes: " + identityProbes);
+			}
 			console.log("contended");
 		}
 	`;
@@ -259,7 +276,7 @@ await test("without hard links a slow live publisher retains its claim through p
 			utimesSync(`${path}.claim`, 1, 1);
 			const { stdout } = await promisify(execFile)(
 				process.execPath,
-				["--input-type=module", "-e", script, JSON.stringify(binding)],
+				["--input-type=module", "-e", script, JSON.stringify(binding), `${path}.claim`],
 				{ timeout: 15000 },
 			);
 			assert.equal(stdout.trim(), "contended");
@@ -283,6 +300,177 @@ await test("without hard links a slow live publisher retains its claim through p
 		syncBuiltinESMExports();
 	}
 });
+
+for (const foreign of [false, true]) {
+	await test(
+		`aborting a ${foreign ? "foreign" : "cold local"} identity lookup stops its subprocess`,
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const { cwd } = temporaryNotes(t);
+			const binding = forkBindingOf(SessionManager.inMemory(cwd), cwd, null);
+			const manifest = join(cwd, binding.scope, "..", "manifest.json");
+			const claim = foreign ? `${manifest}.claim` : join(cwd, "append.claim");
+			const script = `
+				import assert from "node:assert/strict";
+				import childProcess from "node:child_process";
+				import { randomUUID } from "node:crypto";
+				import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+				import fs from "node:fs/promises";
+				import { syncBuiltinESMExports } from "node:module";
+				import { dirname, join } from "node:path";
+				import { promisify } from "node:util";
+				import { ensureManifest, withMutationClaim } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+				const claim = process.argv[1];
+				const foreign = process.argv[2] === "true";
+				const manifest = process.argv[3];
+				const binding = JSON.parse(process.argv[4]);
+				const winner = JSON.stringify({ ...binding, absent: ["winner"] });
+				const marker = join(claim, process.ppid + "-" + randomUUID());
+				if (foreign) {
+					mkdirSync(dirname(claim), { recursive: true });
+					await withMutationClaim(claim + ".warm", async () => {});
+					mkdirSync(claim);
+					writeFileSync(marker, "previous process");
+					fs.link = async () => { throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" }); };
+				}
+				const launched = Promise.withResolvers();
+				const exec = promisify(childProcess.execFile);
+				childProcess.execFile = Object.assign(() => {}, {
+					[promisify.custom]: (file, args, options) => {
+						assert.equal(file, "ps");
+						assert.equal(args[1], String(foreign ? process.ppid : process.pid));
+						const probe = exec(process.execPath, ["-e", "setTimeout(() => console.log('start'), 400)"], options);
+						const exited = new Promise((resolve) => probe.child.once("exit", (...result) => resolve(result)));
+						probe.child.once("spawn", () => launched.resolve({ exited }));
+						return probe;
+					},
+				});
+				const controller = new AbortController();
+				const reason = new Error("cancel waiting");
+				const { stat } = fs;
+				let readCanceledWinner = false;
+				fs.stat = (...args) => {
+					if (args[0] === manifest && controller.signal.aborted) readCanceledWinner = true;
+					return stat(...args);
+				};
+				syncBuiltinESMExports();
+				const waiting = foreign
+					? ensureManifest(binding, undefined, controller.signal)
+					: withMutationClaim(claim, () => assert.fail("published"), undefined, controller.signal);
+				const { exited } = await Promise.race([launched.promise, waiting]);
+				if (foreign) writeFileSync(manifest, winner, { flag: "wx" });
+				controller.abort(reason);
+				await assert.rejects(waiting, reason);
+				const [exitCode, exitSignal] = await exited;
+				assert.equal(exitCode, null);
+				assert.ok(exitSignal === "SIGTERM" || exitSignal === "SIGKILL");
+				if (foreign) {
+					assert.equal(readCanceledWinner, false);
+					assert.equal(readFileSync(marker, "utf8"), "previous process");
+					assert.equal(readFileSync(manifest, "utf8"), winner);
+					assert.deepEqual((await fs.readdir(dirname(manifest))).sort(), ["manifest.json", "manifest.json.claim"]);
+				}
+				else assert.equal(existsSync(claim), false);
+			`;
+			await promisify(execFile)(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					script,
+					claim,
+					String(foreign),
+					manifest,
+					JSON.stringify(binding),
+				],
+				{ timeout: 15_000 },
+			);
+		},
+	);
+}
+
+await test("an aborted fallback manifest releases the claim it installed without accepting the winner", async (t) => {
+	const root = notesTempDirectory(t);
+	const binding = forkBindingOf(SessionManager.inMemory(root), root, null);
+	const manifest = join(root, binding.scope, "..", "manifest.json");
+	const claim = `${manifest}.claim`;
+	const winner = JSON.stringify({ ...binding, absent: ["winner"] });
+	const controller = new AbortController();
+	const reason = new Error("cancel after claim installation");
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" });
+	});
+	const { rename } = fsPromises;
+	const moves = t.mock.method(
+		fsPromises,
+		"rename",
+		async (...args: Parameters<typeof rename>) => {
+			await rename(...args);
+			if (args[1] === claim) {
+				writeFileSync(manifest, winner, { flag: "wx" });
+				controller.abort(reason);
+			}
+		},
+	);
+	observeNotesFs(t, () => {
+		links.mock.restore();
+		moves.mock.restore();
+	});
+	await assert.rejects(ensureManifest(binding, undefined, controller.signal), reason);
+	assert.equal(readFileSync(manifest, "utf8"), winner);
+	assert.deepEqual(readdirSync(pathModule.dirname(manifest)), ["manifest.json"]);
+});
+
+for (const takeover of [false, true]) {
+	await test(
+		`a cold proc publisher records its identity after the deadline on ${takeover ? "takeover" : "installation"}`,
+		{ skip: process.platform !== "linux" && process.platform !== "android" },
+		async (t) => {
+			const { cwd } = temporaryNotes(t);
+			const claim = join(cwd, "append.claim");
+			if (takeover) {
+				const prior = promisify(execFile)(process.execPath, ["-e", "process.exit(0)"]);
+				const pid = requireValue(prior.child.pid);
+				await prior;
+				assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+				mkdirSync(claim);
+				writeFileSync(join(claim, `${pid}-${randomUUID()}-unknown`), "previous contents");
+			}
+			const script = `
+				import assert from "node:assert/strict";
+				import { hash } from "node:crypto";
+				import fs from "node:fs/promises";
+				import { syncBuiltinESMExports } from "node:module";
+				import { join } from "node:path";
+				import { withMutationClaim } from ${JSON.stringify(new URL("../../src/note-snapshots.ts", import.meta.url).href)};
+				const [claim, takeover] = process.argv.slice(1);
+				const stat = await fs.readFile("/proc/self/stat", "utf8");
+				const expected = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\\s+/u)[19];
+				assert.match(expected, /^\\d+$/u);
+				const now = performance.now.bind(performance);
+				let advance = 0;
+				performance.now = () => now() + advance;
+				const { lstat } = fs;
+				fs.lstat = (...args) => {
+					if (args[0] === claim) advance = 1001;
+					return lstat(...args);
+				};
+				syncBuiltinESMExports();
+				await withMutationClaim(claim, async () => {
+					const [marker] = await fs.readdir(claim);
+					if (takeover === "true") assert.ok(marker.endsWith("-" + hash("sha256", expected)));
+					else assert.equal(await fs.readFile(join(claim, marker), "utf8"), expected);
+				});
+			`;
+			await promisify(execFile)(
+				process.execPath,
+				["--input-type=module", "-e", script, claim, String(takeover)],
+				{ timeout: 15_000 },
+			);
+			assert.equal(existsSync(claim), false);
+		},
+	);
+}
 
 await test("a waiter outlasts the original deadline when the claim passes to a new publisher", async (t) => {
 	const { cwd } = temporaryNotes(t);
@@ -341,6 +529,90 @@ await test("a waiter outlasts the original deadline when the claim passes to a n
 		await Promise.allSettled([first.complete, second?.complete]);
 	}
 });
+
+for (const handoff of [false, true]) {
+	await test(`a final claim check follows ${handoff ? "a competing installation" : "a vanished marker"}`, async (t) => {
+		const { cwd } = temporaryNotes(t);
+		const claim = join(cwd, "append.claim");
+		const entered = Promise.withResolvers<undefined>();
+		const release = Promise.withResolvers<undefined>();
+		const first = withPublicationClaim(claim, async () => {
+			entered.resolve(undefined);
+			await release.promise;
+		});
+		await Promise.race([entered.promise, first]);
+		const now = performance.now.bind(performance);
+		let advance = 0;
+		let listings = 0;
+		const { lstat, readdir, rename } = fsPromises;
+		const successor = `${process.pid}-${randomUUID()}`;
+		const marker = readFileSync(join(claim, requireValue(readdirSync(claim)[0])), "utf8");
+		let installed = false;
+		let observedSuccessor = false;
+		let stats = 0;
+		const claimStats = t.mock.method(
+			fsPromises,
+			"lstat",
+			async (...args: Parameters<typeof lstat>) => {
+				if (handoff && args[0] === claim && ++stats === 2) {
+					release.resolve(undefined);
+					await first;
+				}
+				if (handoff && args[0] === join(claim, successor)) {
+					// The final check has now recognized the handoff and started a fresh budget.
+					await rename(claim, `${claim}.released`);
+					advance += 1_000;
+				}
+				return lstat(...args);
+			},
+		);
+		const reads = t.mock.method(fsPromises, "readdir", async (path: string) => {
+			if (path !== claim) {
+				return readdir(path);
+			}
+			const list = await readdir(path);
+			if (++listings === 2 && !handoff) {
+				release.resolve(undefined);
+				await first;
+				advance = 1_000;
+			}
+			if (list[0] === successor) {
+				observedSuccessor = true;
+			}
+			return list;
+		});
+		const moves = t.mock.method(
+			fsPromises,
+			"rename",
+			async (...args: Parameters<typeof rename>) => {
+				if (handoff && args[1] === claim && !installed) {
+					installed = true;
+					advance = 1_000;
+					mkdirSync(claim);
+					writeFileSync(join(claim, successor), marker);
+				}
+				await rename(...args);
+			},
+		);
+		observeNotesFs(t, () => {
+			claimStats.mock.restore();
+			reads.mock.restore();
+			moves.mock.restore();
+		});
+		t.mock.method(performance, "now", () => now() + advance);
+		try {
+			await withPublicationClaim(claim, async () => {
+				if (handoff) {
+					assert.equal(observedSuccessor, true);
+				}
+			});
+			assert.equal(existsSync(claim), false);
+		} finally {
+			release.resolve(undefined);
+			await first;
+		}
+	});
+}
 
 await test("staging cleanup failure cannot strand an installed manifest claim", async (t) => {
 	const root = notesTempDirectory(t);

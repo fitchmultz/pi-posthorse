@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Opening a fork or finding an inherited note skips unrelated journal history and still respects deletions in earlier forks.
+- Cancelling a note write now stops a pending owner check. Concurrent writers recheck the claim before reporting a timeout.
 - Cloudflare Workers can now bundle `pi-posthorse/durable` from Git with install scripts disabled.
 - Rollover no longer lists a child run as outstanding when its completion notice arrives after the run was continued.
 - Forked sessions no longer re-read the parent session journal on every inherited note lookup as the parent continues running.

@@ -1,6 +1,6 @@
 import { isAscii } from "node:buffer";
 import { readFile, readdir, stat } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { matchesStat } from "./bounded-cache.ts";
 import { MAX_NOTE_BYTES, MAX_PAGE_CHARS, presentText, type EntryLike } from "./core-contracts.ts";
@@ -9,7 +9,7 @@ import { excerptAround } from "./message-text.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
 import { noteLookupKey, pathComparisonKey, samePath } from "./paths.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
-import type { NoteFile } from "./note-inventory.ts";
+import { MAX_CACHED_SCOPES, type NoteFile } from "./note-inventory.ts";
 import { fileDigest, fileIdentity, mapBatch, readManifest } from "./note-snapshots.ts";
 import {
 	bindingsOf,
@@ -26,7 +26,7 @@ import {
 	type NoteScope,
 	type NoteSeed,
 } from "./note-scopes.ts";
-import type { SessionNotes } from "./note-store.ts";
+import { MAX_CACHED_MANIFESTS, type SessionNotes } from "./note-store.ts";
 
 export type DiscoveredNote = NoteFile & {
 	readonly address: NoteAddress;
@@ -34,7 +34,11 @@ export type DiscoveredNote = NoteFile & {
 	readonly seed: NoteSeed | undefined;
 	readonly copies: readonly NoteAddress[];
 };
-type ScopeInventory = { readonly scope: NoteScope; readonly manifest: ForkBinding | undefined };
+type ScopeInventory = {
+	readonly scope: NoteScope;
+	readonly manifest: ForkBinding | undefined;
+	readonly cacheWrite?: boolean | undefined;
+};
 type DiscoveryOptions = {
 	readonly path?: string | undefined;
 	readonly scope?: string | undefined;
@@ -48,26 +52,88 @@ type DigestCache = {
 	readonly digest: string;
 	readonly revision: number;
 };
+/**
+ * Keep the root scope plus the newest/active front forks resident and reserve a small headroom
+ * slice for direct scope lookups, so enumerating an unbounded tail never evicts the working set.
+ */
+const SCAN_RESIDENT_FORK_LIMIT = Math.min(MAX_CACHED_MANIFESTS, MAX_CACHED_SCOPES) - 9;
+
+function sameRootForkDirName(scope: NoteScope | null, root: string): string | undefined {
+	if (scope === null || scope.scope === "") {
+		return undefined;
+	}
+	if (!samePath(scope.root, root)) {
+		try {
+			if (!samePath(canonicalPath(scope.root), canonicalPath(root))) {
+				return undefined;
+			}
+		} catch {
+			return undefined;
+		}
+	}
+	return basename(dirname(scopeDirectory(scope)));
+}
+function pinnedForkOrder(session: SessionNotes): ReadonlyMap<string, number> {
+	const pinned = new Map<string, number>();
+	const current = sameRootForkDirName(session.binding, session.binding.root);
+	if (current !== undefined) {
+		pinned.set(current, 0);
+	}
+	if (session.binding.kind === "fork") {
+		const parent = sameRootForkDirName(session.binding.source, session.binding.root);
+		if (parent !== undefined && !pinned.has(parent)) {
+			pinned.set(parent, 1);
+		}
+	}
+	return pinned;
+}
+function orderForkEntries<T extends { readonly name: string }>(
+	entries: readonly T[],
+	pinned: ReadonlyMap<string, number>,
+): T[] {
+	return entries.toSorted((left, right) => {
+		const leftRank = pinned.get(left.name);
+		const rightRank = pinned.get(right.name);
+		if (leftRank !== undefined || rightRank !== undefined) {
+			return (leftRank ?? Number.POSITIVE_INFINITY) - (rightRank ?? Number.POSITIVE_INFINITY);
+		}
+		return right.name.localeCompare(left.name);
+	});
+}
 async function projectScopes(
 	session: SessionNotes,
 	notice: (message: string) => void,
 ): Promise<ScopeInventory[]> {
 	const scopes: ScopeInventory[] = [
-		{ scope: { root: session.binding.root, scope: "" }, manifest: undefined },
+		{
+			scope: { root: session.binding.root, scope: "" },
+			manifest: undefined,
+			cacheWrite: true,
+		},
 	];
 	const directory = forksDirectory(session.binding.root);
 	const entries =
 		(await readdir(directory, { withFileTypes: true }).catch(ignoreMissingPath)) ?? [];
-	const candidates = entries.filter(
-		(entry) =>
-			!entry.name.startsWith(".staging-") && !(entry.isFile() && entry.name === ".DS_Store"),
+	const candidates = orderForkEntries(
+		entries.filter(
+			(entry) =>
+				!entry.name.startsWith(".staging-") &&
+				!(entry.isFile() && entry.name === ".DS_Store"),
+		),
+		pinnedForkOrder(session),
 	);
-	const manifests = await mapBatch(candidates, async (entry) => ({
-		entry,
-		manifest: entry.isDirectory()
-			? await readManifest(join(directory, entry.name, "notes"), session.manifests)
-			: undefined,
-	}));
+	const manifests = await mapBatch(
+		candidates.map((entry, index) => ({ entry, cacheWrite: index < SCAN_RESIDENT_FORK_LIMIT })),
+		async ({ entry, cacheWrite }) => ({
+			entry,
+			manifest: entry.isDirectory()
+				? await readManifest(join(directory, entry.name, "notes"), session.manifests, {
+						cacheWrite,
+					})
+				: undefined,
+		}),
+	);
+	let cachedForks = 0;
 	for (const { entry, manifest } of manifests) {
 		const path = join(directory, entry.name);
 		if (
@@ -77,13 +143,16 @@ async function projectScopes(
 		) {
 			notice(`Not indexed: unmanaged or incomplete notes data at ${path}.`);
 		} else {
-			scopes.push({ scope: manifest, manifest });
+			const cacheWrite = cachedForks < SCAN_RESIDENT_FORK_LIMIT;
+			cachedForks += 1;
+			scopes.push({ scope: manifest, manifest, cacheWrite });
 		}
 	}
 	if (!scopes.some(({ scope }) => sameScope(scope, session.binding))) {
 		scopes.push({
 			scope: session.binding,
 			manifest: session.binding.kind === "fork" ? session.binding : undefined,
+			cacheWrite: true,
 		});
 	}
 	return scopes;
@@ -452,6 +521,46 @@ function isCoveredByIndexedScopes(
 	}
 	return true;
 }
+class AncestorReferenceUnavailable extends Error {}
+
+async function resolveManifestChain(
+	binding: ForkBinding,
+	scopes: readonly ScopeInventory[],
+	session: SessionNotes,
+	signal?: AbortSignal,
+): Promise<{ readonly complete: boolean; readonly scopes: readonly NoteScope[] }> {
+	const discovered: NoteScope[] = [];
+	const visited = new Set<string>();
+	let current: NoteScope | null = binding.source;
+	while (current !== null) {
+		signal?.throwIfAborted();
+		const scope = current;
+		discovered.push(scope);
+		if (scope.scope === "") {
+			return { complete: true, scopes: discovered };
+		}
+		const key = pathComparisonKey(scopeDirectory(scope));
+		if (visited.has(key)) {
+			return { complete: false, scopes: discovered };
+		}
+		visited.add(key);
+		const match = scopes.find((entry) => sameScope(entry.scope, scope));
+		let manifest = match?.manifest;
+		if (manifest === undefined) {
+			try {
+				manifest = await readManifest(scopeDirectory(scope), session.manifests);
+			} catch {
+				signal?.throwIfAborted();
+				return { complete: false, scopes: discovered };
+			}
+		}
+		if (manifest === undefined) {
+			return { complete: false, scopes: discovered };
+		}
+		current = manifest.source;
+	}
+	return { complete: true, scopes: discovered };
+}
 async function loadReferenceSourceEntries(
 	session: SessionNotes,
 	signal: AbortSignal | undefined,
@@ -663,11 +772,15 @@ export class NoteDiscovery {
 			return [];
 		}
 		const entries = session.entries;
-		const loaded = await loadReferenceSourceEntries(session, options.signal, notice);
-		if (!loaded.ok) {
-			return [];
+		const chain = await resolveManifestChain(session.binding, scopes, session, options.signal);
+		let sourceEntries: readonly EntryLike[] | undefined;
+		if (!chain.complete) {
+			const loaded = await loadReferenceSourceEntries(session, options.signal, notice);
+			if (!loaded.ok) {
+				return [];
+			}
+			sourceEntries = loaded.entries;
 		}
-		const sourceEntries = loaded.entries;
 		const { touches } = sessionNoteTouches({
 			branch: session.branch,
 			allEntries: entries,
@@ -676,6 +789,7 @@ export class NoteDiscovery {
 			directories: new Set(
 				[
 					...session.scopes,
+					...chain.scopes,
 					...(sourceEntries === undefined ? [] : scopesOf(bindingsOf(sourceEntries))),
 				].map(scopeDirectory),
 			),
@@ -690,10 +804,30 @@ export class NoteDiscovery {
 		if (candidates.length === 0) {
 			return [];
 		}
+		let ancestorNoticeEmitted = false;
 		const reference = session.referenceResolver({
 			ancestorEntries: sourceEntries,
 			currentEntries: entries,
 			signal: options.signal,
+			loadAncestorEntries:
+				sourceEntries !== undefined
+					? undefined
+					: async (): Promise<readonly EntryLike[]> => {
+							try {
+								return await session.ancestorEntries(options.signal);
+							} catch (error) {
+								options.signal?.throwIfAborted();
+								if (!ancestorNoticeEmitted) {
+									ancestorNoticeEmitted = true;
+									notice(
+										`Ancestor note references unavailable: ${error instanceof Error ? error.message : String(error)}`,
+									);
+								}
+								throw new AncestorReferenceUnavailable("ancestor unavailable", {
+									cause: error,
+								});
+							}
+						},
 		});
 		if (reference === undefined) {
 			return [];
@@ -709,6 +843,9 @@ export class NoteDiscovery {
 				options.signal?.throwIfAborted();
 				if (error instanceof Error && error.name === "AbortError") {
 					throw error;
+				}
+				if (error instanceof AncestorReferenceUnavailable) {
+					return { file: undefined, failed: false };
 				}
 				return { file: undefined, failed: true };
 			}
@@ -735,7 +872,7 @@ export class NoteDiscovery {
 			notices.push(text);
 		};
 		const requestedScope = options.scope;
-		const scopes =
+		const scopes: readonly ScopeInventory[] =
 			requestedScope === undefined
 				? await projectScopes(session, notice)
 				: [await session.selectScopeInventory(requestedScope)];
@@ -748,6 +885,7 @@ export class NoteDiscovery {
 				const files = await session.inventory.under(inventory.scope, options.path, {
 					signal: options.signal,
 					notice: (text) => scopeNotices.push(text),
+					cacheWrite: inventory.cacheWrite,
 				});
 				return { inventory, files, scopeNotices };
 			}),

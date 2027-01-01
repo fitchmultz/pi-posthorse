@@ -5,7 +5,7 @@ import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { BoundedCache } from "./bounded-cache.ts";
-import { errorCode, type EntryLike, type Immutable } from "./core-contracts.ts";
+import { errorCode, isRecord, type EntryLike, type Immutable } from "./core-contracts.ts";
 import {
 	hasWindowsDrivePrefix,
 	isFullyQualifiedWindowsPath,
@@ -379,32 +379,107 @@ export function scopesOf(bindings: readonly NoteBinding[]): NoteScope[] {
 		binding.kind === "fork" && binding.source !== null ? [binding, binding.source] : [binding],
 	);
 }
+export function parseTouchRecord(entry: EntryLike): NoteTouchRecord | undefined {
+	if (
+		entry.type !== "custom" ||
+		entry.customType !== NOTES_TOUCH ||
+		!Check(touchSchema, entry.data) ||
+		!validScope(entry.data.scope)
+	) {
+		return undefined;
+	}
+	return entry.data.files.every(
+		(file) =>
+			validScope(file) &&
+			validNoteName(file.path) &&
+			(file.seed === undefined || validSeed(file.seed)),
+	)
+		? entry.data
+		: undefined;
+}
+function rawTouchData(entry: EntryLike): Readonly<Record<string, unknown>> | undefined {
+	return entry.type === "custom" && entry.customType === NOTES_TOUCH && isRecord(entry.data)
+		? entry.data
+		: undefined;
+}
+function rawMatchesOwner(data: Readonly<Record<string, unknown>>, owner: NoteOwner): boolean {
+	const candidate = data["owner"];
+	return (
+		isRecord(candidate) &&
+		candidate["id"] === owner.id &&
+		candidate["timestamp"] === owner.timestamp
+	);
+}
+function rawHasSeed(data: Readonly<Record<string, unknown>>): boolean {
+	const files = data["files"];
+	return (
+		Array.isArray(files) && files.some((file) => isRecord(file) && file["seed"] !== undefined)
+	);
+}
+function rawHasMutation(data: Readonly<Record<string, unknown>>): boolean {
+	const files = data["files"];
+	return Array.isArray(files) && files.some((file) => isRecord(file) && file["kind"] !== "read");
+}
 export function touchRecords(entries: readonly EntryLike[]): NoteTouchRecord[] {
-	return entries.flatMap((entry) => {
-		if (
-			entry.type !== "custom" ||
-			entry.customType !== NOTES_TOUCH ||
-			!Check(touchSchema, entry.data) ||
-			!validScope(entry.data.scope)
-		) {
-			return [];
+	const records: NoteTouchRecord[] = [];
+	for (const entry of entries) {
+		const record = parseTouchRecord(entry);
+		if (record !== undefined) {
+			records.push(record);
 		}
-		return entry.data.files.every(
-			(file) =>
-				validScope(file) &&
-				validNoteName(file.path) &&
-				(file.seed === undefined || validSeed(file.seed)),
-		)
-			? [entry.data]
-			: [];
-	});
+	}
+	return records;
+}
+/** Parse only `NOTES_TOUCH` entries carrying an adoption seed. */
+export function seedTouchRecords(entries: readonly EntryLike[]): NoteTouchRecord[] {
+	const records: NoteTouchRecord[] = [];
+	for (const entry of entries) {
+		const data = rawTouchData(entry);
+		if (data === undefined || !rawHasSeed(data)) {
+			continue;
+		}
+		const record = parseTouchRecord(entry);
+		if (record !== undefined) {
+			records.push(record);
+		}
+	}
+	return records;
+}
+export function ownerTouchRecords(
+	entries: readonly EntryLike[],
+	owner: NoteOwner,
+	options: {
+		readonly requireSeed?: boolean | undefined;
+		readonly requireMutation?: boolean | undefined;
+	} = {},
+): NoteTouchRecord[] {
+	const records: NoteTouchRecord[] = [];
+	for (const entry of entries) {
+		const data = rawTouchData(entry);
+		if (data === undefined || !rawMatchesOwner(data, owner)) {
+			continue;
+		}
+		if (options.requireSeed === true && !rawHasSeed(data)) {
+			continue;
+		}
+		if (options.requireMutation === true && !rawHasMutation(data)) {
+			continue;
+		}
+		const record = parseTouchRecord(entry);
+		if (record !== undefined) {
+			records.push(record);
+		}
+	}
+	return records;
 }
 /** Replay journal effects oldest first so later same-path adoption seeds replace earlier ones. */
 export function seedsOf(
 	binding: NoteBinding,
 	entries: readonly EntryLike[],
 	caseInsensitive = process.platform === "win32",
-	records: readonly NoteTouchRecord[] = touchRecords(entries),
+	records: readonly NoteTouchRecord[] = ownerTouchRecords(entries, binding.owner, {
+		requireSeed: true,
+	}),
 ): readonly NoteSeed[] {
 	const keyOf = (path: string): string => noteOwnershipKey(path, caseInsensitive);
 	const seeds = new Map(
@@ -445,7 +520,9 @@ export function ownedPaths(
 	entries: readonly EntryLike[],
 	platform: NodeJS.Platform = process.platform,
 	caseInsensitive = platform === "win32",
-	records: readonly NoteTouchRecord[] = touchRecords(entries),
+	records: readonly NoteTouchRecord[] = ownerTouchRecords(entries, binding.owner, {
+		requireMutation: true,
+	}),
 ): Set<string> {
 	const keyOf = (path: string): string => noteOwnershipKey(path, caseInsensitive, platform);
 	const paths = new Set(

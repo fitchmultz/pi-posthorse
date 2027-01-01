@@ -1,17 +1,23 @@
 import { statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesStat, StatCache } from "./bounded-cache.ts";
+import type { StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./core-contracts.ts";
 import { sessionBranchMetadata } from "./host.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";
-import { parseSessionLine, sessionLines } from "./session-lines.ts";
 import { sessionNoteTouches } from "./note-evidence.ts";
+import {
+	hasVerifiedTombstoneWitness,
+	mergeNoteEntries,
+	readSessionHeaderEntry,
+	recordTombstoneWitness,
+	referenceSourceEntries,
+	scanSourceEntries,
+	sourceEntries,
+} from "./note-journal-source.ts";
 import { mapBatch, readManifest, snapshot, type SnapshotNote } from "./note-snapshots.ts";
 import {
-	NOTES_BINDING,
-	NOTES_TOUCH,
 	NoteAliasEscape,
 	addOwnedTouchPaths,
 	addressIn,
@@ -26,6 +32,8 @@ import {
 	scopeDirectory,
 	scopesOf,
 	ownedPaths,
+	ownerTouchRecords,
+	seedTouchRecords,
 	seedsOf,
 	touchRecords,
 	type ForkBinding,
@@ -38,106 +46,15 @@ import {
 	type ResolvedNoteScope,
 } from "./note-scopes.ts";
 
+export { mergeNoteEntries, referenceSourceEntries, scanSourceEntries, sourceEntries };
+
 type NotesManager = ExtensionContext["sessionManager"];
 export type NoteSource = NoteJournal & {
 	readonly file: string | undefined;
 	readonly missing: readonly string[];
 };
-type SourceScan = {
-	readonly entries: readonly EntryLike[];
-	readonly missing: readonly string[];
-};
 type Candidate = SnapshotNote & { readonly cleared: boolean; readonly rank: number };
-const MAX_CACHED_JOURNAL_METADATA = 128;
-const journalMetadataCache = new StatCache<readonly EntryLike[]>(MAX_CACHED_JOURNAL_METADATA);
-function isNoteCustomType(customType: string | undefined): boolean {
-	return customType === NOTES_BINDING || customType === NOTES_TOUCH;
-}
-function includedJournalHead(head: string): boolean {
-	const type = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/u.exec(head)?.[1];
-	if (type === undefined || type === "session") {
-		return true;
-	}
-	if (type !== "custom") {
-		return false;
-	}
-	const customType = /"customType"\s*:\s*"([^"]+)"/u.exec(head)?.[1];
-	return customType === undefined || isNoteCustomType(customType);
-}
-function includedJournalEntry(entry: EntryLike): boolean {
-	if (entry.type === "session") {
-		return true;
-	}
-	return entry.type === "custom" && isNoteCustomType(entry.customType);
-}
-async function readJournalMetadataEntries(
-	file: string,
-	signal?: AbortSignal,
-): Promise<readonly EntryLike[]> {
-	const entries: EntryLike[] = [];
-	for await (const line of sessionLines(file, signal)) {
-		if (!includedJournalHead(line.head)) {
-			continue;
-		}
-		const entry = parseSessionLine(await line.text());
-		if (entry !== undefined && includedJournalEntry(entry)) {
-			entries.push(entry);
-		}
-	}
-	return entries;
-}
-async function journalMetadata(
-	file: string,
-	signal?: AbortSignal,
-): Promise<{ readonly entries: readonly EntryLike[]; readonly found: boolean }> {
-	const key = pathComparisonKey(resolve(file));
-	try {
-		const info = await stat(file);
-		const cached = journalMetadataCache.get(key, info);
-		if (cached !== undefined) {
-			return { entries: cached.value, found: true };
-		}
-		const entries = await readJournalMetadataEntries(file, signal);
-		if (matchesStat(info, await stat(file))) {
-			journalMetadataCache.set(key, info, entries);
-		}
-		return { entries, found: true };
-	} catch (error) {
-		if (errorCode(error) !== "ENOENT") {
-			throw error;
-		}
-		journalMetadataCache.delete(key);
-		return { entries: [], found: false };
-	}
-}
-/** Read only; opening a SessionManager here could migrate or create an archived source. */
-export async function scanSourceEntries(
-	file: string | undefined,
-	signal?: AbortSignal,
-): Promise<SourceScan> {
-	let current = file;
-	const seen = new Set<string>();
-	const entries: EntryLike[] = [];
-	const missing: string[] = [];
-	while (current !== undefined && !seen.has(current)) {
-		seen.add(current);
-		// Each ancestor's current ownership prevents falling through a deleted owned file.
-		const metadata = await journalMetadata(current, signal);
-		if (!metadata.found) {
-			missing.push(current);
-		}
-		entries.push(...metadata.entries);
-		current = metadata.entries.find((entry) => entry.type === "session")?.parentSession;
-	}
-	return { entries, missing };
-}
-/** Read only; opening a SessionManager here could migrate or create an archived source. */
-export async function sourceEntries(
-	file: string | undefined,
-	signal?: AbortSignal,
-): Promise<readonly EntryLike[]> {
-	return (await scanSourceEntries(file, signal)).entries;
-}
+
 function parentBinding(
 	bindings: readonly NoteBinding[],
 	binding: ForkBinding,
@@ -161,13 +78,20 @@ type BindingSeeds = {
 };
 type ProvenanceIndex = {
 	readonly bindings: readonly NoteBinding[];
-	readonly records: readonly NoteTouchRecord[];
 	readonly resolvedScopes: readonly ResolvedNoteScope[];
 	readonly bindingsByScope: ReadonlyMap<string, NoteBinding>;
 	readonly seedsByBinding: ReadonlyMap<NoteBinding, BindingSeeds>;
 };
 function scopeLookupKey(scope: NoteScope): string {
 	return JSON.stringify([pathComparisonKey(scope.root), scope.scope]);
+}
+function bindingIdentityKey(binding: NoteBinding): string {
+	return JSON.stringify([
+		binding.owner.id,
+		binding.owner.timestamp,
+		pathComparisonKey(binding.root),
+		binding.scope,
+	]);
 }
 function candidateKey(path: string, root: string): string {
 	return noteOwnershipKey(path, isCaseInsensitiveNotesRoot(root));
@@ -190,17 +114,23 @@ function provenanceIndex(
 	entries: readonly EntryLike[],
 	bindings: readonly NoteBinding[],
 ): ProvenanceIndex {
-	const records = touchRecords(entries);
-	const bindingsByScope = new Map<string, NoteBinding>();
+	const records = seedTouchRecords(entries);
+	const byIdentity = new Map<string, NoteBinding>();
 	for (const binding of bindings) {
-		bindingsByScope.set(scopeLookupKey(binding), binding);
+		const identity = bindingIdentityKey(binding);
+		// Preserve last-seen precedence so bindingsByScope and seedsByBinding share exact objects.
+		byIdentity.delete(identity);
+		byIdentity.set(identity, binding);
 	}
+	const uniqueBindings = [...byIdentity.values()];
+	const bindingsByScope = new Map<string, NoteBinding>();
 	const seedsByBinding = new Map<NoteBinding, BindingSeeds>();
-	for (const binding of bindings) {
+	for (const binding of uniqueBindings) {
+		bindingsByScope.set(scopeLookupKey(binding), binding);
 		seedsByBinding.set(binding, bindingSeeds(binding, entries, records));
 	}
 	const seenScopes = new Set<string>();
-	const uniqueScopes = scopesOf(bindings).filter((scope) => {
+	const uniqueScopes = scopesOf(uniqueBindings).filter((scope) => {
 		const key = scopeLookupKey(scope);
 		if (seenScopes.has(key)) {
 			return false;
@@ -209,8 +139,7 @@ function provenanceIndex(
 		return true;
 	});
 	return {
-		bindings,
-		records,
+		bindings: uniqueBindings,
 		resolvedScopes: resolveNoteScopes(uniqueScopes),
 		bindingsByScope,
 		seedsByBinding,
@@ -263,6 +192,7 @@ function buildResolverJournalState(
 type OwnedIndex = {
 	readonly paths: Set<string>;
 	readonly keyOf: (path: string) => string;
+	localEnriched: boolean;
 	journalEnriched: boolean;
 };
 function stopsBeforeJournal(
@@ -291,6 +221,9 @@ export function createReferenceResolver(
 		readonly records?: readonly NoteTouchRecord[] | undefined;
 		readonly manifests?: StatCache<ForkBinding> | undefined;
 		readonly loadEntries?: (() => Promise<readonly EntryLike[]>) | undefined;
+		readonly localEntries?: (() => readonly EntryLike[]) | undefined;
+		readonly sourceFile?: string | undefined;
+		readonly signal?: AbortSignal | undefined;
 	} = {},
 ): {
 	readonly resolve: (
@@ -318,6 +251,14 @@ export function createReferenceResolver(
 	const manifests = new Map<string, Promise<ForkBinding | undefined>>();
 	const owned = new Map<NoteBinding, OwnedIndex>();
 	const paths = new Map<string, string>();
+	let cachedLocalEntries: readonly EntryLike[] | undefined;
+	const readLocalEntries = (): readonly EntryLike[] | undefined => {
+		if (precomputed.localEntries === undefined) {
+			return undefined;
+		}
+		cachedLocalEntries ??= precomputed.localEntries();
+		return cachedLocalEntries;
+	};
 	const manifestOf = (directory: string): Promise<ForkBinding | undefined> => {
 		let pending = manifests.get(directory);
 		if (pending === undefined) {
@@ -339,14 +280,116 @@ export function createReferenceResolver(
 					state?.records ?? [],
 				),
 				keyOf: (path: string) => noteOwnershipKey(path, caseInsensitive),
+				localEnriched: state !== undefined,
 				journalEnriched: state !== undefined,
 			};
 			owned.set(binding, item);
 		} else if (state !== undefined && !item.journalEnriched) {
 			addOwnedTouchPaths(binding, state.records, item.paths, item.keyOf);
+			item.localEnriched = true;
 			item.journalEnriched = true;
 		}
 		return item;
+	};
+	const manifestStopsLookup = async (
+		manifest: ForkBinding,
+		path: string,
+		includeDirectories: boolean,
+		visited: ReadonlySet<string>,
+		hop: number,
+	): Promise<{ readonly stop: boolean; readonly pathKey: string }> => {
+		const index = ownedOf(manifest);
+		const pathKey = index.keyOf(path);
+		if (
+			index.paths.has(pathKey) ||
+			stopsBeforeJournal(manifest.source, path, includeDirectories, visited, paths)
+		) {
+			return { stop: true, pathKey };
+		}
+		if (!index.localEnriched) {
+			index.localEnriched = true;
+			const local = readLocalEntries();
+			if (local !== undefined && local.length > 0) {
+				addOwnedTouchPaths(
+					manifest,
+					ownerTouchRecords(local, manifest.owner, { requireMutation: true }),
+					index.paths,
+					index.keyOf,
+				);
+				if (index.paths.has(pathKey)) {
+					return { stop: true, pathKey };
+				}
+			}
+		}
+		const verified = await hasVerifiedTombstoneWitness(
+			manifest,
+			pathKey,
+			index.keyOf,
+			precomputed.sourceFile,
+			hop,
+			precomputed.signal,
+		);
+		return { stop: verified, pathKey };
+	};
+	const anyDeferredTombstonedInState = (
+		deferred: readonly { readonly manifest: ForkBinding; readonly pathKey: string }[],
+		state: ResolverJournalState,
+	): boolean => {
+		for (const { manifest, pathKey } of deferred) {
+			const ownedBinding = ownedOf(manifest, state);
+			if (ownedBinding.paths.has(pathKey)) {
+				recordTombstoneWitness(state.entries, manifest, pathKey, ownedBinding.keyOf);
+				return true;
+			}
+		}
+		return false;
+	};
+	const anyDeferredTombstoned = async (
+		deferred: readonly { readonly manifest: ForkBinding; readonly pathKey: string }[],
+	): Promise<boolean> => {
+		if (deferred.length === 0) {
+			return false;
+		}
+		return anyDeferredTombstonedInState(deferred, await loadJournalState());
+	};
+	const readTargetOrStop = async (
+		current: NoteScope,
+		path: string,
+		includeDirectories: boolean,
+		deferred: readonly { readonly manifest: ForkBinding; readonly pathKey: string }[],
+	): Promise<"absent" | "stop" | "found"> => {
+		let available: boolean | undefined;
+		try {
+			available = hasReferencedTarget(current, path, includeDirectories, paths);
+		} catch (error) {
+			if (await anyDeferredTombstoned(deferred)) {
+				return "stop";
+			}
+			throw error;
+		}
+		if (available === undefined) {
+			return "stop";
+		}
+		if (!available) {
+			return "absent";
+		}
+		return (await anyDeferredTombstoned(deferred)) ? "stop" : "found";
+	};
+	const readManifestOrStop = async (
+		directory: string,
+		deferred: readonly { readonly manifest: ForkBinding; readonly pathKey: string }[],
+	): Promise<
+		| { readonly stop: true }
+		| { readonly stop: false; readonly manifest: ForkBinding | undefined }
+	> => {
+		try {
+			return { stop: false, manifest: await manifestOf(directory) };
+		} catch (error) {
+			if (await anyDeferredTombstoned(deferred)) {
+				return { stop: true };
+			}
+			throw error;
+		}
 	};
 	const resolveAddress = async (
 		scope: NoteScope,
@@ -355,49 +398,69 @@ export function createReferenceResolver(
 	): Promise<NoteAddress | undefined> => {
 		const includeDirectories = options.includeDirectories === true;
 		let source: NoteScope | null = scope;
+		let hop = 0;
 		const visited = new Set<string>();
+		const deferred: { readonly manifest: ForkBinding; readonly pathKey: string }[] = [];
 		while (source !== null) {
 			const current: NoteScope = source;
 			const directory = scopeDirectory(current);
 			const key = pathComparisonKey(directory);
 			if (visited.has(key)) {
+				if (await anyDeferredTombstoned(deferred)) {
+					return;
+				}
 				throw new Error(`Cyclic note provenance at ${directory}.`);
 			}
 			visited.add(key);
-			const available = hasReferencedTarget(current, path, includeDirectories, paths);
-			if (available === undefined) {
+			const target = await readTargetOrStop(current, path, includeDirectories, deferred);
+			if (target === "stop") {
 				return;
 			}
-			if (available) {
+			if (target === "found") {
 				return addressIn(current, path);
 			}
 			if (current.scope === "") {
 				return;
 			}
-			// A manifest includes later adoptions; the journal includes later writes and deletions.
-			const manifest = await manifestOf(directory);
-			let pathKey: string | undefined;
-			if (manifest !== undefined) {
-				const index = ownedOf(manifest);
-				pathKey = index.keyOf(path);
-				if (
-					index.paths.has(pathKey) ||
-					stopsBeforeJournal(manifest.source, path, includeDirectories, visited, paths)
-				) {
+			// A manifest includes later adoptions; defer full journal scans until a further ancestor
+			// actually supplies a target or error, so an O(1) deeper tombstone can terminate early.
+			const loaded = await readManifestOrStop(directory, deferred);
+			if (loaded.stop) {
+				return;
+			}
+			if (loaded.manifest !== undefined) {
+				const checked = await manifestStopsLookup(
+					loaded.manifest,
+					path,
+					includeDirectories,
+					visited,
+					hop,
+				);
+				if (checked.stop) {
 					return;
 				}
+				deferred.push({ manifest: loaded.manifest, pathKey: checked.pathKey });
+				source = loaded.manifest.source;
+				hop += 1;
+				continue;
 			}
 			const state = await loadJournalState();
-			const binding: NoteBinding | undefined =
-				manifest ?? state.bindingsByScope.get(scopeLookupKey(current));
+			if (anyDeferredTombstonedInState(deferred, state)) {
+				return;
+			}
+			deferred.length = 0;
+			const binding: NoteBinding | undefined = state.bindingsByScope.get(
+				scopeLookupKey(current),
+			);
 			if (binding === undefined || binding.kind === "project") {
 				return;
 			}
 			const ownedBinding = ownedOf(binding, state);
-			if (ownedBinding.paths.has(pathKey ?? ownedBinding.keyOf(path))) {
+			if (ownedBinding.paths.has(ownedBinding.keyOf(path))) {
 				return;
 			}
 			source = binding.source;
+			hop += 1;
 		}
 		return;
 	};
@@ -546,49 +609,52 @@ async function forkBinding(
 	journal: NoteJournal,
 	source: NoteSource,
 	readOnly: boolean,
+	parentHeader?: EntryLike,
 ): Promise<ForkBinding> {
-	const entries =
-		source.entries.length === 0 ? journal.entries : [...journal.entries, ...source.entries];
-	const bindings =
-		source.bindings.length === 0 ? journal.bindings : [...journal.bindings, ...source.bindings];
+	const entries = mergeNoteEntries(journal.entries, source.entries);
+	const bindings = source.bindings.length === 0 ? journal.bindings : bindingsOf(entries);
 	const index = provenanceIndex(entries, bindings);
 	const scope = parentBinding(
 		bindings,
 		binding,
-		source.entries.find((entry) => entry.type === "session"),
+		parentHeader ?? source.entries.find((entry) => entry.type === "session"),
 	);
 	const candidates = seedCandidates(manager, entries, index, scope ?? binding);
-	const resolver = createReferenceResolver(entries, {
-		bindings,
-		records: index.records,
-	});
+	const toResolve = readOnly ? candidates.filter((candidate) => candidate.cleared) : candidates;
 	const files: SnapshotNote[] = [];
 	const absent: string[] = [];
-	const addressed = await mapBatch(candidates, async (candidate) => {
-		try {
-			return {
-				candidate,
-				address: await resolver.resolve(scope ?? candidate.source, candidate.path),
-			};
-		} catch (error) {
-			if (!unavailableReference(error)) {
-				throw error;
+	if (toResolve.length > 0) {
+		const resolver = createReferenceResolver(entries, {
+			bindings: index.bindings,
+			localEntries: () => entries,
+			sourceFile: source.file,
+		});
+		const addressed = await mapBatch(toResolve, async (candidate) => {
+			try {
+				return {
+					candidate,
+					address: await resolver.resolve(scope ?? candidate.source, candidate.path),
+				};
+			} catch (error) {
+				if (!unavailableReference(error)) {
+					throw error;
+				}
+				return { candidate, address: undefined };
 			}
-			return { candidate, address: undefined };
-		}
-	});
-	for (const { candidate, address } of addressed) {
-		// Resolve against the immediate parent's files, not a historical ancestor's version.
-		// A missing source note is not copied; a known source scope still resolves it later.
-		if (address !== undefined) {
-			files.push({
-				path: candidate.path,
-				source: address,
-				lineage: candidate.lineage,
-				anchors: candidate.anchors,
-			});
-		} else if (candidate.cleared) {
-			absent.push(candidate.path);
+		});
+		for (const { candidate, address } of addressed) {
+			// Resolve against the immediate parent's files, not a historical ancestor's version.
+			// A missing source note is not copied; a known source scope still resolves it later.
+			if (address !== undefined) {
+				files.push({
+					path: candidate.path,
+					source: address,
+					lineage: candidate.lineage,
+					anchors: candidate.anchors,
+				});
+			} else if (candidate.cleared) {
+				absent.push(candidate.path);
+			}
 		}
 	}
 	const resolved: ForkBinding = {
@@ -597,6 +663,57 @@ async function forkBinding(
 		absent,
 	};
 	return readOnly ? resolved : snapshot(resolved, files);
+}
+async function resolveStartupSource(
+	parentSession: string | undefined,
+	root: string,
+	journal: NoteJournal,
+): Promise<{
+	readonly source: NoteSource;
+	readonly parentHeader: EntryLike | undefined;
+}> {
+	if (parentSession === undefined) {
+		return {
+			source: { entries: [], bindings: [], file: undefined, missing: [] },
+			parentHeader: undefined,
+		};
+	}
+	const parentHead = await readSessionHeaderEntry(parentSession);
+	if (!parentHead.found) {
+		return {
+			source: { entries: [], bindings: [], file: parentSession, missing: [parentSession] },
+			parentHeader: undefined,
+		};
+	}
+	const header = parentHead.entry;
+	if (
+		header?.id !== undefined &&
+		header.timestamp !== undefined &&
+		header.parentSession === undefined
+	) {
+		const parentOwner = { id: header.id, timestamp: header.timestamp };
+		const parentBound = journal.bindings.findLast(
+			(candidate) =>
+				sameOwner(candidate.owner, parentOwner) && samePath(candidate.root, root),
+		);
+		// Only a root project parent cannot hold fork adoptions on uncopied sibling branches.
+		if (parentBound?.kind === "project") {
+			return {
+				source: { entries: [], bindings: [], file: parentSession, missing: [] },
+				parentHeader: header,
+			};
+		}
+	}
+	const scan = await scanSourceEntries(parentSession);
+	return {
+		source: {
+			entries: scan.entries,
+			bindings: bindingsOf(scan.entries),
+			file: parentSession,
+			missing: scan.missing,
+		},
+		parentHeader: header,
+	};
 }
 export async function loadNotesBinding(
 	manager: NotesManager,
@@ -625,16 +742,11 @@ export async function loadNotesBinding(
 			created: false,
 		};
 	}
-	const scan =
-		header.parentSession === undefined
-			? { entries: [], missing: [] }
-			: await scanSourceEntries(header.parentSession);
-	const source: NoteSource = {
-		entries: scan.entries,
-		bindings: bindingsOf(scan.entries),
-		file: header.parentSession,
-		missing: scan.missing,
-	};
+	const { source, parentHeader } = await resolveStartupSource(
+		header.parentSession,
+		root,
+		journal,
+	);
 	const fork =
 		header.parentSession !== undefined ||
 		journal.bindings.some((binding) => !sameOwner(binding.owner, owner));
@@ -654,6 +766,7 @@ export async function loadNotesBinding(
 				journal,
 				source,
 				await isReadOnlySubagent(manager, owner.id),
+				parentHeader,
 			)
 		: { version: 1, kind: "project", owner, root, scope: "" };
 	return { binding, source, created: true };
