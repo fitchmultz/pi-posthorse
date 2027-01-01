@@ -343,7 +343,7 @@ for (const change of ["replace after link", "replace after copy", "edit after co
 	});
 }
 
-await test("a package note collision leaves both versions untouched and still merges siblings", () => {
+await test("denied package note links leave both colliding versions untouched and still merge siblings", (t) => {
 	using directory = mkdtempDisposableSync(join(fixtureTempRoot, "posthorse-notes-"));
 	const project = realpathSync(directory.path);
 	const checkout = packageCheckout(project);
@@ -352,7 +352,16 @@ await test("a package note collision leaves both versions untouched and still me
 	writeFileSync(join(moved, "task", "state.md"), "canonical");
 	const local = writeCheckoutNote(checkout, "checkout contents");
 	writeFileSync(join(local, "task", "sibling.md"), "late arrival");
-	assert.equal(notesDir(checkout), moved);
+	const links = t.mock.method(fs, "linkSync", () => {
+		throw Object.assign(new Error("hard link denied"), { code: "EACCES" });
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(notesDir(checkout), moved);
+	} finally {
+		links.mock.restore();
+		syncBuiltinESMExports();
+	}
 	assert.equal(readFileSync(join(moved, "task", "state.md"), "utf8"), "canonical");
 	assert.equal(readFileSync(join(local, "task", "state.md"), "utf8"), "checkout contents");
 	assert.equal(readFileSync(join(moved, "task", "sibling.md"), "utf8"), "late arrival");

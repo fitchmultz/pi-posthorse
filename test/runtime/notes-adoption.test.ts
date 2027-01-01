@@ -20,13 +20,19 @@ import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { requireValue } from "../harness.ts";
 import { notesDir as resolveNotesDir } from "../../src/files.ts";
-import { forkScope, isCaseInsensitiveNotesRoot, NOTES_BINDING } from "../../src/note-scopes.ts";
+import {
+	forkScope,
+	isCaseInsensitiveNotesRoot,
+	noteMutationTarget,
+	NOTES_BINDING,
+} from "../../src/note-scopes.ts";
 import {
 	adoptNote,
 	ensureManifest,
 	readManifest,
 	saveAdoption,
 	snapshot,
+	withNoteMutationClaim,
 } from "../../src/note-snapshots.ts";
 import { setup, toolText, run } from "../posthorse-helpers.ts";
 import {
@@ -160,6 +166,68 @@ await test("concurrent inherited edits claim one physical target before copying 
 		copies.mock.restore();
 		syncBuiltinESMExports();
 	}
+});
+
+await test("aborted inherited edits stop waiting but finish accounting for a published private copy", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const sessionManager = SessionManager.inMemory(cwd);
+	const binding = forkBindingOf(sessionManager, root);
+	sessionManager.appendCustomEntry(NOTES_BINDING, binding);
+	const path = "task.md";
+	const source = join(root, path);
+	const directory = join(root, binding.scope);
+	const target = join(directory, path);
+	const { targetHash } = noteMutationTarget(binding, path);
+	const claim = join(directory, `.posthorse-append-claim-${targetHash}`);
+	writeFileSync(source, "inherited");
+	const { handlers, context } = await setup();
+	const call = requireValue(handlers.get("tool_call"));
+	const edit = async (id: string, signal: AbortSignal) => {
+		const ctx = { ...context, cwd, sessionManager, signal };
+		await call(
+			{
+				toolName: "edit",
+				toolCallId: id,
+				input: { path: target, oldText: "inherited", newText: "edited" },
+			},
+			ctx,
+		);
+	};
+	const waiting = Promise.withResolvers<undefined>();
+	const afterPublish = new AbortController();
+	const { readdir, stat } = fsPromises;
+	const listings = t.mock.method(fsPromises, "readdir", (file: string) => {
+		if (file === claim) {
+			waiting.resolve(undefined);
+		}
+		return readdir(file);
+	});
+	const stats = t.mock.method(fsPromises, "stat", async (...args: Parameters<typeof stat>) => {
+		const info = await stat(...args);
+		if (args[0] === target) {
+			afterPublish.abort();
+		}
+		return info;
+	});
+	observeNotesFs(t, () => {
+		listings.mock.restore();
+		stats.mock.restore();
+	});
+	await withNoteMutationClaim(binding, targetHash, target, async () => {
+		const controller = new AbortController();
+		const pending = edit("waiting", controller.signal);
+		await Promise.race([waiting.promise, pending]);
+		controller.abort();
+		await assert.rejects(pending, { name: "AbortError" });
+		assert.equal(readdirSync(claim).length, 1);
+		assert.equal(existsSync(target), false);
+	});
+	await edit("publishing", afterPublish.signal);
+	assert.equal(afterPublish.signal.aborted, true);
+	assert.equal(readFileSync(target, "utf8"), "inherited");
+	assert.equal(readFileSync(source, "utf8"), "inherited");
+	assert.equal((await readManifest(directory))?.seeds[0]?.digest, hash("sha256", "inherited"));
+	assert.equal(existsSync(claim), false);
 });
 
 await test("concurrent processes merge adoption seeds and replace case aliases on insensitive roots", async (t) => {

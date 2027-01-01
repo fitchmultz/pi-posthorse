@@ -1,5 +1,6 @@
 import { isAscii } from "node:buffer";
 import { hash, randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import {
 	closeSync,
 	copyFileSync,
@@ -126,6 +127,28 @@ export function isHiddenNoteName(name: string): boolean {
 }
 export function publicationTemporaryPath(target: string): string {
 	return join(dirname(target), `.posthorse-${randomUUID()}.tmp`);
+}
+/** Cancel only the wait; the SDK still advances its own queue in order. */
+export async function withAbortableFileMutationQueue<T>(
+	path: string,
+	signal: AbortSignal | undefined,
+	publish: () => Promise<T>,
+): Promise<T> {
+	if (signal === undefined) {
+		return sdk.withFileMutationQueue(path, publish);
+	}
+	signal.throwIfAborted();
+	const { promise: canceled, reject } = Promise.withResolvers<never>();
+	using waiting = new DisposableStack();
+	waiting.use(addAbortListener(signal, () => reject(signal.reason)));
+	return await Promise.race([
+		sdk.withFileMutationQueue(path, () => {
+			waiting.dispose();
+			signal.throwIfAborted();
+			return publish();
+		}),
+		canceled,
+	]);
 }
 /** Same-directory replacement; pre-rename failures preserve the old note and its metadata. */
 export async function publishFile(
@@ -533,7 +556,8 @@ function tryLinkNote(source: string, target: string): boolean {
 }
 export function unsupportedNoteLink(error: unknown): boolean {
 	const code = errorCode(error);
-	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP";
+	// Android can deny hard links even when ordinary writes are allowed.
+	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EACCES";
 }
 /** A volume without links still needs exclusive creation and ownership-aware cleanup. */
 function writeNewCheckoutFile(source: string, destination: string): void {

@@ -1,11 +1,11 @@
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { withFileMutationQueue, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BoundedCache } from "./bounded-cache.ts";
 import { queryExecutionCwd } from "./host.ts";
 import { isRecord } from "./core-contracts.ts";
-import { ignoreMissingPath } from "./files.ts";
+import { ignoreMissingPath, withAbortableFileMutationQueue } from "./files.ts";
 import {
 	FILE_TARGET,
 	type CorePathMode,
@@ -200,6 +200,7 @@ async function prepareOperation(
 	path: string,
 	operation: NoteOperation,
 	captured: CapturedCall,
+	signal: AbortSignal | undefined,
 ): Promise<boolean> {
 	const { session, call, tool } = captured;
 	for (;;) {
@@ -208,13 +209,13 @@ async function prepareOperation(
 			return false;
 		}
 		if (!existingEdit(tool, operation)) {
-			await session.prepareWrite();
+			await session.prepareWrite(signal);
 			return false;
 		}
-		const access = await session.access(address.path, { includeDirectories: false });
+		const access = await session.access(address.path, { includeDirectories: false, signal });
 		if (access.kind === "own") {
 			if (await stat(access.path).catch(ignoreMissingPath)) {
-				await session.prepareWrite();
+				await session.prepareWrite(signal);
 			}
 			return false;
 		}
@@ -226,19 +227,29 @@ async function prepareOperation(
 				current.targetHash === target.targetHash
 			);
 		};
-		const adopted = await withFileMutationQueue(target.canonicalTarget, async () => {
-			if (!unchanged()) {
-				return false;
-			}
-			await session.prepareWrite();
-			return withNoteMutationClaim(session.binding, target.targetHash, path, async () => {
+		const adopted = await withAbortableFileMutationQueue(
+			target.canonicalTarget,
+			signal,
+			async () => {
 				if (!unchanged()) {
 					return false;
 				}
-				await session.adopt(address.path, call);
-				return true;
-			});
-		});
+				await session.prepareWrite(signal);
+				return withNoteMutationClaim(
+					session.binding,
+					target.targetHash,
+					path,
+					async () => {
+						if (!unchanged()) {
+							return false;
+						}
+						await session.adopt(address.path, call, signal);
+						return true;
+					},
+					signal,
+				);
+			},
+		);
 		if (adopted) {
 			return true;
 		}
@@ -248,6 +259,7 @@ async function prepareTarget(
 	operation: NoteOperation,
 	captured: CapturedCall,
 	mode: CorePathMode,
+	signal: AbortSignal | undefined,
 ): Promise<string> {
 	const { tool, resolveCwd } = captured;
 	const place = (path: string): string => resolveGuardedToolPath(tool, path, resolveCwd);
@@ -258,7 +270,7 @@ async function prepareTarget(
 	if (operation.action !== "read") {
 		// When no private spelling exists, try the same order against live inherited notes.
 		for (const candidate of existing === undefined ? candidates : [existing]) {
-			if (await prepareOperation(candidate, operation, captured)) {
+			if (await prepareOperation(candidate, operation, captured, signal)) {
 				return candidate;
 			}
 		}
@@ -370,7 +382,7 @@ export function registerNoteGuards(pi: ExtensionAPI, store: NotesStore): void {
 		const captured: CapturedCall = { session, call, resolveCwd, tool: event.toolName };
 		let coreTarget: string | undefined;
 		for (const operation of operations) {
-			const target = await prepareTarget(operation, captured, mode);
+			const target = await prepareTarget(operation, captured, mode, ctx.signal);
 			if (isCoreFileTool(event.toolName)) {
 				coreTarget = target;
 			}

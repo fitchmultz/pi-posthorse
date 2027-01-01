@@ -14,10 +14,13 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, mock } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { fixtureTempRoot } from "../harness.ts";
 import { setup, toolText, notesIn, run } from "../posthorse-helpers.ts";
+import { noteMutationTarget } from "../../src/note-scopes.ts";
+import { withNoteMutationClaim } from "../../src/note-snapshots.ts";
 import {
 	temporaryNotes,
 	noteRunner,
@@ -179,6 +182,72 @@ await test("appends from concurrent Pi processes never merge records", async () 
 		records.every((line) => line === "A".repeat(300) || line === "B".repeat(300)),
 		"every record is intact",
 	);
+});
+
+await test("an aborted append leaves the other publisher's claim intact", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const { notes } = await noteRunner(cwd);
+	const scope = { root, scope: "" };
+	const { targetHash } = noteMutationTarget(scope, "task.md");
+	const claim = join(root, `.posthorse-append-claim-${targetHash}`);
+	const target = join(root, "task.md");
+	const controller = new AbortController();
+	const waiting = Promise.withResolvers<undefined>();
+	const { readdir } = fsPromises;
+	const listings = t.mock.method(fsPromises, "readdir", (path: string) => {
+		if (path === claim) {
+			waiting.resolve(undefined);
+		}
+		return readdir(path);
+	});
+	observeNotesFs(t, () => listings.mock.restore());
+	await withNoteMutationClaim(scope, targetHash, target, async () => {
+		const append = notes(appendRequest(), controller.signal);
+		await Promise.race([waiting.promise, append]);
+		controller.abort();
+		await assert.rejects(append, { name: "AbortError" });
+		assert.equal(readdirSync(claim).length, 1);
+		assert.equal(existsSync(target), false);
+	});
+	await notes(appendRequest());
+	assert.equal(readFileSync(target, "utf8"), "added\n");
+	assert.equal(existsSync(claim), false);
+});
+
+await test("an aborted append settles before the local mutation queue is released", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const { notes } = await noteRunner(cwd);
+	const target = join(root, "task.md");
+	writeFileSync(target, "publisher\n");
+	const { later } = await withFileMutationQueue(target, async () => {
+		const waiting = Promise.withResolvers<undefined>();
+		const { realpath } = fsPromises;
+		const lookups = t.mock.method(
+			fsPromises,
+			"realpath",
+			async (...args: Parameters<typeof realpath>) => {
+				const result = await realpath(...args);
+				if (args[0] === target) {
+					waiting.resolve(undefined);
+				}
+				return result;
+			},
+		);
+		observeNotesFs(t, () => lookups.mock.restore());
+		const controller = new AbortController();
+		const pending = notes(appendRequest(), controller.signal);
+		await Promise.race([waiting.promise, pending]);
+		controller.abort();
+		await assert.rejects(
+			Promise.race([pending, setImmediate()]),
+			{ name: "AbortError" },
+			"cancellation must settle while the publisher still owns the queue",
+		);
+		assert.equal(readFileSync(target, "utf8"), "publisher\n");
+		return { later: notes({ ...appendRequest(), content: "later" }) };
+	});
+	await later;
+	assert.equal(readFileSync(target, "utf8"), "publisher\nlater\n");
 });
 
 await test(
