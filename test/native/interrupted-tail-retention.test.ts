@@ -24,6 +24,22 @@ import { fixture } from "./native-host-helpers.ts";
 
 const RECOVERY_RECORD = "Automatic context rollover recovery record.";
 
+function assertAbortedPartialToolCall(manager: SessionManager): void {
+	const messages = manager.buildSessionProjection().messages;
+	const aborted = messages.findLast(
+		(msg): msg is AssistantMessage => msg.role === "assistant" && msg.stopReason === "aborted",
+	);
+	assert.ok(
+		aborted !== undefined && aborted.content.some((block) => block.type === "toolCall"),
+		"aborted partial tool call persisted in projection",
+	);
+	assert.equal(
+		messages.filter((msg) => msg.role === "toolResult").length,
+		0,
+		"aborted streaming tool call produces no tool results",
+	);
+}
+
 function registerInspectTool(
 	pi: ExtensionAPI,
 	onExecute?: (args: { path: string; note?: string }, signal?: AbortSignal) => Promise<string>,
@@ -106,6 +122,7 @@ await test("aborting on first toolcall_delta preserves recent context across nex
 		contextWindow: 200_000,
 		reserveTokens: 32_000,
 		keepRecentTokens: 30_000,
+		tokenSize: { min: 1, max: 1 },
 		extension: (pi) => registerInspectTool(pi),
 	});
 	const model = h.faux.getModel();
@@ -137,16 +154,7 @@ await test("aborting on first toolcall_delta preserves recent context across nex
 	assert.ok(abortPromise !== undefined, "abort triggered on first toolcall_delta");
 	await abortPromise;
 
-	const aborted = h.sessionManager
-		.buildSessionProjection()
-		.messages.findLast(
-			(msg): msg is AssistantMessage =>
-				msg.role === "assistant" && msg.stopReason === "aborted",
-		);
-	assert.ok(
-		aborted !== undefined && aborted.content.some((block) => block.type === "toolCall"),
-		"aborted partial tool call persisted in projection",
-	);
+	assertAbortedPartialToolCall(h.sessionManager);
 	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
 
 	let delivered: TranscriptMessages | undefined;
@@ -307,9 +315,10 @@ async function runProviderSummaryAbortCheck(
 		return;
 	}
 	const h = await fixture(t, {
-		contextWindow: 200_000,
-		reserveTokens: 32_000,
-		keepRecentTokens: 30_000,
+		contextWindow: 100_000,
+		reserveTokens: 16_384,
+		keepRecentTokens: 6_500,
+		tokenSize: { min: 1, max: 1 },
 		extension: (pi) => registerInspectTool(pi),
 	});
 	const faux = h.faux.getModel();
@@ -350,14 +359,14 @@ async function runProviderSummaryAbortCheck(
 		note: "second call in the same two-call response",
 	});
 	h.faux.setResponses([
-		Object.assign(fauxAssistantMessage(`RETAINED_ASSISTANT_REPLY ${"a".repeat(120_000)}`), {
+		Object.assign(fauxAssistantMessage(`RETAINED_ASSISTANT_REPLY ${"a".repeat(4_000)}`), {
 			provider: routedModel.provider,
 			api: routedModel.api,
 			model: routedModel.id,
 		}),
 		toolTurn(call1, call2),
 	]);
-	await h.session.prompt(`DISCARDED_OLD_PROMPT ${"o".repeat(440_000)}`);
+	await h.session.prompt(`DISCARDED_OLD_PROMPT ${"o".repeat(300_000)}`);
 	const keptAssistant = requireValue(
 		h.sessionManager
 			.getBranch()
@@ -375,10 +384,11 @@ async function runProviderSummaryAbortCheck(
 			abortPromise = h.session.abort();
 		}
 	});
-	await h.session.prompt(`RETAINED_USER_REQUEST: inspect two files. ${"p".repeat(80_000)}`);
+	await h.session.prompt(`RETAINED_USER_REQUEST: inspect two files. ${"p".repeat(12_000)}`);
 	unsubscribe();
 	assert.ok(abortPromise !== undefined);
 	await abortPromise;
+	assertAbortedPartialToolCall(h.sessionManager);
 	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
 
 	const summaryOrReply: FauxResponseStep = (
@@ -404,7 +414,7 @@ async function runProviderSummaryAbortCheck(
 		return fauxAssistantMessage("Continued with provider summary.");
 	};
 	h.faux.setResponses([summaryOrReply, summaryOrReply]);
-	await h.session.prompt(`NEXT_AFTER_PROVIDER_SUMMARY_ABORT ${"n".repeat(36_000)}`);
+	await h.session.prompt(`NEXT_AFTER_PROVIDER_SUMMARY_ABORT ${"n".repeat(12_000)}`);
 
 	assert.equal(summaryRequests, 1, `${mode} provider summary must be requested`);
 	const boundaries = posthorseBoundaries(h.sessionManager);
