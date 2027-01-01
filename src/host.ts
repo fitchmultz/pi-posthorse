@@ -1,4 +1,4 @@
-import { createRequire, findPackageJSON } from "node:module";
+import * as nodeModule from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
@@ -125,12 +125,18 @@ function loadLegacyTruncation(): AssistantClassifier | null {
 	// pi-ai installation, even when the extension itself has no node_modules.
 	const sdkManifest = join(sdk.getPackageDir(), "package.json");
 	try {
-		const aiManifest = findPackageJSON("@earendil-works/pi-ai", sdkManifest);
+		// Bun can resolve the manifest directly but does not provide findPackageJSON.
+		const aiManifest =
+			typeof nodeModule.findPackageJSON === "function"
+				? nodeModule.findPackageJSON("@earendil-works/pi-ai", sdkManifest)
+				: nodeModule
+						.createRequire(sdkManifest)
+						.resolve("@earendil-works/pi-ai/package.json");
 		if (aiManifest === undefined) {
 			return null;
 		}
 		const legacy = join(dirname(aiManifest), "dist/utils/transform-messages.js");
-		const exports: unknown = createRequire(aiManifest)(legacy);
+		const exports: unknown = nodeModule.createRequire(aiManifest)(legacy);
 		const classify = isRecord(exports) ? exports["isEmptyTruncatedTurn"] : undefined;
 		return typeof classify === "function"
 			? (message) => Reflect.apply(classify, undefined, [message]) === true
