@@ -1,11 +1,11 @@
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { withFileMutationQueue, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BoundedCache } from "./bounded-cache.ts";
 import { queryExecutionCwd } from "./host.ts";
 import { isRecord } from "./core-contracts.ts";
-import { ignoreMissingPath } from "./files.ts";
+import { ignoreMissingPath, withAbortableFileMutationQueue } from "./files.ts";
 import {
 	FILE_TARGET,
 	type CorePathMode,
@@ -227,25 +227,29 @@ async function prepareOperation(
 				current.targetHash === target.targetHash
 			);
 		};
-		const adopted = await withFileMutationQueue(target.canonicalTarget, async () => {
-			if (!unchanged()) {
-				return false;
-			}
-			await session.prepareWrite(signal);
-			return withNoteMutationClaim(
-				session.binding,
-				target.targetHash,
-				path,
-				async () => {
-					if (!unchanged()) {
-						return false;
-					}
-					await session.adopt(address.path, call, signal);
-					return true;
-				},
-				signal,
-			);
-		});
+		const adopted = await withAbortableFileMutationQueue(
+			target.canonicalTarget,
+			signal,
+			async () => {
+				if (!unchanged()) {
+					return false;
+				}
+				await session.prepareWrite(signal);
+				return withNoteMutationClaim(
+					session.binding,
+					target.targetHash,
+					path,
+					async () => {
+						if (!unchanged()) {
+							return false;
+						}
+						await session.adopt(address.path, call, signal);
+						return true;
+					},
+					signal,
+				);
+			},
+		);
 		if (adopted) {
 			return true;
 		}

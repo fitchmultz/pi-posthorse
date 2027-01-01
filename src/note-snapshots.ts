@@ -34,6 +34,7 @@ import {
 	ignoreMissingPath,
 	publicationTemporaryPath,
 	unsupportedNoteLink,
+	withAbortableFileMutationQueue,
 } from "./files.ts";
 import { processStart, publisherStart } from "./note-publisher-identity.ts";
 import { samePath } from "./paths.ts";
@@ -872,7 +873,7 @@ async function publishManifest(
 		}
 	}
 	// Queue local creators on the fork directory (saveAdoption holds the manifest queue).
-	return withFileMutationQueue(dirname(path), () =>
+	return withAbortableFileMutationQueue(dirname(path), signal, () =>
 		withPublicationClaim(`${path}.claim`, () => rename(temporary, path), path, signal),
 	);
 }

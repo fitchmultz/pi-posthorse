@@ -5,7 +5,6 @@ import { dirname, isAbsolute, join, relative as pathRelative, sep } from "node:p
 import { setImmediate } from "node:timers/promises";
 import {
 	formatSize,
-	withFileMutationQueue,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -31,6 +30,7 @@ import {
 	isAppendMetadataName,
 	publishFile,
 	readNoteWindow,
+	withAbortableFileMutationQueue,
 } from "./files.ts";
 import {
 	canonicalPath,
@@ -701,14 +701,17 @@ async function mutateNote(request: NoteMutation): Promise<MutationOutcome> {
 			content,
 			idempotencyKey,
 		);
-		const outcome = await withFileMutationQueue(target.canonicalTarget, () =>
-			mutateLocked({
-				...request,
-				...target,
-				directory,
-				content: op === "append" ? content.replace(/\n?$/, "\n") : content,
-				keyed,
-			}),
+		const outcome = await withAbortableFileMutationQueue(
+			target.canonicalTarget,
+			access.signal,
+			() =>
+				mutateLocked({
+					...request,
+					...target,
+					directory,
+					content: op === "append" ? content.replace(/\n?$/, "\n") : content,
+					keyed,
+				}),
 		);
 		if (outcome !== undefined) {
 			return outcome;
