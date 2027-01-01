@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
 import { tokenEstimates } from "../../src/host.ts";
 import { PROVIDER_SUMMARY_TOKENS } from "../../src/provider-summary.ts";
@@ -717,8 +718,9 @@ await test("prepareRollover reuses the projection cache for an unchanged leaf", 
 	assert.deepEqual(second, first);
 });
 
-await test("legacy prepared cuts cannot start on an omitted assistant or its guidance", (t) => {
+await test("legacy prepared cuts skip omitted assistants but retain replayable length stops", (t) => {
 	t.mock.property(tokenEstimates, "isSkippedAssistantTurn", undefined);
+	const model = fauxProvider().getModel();
 	for (const [content, stopReason] of [
 		[[fauxToolCall("read", { path: "a.ts" })], "aborted"],
 		[[fauxToolCall("read", { path: "a.ts" })], "error"],
@@ -726,6 +728,8 @@ await test("legacy prepared cuts cannot start on an omitted assistant or its gui
 		[[{ type: "text", text: " \n\t " }], "length"],
 		[[{ type: "thinking", thinking: "work in progress" }], "length"],
 	] as const) {
+		const assistant = fauxAssistantMessage([...content], { stopReason });
+		const replays = transformMessages([assistant], model).length > 0;
 		for (const keepPrompt of [false, true]) {
 			const manager = SessionManager.inMemory();
 			manager.appendMessage({ role: "user", content: "o".repeat(200_000), timestamp: 1 });
@@ -733,16 +737,14 @@ await test("legacy prepared cuts cannot start on an omitted assistant or its gui
 				? manager.appendMessage({ role: "user", content: "RECENT_USER", timestamp: 2 })
 				: undefined;
 			const guidance = manager.appendCustomEntry("posthorse-window-guidance", { version: 2 });
-			const omitted = manager.appendMessage(
-				fauxAssistantMessage([...content], { stopReason }),
-			);
+			const attempt = manager.appendMessage(assistant);
 			const entries = manager.getBranch();
 			const projected = buildSessionProjection(entries).entries;
-			for (const id of [guidance, omitted]) {
+			for (const id of [guidance, attempt]) {
 				const capacity = retentionCapacity({ keepRecentTokens: 1, firstKeptEntryId: id });
 				assert.equal(
 					automaticRecovery(entries, projected, capacity, false)?.firstKeptEntryId,
-					recent,
+					replays ? attempt : recent,
 				);
 				assert.equal(
 					automaticRecovery(
@@ -751,7 +753,7 @@ await test("legacy prepared cuts cannot start on an omitted assistant or its gui
 						{ ...capacity, providerSummary: "prefix" },
 						false,
 					)?.firstKeptEntryId,
-					undefined,
+					replays ? attempt : undefined,
 				);
 			}
 		}
@@ -777,7 +779,7 @@ await test("legacy prepared cuts cannot start on an omitted assistant or its gui
 	);
 });
 
-await test("omitted partials cost zero and cannot evict a valid pair or consume provider-summary room", () => {
+await test("only replayable partials consume retention and provider-summary room", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({ role: "user", content: "o".repeat(260_000), timestamp: 1 });
 	const call = fauxToolCall("read", { path: "a.ts" });
@@ -816,23 +818,31 @@ await test("omitted partials cost zero and cannot evict a valid pair or consume 
 		thinkingSignature: `rs_${"s".repeat(120_000)}`,
 	} as const;
 	const partial = fauxToolCall("read", { path: "next.ts", payload: "p".repeat(180_000) });
+	const model = fauxProvider().getModel();
 	for (const stopReason of ["aborted", "error", "length"] as const) {
 		manager.branch(prompt);
-		const id = manager.appendMessage(
-			fauxAssistantMessage(stopReason === "length" ? [thinking] : [thinking, partial], {
+		const assistant = fauxAssistantMessage(
+			stopReason === "length" ? [thinking] : [thinking, partial],
+			{
 				stopReason,
-			}),
+			},
 		);
+		const id = manager.appendMessage(assistant);
 		const { projected, recovery } = evaluate();
 		const { content, replay, strippedReplay, opaque } = requireValue(
 			retentionCosts(projected, undefined).find(({ entry }) => entry.sourceEntry.id === id),
 		);
-		assert.deepEqual(
-			{ content, replay, strippedReplay, opaque },
-			{ content: 0, replay: 0, strippedReplay: 0, opaque: false },
-			stopReason,
-		);
+		if (transformMessages([assistant], model).length === 0) {
+			assert.deepEqual(
+				{ content, replay, strippedReplay, opaque },
+				{ content: 0, replay: 0, strippedReplay: 0, opaque: false },
+				stopReason,
+			);
+		} else {
+			assert.equal(content, 2_000);
+			assert.ok(opaque);
+		}
 		assert.equal(recovery.firstKeptEntryId, kept, stopReason);
-		assert.equal(recovery.roomBeforeHandoff, control.roomBeforeHandoff, stopReason);
+		assert.equal(recovery.roomBeforeHandoff, control.roomBeforeHandoff - replay, stopReason);
 	}
 });

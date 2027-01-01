@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { buildSessionProjection, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import type { PolicyContext } from "../../src/contracts.ts";
 import { posthorseDetails } from "../../src/core-contracts.ts";
@@ -606,7 +607,7 @@ await test("preflight protects unsent input past the soft limit and declines an 
 	);
 });
 
-await test("omitted turns preserve valid media receipts and pending input", (t) => {
+await test("media receipts and pending input follow the host replay rules", (t) => {
 	const image = {
 		type: "image",
 		mimeType: "image/png",
@@ -620,16 +621,18 @@ await test("omitted turns preserve valid media receipts and pending input", (t) 
 	const media = message("media", { role: "user", content: [image] });
 	const measured = reply(25_000, 0, 0);
 	const answer = message("answer", measured);
-	const aborted = message("omitted", {
-		...measured,
-		content: [fauxToolCall("inspect", { payload: "p".repeat(80_000) })],
-		stopReason: "aborted",
-	});
 	const truncated = {
 		...measured,
-		stopReason: "length",
-		content: [{ type: "thinking", thinking: "t".repeat(80_000) }],
+		stopReason: "length" as const,
+		content: [{ type: "thinking" as const, thinking: "t".repeat(80_000) }],
 	};
+	const replaysLength =
+		transformMessages([truncated], {
+			...fauxProvider().getModel(),
+			id: truncated.model,
+			provider: truncated.provider,
+			api: truncated.api,
+		}).length > 0;
 	const prefix = [ask, before, media];
 	const edit = {
 		type: "context_edit",
@@ -646,7 +649,14 @@ await test("omitted turns preserve valid media receipts and pending input", (t) 
 			retentionCosts(projectedBranch(rows), undefined).find(({ media: hasImage }) => hasImage)
 				?.content;
 		assert.equal(imageWeight([...prefix, answer]), 14_999);
-		assert.equal(imageWeight([...prefix, aborted, answer]), 14_999);
+		for (const stopReason of ["aborted", "error"] as const) {
+			const omitted = message("omitted", {
+				...measured,
+				content: [fauxToolCall("inspect", { payload: "p".repeat(80_000) })],
+				stopReason,
+			});
+			assert.equal(imageWeight([...prefix, omitted, answer]), 14_999, stopReason);
+		}
 		assert.equal(imageWeight([...prefix, message("omitted", truncated)]), 14_999);
 		assert.equal(
 			imageWeight([
@@ -654,7 +664,7 @@ await test("omitted turns preserve valid media receipts and pending input", (t) 
 				message("omitted", { ...truncated, usage: reply(0, 0, 0).usage }),
 				answer,
 			]),
-			14_999,
+			replaysLength ? imageWeight(prefix) : 14_999,
 		);
 
 		const stale = { ...truncated, contextUsage: "stale-prefix" };
@@ -675,9 +685,14 @@ await test("omitted turns preserve valid media receipts and pending input", (t) 
 		const entries = projectedBranch(rows);
 		assert.equal(
 			pendingTurnStart(entries),
-			entries.findIndex(({ sourceEntry }) => sourceEntry.id === "media"),
+			replaysLength
+				? entries.length
+				: entries.findIndex(({ sourceEntry }) => sourceEntry.id === "media"),
 		);
-		assert.equal(requireValue(recover(rows, 0)).firstKeptEntryId, "media");
+		assert.equal(
+			requireValue(recover(rows, 0)).firstKeptEntryId,
+			replaysLength ? undefined : "media",
+		);
 	}
 });
 

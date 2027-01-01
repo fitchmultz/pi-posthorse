@@ -137,8 +137,7 @@ function pairSuffixMessage(
 		matched.clear();
 	} else if (message?.role === "assistant") {
 		if (isSkippedAssistantMessage(message)) {
-			// Pi omits aborted, errored, and empty-truncated assistant attempts from provider
-			// requests, so they neither create dangling calls nor satisfy later tool results.
+			// Turns omitted during replay neither create dangling calls nor satisfy later results.
 			return true;
 		}
 		for (const part of message.content) {

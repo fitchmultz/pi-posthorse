@@ -9,10 +9,20 @@ import {
 	type Model,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { stream as streamAnthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
-import type { ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import {
+	convertToLlm,
+	findCutPoint,
+	SessionManager,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isRecord, unknownArray } from "../../src/core-contracts.ts";
 import { tokenEstimates } from "../../src/host.ts";
+import { retentionCosts } from "../../src/retention-cost.ts";
+import { automaticRecovery } from "../../src/retention.ts";
 import { record, requireValue } from "../harness.ts";
 import {
 	posthorseBoundaries,
@@ -24,6 +34,117 @@ import {
 import { fixture } from "./native-host-helpers.ts";
 
 const RECOVERY_RECORD = "Automatic context rollover recovery record.";
+
+async function sendsAnthropicThinking(
+	model: Model<"anthropic-messages">,
+	messages: TranscriptMessages,
+	thinking: string,
+): Promise<boolean> {
+	let payload: unknown;
+	const response = await streamAnthropic(model, normalizeContext({ messages }), {
+		apiKey: "test-key",
+		onPayload(request) {
+			payload = request;
+			throw new Error("Captured the Anthropic payload");
+		},
+	}).result();
+	assert.match(response.errorMessage ?? "", /Captured the Anthropic payload/);
+	assert.ok(isRecord(payload));
+	return requireValue(unknownArray(payload["messages"])).some(
+		(message) =>
+			isRecord(message) &&
+			message["role"] === "assistant" &&
+			unknownArray(message["content"])?.some(
+				(block) =>
+					isRecord(block) &&
+					(block["thinking"] === thinking || block["text"] === thinking),
+			) === true,
+	);
+}
+
+for (const signed of [true, false]) {
+	await test(`retention follows Anthropic replay of ${signed ? "a signed" : "an unsigned"} thinking-only length stop`, async (t) => {
+		const network = t.mock.method(globalThis, "fetch", () => {
+			throw new Error("The payload test must not contact a provider");
+		});
+		const model: Model<"anthropic-messages"> = {
+			...PiAi.fauxProvider().getModel(),
+			id: "claude-test",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			reasoning: true,
+			contextWindow: 64_000,
+		};
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "o".repeat(400_000), timestamp: 1 });
+		manager.appendMessage(fauxAssistantMessage("Previous answer."));
+		manager.appendMessage({ role: "user", content: "u".repeat(120_000), timestamp: 2 });
+		const thought = "t".repeat(80_000);
+		const thinking = manager.appendMessage({
+			...fauxAssistantMessage(
+				[
+					{
+						type: "thinking",
+						thinking: thought,
+						...(signed ? { thinkingSignature: "sig_test" } : {}),
+					},
+				],
+				{ stopReason: "length" },
+			),
+			api: model.api,
+			model: model.id,
+			provider: model.provider,
+		});
+		const branch = manager.getBranch();
+		const { entries, messages } = manager.buildSessionProjection();
+		const replays = await sendsAnthropicThinking(model, convertToLlm(messages), thought);
+		const estimated = requireValue(
+			retentionCosts(entries, model).find(({ entry }) => entry.sourceEntry.id === thinking),
+		);
+		assert.equal(estimated.content, replays ? 20_000 : 0);
+		const { firstKeptEntryIndex } = findCutPoint(branch, 0, branch.length, 20_000);
+		const recovery = requireValue(
+			automaticRecovery(
+				branch,
+				entries,
+				{
+					host: {
+						estimationModel: model,
+						getCompactionSettings: () => ({
+							enabled: true,
+							reserveTokens: 10_000,
+							keepRecentTokens: 20_000,
+						}),
+						getContextUsage: () => ({
+							contextWindow: model.contextWindow,
+							tokens: 58_000,
+							percent: 90,
+						}),
+						getSystemPrompt: () => "",
+					},
+					firstKeptEntryId: requireValue(branch[firstKeptEntryIndex]).id,
+					toolTokens: 0,
+				},
+				false,
+			),
+		);
+		if (replays) {
+			assert.equal(branch[firstKeptEntryIndex]?.id, thinking);
+			assert.equal(recovery.firstKeptEntryId, thinking);
+		}
+		manager.appendCompaction(recovery.handoff, recovery.firstKeptEntryId ?? null, 58_000);
+		manager.appendMessage({ role: "user", content: "Continue", timestamp: 3 });
+		assert.equal(
+			await sendsAnthropicThinking(
+				model,
+				convertToLlm(manager.buildSessionProjection().messages),
+				thought,
+			),
+			replays,
+		);
+		assert.equal(network.mock.callCount(), 0);
+	});
+}
 
 function assertAbortedPartialToolCall(manager: SessionManager): void {
 	const messages = manager.buildSessionProjection().messages;
@@ -181,6 +302,18 @@ for (const stopReason of ["aborted", "length"] as const) {
 						textOf(entry.message).startsWith("ABORT_PROMPT"),
 				),
 		).id;
+		const lengthTurn = h.sessionManager
+			.getBranch()
+			.findLast(
+				(entry) =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.stopReason === "length",
+			);
+		const replaysLength =
+			lengthTurn?.type === "message" &&
+			lengthTurn.message.role === "assistant" &&
+			transformMessages([lengthTurn.message], model).length > 0;
 		let delivered: TranscriptMessages | undefined;
 		h.faux.setResponses([
 			(ctx) => {
@@ -194,7 +327,13 @@ for (const stopReason of ["aborted", "length"] as const) {
 		assert.equal(boundaries.length, 1);
 		const boundary = requireValue(boundaries[0]);
 		assert.equal(record(boundary.details)["reason"], "threshold");
-		assert.equal(boundary.firstKeptEntryId, stopReason === "aborted" ? keptAssistant : prompt);
+		let kept = prompt;
+		if (stopReason === "aborted") {
+			kept = keptAssistant;
+		} else if (replaysLength) {
+			kept = lengthTurn.id;
+		}
+		assert.equal(boundary.firstKeptEntryId, kept);
 
 		assert.ok(delivered !== undefined);
 		assertCleanProviderTranscript(delivered, model);
@@ -212,16 +351,20 @@ for (const stopReason of ["aborted", "length"] as const) {
 			),
 			retained,
 		);
-		assert.ok(
+		assert.equal(
 			delivered.some((msg) => msg.role === "user" && textOf(msg).startsWith("ABORT_PROMPT")),
+			!replaysLength,
 		);
 		assert.ok(!delivered.some((msg) => textOf(msg).startsWith("DISCARDED_OLD_PROMPT")));
 		assert.match(boundary.summary, /DISCARDED_OLD_PROMPT/);
-		assert.doesNotMatch(boundary.summary, /ABORT_PROMPT/);
+		assert.equal(boundary.summary.includes("ABORT_PROMPT"), replaysLength);
 		if (retained) {
 			assert.doesNotMatch(boundary.summary, /RETAINED_ASSISTANT_REPLY|RETAINED_USER_REQUEST/);
 		} else {
-			assert.ok(!delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"));
+			assert.equal(
+				delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"),
+				replaysLength,
+			);
 		}
 	});
 }

@@ -3,7 +3,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord, unknownArray, type Immutable } from "./core-contracts.ts";
 import type { PolicyContext } from "./contracts.ts";
-import { tokenEstimates } from "./host.ts";
+import { isLegacyEmptyTruncatedAssistant, tokenEstimates } from "./host.ts";
 import { journalMedia } from "./message-text.ts";
 import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
@@ -14,20 +14,11 @@ function legacySkippedAssistant(message: Immutable<Assistant>): boolean {
 	return (
 		message.stopReason === "error" ||
 		message.stopReason === "aborted" ||
-		(message.stopReason === "length" &&
-			(unknownArray(message.content) === undefined ||
-				!message.content.some(
-					(block) =>
-						isRecord(block) &&
-						(block.type === "toolCall" ||
-							(block.type === "text" &&
-								typeof block.text === "string" &&
-								block.text.trim() !== "")),
-				)))
+		isLegacyEmptyTruncatedAssistant(message)
 	);
 }
 
-/** Aborted, errored, and empty length-truncated assistant attempts are omitted on replay. */
+/** Classify turns omitted by the loaded host's replay rules. */
 export function isSkippedAssistantMessage(message: Immutable<AgentMessage>): boolean {
 	return (
 		message.role === "assistant" &&
