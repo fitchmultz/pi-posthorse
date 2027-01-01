@@ -1,5 +1,6 @@
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { messageOrigin, UNKNOWN_ORIGIN, type MessageOrigin } from "../message-origin.ts";
+import type { MessageOrigin } from "../core-contracts.ts";
+import { messageOrigin, UNKNOWN_ORIGIN } from "../message-origin.ts";
 import type { DurableMessage } from "./types.ts";
 
 type ReplacementSource = {

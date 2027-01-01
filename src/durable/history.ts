@@ -225,11 +225,44 @@ function messageText(
 	}
 }
 
+type EditSource = ReturnType<typeof replacementSource>;
+type EditTargets = (target: EntryId, replacements: number) => Promise<EditSource>;
+
+function targetSources(entry: EntryRecord | undefined): readonly [EditSource, EditSource] {
+	const messages = entry?.model ?? [];
+	const multiple = replacementSource(messages, 0);
+	return [messages.length === 1 ? replacementSource(messages, 1) : multiple, multiple];
+}
+
+function historyEditTargets(tx: Tx, conversationId: ToolExecutionApi["conversationId"]) {
+	// Cache only sender facts, including negative lookups, for the lifetime of this transaction.
+	const offPage = new Map<EntryId, ReturnType<typeof targetSources>>();
+	return (entries: readonly EntryRecord[]): EditTargets => {
+		const onPage = new Map(entries.map((entry) => [entry.id, entry]));
+		return async (target, replacements) => {
+			const index = replacements === 1 ? 0 : 1;
+			const visible = onPage.get(target);
+			if (visible !== undefined) {
+				return replacementSource(visible.model ?? [], replacements);
+			}
+			let sources = offPage.get(target);
+			if (sources === undefined) {
+				const { items } = await tx.scanEntries(
+					{ conversationId, minEntryId: target, maxEntryId: target },
+					1,
+				);
+				sources = targetSources(items[0]);
+				offPage.set(target, sources);
+			}
+			return sources[index];
+		};
+	};
+}
+
 async function extractSearchableEntryText(
 	entry: EntryRecord,
 	historyToolName: string,
-	tx: Tx,
-	conversationId: ToolExecutionApi["conversationId"],
+	targets: EditTargets,
 ): Promise<string> {
 	const lines: string[] = [];
 	const summary = storedProviderSummary(entry);
@@ -252,15 +285,9 @@ async function extractSearchableEntryText(
 			continue;
 		}
 		lines.push(`[edit replace #${edit.target}]`);
-		const original = edit.messages.some((message) => message.role === "user")
-			? (
-					await tx.scanEntries(
-						{ conversationId, minEntryId: edit.target, maxEntryId: edit.target },
-						1,
-					)
-				).items[0]
+		const edited = edit.messages.some((message) => message.role === "user")
+			? await targets(edit.target, edit.messages.length)
 			: undefined;
-		const edited = replacementSource(original?.model ?? [], edit.messages.length);
 		for (const message of edit.messages) {
 			lines.push(...messageText(message, historyToolName, edited));
 		}
@@ -282,6 +309,7 @@ async function handleSearch(
 	const matches: string[] = [];
 	let skipped = 0;
 	const hasMore = await api.commit(async (tx) => {
+		const editTargets = historyEditTargets(tx, api.conversationId);
 		let cursor: Cursor | undefined;
 		for (;;) {
 			const page = await tx.scanEntries(
@@ -289,13 +317,9 @@ async function handleSearch(
 				SCAN_PAGE_SIZE,
 				cursor,
 			);
+			const targets = editTargets(page.items);
 			for (const entry of page.items) {
-				const text = await extractSearchableEntryText(
-					entry,
-					historyToolName,
-					tx,
-					api.conversationId,
-				);
+				const text = await extractSearchableEntryText(entry, historyToolName, targets);
 				const matchIndex = lowerCaseIndexOf(text, needle);
 				if (matchIndex < 0) {
 					continue;
@@ -361,8 +385,7 @@ async function handleRead(
 					text: await extractSearchableEntryText(
 						entry,
 						historyToolName,
-						tx,
-						api.conversationId,
+						historyEditTargets(tx, api.conversationId)([]),
 					),
 				};
 	}, context);

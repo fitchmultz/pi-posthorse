@@ -6,17 +6,12 @@ import {
 	type EntryLike,
 	type HistoryHit,
 	type MessageLike,
+	type MessageOrigin,
 	type ProjectedEntry,
 	type WindowedEntry,
 } from "./core-contracts.ts";
 import { isWindow } from "./boundary.ts";
-import {
-	entryOrigin,
-	messageOrigin,
-	originLabel,
-	sameOrigin,
-	type MessageOrigin,
-} from "./message-origin.ts";
+import { entryOrigin, messageOrigin, originLabel, sameOrigin } from "./message-origin.ts";
 import { nestedAnswer } from "./owner-answers.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
 import {

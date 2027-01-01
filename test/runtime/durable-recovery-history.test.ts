@@ -307,6 +307,119 @@ if (peerSkipReason !== undefined) {
 		}
 	});
 
+	await test("Durable history reuses on-page origins and reads each off-page target once", async (t) => {
+		const { faux, models } = makeModels(16_000);
+		const storage = new MemoryStorage();
+		const harness = await makeHarness(storage, [makeExtension()], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT, {
+				agent: { model: { provider: "faux", modelId: "faux-1" } },
+			});
+			const human = { kind: "human" as const };
+			const agent = { kind: "agent" as const, name: "reviewer" };
+			const input = (content: string, origin: typeof human | typeof agent) => ({
+				role: "user" as const,
+				timestamp: 10,
+				content,
+				origin,
+			});
+			const entries = await root.commit(async (tx) => {
+				const distant = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [input("Earlier input", human)],
+				});
+				// A full history page separates the first target from the edits referencing it.
+				for (let index = 0; index < 200; index++) {
+					await tx.appendEntry(root.id, { kind: "fixture.log" });
+				}
+				const nearby = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [input("Earlier input", agent)],
+				});
+				const mixed = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [input("Earlier input", human), input("Earlier input", agent)],
+				});
+				for (const revision of ["first", "second"]) {
+					await tx.appendEntry(root.id, {
+						kind: "pi.user",
+						edits: [
+							{
+								action: "replace",
+								target: distant.id,
+								messages: [input(`${revision} owner edit`, agent)],
+							},
+							{
+								action: "replace",
+								target: nearby.id,
+								messages: [input(`${revision} agent edit`, human)],
+							},
+							{
+								action: "replace",
+								target: mixed.id,
+								messages: [input(`${revision} mixed edit`, human)],
+							},
+						],
+					});
+				}
+				return { distant, nearby, mixed };
+			}, BACKGROUND_CONTEXT);
+			const scans = t.mock.method(storage, "scanEntries");
+			const absent = fauxToolCall("history", {
+				op: "search",
+				query: "needle-not-in-history",
+			});
+			faux.setResponses([
+				fauxAssistantMessage([absent], { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked all history"),
+			]);
+			await (
+				await root.submit(
+					{ type: "input", content: "Search the full history" },
+					BACKGROUND_CONTEXT,
+				)
+			).wait(BACKGROUND_CONTEXT);
+			assert.match(
+				toolResultText(await allEntries(root), "history", absent.id),
+				/No history entries match/u,
+			);
+			const targets = new Set([entries.distant.id, entries.nearby.id, entries.mixed.id]);
+			assert.deepEqual(
+				scans.mock.calls.flatMap(({ arguments: [{ minEntryId, maxEntryId }] }) =>
+					minEntryId !== undefined && minEntryId === maxEntryId && targets.has(minEntryId)
+						? [minEntryId]
+						: [],
+				),
+				[entries.distant.id],
+			);
+
+			const queries = [
+				["second owner edit", "[human]"],
+				["second agent edit", "[agent:reviewer]"],
+				["second mixed edit", "[unknown]"],
+			] as const;
+			const searches = queries.map(([query]) =>
+				fauxToolCall("history", { op: "search", query }),
+			);
+			faux.setResponses([
+				fauxAssistantMessage(searches, { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked sender labels"),
+			]);
+			await (
+				await root.submit({ type: "input", content: "Find the edits" }, BACKGROUND_CONTEXT)
+			).wait(BACKGROUND_CONTEXT);
+			const history = await allEntries(root);
+			for (const [index, [query, label]] of queries.entries()) {
+				const search = searches[index];
+				assert.ok(search !== undefined);
+				const text = toolResultText(history, "history", search.id);
+				assert.ok(text.includes(`${label} ${query}`), text);
+			}
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	});
+
 	await test("durable history preserves ContextEdit omit and replace provenance markers", async () => {
 		const { faux, models } = makeModels(16_000);
 		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);

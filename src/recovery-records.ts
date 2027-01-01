@@ -5,8 +5,9 @@ import {
 	PARENT_TASK_LABEL,
 	presentText,
 	type EntryLike,
+	type MessageOrigin,
 } from "./core-contracts.ts";
-import { entryOrigin, originLabel, type MessageOrigin } from "./message-origin.ts";
+import { entryOrigin, originLabel } from "./message-origin.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
 	boundedBlock,

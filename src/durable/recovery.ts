@@ -14,8 +14,9 @@ import {
 	formatCount,
 	isRecord,
 	stripDurableSummaryEnvelope,
+	type MessageOrigin,
 } from "../core-contracts.ts";
-import { messageOrigin, sameOrigin, type MessageOrigin } from "../message-origin.ts";
+import { messageOrigin, sameOrigin } from "../message-origin.ts";
 import {
 	createDefaultPeerCapabilities,
 	type NegotiatedPosthorseComposition,

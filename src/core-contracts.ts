@@ -1,5 +1,3 @@
-import type { MessageOrigin } from "./message-origin.ts";
-
 export function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -90,6 +88,24 @@ export type ToolCallLike = {
 	readonly executionArguments?: unknown;
 	readonly async?: boolean | undefined;
 };
+export const MESSAGE_ORIGIN_KINDS = [
+	"human",
+	"parent",
+	"agent",
+	"job",
+	"automation",
+	"extension",
+	"pi",
+	"client",
+	"unknown",
+] as const;
+
+/** Structural so public Pi and journals without the optional field still work. */
+export type MessageOrigin = {
+	readonly kind: (typeof MESSAGE_ORIGIN_KINDS)[number];
+	readonly name?: string | undefined;
+};
+
 export type MessageLike = {
 	readonly role?: string | undefined;
 	readonly origin?: MessageOrigin | undefined;

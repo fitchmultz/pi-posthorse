@@ -15,8 +15,9 @@ import {
 	optionalString,
 	stripDurableSummaryEnvelope,
 	unknownArray,
+	type MessageOrigin,
 } from "../core-contracts.ts";
-import { messageOrigin, sameOrigin, type MessageOrigin } from "../message-origin.ts";
+import { messageOrigin, sameOrigin } from "../message-origin.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
 import { projectedEditOrigin, replacementSource } from "./edit-origin.ts";
 import {

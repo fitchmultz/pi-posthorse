@@ -1,23 +1,11 @@
-import { isRecord, optionalString, type EntryLike } from "./core-contracts.ts";
+import {
+	isRecord,
+	MESSAGE_ORIGIN_KINDS,
+	optionalString,
+	type EntryLike,
+	type MessageOrigin,
+} from "./core-contracts.ts";
 import { codePointBoundary } from "./text-boundaries.ts";
-
-const KINDS = [
-	"human",
-	"parent",
-	"agent",
-	"job",
-	"automation",
-	"extension",
-	"pi",
-	"client",
-	"unknown",
-] as const;
-
-/** Structural so public Pi and journals without the optional field still work. */
-export type MessageOrigin = {
-	readonly kind: (typeof KINDS)[number];
-	readonly name?: string | undefined;
-};
 
 export const UNKNOWN_ORIGIN: MessageOrigin = { kind: "unknown" };
 
@@ -32,7 +20,7 @@ export function readOrigin(origin: unknown): MessageOrigin | undefined {
 	if (!isRecord(origin) || (origin["name"] !== undefined && typeof origin["name"] !== "string")) {
 		return UNKNOWN_ORIGIN;
 	}
-	const kind = KINDS.find((value) => value === origin["kind"]);
+	const kind = MESSAGE_ORIGIN_KINDS.find((value) => value === origin["kind"]);
 	if (kind === undefined) {
 		return UNKNOWN_ORIGIN;
 	}
