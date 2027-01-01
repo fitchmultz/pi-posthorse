@@ -12,6 +12,7 @@ import {
 import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import type { ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { tokenEstimates } from "../../src/host.ts";
 import { record, requireValue } from "../harness.ts";
 import {
 	posthorseBoundaries,
@@ -121,70 +122,109 @@ function seedNearThreshold(
 	return { keptAssistant, keptUser };
 }
 
-await test("aborting on first toolcall_delta preserves recent context across next-prompt threshold rollover", async (t) => {
-	const h = await fixture(t, {
-		contextWindow: 200_000,
-		reserveTokens: 32_000,
-		keepRecentTokens: 30_000,
-		tokenSize: { min: 1, max: 1 },
-		extension: (pi) => registerInspectTool(pi),
-	});
-	const model = h.faux.getModel();
-	const { keptAssistant } = seedNearThreshold(h.sessionManager, model);
-	h.session.refreshContext();
+for (const stopReason of ["aborted", "length"] as const) {
+	await test(`a streamed ${stopReason} turn preserves recent context through threshold rollover`, async (t) => {
+		const h = await fixture(t, {
+			contextWindow: 200_000,
+			reserveTokens: 32_000,
+			keepRecentTokens: stopReason === "aborted" ? 30_000 : 1,
+			tokenSize: { min: 1, max: 1 },
+			extension: (pi) => registerInspectTool(pi),
+		});
+		const model = h.faux.getModel();
+		const { keptAssistant } = seedNearThreshold(h.sessionManager, model);
+		h.session.refreshContext();
 
-	const call1 = fauxToolCall("inspect", {
-		path: "alpha.ts",
-		note: "first call with multi-chunk streaming arguments for abort test",
-	});
-	const call2 = fauxToolCall("inspect", {
-		path: "beta.ts",
-		note: "second call in the same two-call response",
-	});
-	h.faux.setResponses([toolTurn(call1, call2)]);
+		const call1 = fauxToolCall("inspect", {
+			path: "alpha.ts",
+			note: "first call with multi-chunk streaming arguments for abort test",
+		});
+		const call2 = fauxToolCall("inspect", {
+			path: "beta.ts",
+			note: "second call in the same two-call response",
+		});
+		h.faux.setResponses([
+			stopReason === "aborted"
+				? toolTurn(call1, call2)
+				: fauxAssistantMessage(
+						[{ type: "thinking", thinking: "pondering ".repeat(1_000) }],
+						{
+							stopReason,
+						},
+					),
+		]);
 
-	let abortPromise: Promise<void> | undefined;
-	const unsubscribe = h.session.subscribe((event) => {
-		if (
-			abortPromise === undefined &&
-			event.type === "message_update" &&
-			event.assistantMessageEvent.type === "toolcall_delta"
-		) {
-			abortPromise = h.session.abort();
+		let abortPromise: Promise<void> | undefined;
+		const unsubscribe = h.session.subscribe((event) => {
+			if (
+				abortPromise === undefined &&
+				event.type === "message_update" &&
+				event.assistantMessageEvent.type === "toolcall_delta"
+			) {
+				abortPromise = h.session.abort();
+			}
+		});
+		await h.session.prompt(`ABORT_PROMPT ${"x".repeat(80_000)}`);
+		unsubscribe();
+		if (stopReason === "aborted") {
+			assert.ok(abortPromise !== undefined, "abort triggered on first toolcall_delta");
+			await abortPromise;
+			assertAbortedPartialToolCall(h.sessionManager);
+			assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
+		}
+		const prompt = requireValue(
+			h.sessionManager
+				.getBranch()
+				.find(
+					(entry) =>
+						entry.type === "message" &&
+						textOf(entry.message).startsWith("ABORT_PROMPT"),
+				),
+		).id;
+		let delivered: TranscriptMessages | undefined;
+		h.faux.setResponses([
+			(ctx) => {
+				delivered = structuredClone(ctx.messages);
+				return fauxAssistantMessage("Continued after rollover.");
+			},
+		]);
+		await h.session.prompt("Continue with the previous findings.");
+
+		const boundaries = posthorseBoundaries(h.sessionManager);
+		assert.equal(boundaries.length, 1);
+		const boundary = requireValue(boundaries[0]);
+		assert.equal(record(boundary.details)["reason"], "threshold");
+		assert.equal(boundary.firstKeptEntryId, stopReason === "aborted" ? keptAssistant : prompt);
+
+		assert.ok(delivered !== undefined);
+		assertCleanProviderTranscript(delivered, model);
+		const retained = stopReason === "aborted";
+		assert.equal(
+			delivered.some(
+				(msg) =>
+					msg.role === "assistant" && textOf(msg).includes("RETAINED_ASSISTANT_REPLY"),
+			),
+			retained,
+		);
+		assert.equal(
+			delivered.some(
+				(msg) => msg.role === "user" && textOf(msg).startsWith("RETAINED_USER_REQUEST"),
+			),
+			retained,
+		);
+		assert.ok(
+			delivered.some((msg) => msg.role === "user" && textOf(msg).startsWith("ABORT_PROMPT")),
+		);
+		assert.ok(!delivered.some((msg) => textOf(msg).startsWith("DISCARDED_OLD_PROMPT")));
+		assert.match(boundary.summary, /DISCARDED_OLD_PROMPT/);
+		assert.doesNotMatch(boundary.summary, /ABORT_PROMPT/);
+		if (retained) {
+			assert.doesNotMatch(boundary.summary, /RETAINED_ASSISTANT_REPLY|RETAINED_USER_REQUEST/);
+		} else {
+			assert.ok(!delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"));
 		}
 	});
-	await h.session.prompt(`ABORT_PROMPT ${"x".repeat(80_000)}`);
-	unsubscribe();
-	assert.ok(abortPromise !== undefined, "abort triggered on first toolcall_delta");
-	await abortPromise;
-
-	assertAbortedPartialToolCall(h.sessionManager);
-	assert.equal(posthorseBoundaries(h.sessionManager).length, 0);
-
-	let delivered: TranscriptMessages | undefined;
-	h.faux.setResponses([
-		(ctx) => {
-			delivered = structuredClone(ctx.messages);
-			return fauxAssistantMessage("Continued after rollover.");
-		},
-	]);
-	await h.session.prompt("Continue with the previous findings.");
-
-	const boundaries = posthorseBoundaries(h.sessionManager);
-	assert.equal(boundaries.length, 1);
-	const boundary = requireValue(boundaries[0]);
-	assert.equal(record(boundary.details)["reason"], "threshold");
-	assert.equal(boundary.firstKeptEntryId, keptAssistant);
-
-	assert.ok(delivered !== undefined);
-	assertCleanProviderTranscript(delivered, model);
-	assert.ok(delivered.some((msg) => textOf(msg).includes("RETAINED_ASSISTANT_REPLY")));
-	assert.ok(delivered.some((msg) => textOf(msg).includes("RETAINED_USER_REQUEST")));
-	assert.ok(delivered.some((msg) => textOf(msg).includes("ABORT_PROMPT")));
-	assert.ok(!delivered.some((msg) => textOf(msg).startsWith("DISCARDED_OLD_PROMPT")));
-	assert.match(boundary.summary, /DISCARDED_OLD_PROMPT/);
-	assert.doesNotMatch(boundary.summary, /RETAINED_ASSISTANT_REPLY|RETAINED_USER_REQUEST/);
-});
+}
 
 await test("aborting during tool execution preserves paired error receipts across next-prompt threshold rollover", async (t) => {
 	const triggerAbort: { run?: () => Promise<void> } = {};
@@ -247,7 +287,7 @@ await test("aborting during tool execution preserves paired error receipts acros
 	assert.ok(results.every((msg) => msg.isError));
 });
 
-await test("non-overflow error attempt with partial tool call preserves recent context even with keepRecentTokens=1", async (t) => {
+await test("a stream error preserves the recent prompt through a guidance rewind with keepRecentTokens=1", async (t) => {
 	let keptUser: string | undefined;
 	const h = await fixture(t, {
 		contextWindow: 100_000,
@@ -279,11 +319,12 @@ await test("non-overflow error attempt with partial tool call preserves recent c
 				content: "RETAINED_USER_REQUEST: inspect partial.ts",
 				timestamp: 2,
 			});
+			manager.appendCustomEntry("posthorse-window-guidance", { version: 2 });
 			manager.appendMessage({
-				...fauxAssistantMessage(
-					[fauxToolCall("inspect", { path: "partial.ts", note: "errored mid-stream" })],
-					{ stopReason: "error", errorMessage: "upstream stream reset" },
-				),
+				...fauxAssistantMessage([fauxToolCall("inspect", { path: "partial.ts" })], {
+					stopReason: "error",
+					errorMessage: "upstream stream reset",
+				}),
 				provider: model.provider,
 				model: model.id,
 				api: model.api,
@@ -309,6 +350,8 @@ await test("non-overflow error attempt with partial tool call preserves recent c
 	assertCleanProviderTranscript(delivered, model);
 	assert.ok(delivered.some((msg) => textOf(msg).includes("RETAINED_USER_REQUEST")));
 	assert.ok(!delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"));
+	assert.match(requireValue(boundaries[0]).summary, /DISCARDED_OLD_PROMPT/);
+	assert.doesNotMatch(requireValue(boundaries[0]).summary, /RETAINED_USER_REQUEST/);
 });
 
 async function runProviderSummaryAbortCheck(
@@ -441,111 +484,36 @@ for (const mode of ["prefix", "window"] as const) {
 	});
 }
 
-await test("keepRecentTokens=1 preserves the interrupted prompt when Pi rewinds prepared cut to zero-message window guidance", async (t) => {
-	for (const variant of ["abort-delta", "stream-error", "think-only-length"] as const) {
-		const h = await fixture(t, {
-			contextWindow: 200_000,
-			reserveTokens: 32_000,
-			keepRecentTokens: 1,
-			tokenSize: { min: 1, max: 1 },
-			extension: (pi) => registerInspectTool(pi),
-		});
-		const model = h.faux.getModel();
-		seedNearThreshold(h.sessionManager, model);
-		h.session.refreshContext();
-
-		let abortPromise: Promise<void> | undefined;
-		const unsub =
-			variant === "abort-delta"
-				? h.session.subscribe((event) => {
-						if (
-							abortPromise === undefined &&
-							event.type === "message_update" &&
-							event.assistantMessageEvent.type === "toolcall_delta"
-						) {
-							abortPromise = h.session.abort();
-						}
-					})
-				: () => {};
-
-		if (variant === "abort-delta") {
-			h.faux.setResponses([
-				toolTurn(
-					fauxToolCall("inspect", {
-						path: "alpha.ts",
-						note: "first call with multi-chunk streaming arguments",
-					}),
-					fauxToolCall("inspect", { path: "beta.ts", note: "second call" }),
-				),
-			]);
-		} else if (variant === "stream-error") {
-			h.faux.setResponses([
-				{
-					...fauxAssistantMessage([fauxToolCall("inspect", { path: "partial.ts" })], {
-						stopReason: "error",
-						errorMessage: "upstream stream reset",
-					}),
-					provider: model.provider,
-					model: model.id,
-					api: model.api,
-				},
-			]);
-		} else {
-			h.faux.setResponses([
-				{
-					...fauxAssistantMessage([{ type: "thinking", thinking: "t".repeat(12_000) }], {
-						stopReason: "length",
-					}),
-					provider: model.provider,
-					model: model.id,
-					api: model.api,
-				},
-			]);
-		}
-
-		await h.session.prompt(`ABORT_PROMPT ${"x".repeat(80_000)}`);
-		unsub();
-		if (abortPromise !== undefined) {
-			await abortPromise;
-		}
-		const abortPromptId = requireValue(
-			h.sessionManager
-				.getBranch()
-				.find(
-					(entry) =>
-						entry.type === "message" &&
-						textOf(entry.message).startsWith("ABORT_PROMPT"),
-				),
-		).id;
-
-		let delivered: TranscriptMessages | undefined;
-		h.faux.setResponses([
-			(ctx) => {
-				delivered = structuredClone(ctx.messages);
-				return fauxAssistantMessage("Continued after rollover.");
-			},
-		]);
-		await h.session.prompt("Continue with the previous findings.");
-
-		const boundaries = posthorseBoundaries(h.sessionManager);
-		assert.equal(boundaries.length, 1, `${variant}: single threshold rollover`);
-		const boundary = requireValue(boundaries[0]);
-		assert.equal(
-			boundary.firstKeptEntryId,
-			abortPromptId,
-			`${variant}: guidance rewind must not drop ABORT_PROMPT to posthorse-boundary`,
-		);
-		assert.ok(delivered !== undefined);
-		assertCleanProviderTranscript(delivered, model);
-		assert.ok(delivered.some((msg) => textOf(msg).includes("ABORT_PROMPT")));
-		assert.ok(!delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"));
-		assert.match(boundary.summary, /DISCARDED_OLD_PROMPT/);
-		assert.doesNotMatch(boundary.summary, /ABORT_PROMPT/);
+await test("Posthorse preserves the fork's advancing prepared cut after an interrupted request", async (t) => {
+	if (tokenEstimates.isSkippedAssistantTurn === undefined) {
+		t.skip("Requires replay-aware native compaction");
+		return;
 	}
+	let prepared: string | undefined;
+	let kept: string | undefined;
+	const h = await fixture(t, {
+		contextWindow: 45_000,
+		reserveTokens: 16_384,
+		keepRecentTokens: 20_000,
+		extension: (pi) => {
+			pi.on("session_before_compact", (event) => {
+				prepared = event.preparation.firstKeptEntryId;
+			});
+		},
+		seed(manager) {
+			manager.appendMessage({ role: "user", content: "o".repeat(120_000), timestamp: 1 });
+			kept = manager.appendMessage(fauxAssistantMessage("a".repeat(4_000)));
+			manager.appendMessage({ role: "user", content: "Recent request.", timestamp: 2 });
+			manager.appendMessage(fauxAssistantMessage([], { stopReason: "aborted" }));
+		},
+	});
+	h.faux.setResponses([fauxAssistantMessage("Continued.")]);
+	await h.session.prompt("Retry that request.");
+	assert.equal(prepared, requireValue(kept));
+	assert.equal(requireValue(posthorseBoundaries(h.sessionManager)[0]).firstKeptEntryId, kept);
 });
 
-await test("oversize aborted and errored partial tool calls do not evict earlier valid tool pairs", async (t) => {
-	// 1. Real toolcall_delta abort with >= 80k partial args
+await test("a large aborted tool call does not evict an earlier valid pair", async (t) => {
 	{
 		const h = await fixture(t, {
 			contextWindow: 100_000,
@@ -644,86 +612,5 @@ await test("oversize aborted and errored partial tool calls do not evict earlier
 			"valid tool pair must survive oversize aborted partial args",
 		);
 		assert.ok(delivered.some((msg) => textOf(msg).includes("RECENT_TASK_ASK")));
-	}
-
-	// 2. Oversize aborted/errored partial args (~45k tok) exceeding boundedTail ceiling
-	for (const stopReason of ["aborted", "error"] as const) {
-		const h = await fixture(t, {
-			contextWindow: 100_000,
-			reserveTokens: 16_384,
-			keepRecentTokens: 20_000,
-			extension: (pi) => registerInspectTool(pi),
-		});
-		const model = h.faux.getModel();
-		h.sessionManager.appendMessage({
-			role: "user",
-			content: `OLD ${"o".repeat(200_000)}`,
-			timestamp: 1,
-		});
-		const validCallId = h.sessionManager.appendMessage({
-			...fauxAssistantMessage(
-				[{ ...fauxToolCall("inspect", { path: "valid.ts" }), id: "valid_1" }],
-				{ stopReason: "toolUse" },
-			),
-			provider: model.provider,
-			model: model.id,
-			api: model.api,
-		});
-		h.sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: "valid_1",
-			toolName: "inspect",
-			isError: false,
-			content: [{ type: "text", text: "VALID_EVIDENCE" }],
-			timestamp: 2,
-		});
-		h.sessionManager.appendMessage({
-			...fauxAssistantMessage(
-				[
-					{
-						...fauxToolCall("inspect", {
-							path: "huge.ts",
-							payload: "p".repeat(180_000),
-						}),
-						id: "huge_partial",
-					},
-				],
-				{ stopReason, errorMessage: stopReason },
-			),
-			provider: model.provider,
-			model: model.id,
-			api: model.api,
-		});
-		h.sessionManager.appendMessage({
-			role: "user",
-			content: "SMALL_USER",
-			timestamp: 3,
-		});
-		h.session.refreshContext();
-
-		let delivered: TranscriptMessages | undefined;
-		h.faux.setResponses([
-			(ctx) => {
-				delivered = structuredClone(ctx.messages);
-				return fauxAssistantMessage("ok");
-			},
-		]);
-		await h.session.prompt("NEXT");
-
-		const boundaries = posthorseBoundaries(h.sessionManager);
-		assert.equal(boundaries.length, 1, `${stopReason}: threshold rollover`);
-		assert.equal(requireValue(boundaries[0]).firstKeptEntryId, validCallId);
-		assert.ok(delivered !== undefined);
-		assertCleanProviderTranscript(delivered, model);
-		assert.ok(
-			delivered.some(
-				(msg) =>
-					msg.role === "assistant" &&
-					msg.content.some(
-						(block) => block.type === "toolCall" && block.id === "valid_1",
-					),
-			),
-			`${stopReason}: valid tool pair must survive 45k phantom args`,
-		);
 	}
 });

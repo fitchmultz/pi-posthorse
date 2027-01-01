@@ -189,10 +189,10 @@ function reorderRetainedTail(
 				)
 			: rawRetained;
 	const after = filtered.slice(end);
-	const firstReplayed = retained.find(
-		(message) => message.role !== "system" && !isSkippedAssistantMessage(message),
-	);
-	const startsWithAssistant = held === 0 && firstReplayed?.role === "assistant";
+	const startsWithAssistant =
+		held === 0 &&
+		retained.find((message) => message.role !== "system" && !isSkippedAssistantMessage(message))
+			?.role === "assistant";
 	if (startsWithAssistant) {
 		prefix.push({
 			role: "custom",

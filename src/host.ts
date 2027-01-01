@@ -24,7 +24,8 @@ import {
 import { journalMedia } from "./message-text.ts";
 
 type Model = ExtensionContext["model"];
-type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
+type Assistant = Extract<AgentMessage, { role: "assistant" }>;
+type AssistantBlock = Assistant["content"][number];
 
 /** Retention measures visible history, not the provider's opaque replay credentials. */
 function sizingAssistantBlock(block: AssistantBlock): AssistantBlock {
@@ -53,14 +54,18 @@ type TokenHost = {
 		model?: Model,
 	) => number[];
 	readonly findPendingTurnStart?: (entries: readonly ProjectedSessionEntry[]) => number;
+	readonly isSkippedAssistantTurn?: (message: Immutable<Assistant>) => boolean;
 };
 function isTokenHost(host: unknown): host is TokenHost {
 	return (
 		isRecord(host) &&
 		typeof host["estimateTokens"] === "function" &&
-		["estimateContentTokens", "computeEntryTokenWeights", "findPendingTurnStart"].every(
-			(key) => host[key] === undefined || typeof host[key] === "function",
-		)
+		[
+			"estimateContentTokens",
+			"computeEntryTokenWeights",
+			"findPendingTurnStart",
+			"isSkippedAssistantTurn",
+		].every((key) => host[key] === undefined || typeof host[key] === "function")
 	);
 }
 
@@ -71,6 +76,7 @@ export function hostTokenEstimates(host: unknown = sdk): {
 	readonly content: (message: AgentMessage, model?: Model) => number;
 	readonly computeEntryTokenWeights: TokenHost["computeEntryTokenWeights"];
 	readonly findPendingTurnStart: TokenHost["findPendingTurnStart"];
+	readonly isSkippedAssistantTurn: TokenHost["isSkippedAssistantTurn"];
 } {
 	if (!isTokenHost(host)) {
 		throw new Error("Pi token estimation is unavailable.");
@@ -80,6 +86,7 @@ export function hostTokenEstimates(host: unknown = sdk): {
 		estimateContentTokens,
 		computeEntryTokenWeights,
 		findPendingTurnStart,
+		isSkippedAssistantTurn,
 	} = host;
 	function replay(message: MessageLike, model?: Model): number {
 		const tokens = estimateTokens.call(host, message, undefined, model);
@@ -103,6 +110,7 @@ export function hostTokenEstimates(host: unknown = sdk): {
 			findPendingTurnStart === undefined
 				? undefined
 				: (entries) => findPendingTurnStart.call(host, entries),
+		isSkippedAssistantTurn,
 	};
 }
 export const tokenEstimates = hostTokenEstimates();

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { buildSessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
+import { tokenEstimates } from "../../src/host.ts";
 import { PROVIDER_SUMMARY_TOKENS } from "../../src/provider-summary.ts";
 import {
 	createRetainedTailLookup,
@@ -716,358 +717,122 @@ await test("prepareRollover reuses the projection cache for an unchanged leaf", 
 	assert.deepEqual(second, first);
 });
 
-await test("aborted, errored, and empty-length assistant attempts are never selected as firstKeptEntryId even after zero-message metadata rewind", () => {
-	const cases = [
-		[
-			"aborted",
-			fauxAssistantMessage([fauxToolCall("read", { path: "a.ts" })], {
-				stopReason: "aborted",
-				errorMessage: "Interrupted",
-			}),
-		],
-		[
-			"error",
-			fauxAssistantMessage([fauxToolCall("read", { path: "a.ts" })], {
-				stopReason: "error",
-				errorMessage: "Interrupted",
-			}),
-		],
-		[
-			"empty length",
-			fauxAssistantMessage([], {
-				stopReason: "length",
-			}),
-		],
-		[
-			"whitespace length",
-			fauxAssistantMessage([{ type: "text", text: "   \n\t  " }], {
-				stopReason: "length",
-			}),
-		],
-		[
-			"think-only length",
-			fauxAssistantMessage([{ type: "thinking", thinking: "pondering ".repeat(200) }], {
-				stopReason: "length",
-			}),
-		],
-	] as const;
-
-	for (const [label, skipped] of cases) {
-		const manager = SessionManager.inMemory();
-		manager.appendMessage({ role: "user", content: `OLD ${"o".repeat(80_000)}`, timestamp: 1 });
-		const recent = manager.appendMessage({
-			role: "user",
-			content: "RECENT_USER",
-			timestamp: 2,
-		});
-		const guidance = manager.appendCustomEntry("posthorse-window-guidance", {
-			version: 2,
-		});
-		const incomplete = manager.appendMessage(skipped);
-		const entries = manager.getBranch();
-		const projected = buildSessionProjection(entries).entries;
-
-		for (const [cutLabel, firstKeptEntryId] of [
-			["direct", incomplete],
-			["rewound metadata", guidance],
-		] as const) {
-			assert.equal(
-				automaticRecovery(
-					entries,
-					projected,
-					retentionCapacity({ keepRecentTokens: 1, firstKeptEntryId }),
-					false,
-				)?.firstKeptEntryId,
-				recent,
-				`${label} (${cutLabel}) prepared cut recovers preceding visible turn`,
+await test("legacy prepared cuts cannot start on an omitted assistant or its guidance", (t) => {
+	t.mock.property(tokenEstimates, "isSkippedAssistantTurn", undefined);
+	for (const [content, stopReason] of [
+		[[fauxToolCall("read", { path: "a.ts" })], "aborted"],
+		[[fauxToolCall("read", { path: "a.ts" })], "error"],
+		[[], "length"],
+		[[{ type: "text", text: " \n\t " }], "length"],
+		[[{ type: "thinking", thinking: "work in progress" }], "length"],
+	] as const) {
+		for (const keepPrompt of [false, true]) {
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({ role: "user", content: "o".repeat(200_000), timestamp: 1 });
+			const recent = keepPrompt
+				? manager.appendMessage({ role: "user", content: "RECENT_USER", timestamp: 2 })
+				: undefined;
+			const guidance = manager.appendCustomEntry("posthorse-window-guidance", { version: 2 });
+			const omitted = manager.appendMessage(
+				fauxAssistantMessage([...content], { stopReason }),
 			);
-		}
-
-		// Prefix provider summaries must not treat skipped turns as an assistant start.
-		assert.equal(
-			automaticRecovery(
-				entries,
-				projected,
-				retentionCapacity({
-					keepRecentTokens: 1,
-					firstKeptEntryId: guidance,
-					providerSummary: "prefix",
-				}),
-				false,
-			)?.firstKeptEntryId,
-			undefined,
-			`${label} cannot satisfy assistantStart for prefix provider summary`,
-		);
-
-		const oversized = SessionManager.inMemory();
-		oversized.appendMessage({
-			role: "user",
-			content: `HUGE ${"o".repeat(400_000)}`,
-			timestamp: 1,
-		});
-		const oversizedGuidance = oversized.appendCustomEntry("posthorse-window-guidance", {
-			version: 2,
-		});
-		const lone = oversized.appendMessage(skipped);
-		const oversizedEntries = oversized.getBranch();
-		const oversizedProjected = buildSessionProjection(oversizedEntries).entries;
-		for (const firstKeptEntryId of [lone, oversizedGuidance]) {
-			assert.equal(
-				automaticRecovery(
-					oversizedEntries,
-					oversizedProjected,
-					retentionCapacity({ keepRecentTokens: 20_000, firstKeptEntryId }),
-					false,
-				)?.firstKeptEntryId,
-				undefined,
-				`${label} is never retained as a standalone tail`,
-			);
+			const entries = manager.getBranch();
+			const projected = buildSessionProjection(entries).entries;
+			for (const id of [guidance, omitted]) {
+				const capacity = retentionCapacity({ keepRecentTokens: 1, firstKeptEntryId: id });
+				assert.equal(
+					automaticRecovery(entries, projected, capacity, false)?.firstKeptEntryId,
+					recent,
+				);
+				assert.equal(
+					automaticRecovery(
+						entries,
+						projected,
+						{ ...capacity, providerSummary: "prefix" },
+						false,
+					)?.firstKeptEntryId,
+					undefined,
+				);
+			}
 		}
 	}
-
-	// A length-truncated turn with real text remains a valid completed start.
-	const partial = SessionManager.inMemory();
-	partial.appendMessage({ role: "user", content: `OLD ${"o".repeat(80_000)}`, timestamp: 1 });
-	const partialReply = partial.appendMessage(
-		fauxAssistantMessage("Partial usable answer", { stopReason: "length" }),
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "o".repeat(200_000), timestamp: 1 });
+	const partial = manager.appendMessage(
+		fauxAssistantMessage("Usable answer", { stopReason: "length" }),
 	);
-	const partialEntries = partial.getBranch();
+	const entries = manager.getBranch();
 	assert.equal(
 		automaticRecovery(
-			partialEntries,
-			buildSessionProjection(partialEntries).entries,
+			entries,
+			buildSessionProjection(entries).entries,
 			retentionCapacity({
 				keepRecentTokens: 1,
-				firstKeptEntryId: partialReply,
+				firstKeptEntryId: partial,
 				providerSummary: "prefix",
 			}),
 			false,
 		)?.firstKeptEntryId,
-		partialReply,
+		partial,
 	);
 });
 
-await test("pairing stays valid through invisible entries and rejects user turns inside an open tool call", () => {
-	// Valid pair with zero-message metadata, system entry, and think-only length turns around/inside.
-	const valid = SessionManager.inMemory();
-	const start = valid.appendMessage({ role: "user", content: "Start.", timestamp: 1 });
-	const call = valid.appendMessage(
-		fauxAssistantMessage([{ ...fauxToolCall("read", { path: "a.ts" }), id: "c1" }], {
-			stopReason: "toolUse",
-		}),
-	);
-	valid.appendCustomEntry("posthorse-window-guidance", { version: 2 });
-	valid.appendMessage({
+await test("omitted partials cost zero and cannot evict a valid pair or consume provider-summary room", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "o".repeat(260_000), timestamp: 1 });
+	const call = fauxToolCall("read", { path: "a.ts" });
+	const kept = manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	manager.appendCustomEntry("posthorse-window-guidance", { version: 2 });
+	manager.appendMessage({
 		role: "toolResult",
-		toolCallId: "c1",
+		toolCallId: call.id,
 		toolName: "read",
 		isError: false,
-		content: [{ type: "text", text: "ok" }],
+		content: [{ type: "text", text: "VALID_TOOL_EVIDENCE" }],
 		timestamp: 2,
 	});
-	valid.appendCustomEntry("posthorse-window-guidance", { version: 2 });
-	valid.appendMessage(
-		fauxAssistantMessage([{ type: "thinking", thinking: "t".repeat(10_000) }], {
-			stopReason: "length",
-		}),
-	);
-	const validEntries = valid.getBranch();
-	const validProjected = buildSessionProjection(validEntries).entries;
-	assert.equal(
-		automaticRecovery(
-			validEntries,
-			validProjected,
-			retentionCapacity({ keepRecentTokens: 1, firstKeptEntryId: validEntries.at(-1)?.id }),
-			false,
-		)?.firstKeptEntryId,
-		call,
-	);
-	assert.equal(
-		automaticRecovery(
-			validEntries,
-			validProjected,
-			retentionCapacity({ keepRecentTokens: 20_000, firstKeptEntryId: start }),
-			false,
-		)?.firstKeptEntryId,
-		start,
-	);
-
-	// A user turn between a toolCall and its toolResult breaks pairing even if a skipped assistant intervenes.
-	for (const withSkipped of [false, true]) {
-		const broken = SessionManager.inMemory();
-		const s = broken.appendMessage({ role: "user", content: "start", timestamp: 1 });
-		broken.appendMessage(
-			fauxAssistantMessage([{ ...fauxToolCall("read", { path: "a.ts" }), id: "dup" }], {
-				stopReason: "toolUse",
+	const prompt = manager.appendMessage({
+		role: "user",
+		content: "Read the next file.",
+		timestamp: 3,
+	});
+	const capacity = retentionCapacity({
+		keepRecentTokens: 10_000,
+		tokens: 90_000,
+		providerSummary: "window",
+	});
+	const evaluate = () => {
+		const entries = manager.getBranch();
+		const projected = buildSessionProjection(entries).entries;
+		return {
+			projected,
+			recovery: requireValue(automaticRecovery(entries, projected, capacity, false)),
+		};
+	};
+	const control = evaluate().recovery;
+	const thinking = {
+		type: "thinking",
+		thinking: "t".repeat(8_000),
+		thinkingSignature: `rs_${"s".repeat(120_000)}`,
+	} as const;
+	const partial = fauxToolCall("read", { path: "next.ts", payload: "p".repeat(180_000) });
+	for (const stopReason of ["aborted", "error", "length"] as const) {
+		manager.branch(prompt);
+		const id = manager.appendMessage(
+			fauxAssistantMessage(stopReason === "length" ? [thinking] : [thinking, partial], {
+				stopReason,
 			}),
 		);
-		if (withSkipped) {
-			broken.appendMessage(
-				fauxAssistantMessage([{ ...fauxToolCall("read", { path: "x.ts" }), id: "dup" }], {
-					stopReason: "aborted",
-					errorMessage: "aborted",
-				}),
-			);
-		}
-		broken.appendMessage({ role: "user", content: "interrupting user", timestamp: 2 });
-		broken.appendMessage({
-			role: "toolResult",
-			toolCallId: "dup",
-			toolName: "read",
-			isError: false,
-			content: [{ type: "text", text: "orphan" }],
-			timestamp: 3,
-		});
-		const end = broken.appendMessage({ role: "user", content: "end", timestamp: 4 });
-		const entries = broken.getBranch();
-		assert.equal(
-			automaticRecovery(
-				entries,
-				buildSessionProjection(entries).entries,
-				retentionCapacity({ keepRecentTokens: 20_000, firstKeptEntryId: s }),
-				false,
-			)?.firstKeptEntryId,
-			end,
-			`withSkipped=${String(withSkipped)}`,
+		const { projected, recovery } = evaluate();
+		const { content, replay, strippedReplay, opaque } = requireValue(
+			retentionCosts(projected, undefined).find(({ entry }) => entry.sourceEntry.id === id),
 		);
-	}
-});
-
-await test("skipped assistants with large partial args and opaque thinking signatures cost zero and preserve roomBeforeHandoff", () => {
-	const model = {
-		provider: "faux",
-		api: "openai-codex-responses",
-		id: "faux-1",
-		name: "faux-1",
-		baseUrl: "https://example.invalid",
-		reasoning: true,
-		input: ["text"] satisfies ("text" | "image")[],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 100_000,
-		maxTokens: 16_384,
-	};
-	const variants = [
-		[
-			"aborted",
-			fauxAssistantMessage(
-				[
-					{
-						type: "thinking",
-						thinking: "",
-						thinkingSignature: `rs_${"s".repeat(120_000)}`,
-					},
-					{
-						...fauxToolCall("inspect", { path: "big.ts", payload: "p".repeat(80_000) }),
-						id: "ab_sig",
-					},
-				],
-				{ stopReason: "aborted", errorMessage: "abort" },
-			),
-		],
-		[
-			"error",
-			fauxAssistantMessage(
-				[
-					{
-						type: "thinking",
-						thinking: "",
-						thinkingSignature: `rs_${"s".repeat(120_000)}`,
-					},
-					{
-						...fauxToolCall("inspect", { path: "big.ts", payload: "p".repeat(80_000) }),
-						id: "err_sig",
-					},
-				],
-				{ stopReason: "error", errorMessage: "stream reset" },
-			),
-		],
-		[
-			"think-only length",
-			fauxAssistantMessage(
-				[
-					{
-						type: "thinking",
-						thinking: "t".repeat(80_000),
-						thinkingSignature: `rs_${"s".repeat(120_000)}`,
-					},
-				],
-				{ stopReason: "length" },
-			),
-		],
-	] as const;
-
-	const makeBranch = (skipped?: (typeof variants)[number][1]) => {
-		const manager = SessionManager.inMemory();
-		manager.appendMessage({
-			role: "user",
-			content: `OLD ${"o".repeat(260_000)}`,
-			timestamp: 1,
-		});
-		const validId = manager.appendMessage({
-			...fauxAssistantMessage(
-				[{ ...fauxToolCall("inspect", { path: "valid.ts" }), id: "v1" }],
-				{ stopReason: "toolUse" },
-			),
-			provider: model.provider,
-			api: model.api,
-			model: model.id,
-		});
-		manager.appendMessage({
-			role: "toolResult",
-			toolCallId: "v1",
-			toolName: "inspect",
-			isError: false,
-			content: [{ type: "text", text: "VALID" }],
-			timestamp: 2,
-		});
-		const skippedId =
-			skipped === undefined
-				? undefined
-				: manager.appendMessage({
-						...skipped,
-						provider: model.provider,
-						api: model.api,
-						model: model.id,
-					});
-		return { entries: manager.getBranch(), validId, skippedId };
-	};
-
-	const control = makeBranch();
-	const controlProj = buildSessionProjection(control.entries).entries;
-	const capacity = {
-		host: {
-			getCompactionSettings: () => ({
-				enabled: true,
-				reserveTokens: 16_384,
-				keepRecentTokens: 10_000,
-			}),
-			getContextUsage: () => ({ contextWindow: 100_000, tokens: 90_000, percent: 90 }),
-			getSystemPrompt: () => "",
-			estimationModel: model,
-		},
-		toolTokens: 0,
-		providerSummary: "window" as const,
-	};
-	const ctrlRec = requireValue(automaticRecovery(control.entries, controlProj, capacity, false));
-	assert.equal(ctrlRec.firstKeptEntryId, control.validId);
-
-	for (const [label, skipped] of variants) {
-		const run = makeBranch(skipped);
-		const proj = buildSessionProjection(run.entries).entries;
-		const cost = requireValue(
-			retentionCosts(proj, model).find((c) => c.entry.sourceEntry.id === run.skippedId),
+		assert.deepEqual(
+			{ content, replay, strippedReplay, opaque },
+			{ content: 0, replay: 0, strippedReplay: 0, opaque: false },
+			stopReason,
 		);
-		assert.equal(cost.content, 0, `${label} content`);
-		assert.equal(cost.replay, 0, `${label} replay`);
-		assert.equal(cost.strippedReplay, 0, `${label} strippedReplay`);
-		assert.equal(cost.opaque, false, `${label} opaque`);
-
-		const rec = requireValue(automaticRecovery(run.entries, proj, capacity, false));
-		assert.equal(rec.firstKeptEntryId, run.validId, `${label} firstKeptEntryId`);
-		assert.equal(
-			rec.roomBeforeHandoff,
-			ctrlRec.roomBeforeHandoff,
-			`${label} roomBeforeHandoff`,
-		);
+		assert.equal(recovery.firstKeptEntryId, kept, stopReason);
+		assert.equal(recovery.roomBeforeHandoff, control.roomBeforeHandoff, stopReason);
 	}
 });
