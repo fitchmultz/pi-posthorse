@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import {
 	AgentSessionRuntime,
@@ -46,11 +46,19 @@ function touchedNoteFiles(manager: SessionManager) {
 	return touchRecords(manager.getBranch()).flatMap((touch) => touch.files);
 }
 
-await test("fork notes start without a missing source note and reference it once restored", async (t) => {
+await test("fork notes reference and adopt a restored source when hard links are denied", async (t) => {
 	const parent = await fixture(t);
 	await notesCall(parent, { op: "write", path: "task.md", content: "parent checkpoint" });
 	const source = join(parent.cwd, ".pi", "notes", "task.md");
 	unlinkSync(source);
+	const links = t.mock.method(fsPromises, "link", () => {
+		throw Object.assign(new Error("hard link denied"), { code: "EACCES" });
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		links.mock.restore();
+		syncBuiltinESMExports();
+	});
 	const child = await forkFixture(t, parent);
 	const missing = await nativeCall(child, fauxToolCall("notes", { op: "read", path: "task.md" }));
 	assert.equal(missing.isError, true);
@@ -60,10 +68,16 @@ await test("fork notes start without a missing source note and reference it once
 		await notesCall(child, { op: "read", path: "task.md" }),
 		/^Read-only live reference:.*\nrestored checkpoint$/u,
 	);
+	assert.match(await notesCall(child, { op: "list" }), /task\.md/u);
 	await notesCall(child, { op: "append", path: "task.md", content: "child progress" });
 	assert.match(
 		await notesCall(child, { op: "read", path: "task.md" }),
 		/\/\.forks\/[^/]+\/notes\/task\.md\nrestored checkpoint\nchild progress\n$/u,
+	);
+	assert.match(await notesCall(child, { op: "search", query: "child progress" }), /task\.md/u);
+	assert.deepEqual(
+		links.mock.calls.map(({ arguments: [, path] }) => basename(String(path))).sort(),
+		["manifest.json", "task.md"],
 	);
 	assert.equal(readFileSync(source, "utf8"), "restored checkpoint");
 	const temporaryName = ".posthorse-98acee24-244c-44d8-b63e-5bc0a66ee690.tmp";

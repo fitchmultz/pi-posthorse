@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -95,14 +96,14 @@ await test("concurrent first writes in a fork never read a partial manifest", as
 	assert.deepEqual(readdirSync(join(scope, "..")).sort(), ["manifest.json", "notes"]);
 });
 
-await test("fork manifests publish atomically without hard links", async (t) => {
+await test("fork manifests publish atomically when hard links are denied", async (t) => {
 	const { cwd, root } = temporaryNotes(t);
 	const binding = forkBindingOf(SessionManager.inMemory(cwd), root, null);
 	const scope = join(root, binding.scope);
 	const container = join(scope, "..");
 	const path = join(container, "manifest.json");
 	const links = t.mock.method(fsPromises, "link", () => {
-		throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+		throw Object.assign(new Error("hard link denied"), { code: "EACCES" });
 	});
 	const writes = t.mock.method(fsPromises, "writeFile");
 	const copies = t.mock.method(fsPromises, "copyFile");
@@ -127,6 +128,27 @@ await test("fork manifests publish atomically without hard links", async (t) => 
 	assert.ok(!copies.mock.calls.some(({ arguments: [, target] }) => target === path));
 	assert.ok(renames.mock.calls.some(({ arguments: [, target] }) => target === path));
 });
+
+await test(
+	"a denied manifest link does not hide a real directory permission error",
+	{ skip: process.platform === "win32" || process.getuid?.() === 0 },
+	async (t) => {
+		const { cwd, root } = temporaryNotes(t);
+		const binding = forkBindingOf(SessionManager.inMemory(cwd), root);
+		const container = dirname(join(root, binding.scope));
+		const links = t.mock.method(fsPromises, "link", () => {
+			chmodSync(container, 0o500);
+			throw Object.assign(new Error("hard link denied"), { code: "EACCES" });
+		});
+		observeNotesFs(t, () => links.mock.restore());
+		try {
+			await assert.rejects(ensureManifest(binding), { code: "EACCES", syscall: "mkdtemp" });
+			assert.equal(existsSync(join(container, "manifest.json")), false);
+		} finally {
+			chmodSync(container, 0o700);
+		}
+	},
+);
 
 await test("fork manifest publication preserves the first process's data", async (t) => {
 	const root = notesTempDirectory(t);

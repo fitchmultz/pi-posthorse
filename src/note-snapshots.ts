@@ -819,11 +819,10 @@ async function publishManifest(temporary: string, path: string): Promise<boolean
 		await link(temporary, path);
 		return true;
 	} catch (error) {
-		const code = errorCode(error);
-		if (code === "EEXIST") {
+		if (errorCode(error) === "EEXIST") {
 			return false;
 		}
-		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV") {
+		if (!unsupportedNoteLink(error)) {
 			throw error;
 		}
 	}

@@ -533,7 +533,8 @@ function tryLinkNote(source: string, target: string): boolean {
 }
 export function unsupportedNoteLink(error: unknown): boolean {
 	const code = errorCode(error);
-	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP";
+	// Android can deny hard links even when ordinary writes are allowed.
+	return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EACCES";
 }
 /** A volume without links still needs exclusive creation and ownership-aware cleanup. */
 function writeNewCheckoutFile(source: string, destination: string): void {
