@@ -1,5 +1,6 @@
 import { chainsAncestry } from "./boundary.ts";
 import { isRecord, presentText, unknownArray, type EntryLike } from "./core-contracts.ts";
+import { entryOrigin } from "./message-origin.ts";
 import { excerptAround } from "./message-text.ts";
 
 export type ChildReport = {
@@ -20,6 +21,7 @@ export function isChildReport(entry: EntryLike): entry is Notice {
 	return (
 		entry.type === "custom_message" &&
 		entry.customType === "agent-completion" &&
+		entryOrigin(entry)?.kind !== "human" &&
 		isRecord(entry.details) &&
 		entry.details["reportVersion"] === 1
 	);

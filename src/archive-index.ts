@@ -118,8 +118,8 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 	return { append, finish: () => ({ rows, idChars: ids }) };
 }
 
-/** One byte pass for ancestry, shared by all queries. Only unusual heads, system patches and compactions
- * need JSON parsing. Never retain a slice of the read buffer in the index. */
+/** One byte pass for ancestry, shared by all queries. Parse entries whose window or origin metadata
+ * may extend past the prefix. Never retain a slice of the read buffer in the index. */
 async function buildIndex(
 	handle: FileHandle,
 	size: number,

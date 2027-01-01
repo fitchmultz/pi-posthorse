@@ -1,3 +1,5 @@
+import type { MessageOrigin } from "./message-origin.ts";
+
 export function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -90,6 +92,7 @@ export type ToolCallLike = {
 };
 export type MessageLike = {
 	readonly role?: string | undefined;
+	readonly origin?: MessageOrigin | undefined;
 	readonly api?: string | undefined;
 	readonly provider?: string | undefined;
 	readonly model?: string | undefined;
@@ -112,6 +115,7 @@ export type MessageLike = {
 };
 export type EntryLike = {
 	readonly type?: string | undefined;
+	readonly origin?: MessageOrigin | undefined;
 	readonly id?: string | undefined;
 	readonly parentId?: string | null | undefined;
 	readonly timestamp?: string | undefined;
@@ -204,6 +208,7 @@ export const POSTHORSE_SOFT_REMINDER_TEXT =
 /** The session's model may answer an owner question; only the plain tool registration is owner provenance. */
 export const OWNER_QUESTION_TOOL = "ask_question";
 export const NESTED_QUESTION_TYPE = "fitch-kit-nested-question";
+export const OWNER_QUESTION_REPLY_TYPE = "fitch-kit-question-reply";
 export const AUTO_HANDOFF_PREFIX = "Automatic context rollover recovery record.";
 export const EMPTY_HANDOFF = "Fresh context. Restore relevant notes and history before continuing.";
 

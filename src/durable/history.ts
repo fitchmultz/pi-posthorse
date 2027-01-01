@@ -17,6 +17,7 @@ import {
 	safeJsonStringify,
 	unknownArray,
 } from "../core-contracts.ts";
+import { messageOrigin, originLabel } from "../message-origin.ts";
 import { codePointBoundary, lowerCaseIndexOf, pageEnd } from "../text-boundaries.ts";
 import { storedProviderSummary } from "./host.ts";
 import {
@@ -202,8 +203,13 @@ function systemText(
 
 function messageText(message: DurableMessage, historyToolName: string): string[] {
 	switch (message.role) {
-		case "user":
-			return contentParts(message.content, historyToolName);
+		case "user": {
+			const origin = messageOrigin(message);
+			const parts = contentParts(message.content, historyToolName);
+			return origin === undefined || origin.kind === "human"
+				? parts
+				: [`[${originLabel(origin)}]`, ...parts];
+		}
 		case "toolResult":
 			return toolResultText(message, historyToolName);
 		case "assistant":

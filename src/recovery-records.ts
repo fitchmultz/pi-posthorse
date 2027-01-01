@@ -1,10 +1,12 @@
 import {
 	isReminderType,
 	MAX_RECOVERY_RECORD_CHARS,
+	OWNER_QUESTION_REPLY_TYPE,
 	PARENT_TASK_LABEL,
 	presentText,
 	type EntryLike,
 } from "./core-contracts.ts";
+import { entryOrigin, originLabel, type MessageOrigin } from "./message-origin.ts";
 import { parseReplyBlock } from "./host.ts";
 import {
 	boundedBlock,
@@ -80,13 +82,26 @@ function visibleCoordination(entry: EntryLike): boolean {
 		!isReminderType(entry.customType)
 	);
 }
-function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | undefined {
-	if (entry.type === "message" && entry.message?.role === "user") {
-		// Carry selection counts header characters. Equal-length labels keep the cutoff unchanged.
-		return origin.delegated
-			? { kind: "delegated", label: PARENT_TASK_LABEL, content: entry.message.content }
-			: { kind: "owner", label: "owner input", content: entry.message.content };
+function userRecordSource(
+	content: unknown,
+	sender: MessageOrigin | undefined,
+	delegated: boolean,
+): RecordSource {
+	if (sender?.kind === "parent" || (sender === undefined && delegated)) {
+		return {
+			kind: "delegated",
+			label:
+				sender?.name === undefined
+					? PARENT_TASK_LABEL
+					: `${PARENT_TASK_LABEL} (${originLabel(sender)})`,
+			content,
+		};
 	}
+	return sender === undefined || sender.kind === "human"
+		? { kind: "owner", label: "owner input", content }
+		: { kind: "coordination", label: `${originLabel(sender)} coordination input`, content };
+}
+function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | undefined {
 	if (origin.answer !== undefined) {
 		return {
 			kind: "owner",
@@ -94,7 +109,21 @@ function recordSource(entry: EntryLike, origin: InputOrigin): RecordSource | und
 			content: origin.answer,
 		};
 	}
+	const sender = entryOrigin(entry);
+	if (entry.type === "message" && entry.message?.role === "user") {
+		return userRecordSource(entry.message.content, sender, origin.delegated);
+	}
 	if (visibleCoordination(entry)) {
+		if (sender?.kind === "human" && entry.customType !== OWNER_QUESTION_REPLY_TYPE) {
+			return { kind: "owner", label: "owner input", content: entry.content };
+		}
+		if (sender !== undefined && sender.kind !== "human") {
+			return {
+				kind: "coordination",
+				label: `${originLabel(sender)} coordination input`,
+				content: entry.content,
+			};
+		}
 		const customType = sanitizeHeaderField(
 			entry.customType,
 			"custom",

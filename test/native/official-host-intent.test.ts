@@ -110,8 +110,9 @@ await test("rollover distinguishes inherited owner requests, delegated work and 
 		overflow(),
 		fauxAssistantMessage("Recovered."),
 	]);
-	await h.session.prompt("Initial assignment.");
-	await h.session.prompt("Follow-up assignment.");
+	const fromParent = { expandPromptTemplates: true, origin: { kind: "parent" as const } };
+	await h.session.prompt("Initial assignment.", fromParent);
+	await h.session.prompt("Follow-up assignment.", fromParent);
 	delegated = false;
 	await h.session.prompt("Direct follow-up.");
 	await h.session.prompt("Trigger recovery.");

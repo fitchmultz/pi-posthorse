@@ -2,6 +2,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import { isRecord, optionalString, type EntryLike, type MessageLike } from "./core-contracts.ts";
 import { lfChunks } from "./files.ts";
+import { messageOrigin } from "./message-origin.ts";
 
 export function withoutJournalBom(line: string, start: number): string {
 	return start === 0 && line.startsWith("\uFEFF") ? line.slice(1) : line;
@@ -17,7 +18,7 @@ export class SessionFileChanged extends Error {
 const ENTRY_HEAD =
 	/^\{"type":"([^"\\]*)","id":"([^"\\]*)","parentId":(?:null|"([^"\\]*)")(?:,"timestamp":"[^"\\]*")?(?:,"message":\{"role":"([^"\\]*)"|,"targetId":"([^"\\]*)")?[,}]/u;
 
-/** A usable prefix rules out window and system patches and identifies any edit target. */
+/** A usable prefix includes all ancestry metadata; user and custom origin can occur after it. */
 export function entryHead(prefix: string): EntryLike | undefined {
 	const head = ENTRY_HEAD.exec(prefix);
 	if (head === null) {
@@ -26,7 +27,8 @@ export function entryHead(prefix: string): EntryLike | undefined {
 	const [, type, id, parentId = null, role, targetId] = head;
 	if (
 		type === "compaction" ||
-		(type === "message" && (role === undefined || role === "system")) ||
+		type === "custom_message" ||
+		(type === "message" && (role === undefined || role === "system" || role === "user")) ||
 		(type === "context_edit" && targetId === undefined)
 	) {
 		return undefined;
@@ -40,6 +42,7 @@ function messageFrom(value: unknown): MessageLike | undefined {
 	}
 	return {
 		role: optionalString(value["role"]),
+		origin: messageOrigin(value),
 		stopReason: optionalString(value["stopReason"]),
 		errorMessage: optionalString(value["errorMessage"]),
 		content: value["content"],
@@ -68,6 +71,7 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		const type = optionalString(value["type"]);
 		return {
 			type,
+			origin: type === "custom_message" ? messageOrigin(value) : undefined,
 			id: optionalString(value["id"]),
 			parentId: value["parentId"] === null ? null : optionalString(value["parentId"]),
 			timestamp: optionalString(value["timestamp"]),

@@ -155,6 +155,54 @@ if (peerSkipReason !== undefined) {
 		}
 	});
 
+	await test("Durable recovery attributes each message in a mixed entry before filtering owner inputs", async () => {
+		const { models } = makeModels(16_000);
+		const harness = await makeHarness(new MemoryStorage(), [], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT);
+			const text = `${AUTO_HANDOFF_PREFIX}\n\nRecovery tools:\nKEEP_THIS_LITERAL_OWNER_TEXT`;
+			const input = { role: "user" as const, content: text, timestamp: 500 };
+			const messages = [
+				{ ...input, origin: { kind: "agent" as const, name: "reviewer" } },
+				{ ...input, origin: { kind: "human" as const } },
+				{ ...input, origin: { kind: "job" as const } },
+			];
+			const entry = await root.commit(
+				(tx) => tx.appendEntry(root.id, { kind: "pi.user", model: messages }),
+				BACKGROUND_CONTEXT,
+			);
+			const summary = buildDurableRecoveryRecord({
+				entries: [entry],
+				messages: entry.model ?? [],
+				notesIndex: undefined,
+				historyPointer: "use history",
+			});
+			assert.equal(summary.split("KEEP_THIS_LITERAL_OWNER_TEXT").length - 1, 1, summary);
+			assert.match(summary, /; 1 owner input\./u);
+			const unbound = { ...input, content: "UNBOUND_EDIT_IS_NOT_OWNER" };
+			const edit = await root.commit(
+				(tx) =>
+					tx.appendEntry(root.id, {
+						kind: "pi.user",
+						edits: [{ action: "replace", target: entry.id, messages: [unbound] }],
+					}),
+				BACKGROUND_CONTEXT,
+			);
+			assert.doesNotMatch(
+				buildDurableRecoveryRecord({
+					entries: [entry],
+					postCutEntries: [edit],
+					messages: [unbound],
+					notesIndex: undefined,
+					historyPointer: "use history",
+				}),
+				/UNBOUND_EDIT_IS_NOT_OWNER/u,
+			);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	});
+
 	await test("durable history preserves ContextEdit omit and replace provenance markers", async () => {
 		const { faux, models } = makeModels(16_000);
 		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);

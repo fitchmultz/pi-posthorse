@@ -1,6 +1,7 @@
 import {
 	isRecord,
 	NESTED_QUESTION_TYPE,
+	OWNER_QUESTION_REPLY_TYPE,
 	OWNER_QUESTION_TOOL,
 	presentText,
 	unknownArray,
@@ -9,6 +10,7 @@ import {
 	type ProjectedEntry,
 	type ToolCallLike,
 } from "./core-contracts.ts";
+import { entryOrigin } from "./message-origin.ts";
 import { contentText, toolCalls } from "./message-text.ts";
 
 type Details = Readonly<Record<string, unknown>>;
@@ -190,7 +192,7 @@ function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined 
 	const { details } = entry;
 	if (
 		entry.type !== "custom_message" ||
-		entry.customType !== "fitch-kit-question-reply" ||
+		entry.customType !== OWNER_QUESTION_REPLY_TYPE ||
 		entry.display !== true ||
 		!isRecord(details) ||
 		details["pending"] === true
@@ -198,7 +200,22 @@ function takeReply(entry: EntryLike, pending: Set<string>): Details | undefined 
 		return undefined;
 	}
 	const id = presentText(details["id"]);
-	return id !== undefined && pending.delete(id) ? details : undefined;
+	if (id === undefined) {
+		return undefined;
+	}
+	// Kit emits cancellations itself. They close the request without supplying an answer.
+	if (
+		details["cancelled"] === true ||
+		details["timedOut"] === true ||
+		details["dismissed"] === true
+	) {
+		pending.delete(id);
+		return undefined;
+	}
+	const sender = entryOrigin(entry);
+	return (sender === undefined || sender.kind === "human") && pending.delete(id)
+		? details
+		: undefined;
 }
 function recordCalls(
 	calls: Map<string, ToolCallLike>,

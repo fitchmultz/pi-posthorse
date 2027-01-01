@@ -829,9 +829,19 @@ await test("outstanding child reports track visible receipts, settle on exact ma
 			customType: "agent-results-handled",
 			data: { owner: "main", ids: ["run-late"], continued: true },
 		},
-		childReport("run-id", { entryId: "notice", status: "interrupted", topLevelStatus: true }),
+		{
+			...childReport("run-id", {
+				entryId: "notice",
+				status: "interrupted",
+				topLevelStatus: true,
+			}),
+			origin: { kind: "extension", name: "subagents" },
+		},
 	];
-	const late = childReport("run-late");
+	const late = {
+		...childReport("run-late"),
+		origin: { kind: "agent" as const, name: "reviewer" },
+	};
 	const kept = recover(tailEntries, {
 		sessionId: "main",
 		registered: false,

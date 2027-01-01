@@ -91,7 +91,8 @@ if (peerSkipReason !== undefined) {
 	await test("Omitting a turn removes its input and orphaned tool results from companion recovery", async (t) => {
 		const { root, request } = await fixture(t);
 		const fallback = summary("Native fallback", 2_000);
-		const retained = user("kept-tail", 1_500);
+		const retained = { ...user("kept-tail", 1_500), origin: { kind: "human" as const } };
+		const sameText = { ...retained, origin: { kind: "agent" as const, name: "reviewer" } };
 		await root.commit(async (tx) => {
 			const secret = await tx.appendEntry(root.id, {
 				kind: "pi.user",
@@ -162,10 +163,12 @@ if (peerSkipReason !== undefined) {
 		const result = await request([
 			{ role: "system", content: "", timestamp: 2_000 },
 			fallback,
+			sameText,
 			retained,
 		]);
 		assert.ok(result);
-		const recovery = JSON.stringify(result.messages[3]?.content);
+		assert.deepEqual(result.messages[3], retained);
+		const recovery = JSON.stringify(result.messages[4]?.content);
 		assert.match(recovery, /SURVIVING_OWNER_GOAL/u);
 		assert.doesNotMatch(
 			recovery,
@@ -920,14 +923,14 @@ if (peerSkipReason !== undefined) {
 			}, BACKGROUND_CONTEXT);
 
 			// 1. Omitted-system request with stand-in summary still receives BOTH companion recovery AND pending soft reminder!
+			const standIn = {
+				role: "user" as const,
+				origin: { kind: "pi" as const },
+				content: "Summary of the earlier conversation:\n\nstand-in",
+				timestamp: 500,
+			};
 			const omittedSystemMessages: Message[] = [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: "Summary of the earlier conversation:\n\nstand-in" },
-					],
-					timestamp: 500,
-				},
+				standIn,
 				{
 					role: "user",
 					content: [{ type: "text", text: "IMP121_RETAINED_USER" }],
@@ -935,11 +938,18 @@ if (peerSkipReason !== undefined) {
 				},
 			];
 			let omittedResult: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+			let humanResult: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
 			onLiveHook = async (liveApi) => {
 				if (omittedResult === undefined) {
 					const pinnedApi = { ...liveApi, policy };
 					omittedResult = await beforeRequestHandler(
 						{ messages: omittedSystemMessages },
+						pinnedApi,
+						BACKGROUND_CONTEXT,
+					);
+					const human = { ...standIn, origin: { kind: "human" as const } };
+					humanResult = await beforeRequestHandler(
+						{ messages: [human, ...omittedSystemMessages.slice(1)] },
 						pinnedApi,
 						BACKGROUND_CONTEXT,
 					);
@@ -955,6 +965,10 @@ if (peerSkipReason !== undefined) {
 			const joinedOmitted = JSON.stringify(omittedResult.messages);
 			assert.ok(joinedOmitted.includes("IMP121_COMPACTED_GOAL"), joinedOmitted);
 			assert.ok(joinedOmitted.includes(POSTHORSE_SOFT_REMINDER_TEXT), joinedOmitted);
+			assert.doesNotMatch(
+				JSON.stringify(humanResult?.messages ?? []),
+				/IMP121_COMPACTED_GOAL/u,
+			);
 			const injectedRecovery = omittedResult.messages.find(
 				(msg) =>
 					msg.role === "user" &&

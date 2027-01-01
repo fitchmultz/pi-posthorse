@@ -15,6 +15,7 @@ import {
 	isRecord,
 	stripDurableSummaryEnvelope,
 } from "../core-contracts.ts";
+import { messageOrigin, UNKNOWN_ORIGIN, type MessageOrigin } from "../message-origin.ts";
 import {
 	createDefaultPeerCapabilities,
 	type NegotiatedPosthorseComposition,
@@ -111,14 +112,28 @@ function isSyntheticWrapperText(text: string): boolean {
 	);
 }
 
-function syntheticMessageKey(timestamp: number, text: string): string {
-	return `${String(timestamp)}\0${text}`;
+function messageKey(timestamp: number, text: string, origin: MessageOrigin | undefined): string {
+	return `${JSON.stringify([timestamp, origin?.kind, origin?.name])}\0${text}`;
 }
 
 type MatchedEntry = {
 	readonly entry: EntryRecord;
 	readonly replaced: boolean;
+	readonly origin: MessageOrigin | undefined;
 };
+
+function replacementFallbackOrigin(
+	original: readonly DurableMessage[],
+	replacements: number,
+): MessageOrigin | undefined {
+	if (original.length === 1 && replacements === 1) {
+		return messageOrigin(original[0]);
+	}
+	// An array replacement without per-message metadata cannot inherit one member's authority.
+	return original.some((message) => messageOrigin(message) !== undefined)
+		? UNKNOWN_ORIGIN
+		: undefined;
+}
 
 function collectEditsByTarget(
 	entries: readonly EntryRecord[],
@@ -152,6 +167,9 @@ function enqueueEntryUserMessages(
 	}
 	const replaced = edit?.action === "replace";
 	const contributed = replaced ? edit.messages : (entry.model ?? []);
+	const original = replaced
+		? replacementFallbackOrigin(entry.model ?? [], contributed.length)
+		: undefined;
 	for (const message of contributed) {
 		if (message.role !== "user") {
 			continue;
@@ -160,12 +178,14 @@ function enqueueEntryUserMessages(
 		if (normalized.length === 0) {
 			continue;
 		}
-		const key = syntheticMessageKey(message.timestamp, normalized);
+		const origin = messageOrigin(message);
+		const key = messageKey(message.timestamp, normalized, origin);
+		const match = { entry, replaced, origin: origin ?? original };
 		const list = queues.get(key);
 		if (list === undefined) {
-			queues.set(key, [{ entry, replaced }]);
+			queues.set(key, [match]);
 		} else {
-			list.push({ entry, replaced });
+			list.push(match);
 		}
 	}
 }
@@ -182,28 +202,49 @@ function collectEntryUserQueues(
 	return queues;
 }
 
+type UserInputMessage = Extract<DurableMessage, { role: "user" }>;
+
+function roamOwnerInputText(
+	message: UserInputMessage,
+	rawText: string,
+	{ entry, replaced }: MatchedEntry,
+	typedHuman: boolean,
+	roam: RoamInputHelpers,
+): string | undefined {
+	const author = roam.drawnInput(entry)?.author ?? roam.inputAuthor(entry);
+	if (!typedHuman && author?.kind !== "person") {
+		return undefined;
+	}
+	return replaced || author === undefined || typeof message.content === "string"
+		? rawText
+		: messageText(roam.saidParts(message.content, entry)).trim();
+}
+
 function resolveOwnerInputText(
-	message: DurableMessage,
+	message: UserInputMessage,
 	rawText: string,
 	matched: MatchedEntry | undefined,
+	origin: MessageOrigin | undefined,
 	roam: RoamInputHelpers | undefined,
 	roamMode: boolean,
 ): string | undefined {
-	if (matched === undefined) {
-		return roamMode ? undefined : rawText;
-	}
-	const { entry, replaced } = matched;
-	if (roam === undefined) {
-		return !roamMode && entry.kind === "pi.user" ? rawText : undefined;
-	}
-	const author = roam.drawnInput(entry)?.author ?? roam.inputAuthor(entry);
-	if (author?.kind !== "person" || message.role !== "user") {
+	const sender = matched?.origin ?? origin;
+	if (sender === undefined ? isSyntheticWrapperText(rawText) : sender.kind !== "human") {
 		return undefined;
 	}
-	// Context edits replace the original envelope, but not its author's identity.
-	return replaced || typeof message.content === "string"
-		? rawText
-		: messageText(roam.saidParts(message.content, entry)).trim();
+	if (matched === undefined) {
+		return sender !== undefined || !roamMode ? rawText : undefined;
+	}
+	const { entry } = matched;
+	if (entry.kind === "pi.compaction" || entry.kind === "pi.reset") {
+		return undefined;
+	}
+	if (roam === undefined) {
+		return sender !== undefined || (!roamMode && entry.kind === "pi.user")
+			? rawText
+			: undefined;
+	}
+	return roamOwnerInputText(message, rawText, matched, sender !== undefined, roam);
 }
 
 function clipInputPreview(text: string): string {
@@ -241,16 +282,14 @@ function extractOwnerInputs(
 		if (rawText.length === 0) {
 			continue;
 		}
-		if (isSyntheticWrapperText(rawText)) {
-			continue;
-		}
-		const key = syntheticMessageKey(message.timestamp, rawText);
+		const origin = messageOrigin(message);
+		const key = messageKey(message.timestamp, rawText, origin);
 		const queue = entryQueues.get(key);
 		const matched = queue?.shift();
 		if (queue !== undefined && queue.length === 0) {
 			entryQueues.delete(key);
 		}
-		const ownerText = resolveOwnerInputText(message, rawText, matched, roam, roamMode);
+		const ownerText = resolveOwnerInputText(message, rawText, matched, origin, roam, roamMode);
 		if (ownerText === undefined || ownerText.length === 0) {
 			continue;
 		}

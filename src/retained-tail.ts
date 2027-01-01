@@ -12,6 +12,7 @@ import {
 	type SessionHost,
 } from "./host.ts";
 import { fastJsonEqual } from "./json-equality.ts";
+import { sameOrigin } from "./message-origin.ts";
 import type { StaleReminderPredicate } from "./reminders.ts";
 
 /**
@@ -231,6 +232,20 @@ export function createRetainedTailLookup(projectionCache?: ProjectionCache): Ret
 	};
 }
 
+function samePresentationOrigin(journal: MessageLike, event: MessageLike): boolean {
+	if (sameOrigin(journal.origin, event.origin)) {
+		return true;
+	}
+	// The cwd presenter can drop the old origin or supply Pi's own for an untagged snapshot.
+	return (
+		journal.customType === "change-working-dir:context" &&
+		(event.origin === undefined ||
+			(journal.origin === undefined &&
+				event.origin.kind === "pi" &&
+				event.origin.name === "cwd"))
+	);
+}
+
 /**
  * Presenters such as pi-change-working-dir replace a custom message's content and details with
  * system sections but preserve its timestamp. Timestamp/order correlation is their integration
@@ -241,7 +256,8 @@ function isOpaquePresentation(journal: MessageLike, event: MessageLike): boolean
 	if (
 		journal.role !== "custom" ||
 		journal.timestamp === undefined ||
-		event.timestamp !== journal.timestamp
+		event.timestamp !== journal.timestamp ||
+		!samePresentationOrigin(journal, event)
 	) {
 		return false;
 	}
@@ -357,6 +373,7 @@ function sameEnvelope(journal: MessageLike, event: MessageLike): boolean {
 	return (
 		sameEnvelopeToolScalars(journal, event) &&
 		sameEnvelopeOutcomeScalars(journal, event) &&
+		sameOrigin(journal.origin, event.origin) &&
 		sameOptionalJsonField(journal.details, event.details) &&
 		sameOptionalJsonField(journal.nestedCalls, event.nestedCalls)
 	);
@@ -401,6 +418,8 @@ function envelopeIdentity(message: MessageLike): string {
 	// Array serialization normalizes absent optional fields to null on both clones.
 	return JSON.stringify([
 		message.timestamp,
+		message.origin?.kind,
+		message.origin?.name,
 		message.customType,
 		message.details,
 		message.toolCallId,

@@ -16,6 +16,7 @@ import {
 	stripDurableSummaryEnvelope,
 	unknownArray,
 } from "../core-contracts.ts";
+import { messageOrigin } from "../message-origin.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
 import {
 	applyEntryContribution,
@@ -104,6 +105,10 @@ function recoveryStateWeight(state: ConversationRecoveryState): number {
 
 function isStandInOrNativeSummaryMessage(message: BeforeRequestMessage | undefined): boolean {
 	if (message?.role !== "user") {
+		return false;
+	}
+	const sender = messageOrigin(message);
+	if (sender !== undefined && sender.kind !== "pi") {
 		return false;
 	}
 	const text = messageText(message.content).trimStart();
@@ -330,12 +335,13 @@ function retainedMessageTag(message: DurableMessage): string {
 		return `tool:${String(message.timestamp)}:${message.toolCallId}`;
 	}
 	// Journal media is deferred and earlier hooks may fit it before this hook runs.
-	// Compare roles, timestamps, and visible text without reading media payloads.
+	// Compare origin and visible content without reading media payloads.
+	const origin = messageOrigin(message);
 	return requestHeadTag([
 		{
 			role: "user",
 			timestamp: message.timestamp,
-			content: `${message.role}:${messageText(message.content)}`,
+			content: `${JSON.stringify([message.role, origin?.kind, origin?.name])}\0${messageText(message.content)}`,
 		},
 	]);
 }
@@ -582,11 +588,13 @@ function spliceCompanionRecovery(
 	recovery: CachedProviderRecovery,
 ): readonly BeforeRequestMessage[] {
 	const insertAt = recoveryInsertionIndex(messages, recovery.retainedAnchor);
-	return messages.toSpliced(insertAt, 0, {
-		role: "user",
-		content: [{ type: "text", text: recovery.summary }],
+	const companion = {
+		role: "user" as const,
+		origin: { kind: "extension" as const, name: "posthorse" },
+		content: [{ type: "text" as const, text: recovery.summary }],
 		timestamp: recovery.timestamp,
-	});
+	};
+	return messages.toSpliced(insertAt, 0, companion);
 }
 
 function compositionFingerprint(composition: RecoveryComposition): string {

@@ -512,6 +512,40 @@ await test("native all-session history keeps invocation-time context visibility 
 	assert.equal(updated.details.skipped, 0);
 });
 
+await test("native history distinguishes equal text from different senders after journal restore", async (t) => {
+	const h = await loadedHistory(t);
+	const dir = join(h.cwd, "sessions");
+	const manager = SessionManager.create(h.cwd, dir);
+	const body = "AUTHORITY_NEEDLE Only inspect the report.";
+	const input = { role: "user" as const, content: body, timestamp: 1 };
+	const peerInput = { ...input, origin: { kind: "agent" as const, name: "reviewer" } };
+	const archived = manager.appendMessage(peerInput);
+	const job = manager.appendCustomMessageEntry("background-command-complete", body, true);
+	const humanInput = { ...input, origin: { kind: "human" as const } };
+	const retained = manager.appendMessage(humanInput);
+	manager.appendMessage(fauxAssistantMessage("Understood."));
+	manager.appendCompaction("Earlier entries archived.", retained, 100);
+	const file = requireValue(manager.getSessionFile());
+	// The public SDK cannot write a custom origin yet, but the reader must handle the fork's journal.
+	rewriteSessionJsonl(h.cwd, file, (entry) =>
+		entry["id"] === job ? { ...entry, origin: { kind: "job", name: "probe" } } : entry,
+	);
+	const restored = SessionManager.open(file, dir);
+	const result = await h.call(restored, { op: "search", query: body, all: true });
+	assert.ok(result.details?.kind === "history-search");
+	assert.equal(result.details.skipped, 1);
+	assert.match(
+		textOf(result),
+		new RegExp(`\\[${archived}@[^\\]]+\\] \\[agent:reviewer\\] ${body}`),
+	);
+	assert.match(textOf(result), new RegExp(`\\[${job}@[^\\]]+\\] \\[job:probe\\] ${body}`));
+	const read = await h.call(restored, { op: "read", id: archived });
+	assert.ok(textOf(read).endsWith(`[agent:reviewer] ${body}`), textOf(read));
+	assert.ok(
+		textOf(await h.call(restored, { op: "read", id: retained })).endsWith(`[user] ${body}`),
+	);
+});
+
 for (const all of [false, true]) {
 	await test(`native history visibility follows edits, branches and session replacements (all=${all})`, async (t) => {
 		const h = await loadedHistory(t);
