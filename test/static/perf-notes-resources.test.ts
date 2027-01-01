@@ -18,9 +18,16 @@ import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createPosthorse } from "../../index.ts";
+import { StatCache } from "../../src/bounded-cache.ts";
 import { createNotesRootResolver } from "../../src/note-store.ts";
 import { createReferenceResolver, scanSourceEntries } from "../../src/note-provenance.ts";
-import { NOTES_BINDING, NOTES_TOUCH, forkScope, resolveNoteScopes } from "../../src/note-scopes.ts";
+import {
+	NOTES_BINDING,
+	NOTES_TOUCH,
+	forkScope,
+	resolveNoteScopes,
+	type ForkBinding,
+} from "../../src/note-scopes.ts";
 import { executeFixtureTool, loadFixture, record, requireValue } from "../harness.ts";
 
 await test("only tracking reuses a resolved notes root for repeated calls on the same cwd", (t) => {
@@ -398,6 +405,96 @@ await test("createReferenceResolver retries lazy entry loading after a transient
 		path: "grand.md",
 	});
 	assert.equal(calls, 2);
+});
+
+await test("createReferenceResolver indexes manifest ownership once and enriches in place for journal checks", async () => {
+	using temp = mkdtempDisposableSync(join(tmpdir(), "posthorse-resolver-index-"));
+	const root = join(realpathSync(temp.path), ".pi", "notes");
+	const owner = { id: "m1", timestamp: "2026-12-01T00:00:00.000Z" };
+	const grandScope = { root, scope: "" };
+	const middleScope = { root, scope: forkScope(owner) };
+	const middleDir = join(root, middleScope.scope);
+	mkdirSync(middleDir, { recursive: true });
+	writeFileSync(join(root, "grand-live.md"), "live grandparent note");
+	writeFileSync(join(root, "grand-tombstoned.md"), "tombstoned grandparent note");
+
+	const seedCount = 50;
+	const rawSeeds = Array.from({ length: seedCount }, (_, index) => ({
+		path: `notes/item-${index}.md`,
+		source: { root, scope: "", path: `notes/item-${index}.md` },
+		lineage: { root, scope: "", path: `notes/item-${index}.md` },
+		digest: "a".repeat(64),
+		identity: { size: 1, mtimeMs: 1, ctimeMs: 1, ino: 1, dev: 1 },
+		anchors: ["a1"],
+	}));
+	let seedReads = 0;
+	const trackedSeeds = new Proxy(rawSeeds, {
+		get(target, prop, receiver): unknown {
+			if (typeof prop === "string" && /^\d+$/u.test(prop)) {
+				seedReads += 1;
+			}
+			return Reflect.get(target, prop, receiver);
+		},
+	});
+	const manifest: ForkBinding = {
+		version: 1,
+		kind: "fork",
+		owner,
+		root,
+		scope: middleScope.scope,
+		source: grandScope,
+		seeds: trackedSeeds,
+		absent: [],
+	};
+	const manifestPath = join(dirname(middleDir), "manifest.json");
+	writeFileSync(manifestPath, JSON.stringify({ ...manifest, seeds: rawSeeds }));
+	const manifests = new StatCache<ForkBinding>(8);
+	manifests.set(middleDir, statSync(manifestPath), manifest);
+
+	let journalLoads = 0;
+	const resolver = createReferenceResolver([], {
+		manifests,
+		loadEntries: () => {
+			journalLoads += 1;
+			return Promise.resolve([
+				{
+					type: "custom",
+					customType: NOTES_TOUCH,
+					data: {
+						version: 1,
+						owner,
+						scope: middleScope,
+						rootToolCallId: "t1",
+						toolCallId: "t1",
+						files: [{ ...middleScope, path: "grand-tombstoned.md", kind: "write" }],
+					},
+				},
+			]);
+		},
+	});
+
+	for (let index = 0; index < 20; index += 1) {
+		assert.equal(await resolver.resolve(middleScope, `notes/item-${index}.md`), undefined);
+	}
+	assert.equal(journalLoads, 0, "manifest-owned misses must not load journal entries");
+	assert.equal(seedReads, seedCount, "manifest seeds must be indexed once across all misses");
+
+	assert.deepEqual(await resolver.resolve(middleScope, "grand-live.md"), {
+		root,
+		scope: "",
+		path: "grand-live.md",
+	});
+	assert.equal(await resolver.resolve(middleScope, "grand-tombstoned.md"), undefined);
+	assert.equal(
+		journalLoads,
+		1,
+		"journal entries load once when a miss reaches the parent source",
+	);
+	assert.equal(
+		seedReads,
+		seedCount,
+		"journal enrichment must reuse the manifest ownership set without re-scanning seeds",
+	);
 });
 
 await test("fork lookups skip recurring parent journal scans as the parent appends while preserving grandchild tombstones", async (t) => {

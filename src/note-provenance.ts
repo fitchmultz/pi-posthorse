@@ -13,6 +13,7 @@ import {
 	NOTES_BINDING,
 	NOTES_TOUCH,
 	NoteAliasEscape,
+	addOwnedTouchPaths,
 	addressIn,
 	addressOfResolved,
 	bindingsOf,
@@ -259,21 +260,21 @@ function buildResolverJournalState(
 		bindingsByScope,
 	};
 }
-function manifestOwnsPath(binding: ForkBinding, path: string): boolean {
-	const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
-	const key = noteOwnershipKey(path, caseInsensitive);
-	return (
-		binding.absent.some((item) => noteOwnershipKey(item, caseInsensitive) === key) ||
-		binding.seeds.some((seed) => noteOwnershipKey(seed.path, caseInsensitive) === key)
-	);
-}
-function absentInProjectSource(
-	source: NoteScope,
+type OwnedIndex = {
+	readonly paths: Set<string>;
+	readonly keyOf: (path: string) => string;
+	journalEnriched: boolean;
+};
+function stopsBeforeJournal(
+	source: NoteScope | null,
 	path: string,
 	includeDirectories: boolean,
 	visited: ReadonlySet<string>,
 	paths: Map<string, string>,
 ): boolean {
+	if (source === null) {
+		return true;
+	}
 	if (source.scope !== "" || visited.has(pathComparisonKey(scopeDirectory(source)))) {
 		return false;
 	}
@@ -282,19 +283,6 @@ function absentInProjectSource(
 	} catch {
 		return false;
 	}
-}
-function manifestStopsWalk(
-	manifest: ForkBinding,
-	path: string,
-	includeDirectories: boolean,
-	visited: ReadonlySet<string>,
-	paths: Map<string, string>,
-): boolean {
-	return (
-		manifest.source === null ||
-		manifestOwnsPath(manifest, path) ||
-		absentInProjectSource(manifest.source, path, includeDirectories, visited, paths)
-	);
 }
 export function createReferenceResolver(
 	entries: readonly EntryLike[],
@@ -328,10 +316,7 @@ export function createReferenceResolver(
 		return journalState;
 	};
 	const manifests = new Map<string, Promise<ForkBinding | undefined>>();
-	const owned = new Map<
-		NoteBinding,
-		{ readonly paths: ReadonlySet<string>; readonly keyOf: (path: string) => string }
-	>();
+	const owned = new Map<NoteBinding, OwnedIndex>();
 	const paths = new Map<string, string>();
 	const manifestOf = (directory: string): Promise<ForkBinding | undefined> => {
 		let pending = manifests.get(directory);
@@ -341,21 +326,25 @@ export function createReferenceResolver(
 		}
 		return pending;
 	};
-	const ownedOf = (binding: NoteBinding, state: ResolverJournalState) => {
+	const ownedOf = (binding: NoteBinding, state?: ResolverJournalState): OwnedIndex => {
 		let item = owned.get(binding);
 		if (item === undefined) {
 			const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
 			item = {
 				paths: ownedPaths(
 					binding,
-					state.entries,
+					state?.entries ?? [],
 					process.platform,
 					caseInsensitive,
-					state.records,
+					state?.records ?? [],
 				),
 				keyOf: (path: string) => noteOwnershipKey(path, caseInsensitive),
+				journalEnriched: state !== undefined,
 			};
 			owned.set(binding, item);
+		} else if (state !== undefined && !item.journalEnriched) {
+			addOwnedTouchPaths(binding, state.records, item.paths, item.keyOf);
+			item.journalEnriched = true;
 		}
 		return item;
 	};
@@ -387,11 +376,16 @@ export function createReferenceResolver(
 			}
 			// A manifest includes later adoptions; the journal includes later writes and deletions.
 			const manifest = await manifestOf(directory);
-			if (
-				manifest !== undefined &&
-				manifestStopsWalk(manifest, path, includeDirectories, visited, paths)
-			) {
-				return;
+			let pathKey: string | undefined;
+			if (manifest !== undefined) {
+				const index = ownedOf(manifest);
+				pathKey = index.keyOf(path);
+				if (
+					index.paths.has(pathKey) ||
+					stopsBeforeJournal(manifest.source, path, includeDirectories, visited, paths)
+				) {
+					return;
+				}
 			}
 			const state = await loadJournalState();
 			const binding: NoteBinding | undefined =
@@ -400,7 +394,7 @@ export function createReferenceResolver(
 				return;
 			}
 			const ownedBinding = ownedOf(binding, state);
-			if (ownedBinding.paths.has(ownedBinding.keyOf(path))) {
+			if (ownedBinding.paths.has(pathKey ?? ownedBinding.keyOf(path))) {
 				return;
 			}
 			source = binding.source;
