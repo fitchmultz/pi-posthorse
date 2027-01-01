@@ -4,6 +4,7 @@ import type {
 	EntryRecord,
 	ToolExecutionApi,
 	ToolExecutionResult,
+	Tx,
 } from "@earendil-works/pi-durable";
 import {
 	HISTORY_SEARCH_DEFAULT_LIMIT,
@@ -17,7 +18,9 @@ import {
 	safeJsonStringify,
 	unknownArray,
 } from "../core-contracts.ts";
+import { messageOrigin, originLabel } from "../message-origin.ts";
 import { codePointBoundary, lowerCaseIndexOf, pageEnd } from "../text-boundaries.ts";
+import { projectedEditOrigin, replacementSource } from "./edit-origin.ts";
 import { storedProviderSummary } from "./host.ts";
 import {
 	ToolValidationError,
@@ -200,10 +203,19 @@ function systemText(
 	return lines;
 }
 
-function messageText(message: DurableMessage, historyToolName: string): string[] {
+function messageText(
+	message: DurableMessage,
+	historyToolName: string,
+	edited?: ReturnType<typeof replacementSource>,
+): string[] {
 	switch (message.role) {
-		case "user":
-			return contentParts(message.content, historyToolName);
+		case "user": {
+			const rawOrigin = messageOrigin(message);
+			const origin =
+				edited === undefined ? rawOrigin : projectedEditOrigin(edited, rawOrigin);
+			const parts = contentParts(message.content, historyToolName);
+			return origin === undefined ? parts : [`[${originLabel(origin)}]`, ...parts];
+		}
 		case "toolResult":
 			return toolResultText(message, historyToolName);
 		case "assistant":
@@ -213,7 +225,45 @@ function messageText(message: DurableMessage, historyToolName: string): string[]
 	}
 }
 
-function extractSearchableEntryText(entry: EntryRecord, historyToolName: string): string {
+type EditSource = ReturnType<typeof replacementSource>;
+type EditTargets = (target: EntryId, replacements: number) => Promise<EditSource>;
+
+function targetSources(entry: EntryRecord | undefined): readonly [EditSource, EditSource] {
+	const messages = entry?.model ?? [];
+	const multiple = replacementSource(messages, 0);
+	return [messages.length === 1 ? replacementSource(messages, 1) : multiple, multiple];
+}
+
+function historyEditTargets(tx: Tx, conversationId: ToolExecutionApi["conversationId"]) {
+	// Cache only sender facts, including negative lookups, for the lifetime of this transaction.
+	const offPage = new Map<EntryId, ReturnType<typeof targetSources>>();
+	return (entries: readonly EntryRecord[]): EditTargets => {
+		const onPage = new Map(entries.map((entry) => [entry.id, entry]));
+		return async (target, replacements) => {
+			const index = replacements === 1 ? 0 : 1;
+			const visible = onPage.get(target);
+			if (visible !== undefined) {
+				return replacementSource(visible.model ?? [], replacements);
+			}
+			let sources = offPage.get(target);
+			if (sources === undefined) {
+				const { items } = await tx.scanEntries(
+					{ conversationId, minEntryId: target, maxEntryId: target },
+					1,
+				);
+				sources = targetSources(items[0]);
+				offPage.set(target, sources);
+			}
+			return sources[index];
+		};
+	};
+}
+
+async function extractSearchableEntryText(
+	entry: EntryRecord,
+	historyToolName: string,
+	targets: EditTargets,
+): Promise<string> {
 	const lines: string[] = [];
 	const summary = storedProviderSummary(entry);
 	if (summary !== undefined) {
@@ -235,8 +285,11 @@ function extractSearchableEntryText(entry: EntryRecord, historyToolName: string)
 			continue;
 		}
 		lines.push(`[edit replace #${edit.target}]`);
+		const edited = edit.messages.some((message) => message.role === "user")
+			? await targets(edit.target, edit.messages.length)
+			: undefined;
 		for (const message of edit.messages) {
-			lines.push(...messageText(message, historyToolName));
+			lines.push(...messageText(message, historyToolName, edited));
 		}
 	}
 	return lines.join("\n");
@@ -256,6 +309,7 @@ async function handleSearch(
 	const matches: string[] = [];
 	let skipped = 0;
 	const hasMore = await api.commit(async (tx) => {
+		const editTargets = historyEditTargets(tx, api.conversationId);
 		let cursor: Cursor | undefined;
 		for (;;) {
 			const page = await tx.scanEntries(
@@ -263,8 +317,9 @@ async function handleSearch(
 				SCAN_PAGE_SIZE,
 				cursor,
 			);
+			const targets = editTargets(page.items);
 			for (const entry of page.items) {
-				const text = extractSearchableEntryText(entry, historyToolName);
+				const text = await extractSearchableEntryText(entry, historyToolName, targets);
 				const matchIndex = lowerCaseIndexOf(text, needle);
 				if (matchIndex < 0) {
 					continue;
@@ -312,28 +367,37 @@ async function handleRead(
 	if (numericId === undefined) {
 		throw new ToolValidationError('"read" requires a positive entry "id" (for example: "42").');
 	}
-	const page = await api.commit(
-		(tx) =>
-			tx.scanEntries(
-				{
-					conversationId: api.conversationId,
-					minEntryId: numericId,
-					maxEntryId: numericId,
-				},
-				1,
-			),
-		context,
-	);
-	const entry = page.items[0];
-	if (entry === undefined) {
+	const result = await api.commit(async (tx) => {
+		const {
+			items: [entry],
+		} = await tx.scanEntries(
+			{
+				conversationId: api.conversationId,
+				minEntryId: numericId,
+				maxEntryId: numericId,
+			},
+			1,
+		);
+		return entry === undefined
+			? undefined
+			: {
+					label: entryLabel(entry),
+					text: await extractSearchableEntryText(
+						entry,
+						historyToolName,
+						historyEditTargets(tx, api.conversationId)([]),
+					),
+				};
+	}, context);
+	if (result === undefined) {
 		return textResult(`History entry not found: ${numericId}`, true);
 	}
-	const text = extractSearchableEntryText(entry, historyToolName);
-	const header = `Entry #${entry.id} [${entryLabel(entry)}]\n`;
+	const { text } = result;
+	const header = `Entry #${numericId} [${result.label}]\n`;
 	const offset = codePointBoundary(text, args.offset);
 	if (offset > 0 && offset >= text.length) {
 		return textResult(
-			`Offset ${formatCount(args.offset)} is past the end of entry #${entry.id} (${formatCount(text.length)} chars). Restart with offset 0.`,
+			`Offset ${formatCount(args.offset)} is past the end of entry #${numericId} (${formatCount(text.length)} chars). Restart with offset 0.`,
 		);
 	}
 	const end = pageEnd(text, offset, offset + args.limit);

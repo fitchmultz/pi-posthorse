@@ -69,12 +69,16 @@ if (peerSkipReason !== undefined) {
 		});
 		return {
 			root,
-			async request(this: void, messages: Message[]) {
+			async request(this: void, messages?: Message[]) {
 				let result: Awaited<ReturnType<typeof beforeRequest>>;
 				let called = false;
-				probe = async (_request, api, context) => {
+				probe = async (request, api, context) => {
 					called = true;
-					result = await beforeRequest({ messages }, api, context);
+					result = await beforeRequest(
+						messages === undefined ? request : { messages },
+						api,
+						context,
+					);
 				};
 				faux.setResponses([fauxAssistantMessage("done")]);
 				const turn = await root.submit(
@@ -91,7 +95,8 @@ if (peerSkipReason !== undefined) {
 	await test("Omitting a turn removes its input and orphaned tool results from companion recovery", async (t) => {
 		const { root, request } = await fixture(t);
 		const fallback = summary("Native fallback", 2_000);
-		const retained = user("kept-tail", 1_500);
+		const retained = { ...user("kept-tail", 1_500), origin: { kind: "human" as const } };
+		const sameText = { ...retained, origin: { kind: "agent" as const, name: "reviewer" } };
 		await root.commit(async (tx) => {
 			const secret = await tx.appendEntry(root.id, {
 				kind: "pi.user",
@@ -162,15 +167,62 @@ if (peerSkipReason !== undefined) {
 		const result = await request([
 			{ role: "system", content: "", timestamp: 2_000 },
 			fallback,
+			sameText,
 			retained,
 		]);
 		assert.ok(result);
-		const recovery = JSON.stringify(result.messages[3]?.content);
+		assert.deepEqual(result.messages[3], retained);
+		const recovery = JSON.stringify(result.messages[4]?.content);
 		assert.match(recovery, /SURVIVING_OWNER_GOAL/u);
 		assert.doesNotMatch(
 			recovery,
 			/OMITTED_OWNER_INPUT|ORPHAN_SECRET_FAILURE|src\/orphan-secret\.ts/u,
 		);
+	});
+
+	await test("Companion recovery follows a retained edit on both Durable projection paths", async (t) => {
+		const { root, request } = await fixture(t);
+		const agent = { kind: "agent" as const, name: "reviewer" };
+		const original = { ...user("original retained request", 1_500), origin: agent };
+		const raw = {
+			...user("edited retained request", 1_600),
+			origin: { kind: "human" as const },
+		};
+		const fallback = summary("Native fallback", 2_000);
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [user("prior owner goal", 1_000)],
+			});
+			const target = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [original],
+			});
+			await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: target.id,
+				model: [fallback],
+				data: { reason: "threshold" },
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				edits: [{ target: target.id, action: "replace", messages: [raw] }],
+			});
+		}, BACKGROUND_CONTEXT);
+		const projected = { ...raw, origin: agent };
+		for (const requestMessages of [
+			undefined,
+			[fallback, projected, user("next request", 3_000)],
+		]) {
+			const result = await request(requestMessages);
+			assert.ok(result);
+			const transcript = result.messages.map((message) => JSON.stringify(message.content));
+			const retainedAt = transcript.findIndex((text) =>
+				text.includes("edited retained request"),
+			);
+			assert.ok(retainedAt !== -1);
+			assert.match(transcript[retainedAt + 1] ?? "", /prior owner goal/u);
+		}
 	});
 
 	await test("Companion recovery follows a retained length stop and honors older compaction edits", async (t) => {
@@ -920,14 +972,14 @@ if (peerSkipReason !== undefined) {
 			}, BACKGROUND_CONTEXT);
 
 			// 1. Omitted-system request with stand-in summary still receives BOTH companion recovery AND pending soft reminder!
+			const standIn = {
+				role: "user" as const,
+				origin: { kind: "pi" as const },
+				content: "Summary of the earlier conversation:\n\nstand-in",
+				timestamp: 500,
+			};
 			const omittedSystemMessages: Message[] = [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: "Summary of the earlier conversation:\n\nstand-in" },
-					],
-					timestamp: 500,
-				},
+				standIn,
 				{
 					role: "user",
 					content: [{ type: "text", text: "IMP121_RETAINED_USER" }],
@@ -935,11 +987,18 @@ if (peerSkipReason !== undefined) {
 				},
 			];
 			let omittedResult: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
+			let humanResult: Awaited<ReturnType<GenerationHooks["beforeRequest"]>> | undefined;
 			onLiveHook = async (liveApi) => {
 				if (omittedResult === undefined) {
 					const pinnedApi = { ...liveApi, policy };
 					omittedResult = await beforeRequestHandler(
 						{ messages: omittedSystemMessages },
+						pinnedApi,
+						BACKGROUND_CONTEXT,
+					);
+					const human = { ...standIn, origin: { kind: "human" as const } };
+					humanResult = await beforeRequestHandler(
+						{ messages: [human, ...omittedSystemMessages.slice(1)] },
 						pinnedApi,
 						BACKGROUND_CONTEXT,
 					);
@@ -955,6 +1014,10 @@ if (peerSkipReason !== undefined) {
 			const joinedOmitted = JSON.stringify(omittedResult.messages);
 			assert.ok(joinedOmitted.includes("IMP121_COMPACTED_GOAL"), joinedOmitted);
 			assert.ok(joinedOmitted.includes(POSTHORSE_SOFT_REMINDER_TEXT), joinedOmitted);
+			assert.doesNotMatch(
+				JSON.stringify(humanResult?.messages ?? []),
+				/IMP121_COMPACTED_GOAL/u,
+			);
 			const injectedRecovery = omittedResult.messages.find(
 				(msg) =>
 					msg.role === "user" &&

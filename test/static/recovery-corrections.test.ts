@@ -229,6 +229,43 @@ await test("only owner decisions cross windows, and neither native nor explicit 
 	}
 });
 
+await test("mixed steering origins keep the real mission and decisions across rollover", () => {
+	const text = "Never publish this report.";
+	const input = (
+		id: string,
+		kind: "agent" | "human" | "job" | "extension" | "parent",
+		content = text,
+	): EntryLike => ({
+		...owner(id, content, "same-time"),
+		message: { role: "user", content, origin: { kind } },
+	});
+	const entries: EntryLike[] = [
+		input("agent", "agent"),
+		{
+			type: "message",
+			id: "delegation",
+			message: { role: "system", sections: { delegation_role: "Parent assignment" } },
+		},
+		input("human-root", "human", "Inspect the report."),
+		input("human", "human"),
+		input("parent", "parent"),
+		input("job", "job"),
+		input("extension", "extension"),
+	];
+	const first = recover(entries, { retained: ["extension"] }).handoff;
+	assert.match(first, /\[owner input [^\n]+entry human\]\nNever publish/u);
+	assert.match(first, /\[parent task [^\n]+entry parent\]/u);
+	assert.match(first, /\[job coordination input [^\n]+entry job\]/u);
+	assert.doesNotMatch(first, /entry extension\]/u);
+	const next = recover([...entries, autoRollover("boundary"), routine, latest]).handoff;
+	assert.match(
+		next,
+		/session root mission \(owner input;[^\n]+entry human-root\]\nInspect the report\./u,
+	);
+	assert.match(next, /entry human\]\nNever publish/u);
+	assert.doesNotMatch(next, /entry (agent|job|extension)\]/u);
+});
+
 await test("root, normal carry, fixed anchors, and retained edits never consume a second slot", () => {
 	const entries: EntryLike[] = [
 		owner("root", "Keep the title."),
@@ -525,6 +562,12 @@ await test("owner question dismissals, cancelled/pending replies, malformed edit
 	const blueReply = customNotice("reply-blue", "fitch-kit-question-reply", "Blue", {
 		details: { id: "req1", answers: [{ answer: "Blue" }] },
 	});
+	const relayed = { ...blueReply, id: "relayed", origin: { kind: "agent" as const } };
+	const verified = { ...blueReply, origin: { kind: "human" as const } };
+	assert.deepEqual(
+		[...runAnswers([askCall, pendingReceipt, relayed, verified])],
+		[["reply-blue", "Owner answer: Blue"]],
+	);
 	const dismissCall = toolCallMessage("dismiss-call", [
 		{ type: "toolCall", id: "d1", name: "ask_question", arguments: { dismissId: "req1" } },
 	]);
@@ -570,6 +613,16 @@ await test("owner question dismissals, cancelled/pending replies, malformed edit
 				customNotice(undefined, "fitch-kit-question-reply", "Cancelled", {
 					details: { id: "req1", cancelled: true },
 				}),
+			],
+		},
+		{
+			closing: [
+				{
+					...customNotice("cancel", "fitch-kit-question-reply", "Cancelled", {
+						details: { id: "req1", cancelled: true },
+					}),
+					origin: { kind: "extension", name: "ask-question" },
+				} satisfies EntryLike,
 			],
 		},
 	]) {

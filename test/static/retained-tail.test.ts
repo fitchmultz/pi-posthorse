@@ -400,6 +400,21 @@ await test("same-content receipts still belong to their own tool calls and outco
 	);
 });
 
+await test("a retained message matches its origin, even when another sender says the same thing", () => {
+	const human = {
+		role: "user",
+		timestamp: 10,
+		content: "Approved.",
+		origin: { kind: "human" as const },
+	};
+	const agent = { ...human, origin: { kind: "agent" as const, name: "reviewer" } };
+	assert.equal(
+		retainedTailEnd([{ role: "compactionSummary" }, agent, { ...human }], 0, [human]),
+		3,
+	);
+	assert.equal(retainedTailEnd([{ role: "compactionSummary" }, agent], 0, [human]), undefined);
+});
+
 await test("retainedTailEnd lands after the certified tail, skips interleaved messages, and rejects uncertified tails", () => {
 	const record = { role: "compactionSummary", summary: "record" };
 	const first = { role: "user", content: [{ type: "text", text: "First." }] };
@@ -474,10 +489,16 @@ await test("an opaque system patch preserves its timestamp and journal order", (
 		content: "<cwd>\n/w\n</cwd>\n\n<change-working-dir>\nnotice\n</change-working-dir>",
 	};
 	assert.equal(retainedTailEnd([record, presented, user], 0, [snapshot, user]), 3);
+	const cwdOrigin = { kind: "pi" as const, name: "cwd" };
+	for (const journal of [snapshot, { ...snapshot, origin: cwdOrigin }]) {
+		const tagged = { ...presented, origin: cwdOrigin };
+		assert.equal(retainedTailEnd([record, tagged, user], 0, [journal, user]), 3);
+	}
 	for (const foreign of [
 		{ ...presented, timestamp: 124 },
 		{ ...presented, content: "unrelated" },
 		{ ...presented, content: "<cwd>\n/other\n</cwd>" },
+		{ ...presented, origin: { kind: "agent" as const, name: "cwd" } },
 	]) {
 		assert.equal(retainedTailEnd([record, foreign], 0, [snapshot]), undefined);
 	}

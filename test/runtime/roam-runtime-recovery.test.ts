@@ -111,7 +111,11 @@ await test("roam recovery extracts owner text from real inputDraft before clippi
 		const s4 = await root.submit(drawnPluginDraft, ctx);
 		await s4.wait(ctx);
 		const s5 = await root.submit(
-			{ type: "input", content: "DURABLE_PI_USER_CONTINUATION_MUST_NOT_BE_OWNER" },
+			{
+				type: "input",
+				content: "DURABLE_PI_USER_CONTINUATION_MUST_NOT_BE_OWNER",
+				entry: { kind: "pi.user" },
+			},
 			ctx,
 		);
 		await s5.wait(ctx);
@@ -246,6 +250,9 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 		const beforeEntries = (
 			await root.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT)
 		).items;
+		const ownerEntry = beforeEntries.find((entry) =>
+			JSON.stringify(entry.model ?? []).includes("OWNER_GOAL_MUST_SURVIVE"),
+		);
 		const pluginTaggedEntry = beforeEntries.find((entry) =>
 			JSON.stringify(entry.model ?? []).includes("PLUGIN_ORIGINAL_TAGGED"),
 		);
@@ -254,6 +261,19 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 		);
 		assert.ok(pluginTaggedEntry !== undefined, "expected first plugin entry");
 		assert.ok(pluginPlainEntry !== undefined, "expected second plugin entry");
+		assert.ok(ownerEntry !== undefined, "expected owner entry");
+		const changedOwner = {
+			role: "user" as const,
+			content: "EDITED_OWNER_GOAL_MUST_SURVIVE",
+			timestamp: 9_000,
+			origin: { kind: "agent" as const, name: "reviewer" },
+		};
+		const changedPlugin = {
+			role: "user" as const,
+			content: "PLUGIN_REPLACEMENT_PLAIN_TEXT",
+			timestamp: 9_002,
+			origin: { kind: "human" as const },
+		};
 
 		// Post-cut ContextEdit replacements placed AFTER the kept tail entry.
 		const editSub = await root.submit(
@@ -262,6 +282,11 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 				entry: {
 					kind: "pi.user",
 					edits: [
+						{
+							target: ownerEntry.id,
+							action: "replace",
+							messages: [changedOwner],
+						},
 						{
 							target: pluginTaggedEntry.id,
 							action: "replace",
@@ -281,15 +306,7 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 						{
 							target: pluginPlainEntry.id,
 							action: "replace",
-							messages: [
-								{
-									role: "user",
-									content: [
-										{ type: "text", text: "PLUGIN_REPLACEMENT_PLAIN_TEXT" },
-									],
-									timestamp: 9002,
-								},
-							],
+							messages: [changedPlugin],
 						},
 					],
 				},
@@ -307,7 +324,7 @@ await test("post-cut ContextEdit replacement of a Roam plugin input never appear
 		assert.ok(compaction !== undefined, "expected compaction entry");
 		const recoveryText = JSON.stringify(compaction.model ?? []);
 		assert.ok(recoveryText.includes(AUTO_HANDOFF_PREFIX), recoveryText);
-		assert.ok(recoveryText.includes("OWNER_GOAL_MUST_SURVIVE"), recoveryText);
+		assert.ok(recoveryText.includes("EDITED_OWNER_GOAL_MUST_SURVIVE"), recoveryText);
 		assert.equal(recoveryText.includes("PLUGIN_REPLACEMENT_WITH_TAG"), false, recoveryText);
 		assert.equal(recoveryText.includes("PLUGIN_REPLACEMENT_PLAIN_TEXT"), false, recoveryText);
 		assert.equal(recoveryText.includes("PLUGIN_ORIGINAL_TAGGED"), false, recoveryText);

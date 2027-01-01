@@ -155,6 +155,271 @@ if (peerSkipReason !== undefined) {
 		}
 	});
 
+	await test("Durable recovery attributes each message in a mixed entry before filtering owner inputs", async () => {
+		const { faux, models } = makeModels(16_000);
+		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT, {
+				agent: { model: { provider: "faux", modelId: "faux-1" } },
+			});
+			const text = `${AUTO_HANDOFF_PREFIX}\n\nRecovery tools:\nKEEP_THIS_LITERAL_OWNER_TEXT`;
+			const input = { role: "user" as const, content: text, timestamp: 500 };
+			const messages = [
+				{ ...input, origin: { kind: "agent" as const, name: "reviewer" } },
+				{ ...input, origin: { kind: "human" as const } },
+				{ ...input, origin: { kind: "job" as const } },
+			];
+			const entry = await root.commit(
+				(tx) => tx.appendEntry(root.id, { kind: "pi.user", model: messages }),
+				BACKGROUND_CONTEXT,
+			);
+			const summary = buildDurableRecoveryRecord({
+				entries: [entry],
+				messages: entry.model ?? [],
+				notesIndex: undefined,
+				historyPointer: "use history",
+			});
+			assert.equal(summary.split("KEEP_THIS_LITERAL_OWNER_TEXT").length - 1, 1, summary);
+			assert.match(summary, /; 1 owner input\./u);
+			const unbound = {
+				...input,
+				origin: { kind: "human" as const },
+				content: "UNBOUND_EDIT_IS_NOT_OWNER",
+			};
+			const edit = await root.commit(
+				(tx) =>
+					tx.appendEntry(root.id, {
+						kind: "pi.user",
+						edits: [{ action: "replace", target: entry.id, messages: [unbound] }],
+					}),
+				BACKGROUND_CONTEXT,
+			);
+			const read = fauxToolCall("history", { op: "read", id: String(entry.id) });
+			faux.setResponses([
+				fauxAssistantMessage([read], { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked sender boundaries"),
+			]);
+			await (
+				await root.submit({ type: "input", content: "Read history" }, BACKGROUND_CONTEXT)
+			).wait(BACKGROUND_CONTEXT);
+			assert.ok(
+				toolResultText(await allEntries(root), "history", read.id).endsWith(
+					`[agent:reviewer]\n${text}\n[human]\n${text}\n[job]\n${text}`,
+				),
+			);
+			const unboundRecovery = buildDurableRecoveryRecord({
+				entries: [entry],
+				postCutEntries: [edit],
+				messages: (await root.context(BACKGROUND_CONTEXT)).messages.filter(
+					(message) => message.role === "user" && message.content === unbound.content,
+				),
+				notesIndex: undefined,
+				historyPointer: "use history",
+			});
+			assert.doesNotMatch(unboundRecovery, /UNBOUND_EDIT_IS_NOT_OWNER/u);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	});
+
+	await test("Durable recovery keeps the original sender when actual ContextEdit replacements disagree", async () => {
+		const { faux, models } = makeModels(16_000);
+		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT, {
+				agent: { model: { provider: "faux", modelId: "faux-1" } },
+			});
+			const agent = { kind: "agent" as const, name: "reviewer" };
+			const human = { kind: "human" as const };
+			const inputs = [
+				{ role: "user" as const, timestamp: 10, content: "old assignment", origin: agent },
+				{ role: "user" as const, timestamp: 11, content: "old correction", origin: human },
+			];
+			const replacements = [
+				{
+					role: "user" as const,
+					timestamp: 20,
+					content: "edited assignment",
+					origin: human,
+				},
+				{
+					role: "user" as const,
+					timestamp: 21,
+					content: "edited correction",
+					origin: agent,
+				},
+			];
+			const { targets, edit } = await root.commit(async (tx) => {
+				const originals = [];
+				for (const input of inputs) {
+					originals.push(
+						await tx.appendEntry(root.id, { kind: "pi.user", model: [input] }),
+					);
+				}
+				const changes = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					edits: originals.map((target, index) => ({
+						action: "replace" as const,
+						target: target.id,
+						messages: replacements.slice(index, index + 1),
+					})),
+				});
+				return { targets: originals, edit: changes };
+			}, BACKGROUND_CONTEXT);
+			const { messages } = await root.context(BACKGROUND_CONTEXT);
+			assert.deepEqual(
+				messages.filter((message) => message.role === "user").map(({ content }) => content),
+				["edited assignment", "edited correction"],
+			);
+			const summary = buildDurableRecoveryRecord({
+				entries: targets,
+				postCutEntries: [edit],
+				messages,
+				notesIndex: undefined,
+				historyPointer: "use history",
+			});
+			assert.match(summary, /edited correction/u);
+			assert.doesNotMatch(summary, /edited assignment|old correction|old assignment/u);
+			const read = fauxToolCall("history", { op: "read", id: String(edit.id) });
+			const search = fauxToolCall("history", {
+				op: "search",
+				query: "[human]\nedited correction",
+			});
+			faux.setResponses([
+				fauxAssistantMessage([read, search], { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked edited history"),
+			]);
+			const turn = await root.submit(
+				{ type: "input", content: "Read edits" },
+				BACKGROUND_CONTEXT,
+			);
+			await turn.wait(BACKGROUND_CONTEXT);
+			const entries = await allEntries(root);
+			const history = toolResultText(entries, "history", read.id);
+			assert.ok(history.includes("[agent:reviewer]\nedited assignment"), history);
+			assert.ok(history.includes("[human]\nedited correction"), history);
+			assert.match(
+				toolResultText(entries, "history", search.id),
+				new RegExp(`#${edit.id}\\b`, "u"),
+			);
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	});
+
+	await test("Durable history reuses on-page origins and reads each off-page target once", async (t) => {
+		const { faux, models } = makeModels(16_000);
+		const storage = new MemoryStorage();
+		const harness = await makeHarness(storage, [makeExtension()], models);
+		try {
+			const root = await harness.root(BACKGROUND_CONTEXT, {
+				agent: { model: { provider: "faux", modelId: "faux-1" } },
+			});
+			const human = { kind: "human" as const };
+			const agent = { kind: "agent" as const, name: "reviewer" };
+			const input = (content: string, origin: typeof human | typeof agent) => ({
+				role: "user" as const,
+				timestamp: 10,
+				content,
+				origin,
+			});
+			const entries = await root.commit(async (tx) => {
+				const distant = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [input("Earlier input", human)],
+				});
+				// A full history page separates the first target from the edits referencing it.
+				for (let index = 0; index < 200; index++) {
+					await tx.appendEntry(root.id, { kind: "fixture.log" });
+				}
+				const nearby = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [input("Earlier input", agent)],
+				});
+				const mixed = await tx.appendEntry(root.id, {
+					kind: "pi.user",
+					model: [input("Earlier input", human), input("Earlier input", agent)],
+				});
+				for (const revision of ["first", "second"]) {
+					await tx.appendEntry(root.id, {
+						kind: "pi.user",
+						edits: [
+							{
+								action: "replace",
+								target: distant.id,
+								messages: [input(`${revision} owner edit`, agent)],
+							},
+							{
+								action: "replace",
+								target: nearby.id,
+								messages: [input(`${revision} agent edit`, human)],
+							},
+							{
+								action: "replace",
+								target: mixed.id,
+								messages: [input(`${revision} mixed edit`, human)],
+							},
+						],
+					});
+				}
+				return { distant, nearby, mixed };
+			}, BACKGROUND_CONTEXT);
+			const scans = t.mock.method(storage, "scanEntries");
+			const absent = fauxToolCall("history", {
+				op: "search",
+				query: "needle-not-in-history",
+			});
+			faux.setResponses([
+				fauxAssistantMessage([absent], { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked all history"),
+			]);
+			await (
+				await root.submit(
+					{ type: "input", content: "Search the full history" },
+					BACKGROUND_CONTEXT,
+				)
+			).wait(BACKGROUND_CONTEXT);
+			assert.match(
+				toolResultText(await allEntries(root), "history", absent.id),
+				/No history entries match/u,
+			);
+			const targets = new Set([entries.distant.id, entries.nearby.id, entries.mixed.id]);
+			assert.deepEqual(
+				scans.mock.calls.flatMap(({ arguments: [{ minEntryId, maxEntryId }] }) =>
+					minEntryId !== undefined && minEntryId === maxEntryId && targets.has(minEntryId)
+						? [minEntryId]
+						: [],
+				),
+				[entries.distant.id],
+			);
+
+			const queries = [
+				["second owner edit", "[human]"],
+				["second agent edit", "[agent:reviewer]"],
+				["second mixed edit", "[unknown]"],
+			] as const;
+			const searches = queries.map(([query]) =>
+				fauxToolCall("history", { op: "search", query }),
+			);
+			faux.setResponses([
+				fauxAssistantMessage(searches, { stopReason: "toolUse" }),
+				fauxAssistantMessage("checked sender labels"),
+			]);
+			await (
+				await root.submit({ type: "input", content: "Find the edits" }, BACKGROUND_CONTEXT)
+			).wait(BACKGROUND_CONTEXT);
+			const history = await allEntries(root);
+			for (const [index, [query, label]] of queries.entries()) {
+				const search = searches[index];
+				assert.ok(search !== undefined);
+				const text = toolResultText(history, "history", search.id);
+				assert.ok(text.includes(`${label} ${query}`), text);
+			}
+		} finally {
+			await harness.close(BACKGROUND_CONTEXT);
+		}
+	});
+
 	await test("durable history preserves ContextEdit omit and replace provenance markers", async () => {
 		const { faux, models } = makeModels(16_000);
 		const harness = await makeHarness(new MemoryStorage(), [makeExtension()], models);

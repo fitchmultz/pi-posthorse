@@ -29,6 +29,7 @@ import type { PolicyContext, SnapshotReader } from "./contracts.ts";
 import type { ProjectionCache } from "./epoch-cache.ts";
 import { activeGuidanceTools } from "./guidance.ts";
 import { isToolOnlyHost, sessionBranchMetadata, tokenEstimates } from "./host.ts";
+import { readOrigin, UNKNOWN_ORIGIN } from "./message-origin.ts";
 import type { NotesRecovery } from "./note-evidence.ts";
 import { sessionNotesEvidence } from "./recovery-notes.ts";
 import { journalRetainedIds } from "./retained-tail.ts";
@@ -171,6 +172,12 @@ function projectedConversationTokens(window: WindowSnapshot): number {
 	return tokens;
 }
 
+function sendCommandInput(pi: ExtensionAPI, ctx: ExtensionContext, text: string): void {
+	const origin = readOrigin(Reflect.get(ctx, "inputOrigin")) ?? UNKNOWN_ORIGIN;
+	const options = { deliverAs: "followUp" as const, origin };
+	pi.sendUserMessage(text, options);
+}
+
 function handleUnchanged(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -192,7 +199,7 @@ function handleUnchanged(
 		return;
 	}
 	notify(ctx, `${reason}; sending your message.`, "info");
-	pi.sendUserMessage(followUp, { deliverAs: "followUp" });
+	sendCommandInput(pi, ctx, followUp);
 }
 
 function cleanSummary(
@@ -342,7 +349,7 @@ async function commitCommand(
 	}
 	if (followUp !== "") {
 		try {
-			pi.sendUserMessage(followUp, { deliverAs: "followUp" });
+			sendCommandInput(pi, ctx, followUp);
 		} catch (error) {
 			const message = errorMessage(error);
 			notify(

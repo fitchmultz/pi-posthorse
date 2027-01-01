@@ -136,6 +136,10 @@ The recovery record is also bounded, with selected inputs, short tool-result exc
 IDs rather than the full discarded conversation. When room remains after the evidence and
 pointers, the index shows more of the other owner inputs and parent assignments. If one is still
 clipped, an ellipsis marks the gap. Use its entry ID to read the original in history.
+When Pi records a sender, recovery and history use it even if several inputs arrived together or
+share the same text. Only direct human input and verified owner answers count as owner decisions.
+Parent assignments and other senders keep separate labels. Older journals retain their existing
+source markers.
 Later rollovers can trace the original task,
 carried instructions and task notes through `/rollover`. Both `/new-context` and `new_context`
 end that chain and deliberately keep no recent tail.

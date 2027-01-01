@@ -10,6 +10,7 @@ import {
 import { chainsAncestry, contextStartBefore } from "./boundary.ts";
 import { type contextEdits, delegationPatch } from "./history-entries.ts";
 import { ownerAnswers } from "./owner-answers.ts";
+import { entryOrigin } from "./message-origin.ts";
 import { pageEnd } from "./message-text.ts";
 import { supersededCoordinationMap, type Supersession } from "./recovery-coordination.ts";
 import { entryModels } from "./recovery-entry-models.ts";
@@ -124,7 +125,7 @@ function createBranchLookup(
 			indexById.set(id, index);
 		}
 		trackChildReport(reports, continuedIds, entry, scope);
-		if (inDelegation && entry.message?.role === "user") {
+		if (inDelegation && entry.message?.role === "user" && entryOrigin(entry) === undefined) {
 			delegatedEntries.add(entry);
 			// projectedSlice substitutes an edit's id, but authorship belongs to the original input.
 			const resolvedId = id === undefined ? undefined : effectiveEntryId(id, edits.get(id));
@@ -271,7 +272,11 @@ function ownerReplyId(
 	replies: ReadonlySet<string>,
 ): string | undefined {
 	const rawId = presentText(entry.id);
-	if (entry.message?.role !== "user" || rawId === undefined) {
+	const sender = entryOrigin(entry);
+	if (
+		rawId === undefined ||
+		(sender === undefined ? entry.message?.role !== "user" : sender.kind !== "human")
+	) {
 		return undefined;
 	}
 	const id = effectiveEntryId(rawId, lookup.edits.get(rawId)) ?? rawId;
@@ -289,7 +294,12 @@ function replyLinks(
 ): string[] {
 	const replies = new Set(
 		selected
-			.filter((record) => record.quote === undefined && record.missingId !== true)
+			.filter(
+				(record) =>
+					record.kind === "owner" &&
+					record.quote === undefined &&
+					record.missingId !== true,
+			)
 			.map(({ id }) => id),
 	);
 	const links: string[] = [];

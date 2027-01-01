@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { createPosthorse } from "../../index.ts";
+import type { MessageOrigin } from "../../src/core-contracts.ts";
 import { loadFixture, record, requireValue, stringValue } from "../harness.ts";
 
 type Command = "new-context" | "rollover";
@@ -115,7 +116,7 @@ async function createCommandFixture(
 			args = "",
 			overrides: Partial<
 				Pick<ExtensionCommandContext, "model" | "isIdle" | "getContextUsage" | "hasUI">
-			> = {},
+			> & { readonly inputOrigin?: MessageOrigin } = {},
 		) {
 			const command = requireValue(extension.commands.get(name));
 			await Reflect.apply(command.handler, undefined, [args, { ...context, ...overrides }]);

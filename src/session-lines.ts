@@ -2,6 +2,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import { isRecord, optionalString, type EntryLike, type MessageLike } from "./core-contracts.ts";
 import { lfChunks } from "./files.ts";
+import { messageOrigin } from "./message-origin.ts";
 
 export function withoutJournalBom(line: string, start: number): string {
 	return start === 0 && line.startsWith("\uFEFF") ? line.slice(1) : line;
@@ -34,12 +35,61 @@ export function entryHead(prefix: string): EntryLike | undefined {
 	return { type, id, parentId, message: role === undefined ? undefined : { role }, targetId };
 }
 
+export function canCarryOrigin(head: EntryLike): boolean {
+	return head.type === "custom_message" || head.message?.role === "user";
+}
+
+const ORIGIN_KEY = Buffer.from('"origin"');
+const ESCAPED_KEY = Buffer.from("\\u");
+const ORIGIN_OVERLAP = ORIGIN_KEY.length - 1;
+
+/** Only a prefilter: the parsed origin field, not bytes in a body, establishes the sender. */
+export function mayHaveJournalOrigin(bytes: Buffer): boolean {
+	return bytes.includes(ORIGIN_KEY) || bytes.includes(ESCAPED_KEY);
+}
+
+/** Retain only enough of a split line to detect a property name crossing the block boundary. */
+export class JournalOriginProbe {
+	#tail: Buffer | undefined;
+	#found = false;
+
+	#matches(bytes: Buffer): boolean {
+		return (
+			this.#found ||
+			mayHaveJournalOrigin(bytes) ||
+			(this.#tail !== undefined &&
+				mayHaveJournalOrigin(
+					Buffer.concat([this.#tail, bytes.subarray(0, ORIGIN_OVERLAP)]),
+				))
+		);
+	}
+
+	append(bytes: Buffer): void {
+		this.#found = this.#matches(bytes);
+		if (!this.#found) {
+			const end =
+				this.#tail !== undefined && bytes.length < ORIGIN_OVERLAP
+					? Buffer.concat([this.#tail, bytes])
+					: bytes;
+			this.#tail = Buffer.from(end.subarray(-ORIGIN_OVERLAP));
+		}
+	}
+
+	finish(bytes: Buffer): boolean {
+		const found = this.#matches(bytes);
+		this.#tail = undefined;
+		this.#found = false;
+		return found;
+	}
+}
+
 function messageFrom(value: unknown): MessageLike | undefined {
 	if (!isRecord(value)) {
 		return undefined;
 	}
 	return {
 		role: optionalString(value["role"]),
+		origin: messageOrigin(value),
 		stopReason: optionalString(value["stopReason"]),
 		errorMessage: optionalString(value["errorMessage"]),
 		content: value["content"],
@@ -68,6 +118,7 @@ export function parseSessionLine(line: string): EntryLike | undefined {
 		const type = optionalString(value["type"]);
 		return {
 			type,
+			origin: type === "custom_message" ? messageOrigin(value) : undefined,
 			id: optionalString(value["id"]),
 			parentId: value["parentId"] === null ? null : optionalString(value["parentId"]),
 			timestamp: optionalString(value["timestamp"]),
@@ -104,6 +155,7 @@ export type SessionLine = {
 	readonly end: number;
 	readonly head: string;
 	readonly matches: boolean;
+	readonly mayHaveOrigin: boolean;
 	/** Read while the owning iterator is open; advancing alone does not close its handle. */
 	readonly text: () => Promise<string>;
 };
@@ -112,6 +164,7 @@ type LineRange = {
 	readonly end: number;
 	readonly head: string;
 	readonly matches: boolean;
+	readonly mayHaveOrigin: boolean;
 	readonly bytes?: Readonly<Pick<Buffer, "toString">> | undefined;
 };
 async function* lineRanges(
@@ -126,6 +179,7 @@ async function* lineRanges(
 	let head = Buffer.alloc(0);
 	let tail = "";
 	const decoder = matcher?.encoding === "utf8" ? new StringDecoder("utf8") : undefined;
+	const origin = new JournalOriginProbe();
 	let matches = matcher === undefined;
 	for await (const { bytes, end } of lfChunks(file, signal, highWaterMark, handle)) {
 		if (head.length < 512) {
@@ -147,6 +201,7 @@ async function* lineRanges(
 				end: position,
 				head: withoutJournalBom(head.toString("utf8"), start),
 				matches,
+				mayHaveOrigin: origin.finish(bytes),
 				bytes: position - start === bytes.length ? bytes : undefined,
 			};
 			position++;
@@ -155,6 +210,8 @@ async function* lineRanges(
 			tail = "";
 			decoder?.end();
 			matches = matcher === undefined;
+		} else {
+			origin.append(bytes);
 		}
 	}
 }
@@ -200,6 +257,7 @@ export async function* sessionLines(
 				end: line.end,
 				head: line.head,
 				matches: line.matches,
+				mayHaveOrigin: line.mayHaveOrigin,
 				text: () => rangeText(handle, line, signal),
 			};
 		}

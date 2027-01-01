@@ -69,7 +69,8 @@ for (const command of ["new-context", "rollover"] as const) {
 	await test(`/${command} blocks both commands until completion and claims only its own token once`, async () => {
 		const f = await commandFixture();
 		const last = f.seed();
-		const running = f.run(command, "  keep working  ");
+		const inputOrigin = { kind: "agent" as const, name: "reviewer" };
+		const running = f.run(command, "  keep working  ", { inputOrigin });
 		const token = requireValue(f.compactions[0]?.customInstructions);
 		assert.equal(await f.prepare("normal /compact"), undefined);
 		assert.equal(await f.prepare(`${token}x`), undefined);
@@ -99,7 +100,9 @@ for (const command of ["new-context", "rollover"] as const) {
 		}
 		f.complete(value);
 		await running;
-		assert.deepEqual(f.sent, [{ message: "keep working", options: { deliverAs: "followUp" } }]);
+		assert.deepEqual(f.sent, [
+			{ message: "keep working", options: { deliverAs: "followUp", origin: inputOrigin } },
+		]);
 	});
 
 	await test(`/${command} withholds follow-up if a later handler changes the draft`, async () => {

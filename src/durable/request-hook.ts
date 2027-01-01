@@ -15,8 +15,11 @@ import {
 	optionalString,
 	stripDurableSummaryEnvelope,
 	unknownArray,
+	type MessageOrigin,
 } from "../core-contracts.ts";
+import { messageOrigin, sameOrigin } from "../message-origin.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
+import { projectedEditOrigin, replacementSource } from "./edit-origin.ts";
 import {
 	applyEntryContribution,
 	hasStoredProviderSummary,
@@ -59,8 +62,13 @@ const MAX_CACHED_REMINDER_CHARS = 32 * 1024;
 
 type CachedProviderRecovery = {
 	readonly summary: string;
-	readonly retainedAnchor: readonly string[];
+	readonly retainedAnchor: readonly RetainedTag[];
 	readonly timestamp: number;
+};
+
+type RetainedTag = {
+	readonly raw: string;
+	readonly projected?: string;
 };
 
 type ConversationRecoveryState =
@@ -98,12 +106,19 @@ function recoveryStateWeight(state: ConversationRecoveryState): number {
 		state.summary.length +
 		state.editFingerprint.length +
 		state.compositionFingerprint.length +
-		state.retainedAnchor.reduce((weight, tag) => weight + tag.length + 8, 0)
+		state.retainedAnchor.reduce(
+			(weight, { raw, projected }) => weight + raw.length + (projected?.length ?? 0) + 8,
+			0,
+		)
 	);
 }
 
 function isStandInOrNativeSummaryMessage(message: BeforeRequestMessage | undefined): boolean {
 	if (message?.role !== "user") {
+		return false;
+	}
+	const sender = messageOrigin(message);
+	if (sender !== undefined && sender.kind !== "pi") {
 		return false;
 	}
 	const text = messageText(message.content).trimStart();
@@ -325,19 +340,51 @@ async function scanActiveCompactionWindow(
 	}
 }
 
-function retainedMessageTag(message: DurableMessage): string {
+function retainedMessageTag(message: DurableMessage, origin = messageOrigin(message)): string {
 	if (message.role === "toolResult") {
 		return `tool:${String(message.timestamp)}:${message.toolCallId}`;
 	}
 	// Journal media is deferred and earlier hooks may fit it before this hook runs.
-	// Compare roles, timestamps, and visible text without reading media payloads.
+	// Compare origin and visible content without reading media payloads.
 	return requestHeadTag([
 		{
 			role: "user",
 			timestamp: message.timestamp,
-			content: `${message.role}:${messageText(message.content)}`,
+			content: `${JSON.stringify([message.role, origin?.kind, origin?.name])}\0${messageText(message.content)}`,
 		},
 	]);
+}
+
+function retainedRecoveryAnchors(
+	entries: readonly EntryRecord[],
+	edits: ReadonlyMap<EntryId, ContextEdit>,
+): readonly RetainedTag[] {
+	const revisedOrigins = new Map<DurableMessage, MessageOrigin>();
+	const messages = entries.flatMap((entry) => {
+		const edit = edits.get(entry.id);
+		const contribution = applyEntryContribution(entry, edit);
+		if (edit?.action === "replace") {
+			const source = replacementSource(entry.model ?? [], edit.messages.length);
+			for (const message of contribution) {
+				if (message.role !== "user") {
+					continue;
+				}
+				const raw = messageOrigin(message);
+				const projected = projectedEditOrigin(source, raw);
+				if (projected !== undefined && !sameOrigin(raw, projected)) {
+					revisedOrigins.set(message, projected);
+				}
+			}
+		}
+		return contribution;
+	});
+	return pairToolResults(messages, true).map((message) => {
+		const raw = retainedMessageTag(message);
+		const projected = revisedOrigins.get(message);
+		return projected === undefined
+			? { raw }
+			: { raw, projected: retainedMessageTag(message, projected) };
+	});
 }
 
 function recoveryTimestamp(head: EntryRecord, fallback: number): number {
@@ -399,19 +446,18 @@ function advancePastToolResults(messages: readonly BeforeRequestMessage[], start
 	}
 }
 
-function recoveryInsertionIndex(
+function retainedMatch(
 	messages: readonly BeforeRequestMessage[],
-	retainedAnchor: readonly string[],
-): number {
-	const boundary = findProviderSummaryBoundary(messages);
-	if (boundary >= 0) {
-		return advancePastToolResults(messages, boundary + 1);
-	}
-	const start = skipLeadingSystemAndStandIn(messages);
+	start: number,
+	retainedAnchor: readonly RetainedTag[],
+	attributed: boolean,
+): { readonly end: number; readonly count: number } {
 	let insertAt = start;
+	let count = 0;
 	let retained = 0;
 	const positions = new Map<string, number[]>();
-	for (const [index, tag] of retainedAnchor.entries()) {
+	for (const [index, { raw, projected }] of retainedAnchor.entries()) {
+		const tag = attributed ? (projected ?? raw) : raw;
 		const indexes = positions.get(tag);
 		if (indexes === undefined) {
 			positions.set(tag, [index]);
@@ -428,8 +474,31 @@ function recoveryInsertionIndex(
 		const indexes = positions.get(tag);
 		const matched = indexes?.find((position) => position >= retained);
 		if (matched !== undefined) {
+			count++;
 			retained = matched + 1;
 			insertAt = index + 1;
+		}
+	}
+	return { end: insertAt, count };
+}
+
+function recoveryInsertionIndex(
+	messages: readonly BeforeRequestMessage[],
+	retainedAnchor: readonly RetainedTag[],
+): number {
+	const boundary = findProviderSummaryBoundary(messages);
+	if (boundary >= 0) {
+		return advancePastToolResults(messages, boundary + 1);
+	}
+	const start = skipLeadingSystemAndStandIn(messages);
+	const raw = retainedMatch(messages, start, retainedAnchor, false);
+	let insertAt = raw.end;
+	if (retainedAnchor.some((tag) => tag.projected !== undefined)) {
+		const projected = retainedMatch(messages, start, retainedAnchor, true);
+		// Match one host projection at a time. On a tie, avoid interrupting either retained tail.
+		if (projected.count >= raw.count) {
+			insertAt =
+				projected.count > raw.count ? projected.end : Math.max(raw.end, projected.end);
 		}
 	}
 	if (
@@ -507,10 +576,7 @@ async function buildCachedProviderRecovery(
 		compactedEntries.flatMap((entry) => applyEntryContribution(entry, edits.get(entry.id))),
 		false,
 	);
-	const retainedAnchor = pairToolResults(
-		retainedEntries.flatMap((entry) => applyEntryContribution(entry, edits.get(entry.id))),
-		true,
-	).map(retainedMessageTag);
+	const retainedAnchor = retainedRecoveryAnchors(retainedEntries, edits);
 	const summary = buildDurableRecoveryRecord({
 		messages: compactedMessages,
 		entries: compactedEntries,
@@ -582,11 +648,13 @@ function spliceCompanionRecovery(
 	recovery: CachedProviderRecovery,
 ): readonly BeforeRequestMessage[] {
 	const insertAt = recoveryInsertionIndex(messages, recovery.retainedAnchor);
-	return messages.toSpliced(insertAt, 0, {
-		role: "user",
-		content: [{ type: "text", text: recovery.summary }],
+	const companion = {
+		role: "user" as const,
+		origin: { kind: "extension" as const, name: "posthorse" },
+		content: [{ type: "text" as const, text: recovery.summary }],
 		timestamp: recovery.timestamp,
-	});
+	};
+	return messages.toSpliced(insertAt, 0, companion);
 }
 
 function compositionFingerprint(composition: RecoveryComposition): string {

@@ -6,10 +6,12 @@ import {
 	type EntryLike,
 	type HistoryHit,
 	type MessageLike,
+	type MessageOrigin,
 	type ProjectedEntry,
 	type WindowedEntry,
 } from "./core-contracts.ts";
 import { isWindow } from "./boundary.ts";
+import { entryOrigin, messageOrigin, originLabel, sameOrigin } from "./message-origin.ts";
 import { nestedAnswer } from "./owner-answers.ts";
 import { lowerCaseIndexOf } from "./text-boundaries.ts";
 import {
@@ -54,14 +56,22 @@ export function contextEdits(entries: readonly EntryLike[]): Map<string, EntryLi
 		),
 	);
 }
-function entryLabel(entry: EntryLike, delegated: boolean): string {
+function entryLabel(entry: EntryLike, { delegated, sender }: HistoryState): string {
+	if (sender !== undefined && sender !== "human") {
+		const label = `[${sender}]`;
+		return entry.type === "context_edit" ? `[context_edit] ${label}` : label;
+	}
 	if (entry.type === "message") {
 		const role = entry.message?.role ?? "message";
-		return `[${delegated && role === "user" ? PARENT_TASK_LABEL : role}]`;
+		return `[${sender === undefined && delegated && role === "user" ? PARENT_TASK_LABEL : role}]`;
 	}
 	return entry.type === "custom_message" || entry.type === "custom"
-		? `[custom:${entry.customType ?? "unknown"}]`
+		? customEntryLabel(entry, sender)
 		: `[${entry.type ?? "unknown"}]`;
+}
+
+function customEntryLabel(entry: EntryLike, sender: string | undefined): string {
+	return sender === "human" ? "[human]" : `[custom:${entry.customType ?? "unknown"}]`;
 }
 function messageBodyParts(message: MessageLike): readonly string[] {
 	if (message.role === "bashExecution") {
@@ -295,6 +305,7 @@ export type HistoryState = {
 	readonly windowId: string;
 	readonly delegated: boolean;
 	readonly userInput: boolean;
+	readonly sender?: string | undefined;
 };
 function windowedEntry(
 	entry: EntryLike,
@@ -317,18 +328,37 @@ function windowedEntry(
 	};
 }
 export function toWindowedEntry(entry: EntryLike, state: HistoryState): WindowedEntry | undefined {
-	const label = entryLabel(entry, state.delegated);
+	const label = entryLabel(entry, state);
 	const parts = entryBodyParts(entry);
 	return parts === undefined ? undefined : windowedEntry(entry, state, label, parts);
 }
-function historyState(entry: EntryLike, inherited: HistoryState, userInput: boolean): HistoryState {
+function historyState(
+	entry: EntryLike,
+	inherited: HistoryState,
+	sender: string | undefined,
+	userInput: boolean,
+): HistoryState {
 	const windowId = isWindow(entry) ? (entry.id ?? inherited.windowId) : inherited.windowId;
 	const delegated = delegationPatch(entry) ?? inherited.delegated;
 	return windowId === inherited.windowId &&
 		delegated === inherited.delegated &&
-		userInput === inherited.userInput
+		userInput === inherited.userInput &&
+		sender === inherited.sender
 		? inherited
-		: { windowId, delegated, userInput };
+		: { windowId, delegated, userInput, sender };
+}
+
+function historySender(origin: MessageOrigin | undefined): string | undefined {
+	return origin === undefined || origin.kind === "human" ? origin?.kind : originLabel(origin);
+}
+
+function isSkillInput(entry: EntryLike, origin: MessageOrigin | undefined): boolean {
+	const kind = origin?.kind ?? "human";
+	return (
+		entry.type === "message" &&
+		entry.message?.role === "user" &&
+		(kind === "human" || kind === "parent")
+	);
 }
 /**
  * Feed parents before children, including entries that do not match a search. Labels follow
@@ -339,12 +369,13 @@ export function windowProjection(): (entry: EntryLike) => HistoryState {
 	const windows = new Map<string, HistoryState>();
 	return (entry) => {
 		const inherited = windows.get(entry.parentId ?? "") ?? initial;
-		// Edits carry replacement content, but the role belongs to the original target.
-		const userInput =
-			entry.type === "context_edit"
-				? windows.get(entry.targetId ?? "")?.userInput === true
-				: entry.type === "message" && entry.message?.role === "user";
-		const state = historyState(entry, inherited, userInput);
+		// Edits carry replacement content, but authorship belongs to the original target.
+		const edit = entry.type === "context_edit";
+		const target = edit ? windows.get(entry.targetId ?? "") : undefined;
+		const origin = entryOrigin(entry);
+		const userInput = target?.userInput ?? isSkillInput(entry, origin);
+		const sender = target?.sender ?? historySender(origin);
+		const state = historyState(entry, inherited, sender, userInput);
 		if (entry.id !== undefined && entry.id !== "") {
 			windows.set(entry.id, state);
 		}
@@ -369,7 +400,7 @@ export function* reverseWindowEntries(
 		if (item === undefined) {
 			continue;
 		}
-		const label = entryLabel(item.entry, item.state.delegated);
+		const label = entryLabel(item.entry, item.state);
 		const parts = entryBodyParts(item.entry);
 		if (
 			parts === undefined ||
@@ -426,42 +457,59 @@ function matchesVisibleMessage(
 	);
 }
 
+function matchesVisibleBody(
+	entry: EntryLike,
+	sourceEntry: EntryLike,
+	visible: ReturnType<typeof normalizeVisibleMessage>,
+	content: unknown,
+): boolean {
+	switch (entry.type) {
+		case "context_edit":
+			return contentText(content) === visible.content;
+		case "message":
+			return matchesVisibleMessage(entry.message, visible);
+		case "custom_message":
+			return (
+				visible.message.role === "custom" &&
+				entry.customType === sourceEntry.customType &&
+				(visible.message.customType ?? entry.customType) === entry.customType &&
+				contentText(content) === visible.content
+			);
+		case "compaction":
+		case "branch_summary":
+			return (
+				visible.message.role ===
+					(entry.type === "compaction" ? "compactionSummary" : "branchSummary") &&
+				(entry.summary ?? "") === (visible.message.summary ?? "") &&
+				providerSummaryParts(entry.providerSummary).length === 0
+			);
+		case undefined:
+		default:
+			return false;
+	}
+}
+
 export function matchesVisibleContent(entry: EntryLike, target: VisibilityTarget): boolean {
 	const { sourceEntry, messages } = target.projected;
 	if (entry.type !== "context_edit" && entry.type !== sourceEntry.type) {
+		return false;
+	}
+	const origin = entryOrigin(sourceEntry);
+	if (entry.type !== "context_edit" && !sameOrigin(entryOrigin(entry), origin)) {
 		return false;
 	}
 	const content = entryContent(entry);
 	const media = mediaSummary(journalMedia(content));
 	target.normalized ??= messages.map(normalizeVisibleMessage);
 	return target.normalized.some((visible) => {
+		const projectedOrigin = messageOrigin(visible.message);
+		if (projectedOrigin !== undefined && !sameOrigin(origin, projectedOrigin)) {
+			return false;
+		}
 		// MIME summaries don't identify bytes. Only the projected version owns the visible media.
 		if (media !== visible.media || (entry.id !== target.mediaId && media !== "")) {
 			return false;
 		}
-		switch (entry.type) {
-			case "context_edit":
-				return contentText(content) === visible.content;
-			case "message":
-				return matchesVisibleMessage(entry.message, visible);
-			case "custom_message":
-				return (
-					visible.message.role === "custom" &&
-					entry.customType === sourceEntry.customType &&
-					(visible.message.customType ?? entry.customType) === entry.customType &&
-					contentText(content) === visible.content
-				);
-			case "compaction":
-			case "branch_summary":
-				return (
-					visible.message.role ===
-						(entry.type === "compaction" ? "compactionSummary" : "branchSummary") &&
-					(entry.summary ?? "") === (visible.message.summary ?? "") &&
-					providerSummaryParts(entry.providerSummary).length === 0
-				);
-			case undefined:
-			default:
-				return false;
-		}
+		return matchesVisibleBody(entry, sourceEntry, visible, content);
 	});
 }

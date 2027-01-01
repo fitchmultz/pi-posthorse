@@ -256,11 +256,19 @@ await test("history labels expanded skills at a user edit ID but not edits to co
 	const dir = temp.path;
 	const manager = SessionManager.inMemory(dir);
 	const user = manager.appendMessage({ role: "user", content: "Original", timestamp: 0 });
+	const agentMessage = {
+		role: "user" as const,
+		origin: { kind: "agent" as const, name: "reviewer" },
+		content: "Original",
+		timestamp: 0,
+	};
+	const agent = manager.appendMessage(agentMessage);
 	const custom = manager.appendCustomMessageEntry("status", "Original", true);
 	const content =
 		'<skill name="chart" location="chart.md">\nDraw columns.\n</skill>\n\nUse violet.';
 	const updated = manager.appendContextEdit(user, { content });
 	const example = manager.appendContextEdit(custom, { content });
+	const agentEdit = manager.appendContextEdit(agent, { content });
 	const lines = manager.getEntries().map((entry) => JSON.stringify(entry));
 	writeFileSync(join(dir, "synthetic.jsonl"), header(dir) + lines.join("\n"));
 	for (const all of [false, true]) {
@@ -270,6 +278,8 @@ await test("history labels expanded skills at a user edit ID but not edits to co
 			requireValue(hits.split("\n").find((row) => row.includes(`[${id}`)));
 		assert.match(line(updated), /\[match in skill arguments\]/u);
 		assert.doesNotMatch(line(example), /skill arguments/u);
+		assert.match(line(agentEdit), /\[context_edit\] \[agent:reviewer\]/u);
+		assert.doesNotMatch(line(agentEdit), /skill arguments/u);
 		const read = text(await history({ op: "read", id: updated }));
 		assert.ok(
 			read.includes(

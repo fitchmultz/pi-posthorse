@@ -14,7 +14,9 @@ import {
 	formatCount,
 	isRecord,
 	stripDurableSummaryEnvelope,
+	type MessageOrigin,
 } from "../core-contracts.ts";
+import { messageOrigin, sameOrigin } from "../message-origin.ts";
 import {
 	createDefaultPeerCapabilities,
 	type NegotiatedPosthorseComposition,
@@ -22,6 +24,7 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
 import { codePointBoundary } from "../text-boundaries.ts";
+import { matchEditOrigin, replacementSource } from "./edit-origin.ts";
 import {
 	durableBudget,
 	durableToolStatus,
@@ -111,14 +114,11 @@ function isSyntheticWrapperText(text: string): boolean {
 	);
 }
 
-function syntheticMessageKey(timestamp: number, text: string): string {
+function messageKey(timestamp: number, text: string): string {
 	return `${String(timestamp)}\0${text}`;
 }
 
-type MatchedEntry = {
-	readonly entry: EntryRecord;
-	readonly replaced: boolean;
-};
+type MatchedEntry = ReturnType<typeof matchEditOrigin>;
 
 function collectEditsByTarget(
 	entries: readonly EntryRecord[],
@@ -152,6 +152,7 @@ function enqueueEntryUserMessages(
 	}
 	const replaced = edit?.action === "replace";
 	const contributed = replaced ? edit.messages : (entry.model ?? []);
+	const source = replaced ? replacementSource(entry.model ?? [], contributed.length) : undefined;
 	for (const message of contributed) {
 		if (message.role !== "user") {
 			continue;
@@ -160,12 +161,13 @@ function enqueueEntryUserMessages(
 		if (normalized.length === 0) {
 			continue;
 		}
-		const key = syntheticMessageKey(message.timestamp, normalized);
+		const key = messageKey(message.timestamp, normalized);
+		const match = matchEditOrigin(entry, source, messageOrigin(message));
 		const list = queues.get(key);
 		if (list === undefined) {
-			queues.set(key, [{ entry, replaced }]);
+			queues.set(key, [match]);
 		} else {
-			list.push({ entry, replaced });
+			list.push(match);
 		}
 	}
 }
@@ -182,28 +184,68 @@ function collectEntryUserQueues(
 	return queues;
 }
 
+function takeMatchedEntry(
+	queues: Map<string, MatchedEntry[]>,
+	key: string,
+	origin: MessageOrigin | undefined,
+): MatchedEntry | undefined {
+	const queue = queues.get(key);
+	const index = queue?.findIndex(
+		(match) => sameOrigin(match.rawOrigin, origin) || sameOrigin(match.projectedOrigin, origin),
+	);
+	if (queue === undefined || index === undefined || index < 0) {
+		return undefined;
+	}
+	const [match] = queue.splice(index, 1);
+	if (queue.length === 0) {
+		queues.delete(key);
+	}
+	return match;
+}
+
+type UserInputMessage = Extract<DurableMessage, { role: "user" }>;
+
+function roamOwnerInputText(
+	message: UserInputMessage,
+	rawText: string,
+	{ entry, replaced }: MatchedEntry,
+	typedHuman: boolean,
+	roam: RoamInputHelpers,
+): string | undefined {
+	const author = roam.drawnInput(entry)?.author ?? roam.inputAuthor(entry);
+	if (!typedHuman && author?.kind !== "person") {
+		return undefined;
+	}
+	return replaced || author === undefined || typeof message.content === "string"
+		? rawText
+		: messageText(roam.saidParts(message.content, entry)).trim();
+}
+
 function resolveOwnerInputText(
-	message: DurableMessage,
+	message: UserInputMessage,
 	rawText: string,
 	matched: MatchedEntry | undefined,
+	origin: MessageOrigin | undefined,
 	roam: RoamInputHelpers | undefined,
 	roamMode: boolean,
 ): string | undefined {
-	if (matched === undefined) {
-		return roamMode ? undefined : rawText;
-	}
-	const { entry, replaced } = matched;
-	if (roam === undefined) {
-		return !roamMode && entry.kind === "pi.user" ? rawText : undefined;
-	}
-	const author = roam.drawnInput(entry)?.author ?? roam.inputAuthor(entry);
-	if (author?.kind !== "person" || message.role !== "user") {
+	const sender = matched === undefined ? origin : matched.origin;
+	if (sender === undefined ? isSyntheticWrapperText(rawText) : sender.kind !== "human") {
 		return undefined;
 	}
-	// Context edits replace the original envelope, but not its author's identity.
-	return replaced || typeof message.content === "string"
-		? rawText
-		: messageText(roam.saidParts(message.content, entry)).trim();
+	if (matched === undefined) {
+		return sender !== undefined || !roamMode ? rawText : undefined;
+	}
+	const { entry } = matched;
+	if (entry.kind === "pi.compaction" || entry.kind === "pi.reset") {
+		return undefined;
+	}
+	if (roam === undefined) {
+		return sender !== undefined || (!roamMode && entry.kind === "pi.user")
+			? rawText
+			: undefined;
+	}
+	return roamOwnerInputText(message, rawText, matched, sender !== undefined, roam);
 }
 
 function clipInputPreview(text: string): string {
@@ -241,16 +283,13 @@ function extractOwnerInputs(
 		if (rawText.length === 0) {
 			continue;
 		}
-		if (isSyntheticWrapperText(rawText)) {
-			continue;
-		}
-		const key = syntheticMessageKey(message.timestamp, rawText);
-		const queue = entryQueues.get(key);
-		const matched = queue?.shift();
-		if (queue !== undefined && queue.length === 0) {
-			entryQueues.delete(key);
-		}
-		const ownerText = resolveOwnerInputText(message, rawText, matched, roam, roamMode);
+		const origin = messageOrigin(message);
+		const matched = takeMatchedEntry(
+			entryQueues,
+			messageKey(message.timestamp, rawText),
+			origin,
+		);
+		const ownerText = resolveOwnerInputText(message, rawText, matched, origin, roam, roamMode);
 		if (ownerText === undefined || ownerText.length === 0) {
 			continue;
 		}

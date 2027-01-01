@@ -180,6 +180,39 @@ await test("streaming and indexed search agree on ancestry across a malformed ma
 	assert.deepEqual(indexed, streamed);
 });
 
+await test("indexed and streaming history keep a sender whose origin key crosses a journal block", async (t) => {
+	const { dir, file, search } = archiveSearchFixture(t);
+	const header = `${JSON.stringify({ type: "session", version: 3, id: "split-origin", cwd: dir })}\n`;
+	function original(content: string): string {
+		const entry = user("original", null, content);
+		return JSON.stringify({
+			...entry,
+			message: { ...entry.message, origin: { kind: "agent", name: "reviewer" } },
+		});
+	}
+	const beforeOrigin = Buffer.byteLength(header) + original("").indexOf('"origin"');
+	const edited = JSON.stringify({
+		type: "context_edit",
+		id: "edited",
+		parentId: "original",
+		targetId: "original",
+		replacement: { content: "beacon edited text" },
+	});
+	writeFileSync(
+		file,
+		`${header}${original("x".repeat(1024 * 1024 - beforeOrigin - 3))}\n${edited}\n`,
+	);
+	const needles = prefilterNeedles("beacon");
+	assert.ok(needles);
+	const streamed = await fullScan(file, "beacon", needleLines(needles));
+	assert.equal(streamed.length, 1);
+	assert.match(
+		streamed[0]?.text ?? "",
+		/\[context_edit\] \[agent:reviewer\] beacon edited text/u,
+	);
+	assert.deepEqual((await search("beacon", undefined, [], 10)).hits, streamed);
+});
+
 await test("archive prefilters preserve escaped text and whitespace-formatted label matches", async (t) => {
 	const { dir, file, search } = archiveSearchFixture(t);
 	const first = { type: "session", version: 3, id: "archive", cwd: dir };
