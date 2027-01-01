@@ -382,20 +382,41 @@ export class SessionNotes {
 		};
 	}
 	referenceResolver(
-		ancestorEntries?: readonly EntryLike[],
-		currentEntries?: readonly EntryLike[],
+		options: {
+			readonly ancestorEntries?: readonly EntryLike[] | undefined;
+			readonly currentEntries?: readonly EntryLike[] | undefined;
+			readonly signal?: AbortSignal | undefined;
+			readonly swallowAncestorErrors?: boolean | undefined;
+		} = {},
 	): ResolveReference | undefined {
 		const source = this.binding.kind === "fork" ? this.binding.source : null;
 		if (source === null) {
 			return undefined;
 		}
-		const live = ancestorEntries ?? [];
-		const entries = [
-			...(currentEntries ?? this.entries),
+		const combineEntries = (live: readonly EntryLike[]): readonly EntryLike[] => [
+			...(options.currentEntries ?? this.entries),
 			...(live.length > 0 ? live : this.#source.entries),
 		];
-		const resolver = createReferenceResolver(entries);
-		return (path, options) => resolver.resolve(source, path, options);
+		const loadEntries =
+			options.ancestorEntries !== undefined
+				? undefined
+				: async (): Promise<readonly EntryLike[]> =>
+						combineEntries(
+							options.swallowAncestorErrors === true
+								? await this.ancestorEntries(options.signal).catch(() => {
+										options.signal?.throwIfAborted();
+										return [];
+									})
+								: await this.ancestorEntries(options.signal),
+						);
+		const resolver = createReferenceResolver(
+			options.ancestorEntries === undefined ? [] : combineEntries(options.ancestorEntries),
+			{
+				manifests: this.manifests,
+				loadEntries,
+			},
+		);
+		return (path, resolveOptions) => resolver.resolve(source, path, resolveOptions);
 	}
 	async ancestorEntries(signal?: AbortSignal): Promise<readonly EntryLike[]> {
 		return this.binding.kind === "fork" && this.binding.source !== null
@@ -435,12 +456,10 @@ export class SessionNotes {
 		}
 		const resolver =
 			options.reference ??
-			this.referenceResolver(
-				await this.ancestorEntries(options.signal).catch(() => {
-					options.signal?.throwIfAborted();
-					return [];
-				}),
-			);
+			this.referenceResolver({
+				signal: options.signal,
+				swallowAncestorErrors: true,
+			});
 		const reference = await resolver?.(relative, options);
 		options.signal?.throwIfAborted();
 		return reference === undefined

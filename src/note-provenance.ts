@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { StatCache } from "./bounded-cache.ts";
+import { matchesStat, StatCache } from "./bounded-cache.ts";
 import { errorCode, isRecord, type EntryLike } from "./core-contracts.ts";
 import { sessionBranchMetadata } from "./host.ts";
 import { pathComparisonKey, samePath } from "./paths.ts";
@@ -13,6 +13,7 @@ import {
 	NOTES_BINDING,
 	NOTES_TOUCH,
 	NoteAliasEscape,
+	addOwnedTouchPaths,
 	addressIn,
 	addressOfResolved,
 	bindingsOf,
@@ -97,7 +98,9 @@ async function journalMetadata(
 			return { entries: cached.value, found: true };
 		}
 		const entries = await readJournalMetadataEntries(file, signal);
-		journalMetadataCache.set(key, info, entries);
+		if (matchesStat(info, await stat(file))) {
+			journalMetadataCache.set(key, info, entries);
+		}
 		return { entries, found: true };
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
@@ -234,11 +237,60 @@ function unavailableReference(error: unknown): boolean {
 	const code = errorCode(error);
 	return code === "ELOOP" || code === "EACCES" || code === "EPERM";
 }
+type ResolverJournalState = {
+	readonly entries: readonly EntryLike[];
+	readonly records: readonly NoteTouchRecord[];
+	readonly bindingsByScope: ReadonlyMap<string, NoteBinding>;
+};
+function buildResolverJournalState(
+	entries: readonly EntryLike[],
+	precomputed?: {
+		readonly bindings?: readonly NoteBinding[] | undefined;
+		readonly records?: readonly NoteTouchRecord[] | undefined;
+	},
+): ResolverJournalState {
+	const bindings = precomputed?.bindings ?? bindingsOf(entries);
+	const bindingsByScope = new Map<string, NoteBinding>();
+	for (const binding of bindings) {
+		bindingsByScope.set(scopeLookupKey(binding), binding);
+	}
+	return {
+		entries,
+		records: precomputed?.records ?? touchRecords(entries),
+		bindingsByScope,
+	};
+}
+type OwnedIndex = {
+	readonly paths: Set<string>;
+	readonly keyOf: (path: string) => string;
+	journalEnriched: boolean;
+};
+function stopsBeforeJournal(
+	source: NoteScope | null,
+	path: string,
+	includeDirectories: boolean,
+	visited: ReadonlySet<string>,
+	paths: Map<string, string>,
+): boolean {
+	if (source === null) {
+		return true;
+	}
+	if (source.scope !== "" || visited.has(pathComparisonKey(scopeDirectory(source)))) {
+		return false;
+	}
+	try {
+		return hasReferencedTarget(source, path, includeDirectories, paths) !== true;
+	} catch {
+		return false;
+	}
+}
 export function createReferenceResolver(
 	entries: readonly EntryLike[],
 	precomputed: {
 		readonly bindings?: readonly NoteBinding[] | undefined;
 		readonly records?: readonly NoteTouchRecord[] | undefined;
+		readonly manifests?: StatCache<ForkBinding> | undefined;
+		readonly loadEntries?: (() => Promise<readonly EntryLike[]>) | undefined;
 	} = {},
 ): {
 	readonly resolve: (
@@ -247,35 +299,52 @@ export function createReferenceResolver(
 		options?: { readonly includeDirectories?: boolean | undefined },
 	) => Promise<NoteAddress | undefined>;
 } {
-	const bindings = precomputed.bindings ?? bindingsOf(entries);
-	const records = precomputed.records ?? touchRecords(entries);
-	const bindingsByScope = new Map<string, NoteBinding>();
-	for (const binding of bindings) {
-		bindingsByScope.set(scopeLookupKey(binding), binding);
-	}
-	const manifests = new Map<string, Promise<NoteBinding | undefined>>();
-	const owned = new Map<
-		NoteBinding,
-		{ readonly paths: ReadonlySet<string>; readonly keyOf: (path: string) => string }
-	>();
+	let journalState: Promise<ResolverJournalState> | undefined;
+	const loadJournalState = (): Promise<ResolverJournalState> => {
+		if (journalState === undefined) {
+			journalState =
+				precomputed.loadEntries === undefined
+					? Promise.resolve(buildResolverJournalState(entries, precomputed))
+					: precomputed
+							.loadEntries()
+							.then((loaded) => buildResolverJournalState(loaded))
+							.catch((error: unknown) => {
+								journalState = undefined;
+								throw error;
+							});
+		}
+		return journalState;
+	};
+	const manifests = new Map<string, Promise<ForkBinding | undefined>>();
+	const owned = new Map<NoteBinding, OwnedIndex>();
 	const paths = new Map<string, string>();
-	const manifestOf = (directory: string): Promise<NoteBinding | undefined> => {
+	const manifestOf = (directory: string): Promise<ForkBinding | undefined> => {
 		let pending = manifests.get(directory);
 		if (pending === undefined) {
-			pending = readManifest(directory);
+			pending = readManifest(directory, precomputed.manifests);
 			manifests.set(directory, pending);
 		}
 		return pending;
 	};
-	const ownedOf = (binding: NoteBinding) => {
+	const ownedOf = (binding: NoteBinding, state?: ResolverJournalState): OwnedIndex => {
 		let item = owned.get(binding);
 		if (item === undefined) {
 			const caseInsensitive = isCaseInsensitiveNotesRoot(binding.root);
 			item = {
-				paths: ownedPaths(binding, entries, process.platform, caseInsensitive, records),
+				paths: ownedPaths(
+					binding,
+					state?.entries ?? [],
+					process.platform,
+					caseInsensitive,
+					state?.records ?? [],
+				),
 				keyOf: (path: string) => noteOwnershipKey(path, caseInsensitive),
+				journalEnriched: state !== undefined,
 			};
 			owned.set(binding, item);
+		} else if (state !== undefined && !item.journalEnriched) {
+			addOwnedTouchPaths(binding, state.records, item.paths, item.keyOf);
+			item.journalEnriched = true;
 		}
 		return item;
 	};
@@ -284,6 +353,7 @@ export function createReferenceResolver(
 		path: string,
 		options: { readonly includeDirectories?: boolean | undefined } = {},
 	): Promise<NoteAddress | undefined> => {
+		const includeDirectories = options.includeDirectories === true;
 		let source: NoteScope | null = scope;
 		const visited = new Set<string>();
 		while (source !== null) {
@@ -294,26 +364,37 @@ export function createReferenceResolver(
 				throw new Error(`Cyclic note provenance at ${directory}.`);
 			}
 			visited.add(key);
-			const available = hasReferencedTarget(
-				current,
-				path,
-				options.includeDirectories === true,
-				paths,
-			);
+			const available = hasReferencedTarget(current, path, includeDirectories, paths);
 			if (available === undefined) {
 				return;
 			}
 			if (available) {
 				return addressIn(current, path);
 			}
+			if (current.scope === "") {
+				return;
+			}
 			// A manifest includes later adoptions; the journal includes later writes and deletions.
+			const manifest = await manifestOf(directory);
+			let pathKey: string | undefined;
+			if (manifest !== undefined) {
+				const index = ownedOf(manifest);
+				pathKey = index.keyOf(path);
+				if (
+					index.paths.has(pathKey) ||
+					stopsBeforeJournal(manifest.source, path, includeDirectories, visited, paths)
+				) {
+					return;
+				}
+			}
+			const state = await loadJournalState();
 			const binding: NoteBinding | undefined =
-				(await manifestOf(directory)) ?? bindingsByScope.get(scopeLookupKey(current));
+				manifest ?? state.bindingsByScope.get(scopeLookupKey(current));
 			if (binding === undefined || binding.kind === "project") {
 				return;
 			}
-			const ownedBinding = ownedOf(binding);
-			if (ownedBinding.paths.has(ownedBinding.keyOf(path))) {
+			const ownedBinding = ownedOf(binding, state);
+			if (ownedBinding.paths.has(pathKey ?? ownedBinding.keyOf(path))) {
 				return;
 			}
 			source = binding.source;

@@ -358,7 +358,7 @@ await test("listing touched inherited notes reads the session journal once for t
 	);
 	for (const [params, expected] of [
 		[{ op: "list" }, 1],
-		[{ op: "read", path: folder }, 1],
+		[{ op: "read", path: folder }, 0],
 	] as const) {
 		entries.mock.resetCalls();
 		const result = toolText(await notes(params));

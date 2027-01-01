@@ -251,7 +251,7 @@ await test("fork notes snapshot the selected branch without sharing its writable
 		for (const op of ["list", "search"] as const) {
 			const available = await notesCall(resumed, { op, query: "child progress" });
 			assert.match(available, /task\.md/u);
-			assert.match(available, /Ancestor note references unavailable: .*ELOOP/u);
+			assert.doesNotMatch(available, /Ancestor note references unavailable/u);
 		}
 		const path = join(resumed.cwd, "project-file.txt");
 		const written = await nativeCall(
@@ -357,6 +357,19 @@ await test("resumed fork recovers ancestor scope reads after an ENOENT parent jo
 		await notesCall(resumed, { op: "read", path: "shared.md", scope: listedScope }),
 		/grandparent note$/u,
 	);
+
+	await notesCall(resumed, { op: "write", path: "local.md", content: "child local note" });
+	renameSync(parentFile, `${parentFile}.saved`);
+	try {
+		symlinkSync(parentFile, parentFile);
+		for (const op of ["list", "search"] as const) {
+			const available = await notesCall(resumed, { op, query: "child local note" });
+			assert.match(available, /local\.md/u);
+			assert.match(available, /Ancestor note references unavailable: .*ELOOP/u);
+		}
+	} finally {
+		renameSync(`${parentFile}.saved`, parentFile);
+	}
 });
 
 await test("fork notes keep ownership across tree navigation, adoption, deletion, and resume", async (t) => {

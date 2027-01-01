@@ -422,6 +422,24 @@ export function seedsOf(
 	}
 	return [...seeds.values()];
 }
+export function addOwnedTouchPaths(
+	binding: NoteBinding,
+	records: readonly NoteTouchRecord[],
+	paths: Set<string>,
+	keyOf: (path: string) => string,
+): Set<string> {
+	for (const record of records) {
+		if (!sameOwner(record.owner, binding.owner)) {
+			continue;
+		}
+		for (const file of record.files) {
+			if (file.kind !== "read" && sameScope(binding, file)) {
+				paths.add(keyOf(file.path));
+			}
+		}
+	}
+	return paths;
+}
 export function ownedPaths(
 	binding: NoteBinding,
 	entries: readonly EntryLike[],
@@ -435,17 +453,7 @@ export function ownedPaths(
 			? [...binding.absent.map(keyOf), ...binding.seeds.map((seed) => keyOf(seed.path))]
 			: [],
 	);
-	for (const record of records) {
-		if (!sameOwner(record.owner, binding.owner)) {
-			continue;
-		}
-		for (const file of record.files) {
-			if (file.kind !== "read" && sameScope(binding, file)) {
-				paths.add(keyOf(file.path));
-			}
-		}
-	}
-	return paths;
+	return addOwnedTouchPaths(binding, records, paths, keyOf);
 }
 /** Pure longest-prefix matching is also used for historical paths on unavailable filesystems. */
 function matchSingleNoteDirectory(

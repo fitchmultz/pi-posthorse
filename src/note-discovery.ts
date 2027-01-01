@@ -424,6 +424,59 @@ function sameGroups(groups: readonly ScopedFiles[], previous: readonly ScopedFil
 	);
 }
 
+/** True only when every scope reachable from binding.source is already in the indexed scope set. */
+function isCoveredByIndexedScopes(
+	binding: ForkBinding,
+	scopes: readonly ScopeInventory[],
+): boolean {
+	const visited = new Set<string>();
+	let current: NoteScope | null = binding.source;
+	while (current !== null) {
+		const scope = current;
+		const match = scopes.find((entry) => sameScope(entry.scope, scope));
+		if (match === undefined) {
+			return false;
+		}
+		if (scope.scope === "") {
+			return true;
+		}
+		const key = pathComparisonKey(scopeDirectory(scope));
+		if (visited.has(key)) {
+			return false;
+		}
+		visited.add(key);
+		if (match.manifest === undefined) {
+			return false;
+		}
+		current = match.manifest.source;
+	}
+	return true;
+}
+async function loadReferenceSourceEntries(
+	session: SessionNotes,
+	signal: AbortSignal | undefined,
+	notice: (message: string) => void,
+): Promise<
+	| { readonly ok: true; readonly entries?: readonly EntryLike[] | undefined }
+	| { readonly ok: false }
+> {
+	if (
+		session.binding.kind !== "fork" ||
+		session.binding.source === null ||
+		session.binding.source.scope === ""
+	) {
+		return { ok: true };
+	}
+	try {
+		return { ok: true, entries: await session.ancestorEntries(signal) };
+	} catch (error) {
+		signal?.throwIfAborted();
+		notice(
+			`Ancestor note references unavailable: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		return { ok: false };
+	}
+}
 export class NoteDiscovery {
 	readonly #records = new WeakMap<NoteFile, DiscoveredNote>();
 	readonly #seeds = new WeakMap<ForkBinding, ReadonlyMap<string, NoteSeed>>();
@@ -598,29 +651,33 @@ export class NoteDiscovery {
 	async #references(
 		session: SessionNotes,
 		options: DiscoveryOptions,
+		scopes: readonly ScopeInventory[],
 		notice: (message: string) => void,
 	): Promise<DiscoveredNote[]> {
-		if (session.binding.kind !== "fork" || options.scope !== undefined) {
+		if (
+			session.binding.kind !== "fork" ||
+			session.binding.source === null ||
+			options.scope !== undefined ||
+			isCoveredByIndexedScopes(session.binding, scopes)
+		) {
 			return [];
 		}
 		const entries = session.entries;
-		let sourceEntries: readonly EntryLike[];
-		try {
-			sourceEntries = await session.ancestorEntries(options.signal);
-		} catch (error) {
-			options.signal?.throwIfAborted();
-			notice(
-				`Ancestor note references unavailable: ${error instanceof Error ? error.message : String(error)}`,
-			);
+		const loaded = await loadReferenceSourceEntries(session, options.signal, notice);
+		if (!loaded.ok) {
 			return [];
 		}
+		const sourceEntries = loaded.entries;
 		const { touches } = sessionNoteTouches({
 			branch: session.branch,
 			allEntries: entries,
 			projected: session.projection,
 			retained: new Set(),
 			directories: new Set(
-				[...session.scopes, ...scopesOf(bindingsOf(sourceEntries))].map(scopeDirectory),
+				[
+					...session.scopes,
+					...(sourceEntries === undefined ? [] : scopesOf(bindingsOf(sourceEntries))),
+				].map(scopeDirectory),
 			),
 		});
 		const paths = new Set(touches.map((touch) => touch.notePath));
@@ -633,7 +690,11 @@ export class NoteDiscovery {
 		if (candidates.length === 0) {
 			return [];
 		}
-		const reference = session.referenceResolver(sourceEntries, entries);
+		const reference = session.referenceResolver({
+			ancestorEntries: sourceEntries,
+			currentEntries: entries,
+			signal: options.signal,
+		});
 		if (reference === undefined) {
 			return [];
 		}
@@ -674,26 +735,24 @@ export class NoteDiscovery {
 			notices.push(text);
 		};
 		const requestedScope = options.scope;
-		const [scopes, references] = await Promise.all([
+		const scopes =
 			requestedScope === undefined
-				? projectScopes(session, notice)
-				: (async () => {
-						const selected = await session.selectScopeInventory(requestedScope);
-						return [{ scope: selected.scope, manifest: selected.manifest }];
-					})(),
-			this.#references(session, options, notice),
-		]);
+				? await projectScopes(session, notice)
+				: [await session.selectScopeInventory(requestedScope)];
 		const selectedScope = requestedScope === undefined ? undefined : scopes[0]?.scope;
 		const directory =
 			selectedScope === undefined ? session.directory : scopeDirectory(selectedScope);
-		const scoped = await mapBatch(scopes, async (inventory) => {
-			const scopeNotices: string[] = [];
-			const files = await session.inventory.under(inventory.scope, options.path, {
-				signal: options.signal,
-				notice: (text) => scopeNotices.push(text),
-			});
-			return { inventory, files, scopeNotices };
-		});
+		const [scoped, references] = await Promise.all([
+			mapBatch(scopes, async (inventory) => {
+				const scopeNotices: string[] = [];
+				const files = await session.inventory.under(inventory.scope, options.path, {
+					signal: options.signal,
+					notice: (text) => scopeNotices.push(text),
+				});
+				return { inventory, files, scopeNotices };
+			}),
+			this.#references(session, options, scopes, notice),
+		]);
 		const labeled =
 			scopes.length > 1 || scopes.some(({ scope }) => !sameScope(scope, session.binding));
 		notices.push(...scoped.flatMap((group) => group.scopeNotices));
