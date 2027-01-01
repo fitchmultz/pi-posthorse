@@ -823,8 +823,15 @@ await test("outstanding child reports track visible receipts, settle on exact ma
 	// Retained notices stay hidden until leaving the tail, and native/explicit/id-less resets clear reports.
 	const tailEntries: EntryLike[] = [
 		owner("owner", "Check the release."),
+		{
+			type: "custom",
+			id: "continued",
+			customType: "agent-results-handled",
+			data: { owner: "main", ids: ["run-late"], continued: true },
+		},
 		childReport("run-id", { entryId: "notice", status: "interrupted", topLevelStatus: true }),
 	];
+	const late = childReport("run-late");
 	const kept = recover(tailEntries, {
 		sessionId: "main",
 		registered: false,
@@ -841,9 +848,9 @@ await test("outstanding child reports track visible receipts, settle on exact ma
 			details: posthorseDetails("rollover"),
 		},
 	];
-	const rolled = recover(active, { sessionId: "main", registered: false }).handoff;
+	const rolled = recover([...active, late], { sessionId: "main", registered: false }).handoff;
 	assert.match(rolled, /run-id.*interrupted/u);
-	assert.doesNotMatch(rolled, /REPORT_BODY/u);
+	assert.doesNotMatch(rolled, /run-late|REPORT_BODY/u);
 	for (const reset of [
 		{ type: "compaction", id: "native-reset", summary: "Fresh." },
 		{
@@ -854,13 +861,12 @@ await test("outstanding child reports track visible receipts, settle on exact ma
 		},
 		{ type: "compaction", summary: "Fresh.", details: posthorseDetails("explicit") },
 	] satisfies EntryLike[]) {
-		assert.doesNotMatch(
-			recover([...active, reset, owner("u2", "New work.")], {
-				sessionId: "main",
-				registered: false,
-			}).handoff,
-			/run-id|REPORT_BODY/u,
-		);
+		const fresh = recover([...active, reset, owner("u2", "New work."), late], {
+			sessionId: "main",
+			registered: false,
+		}).handoff;
+		assert.doesNotMatch(fresh, /run-id|REPORT_BODY/u);
+		assert.match(fresh, /run-late.*failed/u);
 	}
 });
 
