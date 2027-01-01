@@ -159,6 +159,7 @@ export interface HostFixtureOptions {
 	readonly fileExtension?: boolean;
 	readonly manager?: (cwd: string, directory: string) => SessionManager;
 	readonly models?: FauxModelDefinition[];
+	readonly tokenSize?: NonNullable<Parameters<typeof fauxProvider>[0]>["tokenSize"];
 	readonly contextWindow?: number;
 	readonly providerAuth?: Provider["auth"];
 	readonly enabled?: boolean;
@@ -227,6 +228,7 @@ function createHostFaux(options: HostFixtureOptions): ReturnType<typeof fauxProv
 				maxTokens: 1000,
 			},
 		],
+		...(options.tokenSize === undefined ? {} : { tokenSize: options.tokenSize }),
 	});
 	let lastTimestamp = 0;
 	const setResponses = faux.setResponses;
