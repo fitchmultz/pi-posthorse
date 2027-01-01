@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Cloudflare Workers can now bundle `pi-posthorse/durable` from Git with install scripts disabled.
+- Rollover no longer lists a child run as outstanding when its completion notice arrives after the run was continued.
 
 ## 0.10.120 - 2026-12-31
 

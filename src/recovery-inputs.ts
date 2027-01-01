@@ -100,6 +100,7 @@ function createBranchLookup(
 	const { omittedIds, omittedEntries } = collectOmitted(projected);
 	const { edits } = options;
 	const reports = new Map<string, ChildReport>();
+	const continuedIds = new Set<string>();
 	const scope = {
 		sessionId: options.sessionId,
 		retained: options.retained,
@@ -122,7 +123,7 @@ function createBranchLookup(
 		if (id !== undefined) {
 			indexById.set(id, index);
 		}
-		trackChildReport(reports, entry, scope);
+		trackChildReport(reports, continuedIds, entry, scope);
 		if (inDelegation && entry.message?.role === "user") {
 			delegatedEntries.add(entry);
 			// projectedSlice substitutes an edit's id, but authorship belongs to the original input.

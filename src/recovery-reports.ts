@@ -44,20 +44,29 @@ function reportStatus(details: Readonly<Record<string, unknown>>): string | unde
 	return resultStatus ?? validReportStatus(details["status"]);
 }
 
-function applyHandled(reports: Map<string, ChildReport>, data: unknown, owner: string): void {
+function applyHandled(
+	reports: Map<string, ChildReport>,
+	continuedIds: Set<string>,
+	data: unknown,
+	owner: string,
+): void {
 	if (!isRecord(data) || data["owner"] !== owner) {
 		return;
 	}
 	for (const id of unknownArray(data["ids"]) ?? []) {
 		if (typeof id === "string") {
 			reports.delete(id);
+			if (data["continued"] === true) {
+				continuedIds.add(id);
+			}
 		}
 	}
 }
 
-/** Fold in branch order. A marker can only settle a report that already exists on this path. */
+/** Fold in branch order. A continuation receipt can precede its notice; a plain marker cannot. */
 export function trackChildReport(
 	reports: Map<string, ChildReport>,
+	continuedIds: Set<string>,
 	entry: EntryLike,
 	scope: ReportScope,
 ): void {
@@ -67,19 +76,25 @@ export function trackChildReport(
 	}
 	if (entry.type === "compaction" && !chainsAncestry(entry)) {
 		reports.clear();
+		continuedIds.clear();
 	} else if (entry.type === "custom" && entry.customType === "agent-results-handled") {
-		applyHandled(reports, entry.data, owner);
+		applyHandled(reports, continuedIds, entry.data, owner);
 	} else if (
 		isChildReport(entry) &&
 		entry.display === true &&
 		entry.details["owner"] === owner &&
 		entry.details["completed"] === true
 	) {
-		recordNotice(reports, entry, scope);
+		recordNotice(reports, continuedIds, entry, scope);
 	}
 }
 
-function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: ReportScope): void {
+function recordNotice(
+	reports: Map<string, ChildReport>,
+	continuedIds: ReadonlySet<string>,
+	entry: Notice,
+	scope: ReportScope,
+): void {
 	const source = presentText(entry.id);
 	if (
 		scope.omittedEntries?.has(entry) === true ||
@@ -90,7 +105,7 @@ function recordNotice(reports: Map<string, ChildReport>, entry: Notice, scope: R
 	}
 	const id = presentText(entry.details["id"]);
 	const status = reportStatus(entry.details);
-	if (id !== undefined && status !== undefined) {
+	if (id !== undefined && !continuedIds.has(id) && status !== undefined) {
 		if (source !== undefined && scope.retained.has(source)) {
 			reports.delete(id);
 		} else {
