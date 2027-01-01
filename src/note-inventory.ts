@@ -282,8 +282,13 @@ function visibleAlias(path: string, state: WalkState): boolean {
 	return !isHiddenNoteName(basename(target)) && state.allowed(target);
 }
 
+export const MAX_CACHED_SCOPES = 128;
+
 export class NoteInventory {
-	readonly #scopes = new BoundedCache<string, ScopeInventory>({ maxEntries: 64 });
+	readonly #scopes = new BoundedCache<string, ScopeInventory>({
+		maxEntries: MAX_CACHED_SCOPES,
+		touchOnGet: true,
+	});
 
 	invalidate(scope: NoteScope, relative: string, deleted: boolean): void {
 		const directory = scopeDirectory(scope);
@@ -297,6 +302,7 @@ export class NoteInventory {
 		options: {
 			readonly signal: AbortSignal | undefined;
 			readonly notice: (text: string) => void;
+			readonly cacheWrite?: boolean | undefined;
 		},
 	): Promise<readonly NoteFile[]> {
 		const requested = presentText(folder);
@@ -308,8 +314,13 @@ export class NoteInventory {
 		}
 		const caseInsensitive = isCaseInsensitiveNotesRoot(scope.root);
 		const key = noteOwnershipKey(directory, caseInsensitive);
-		const cache = this.#scopes.get(key) ?? new ScopeInventory(caseInsensitive);
-		this.#scopes.set(key, cache);
+		let cache = this.#scopes.get(key);
+		if (cache === undefined) {
+			cache = new ScopeInventory(caseInsensitive);
+			if (options.cacheWrite !== false) {
+				this.#scopes.set(key, cache);
+			}
+		}
 		const cached = await cache.revalidate(target, options.signal);
 		if (cached !== undefined) {
 			return cached;
