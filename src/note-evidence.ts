@@ -10,14 +10,16 @@ import {
 	type ScannedNoteEntry,
 } from "./recovery-note-touches.ts";
 import {
+	NOTES_TOUCH,
 	bindingsOf,
 	matchNoteDirectory,
+	parseTouchRecord,
 	sameOwner,
 	scopeDirectory,
-	touchRecords,
 	type NoteBinding,
 	type NoteJournal,
 	type NoteOwner,
+	type NoteTouchRecord,
 } from "./note-scopes.ts";
 
 export type NotesRecovery = NoteJournal & {
@@ -36,6 +38,7 @@ type NoteEvidence = {
 	/** Keep each source journal's effect order when combining durable provenance. */
 	readonly allEntries: readonly EntryLike[];
 	readonly bindings?: readonly NoteBinding[] | undefined;
+	readonly records?: readonly NoteTouchRecord[] | undefined;
 	readonly projected: readonly ProjectedEntry[];
 	readonly retained: ReadonlySet<string>;
 	readonly directories?: ReadonlySet<string>;
@@ -83,13 +86,45 @@ function effectReceipts(branch: readonly EntryLike[]): ReadonlyMap<string, Entry
 	}
 	return receipts;
 }
+function visibleTouchRecords(
+	evidence: NoteEvidence,
+	receipts: ReadonlyMap<string, EntryLike>,
+	shown: ReadonlyMap<string | undefined, ScannedNoteEntry>,
+): readonly NoteTouchRecord[] {
+	if (evidence.records !== undefined) {
+		return evidence.records;
+	}
+	const records: NoteTouchRecord[] = [];
+	for (const entry of evidence.allEntries) {
+		if (
+			entry.type !== "custom" ||
+			entry.customType !== NOTES_TOUCH ||
+			!isRecord(entry.data) ||
+			typeof entry.data["rootToolCallId"] !== "string"
+		) {
+			continue;
+		}
+		const receipt = receipts.get(entry.data["rootToolCallId"]);
+		if (receipt === undefined || !shown.has(receipt.id)) {
+			continue;
+		}
+		const parsed = parseTouchRecord(entry);
+		if (parsed !== undefined) {
+			records.push(parsed);
+		}
+	}
+	return records;
+}
 function recordedTouches(
 	evidence: NoteEvidence,
 	visible: readonly ScannedNoteEntry[],
 ): NoteTouch[] {
 	const receipts = effectReceipts(evidence.branch);
 	const shown = new Map(visible.map((item) => [item.entry.id, item]));
-	const touches = touchRecords(evidence.allEntries).flatMap((record) => {
+	if (receipts.size === 0 || shown.size === 0) {
+		return [];
+	}
+	const touches = visibleTouchRecords(evidence, receipts, shown).flatMap((record) => {
 		const receipt = receipts.get(record.rootToolCallId);
 		const item = shown.get(receipt?.id);
 		if (item === undefined) {

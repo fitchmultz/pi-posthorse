@@ -100,6 +100,8 @@ export type LineMatcher = {
 	readonly overlap: number;
 };
 export type SessionLine = {
+	readonly start: number;
+	readonly end: number;
 	readonly head: string;
 	readonly matches: boolean;
 	/** Read while the owning iterator is open; advancing alone does not close its handle. */
@@ -117,6 +119,7 @@ async function* lineRanges(
 	handle: Readonly<Pick<FileHandle, "createReadStream">>,
 	signal: AbortSignal | undefined,
 	matcher: LineMatcher | undefined,
+	highWaterMark = 1024 * 1024,
 ): AsyncGenerator<LineRange> {
 	let start = 0;
 	let position = 0;
@@ -124,7 +127,7 @@ async function* lineRanges(
 	let tail = "";
 	const decoder = matcher?.encoding === "utf8" ? new StringDecoder("utf8") : undefined;
 	let matches = matcher === undefined;
-	for await (const { bytes, end } of lfChunks(file, signal, 1024 * 1024, handle)) {
+	for await (const { bytes, end } of lfChunks(file, signal, highWaterMark, handle)) {
 		if (head.length < 512) {
 			head = Buffer.concat([head, bytes.subarray(0, 512 - head.length)]);
 		}
@@ -187,11 +190,14 @@ export async function* sessionLines(
 	file: string,
 	signal?: AbortSignal,
 	matcher?: LineMatcher,
+	highWaterMark = 1024 * 1024,
 ): AsyncGenerator<SessionLine> {
 	const handle = await open(file, "r");
 	try {
-		for await (const line of lineRanges(file, handle, signal, matcher)) {
+		for await (const line of lineRanges(file, handle, signal, matcher, highWaterMark)) {
 			yield {
+				start: line.start,
+				end: line.end,
 				head: line.head,
 				matches: line.matches,
 				text: () => rangeText(handle, line, signal),
