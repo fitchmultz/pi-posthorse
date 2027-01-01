@@ -15,7 +15,7 @@ import {
 	isRecord,
 	stripDurableSummaryEnvelope,
 } from "../core-contracts.ts";
-import { messageOrigin, UNKNOWN_ORIGIN, type MessageOrigin } from "../message-origin.ts";
+import { messageOrigin, sameOrigin, type MessageOrigin } from "../message-origin.ts";
 import {
 	createDefaultPeerCapabilities,
 	type NegotiatedPosthorseComposition,
@@ -23,6 +23,7 @@ import {
 	type PosthorsePeerCapabilitiesV1,
 } from "../peer-contract.ts";
 import { codePointBoundary } from "../text-boundaries.ts";
+import { matchEditOrigin, replacementSource } from "./edit-origin.ts";
 import {
 	durableBudget,
 	durableToolStatus,
@@ -112,28 +113,11 @@ function isSyntheticWrapperText(text: string): boolean {
 	);
 }
 
-function messageKey(timestamp: number, text: string, origin: MessageOrigin | undefined): string {
-	return `${JSON.stringify([timestamp, origin?.kind, origin?.name])}\0${text}`;
+function messageKey(timestamp: number, text: string): string {
+	return `${String(timestamp)}\0${text}`;
 }
 
-type MatchedEntry = {
-	readonly entry: EntryRecord;
-	readonly replaced: boolean;
-	readonly origin: MessageOrigin | undefined;
-};
-
-function replacementFallbackOrigin(
-	original: readonly DurableMessage[],
-	replacements: number,
-): MessageOrigin | undefined {
-	if (original.length === 1 && replacements === 1) {
-		return messageOrigin(original[0]);
-	}
-	// An array replacement without per-message metadata cannot inherit one member's authority.
-	return original.some((message) => messageOrigin(message) !== undefined)
-		? UNKNOWN_ORIGIN
-		: undefined;
-}
+type MatchedEntry = ReturnType<typeof matchEditOrigin>;
 
 function collectEditsByTarget(
 	entries: readonly EntryRecord[],
@@ -167,9 +151,7 @@ function enqueueEntryUserMessages(
 	}
 	const replaced = edit?.action === "replace";
 	const contributed = replaced ? edit.messages : (entry.model ?? []);
-	const original = replaced
-		? replacementFallbackOrigin(entry.model ?? [], contributed.length)
-		: undefined;
+	const source = replaced ? replacementSource(entry.model ?? [], contributed.length) : undefined;
 	for (const message of contributed) {
 		if (message.role !== "user") {
 			continue;
@@ -178,9 +160,8 @@ function enqueueEntryUserMessages(
 		if (normalized.length === 0) {
 			continue;
 		}
-		const origin = messageOrigin(message);
-		const key = messageKey(message.timestamp, normalized, origin);
-		const match = { entry, replaced, origin: origin ?? original };
+		const key = messageKey(message.timestamp, normalized);
+		const match = matchEditOrigin(entry, source, messageOrigin(message));
 		const list = queues.get(key);
 		if (list === undefined) {
 			queues.set(key, [match]);
@@ -200,6 +181,25 @@ function collectEntryUserQueues(
 		enqueueEntryUserMessages(queues, entry, editsByTarget.get(entry.id));
 	}
 	return queues;
+}
+
+function takeMatchedEntry(
+	queues: Map<string, MatchedEntry[]>,
+	key: string,
+	origin: MessageOrigin | undefined,
+): MatchedEntry | undefined {
+	const queue = queues.get(key);
+	const index = queue?.findIndex(
+		(match) => sameOrigin(match.rawOrigin, origin) || sameOrigin(match.projectedOrigin, origin),
+	);
+	if (queue === undefined || index === undefined || index < 0) {
+		return undefined;
+	}
+	const [match] = queue.splice(index, 1);
+	if (queue.length === 0) {
+		queues.delete(key);
+	}
+	return match;
 }
 
 type UserInputMessage = Extract<DurableMessage, { role: "user" }>;
@@ -228,7 +228,7 @@ function resolveOwnerInputText(
 	roam: RoamInputHelpers | undefined,
 	roamMode: boolean,
 ): string | undefined {
-	const sender = matched?.origin ?? origin;
+	const sender = matched === undefined ? origin : matched.origin;
 	if (sender === undefined ? isSyntheticWrapperText(rawText) : sender.kind !== "human") {
 		return undefined;
 	}
@@ -283,12 +283,11 @@ function extractOwnerInputs(
 			continue;
 		}
 		const origin = messageOrigin(message);
-		const key = messageKey(message.timestamp, rawText, origin);
-		const queue = entryQueues.get(key);
-		const matched = queue?.shift();
-		if (queue !== undefined && queue.length === 0) {
-			entryQueues.delete(key);
-		}
+		const matched = takeMatchedEntry(
+			entryQueues,
+			messageKey(message.timestamp, rawText),
+			origin,
+		);
 		const ownerText = resolveOwnerInputText(message, rawText, matched, origin, roam, roamMode);
 		if (ownerText === undefined || ownerText.length === 0) {
 			continue;

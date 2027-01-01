@@ -69,12 +69,16 @@ if (peerSkipReason !== undefined) {
 		});
 		return {
 			root,
-			async request(this: void, messages: Message[]) {
+			async request(this: void, messages?: Message[]) {
 				let result: Awaited<ReturnType<typeof beforeRequest>>;
 				let called = false;
-				probe = async (_request, api, context) => {
+				probe = async (request, api, context) => {
 					called = true;
-					result = await beforeRequest({ messages }, api, context);
+					result = await beforeRequest(
+						messages === undefined ? request : { messages },
+						api,
+						context,
+					);
 				};
 				faux.setResponses([fauxAssistantMessage("done")]);
 				const turn = await root.submit(
@@ -174,6 +178,51 @@ if (peerSkipReason !== undefined) {
 			recovery,
 			/OMITTED_OWNER_INPUT|ORPHAN_SECRET_FAILURE|src\/orphan-secret\.ts/u,
 		);
+	});
+
+	await test("Companion recovery follows a retained edit on both Durable projection paths", async (t) => {
+		const { root, request } = await fixture(t);
+		const agent = { kind: "agent" as const, name: "reviewer" };
+		const original = { ...user("original retained request", 1_500), origin: agent };
+		const raw = {
+			...user("edited retained request", 1_600),
+			origin: { kind: "human" as const },
+		};
+		const fallback = summary("Native fallback", 2_000);
+		await root.commit(async (tx) => {
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [user("prior owner goal", 1_000)],
+			});
+			const target = await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				model: [original],
+			});
+			await tx.appendEntry(root.id, {
+				kind: CompactionEntry.kind,
+				head: target.id,
+				model: [fallback],
+				data: { reason: "threshold" },
+			});
+			await tx.appendEntry(root.id, {
+				kind: "pi.user",
+				edits: [{ target: target.id, action: "replace", messages: [raw] }],
+			});
+		}, BACKGROUND_CONTEXT);
+		const projected = { ...raw, origin: agent };
+		for (const requestMessages of [
+			undefined,
+			[fallback, projected, user("next request", 3_000)],
+		]) {
+			const result = await request(requestMessages);
+			assert.ok(result);
+			const transcript = result.messages.map((message) => JSON.stringify(message.content));
+			const retainedAt = transcript.findIndex((text) =>
+				text.includes("edited retained request"),
+			);
+			assert.ok(retainedAt !== -1);
+			assert.match(transcript[retainedAt + 1] ?? "", /prior owner goal/u);
+		}
 	});
 
 	await test("Companion recovery follows a retained length stop and honors older compaction edits", async (t) => {

@@ -60,7 +60,10 @@ for (const command of ["new-context", "rollover"] as const) {
 		);
 		assert.deepEqual(f.compactions, []);
 		assert.deepEqual(f.sent, [
-			{ message: "Start working.", options: { deliverAs: "followUp" } },
+			{
+				message: "Start working.",
+				options: { deliverAs: "followUp", origin: { kind: "unknown" } },
+			},
 		]);
 	});
 }
@@ -69,7 +72,9 @@ await test("/new-context sends a follow-up in a fresh window with unknown contex
 	const f = await commandFixture();
 	await f.run("new-context", "continue", { getContextUsage: () => undefined });
 	assert.deepEqual(f.compactions, []);
-	assert.deepEqual(f.sent, [{ message: "continue", options: { deliverAs: "followUp" } }]);
+	assert.deepEqual(f.sent, [
+		{ message: "continue", options: { deliverAs: "followUp", origin: { kind: "unknown" } } },
+	]);
 });
 
 await test("/rollover skips an unchanged retained tail even after metadata and a system update", async () => {
@@ -83,7 +88,9 @@ await test("/rollover skips an unchanged retained tail even after metadata and a
 	await f.run("rollover", "continue");
 	await f.run("rollover", "x".repeat(28_000));
 	assert.deepEqual(f.compactions, []);
-	assert.deepEqual(f.sent, [{ message: "continue", options: { deliverAs: "followUp" } }]);
+	assert.deepEqual(f.sent, [
+		{ message: "continue", options: { deliverAs: "followUp", origin: { kind: "unknown" } } },
+	]);
 	assert.deepEqual(
 		f.notices.map((n) => n.level),
 		["info", "info", "error"],
@@ -333,7 +340,7 @@ await test("unchanged follow-ups distinguish checkpoint metadata from later syst
 	compactedHead.manager.appendCompaction(EMPTY_HANDOFF, null, 100, posthorseDetails("explicit"));
 	await compactedHead.run("new-context", "continue");
 	assert.deepEqual(compactedHead.sent, [
-		{ message: "continue", options: { deliverAs: "followUp" } },
+		{ message: "continue", options: { deliverAs: "followUp", origin: { kind: "unknown" } } },
 	]);
 
 	// A genuine mid-window system update after the leading checkpoint still counts toward active usage.
@@ -414,7 +421,12 @@ await test("/rollover counts both projected and reported active usage when the w
 		await f.run("rollover", "continue");
 		await f.run("rollover", "x".repeat(20_000));
 		assert.deepEqual(f.compactions, []);
-		assert.deepEqual(f.sent, [{ message: "continue", options: { deliverAs: "followUp" } }]);
+		assert.deepEqual(f.sent, [
+			{
+				message: "continue",
+				options: { deliverAs: "followUp", origin: { kind: "unknown" } },
+			},
+		]);
 		assert.deepEqual(
 			f.notices.slice(0, 2).map((n) => n.message),
 			[

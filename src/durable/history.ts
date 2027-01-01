@@ -4,6 +4,7 @@ import type {
 	EntryRecord,
 	ToolExecutionApi,
 	ToolExecutionResult,
+	Tx,
 } from "@earendil-works/pi-durable";
 import {
 	HISTORY_SEARCH_DEFAULT_LIMIT,
@@ -19,6 +20,7 @@ import {
 } from "../core-contracts.ts";
 import { messageOrigin, originLabel } from "../message-origin.ts";
 import { codePointBoundary, lowerCaseIndexOf, pageEnd } from "../text-boundaries.ts";
+import { projectedEditOrigin, replacementSource } from "./edit-origin.ts";
 import { storedProviderSummary } from "./host.ts";
 import {
 	ToolValidationError,
@@ -201,14 +203,18 @@ function systemText(
 	return lines;
 }
 
-function messageText(message: DurableMessage, historyToolName: string): string[] {
+function messageText(
+	message: DurableMessage,
+	historyToolName: string,
+	edited?: ReturnType<typeof replacementSource>,
+): string[] {
 	switch (message.role) {
 		case "user": {
-			const origin = messageOrigin(message);
+			const rawOrigin = messageOrigin(message);
+			const origin =
+				edited === undefined ? rawOrigin : projectedEditOrigin(edited, rawOrigin);
 			const parts = contentParts(message.content, historyToolName);
-			return origin === undefined || origin.kind === "human"
-				? parts
-				: [`[${originLabel(origin)}]`, ...parts];
+			return origin === undefined ? parts : [`[${originLabel(origin)}]`, ...parts];
 		}
 		case "toolResult":
 			return toolResultText(message, historyToolName);
@@ -219,7 +225,12 @@ function messageText(message: DurableMessage, historyToolName: string): string[]
 	}
 }
 
-function extractSearchableEntryText(entry: EntryRecord, historyToolName: string): string {
+async function extractSearchableEntryText(
+	entry: EntryRecord,
+	historyToolName: string,
+	tx: Tx,
+	conversationId: ToolExecutionApi["conversationId"],
+): Promise<string> {
 	const lines: string[] = [];
 	const summary = storedProviderSummary(entry);
 	if (summary !== undefined) {
@@ -241,8 +252,17 @@ function extractSearchableEntryText(entry: EntryRecord, historyToolName: string)
 			continue;
 		}
 		lines.push(`[edit replace #${edit.target}]`);
+		const original = edit.messages.some((message) => message.role === "user")
+			? (
+					await tx.scanEntries(
+						{ conversationId, minEntryId: edit.target, maxEntryId: edit.target },
+						1,
+					)
+				).items[0]
+			: undefined;
+		const edited = replacementSource(original?.model ?? [], edit.messages.length);
 		for (const message of edit.messages) {
-			lines.push(...messageText(message, historyToolName));
+			lines.push(...messageText(message, historyToolName, edited));
 		}
 	}
 	return lines.join("\n");
@@ -270,7 +290,12 @@ async function handleSearch(
 				cursor,
 			);
 			for (const entry of page.items) {
-				const text = extractSearchableEntryText(entry, historyToolName);
+				const text = await extractSearchableEntryText(
+					entry,
+					historyToolName,
+					tx,
+					api.conversationId,
+				);
 				const matchIndex = lowerCaseIndexOf(text, needle);
 				if (matchIndex < 0) {
 					continue;
@@ -318,28 +343,38 @@ async function handleRead(
 	if (numericId === undefined) {
 		throw new ToolValidationError('"read" requires a positive entry "id" (for example: "42").');
 	}
-	const page = await api.commit(
-		(tx) =>
-			tx.scanEntries(
-				{
-					conversationId: api.conversationId,
-					minEntryId: numericId,
-					maxEntryId: numericId,
-				},
-				1,
-			),
-		context,
-	);
-	const entry = page.items[0];
-	if (entry === undefined) {
+	const result = await api.commit(async (tx) => {
+		const {
+			items: [entry],
+		} = await tx.scanEntries(
+			{
+				conversationId: api.conversationId,
+				minEntryId: numericId,
+				maxEntryId: numericId,
+			},
+			1,
+		);
+		return entry === undefined
+			? undefined
+			: {
+					label: entryLabel(entry),
+					text: await extractSearchableEntryText(
+						entry,
+						historyToolName,
+						tx,
+						api.conversationId,
+					),
+				};
+	}, context);
+	if (result === undefined) {
 		return textResult(`History entry not found: ${numericId}`, true);
 	}
-	const text = extractSearchableEntryText(entry, historyToolName);
-	const header = `Entry #${entry.id} [${entryLabel(entry)}]\n`;
+	const { text } = result;
+	const header = `Entry #${numericId} [${result.label}]\n`;
 	const offset = codePointBoundary(text, args.offset);
 	if (offset > 0 && offset >= text.length) {
 		return textResult(
-			`Offset ${formatCount(args.offset)} is past the end of entry #${entry.id} (${formatCount(text.length)} chars). Restart with offset 0.`,
+			`Offset ${formatCount(args.offset)} is past the end of entry #${numericId} (${formatCount(text.length)} chars). Restart with offset 0.`,
 		);
 	}
 	const end = pageEnd(text, offset, offset + args.limit);

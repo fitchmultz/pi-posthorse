@@ -6,7 +6,10 @@ import { toWindowedEntry, windowProjection, type HistoryState } from "./history-
 import { RECOVERY_TOOLS } from "./message-text.ts";
 import { pathComparisonKey } from "./paths.ts";
 import {
+	canCarryOrigin,
 	entryHead,
+	JournalOriginProbe,
+	mayHaveJournalOrigin,
 	parseSessionLine,
 	rangeText,
 	SessionFileChanged,
@@ -62,24 +65,38 @@ function echoEligible(entry: EntryLike, bytes: Buffer | undefined): Row["echo"] 
 }
 
 /** Lines crossing the block edge may have only part of their prefix in either block. */
-async function splitEntry(handle: FileHandle, range: Range, signal?: AbortSignal) {
+async function splitEntry(
+	handle: FileHandle,
+	range: Range,
+	mayHaveOrigin: boolean,
+	signal?: AbortSignal,
+) {
 	const prefix = await rangeText(
 		handle,
 		{ start: range.start, end: Math.min(range.start + HEAD, range.end) },
 		signal,
 	);
-	return (
-		entryHead(prefix) ??
-		parseSessionLine(
-			range.end - range.start <= HEAD ? prefix : await rangeText(handle, range, signal),
-		)
-	);
+	const head = entryHead(prefix);
+	if (head !== undefined && (!mayHaveOrigin || !canCarryOrigin(head))) {
+		return head;
+	}
+	const text = range.end - range.start <= HEAD ? prefix : await rangeText(handle, range, signal);
+	return parseSessionLine(text) ?? head;
 }
+
+function bufferedEntry(bytes: Buffer, start: number): EntryLike | undefined {
+	const head = entryHead(withoutJournalBom(bytes.toString("utf8", 0, HEAD), start));
+	return head !== undefined && (!canCarryOrigin(head) || !mayHaveJournalOrigin(bytes))
+		? head
+		: (parseSessionLine(withoutJournalBom(bytes.toString("utf8"), start)) ?? head);
+}
+
 function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 	const project = windowProjection();
 	const rows = new Map<number, Row>();
 	let ids = 0;
 	let start = 0;
+	const origin = new JournalOriginProbe();
 	const add = (entry: EntryLike, range: Range, bytes: Buffer | undefined) => {
 		const visibleId = entry.type === "context_edit" ? entry.targetId : entry.id;
 		ids += (entry.id?.length ?? 0) + (visibleId !== entry.id ? (visibleId?.length ?? 0) : 0);
@@ -97,16 +114,17 @@ function indexBuilder(handle: FileHandle, signal?: AbortSignal) {
 		while (cursor < chunk.length) {
 			const lf = chunk.indexOf(10, cursor);
 			if (lf < 0 && !last) {
+				origin.append(chunk.subarray(cursor));
 				break;
 			}
 			const end = lf < 0 ? chunk.length : lf;
 			const range = { start, end: position + end };
-			const bytes = start >= position ? chunk.subarray(cursor, end) : undefined;
+			const part = chunk.subarray(cursor, end);
+			const bytes = start >= position ? part : undefined;
 			const entry =
 				bytes === undefined
-					? await splitEntry(handle, range, signal)
-					: (entryHead(withoutJournalBom(bytes.toString("utf8", 0, HEAD), start)) ??
-						parseSessionLine(withoutJournalBom(bytes.toString("utf8"), start)));
+					? await splitEntry(handle, range, origin.finish(part), signal)
+					: bufferedEntry(bytes, start);
 			if (entry !== undefined && !add(entry, range, bytes)) {
 				return false;
 			}

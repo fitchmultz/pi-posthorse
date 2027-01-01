@@ -15,6 +15,7 @@ import { shortKey } from "./message-text.ts";
 import { mapBatch } from "./note-snapshots.ts";
 import { pathComparisonKey, samePath, uniquePaths } from "./paths.ts";
 import {
+	canCarryOrigin,
 	entryHead,
 	parseSessionLine,
 	sessionLines,
@@ -155,7 +156,8 @@ async function readEntry(
 	wanted: LineFilter,
 ): Promise<{ readonly entry: EntryLike; readonly selected: boolean } | undefined> {
 	const head = entryHead(line.head);
-	if (head !== undefined && (!line.matches || !wanted(head))) {
+	const selected = head !== undefined && line.matches && wanted(head);
+	if (head !== undefined && !selected && !(line.mayHaveOrigin && canCarryOrigin(head))) {
 		return { entry: head, selected: false };
 	}
 	const entry = parseSessionLine(await line.text());
@@ -164,7 +166,7 @@ async function readEntry(
 	}
 	return {
 		entry,
-		selected: head !== undefined || (line.matches && wanted(entry)),
+		selected: selected || (head === undefined && line.matches && wanted(entry)),
 	};
 }
 export async function* sessionWindowEntries(
