@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { buildSessionProjection, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import type { PolicyContext } from "../../src/contracts.ts";
 import { posthorseDetails } from "../../src/core-contracts.ts";
 import { hostTokenEstimates, tokenEstimates } from "../../src/host.ts";
-import { retentionCosts } from "../../src/retention-cost.ts";
+import { pendingTurnStart, retentionCosts } from "../../src/retention-cost.ts";
 import { automaticRecovery, fitsRecentTail } from "../../src/retention.ts";
 import { requireValue } from "../harness.ts";
 
@@ -604,4 +605,120 @@ await test("preflight protects unsent input past the soft limit and declines an 
 		() => recover([consumed, pending(464_000)], 0),
 		/shorter clip.*frame rate.*resolution.*smaller attachment/,
 	);
+});
+
+await test("media receipts and pending input follow the host replay rules", (t) => {
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII=",
+	};
+	const ask = message("ask", { role: "user", content: "Start." });
+	const before = message("before", {
+		...reply(10_000, 0, 0),
+		content: fauxAssistantMessage("ok").content,
+	});
+	const media = message("media", { role: "user", content: [image] });
+	const measured = reply(25_000, 0, 0);
+	const answer = message("answer", measured);
+	const truncated = {
+		...measured,
+		stopReason: "length" as const,
+		content: [{ type: "thinking" as const, thinking: "t".repeat(80_000) }],
+	};
+	const replaysLength =
+		transformMessages([truncated], {
+			...fauxProvider().getModel(),
+			id: truncated.model,
+			provider: truncated.provider,
+			api: truncated.api,
+		}).length > 0;
+	const prefix = [ask, before, media];
+	const edit = {
+		type: "context_edit",
+		id: "edit",
+		targetId: "ask",
+		replacement: { content: "Revised" },
+	};
+	for (const fallback of [false, true]) {
+		if (fallback) {
+			t.mock.property(tokenEstimates, "computeEntryTokenWeights", undefined);
+			t.mock.property(tokenEstimates, "findPendingTurnStart", undefined);
+		}
+		const imageWeight = (rows: Rows) =>
+			retentionCosts(projectedBranch(rows), undefined).find(({ media: hasImage }) => hasImage)
+				?.content;
+		assert.equal(imageWeight([...prefix, answer]), 14_999);
+		for (const stopReason of ["aborted", "error"] as const) {
+			const omitted = message("omitted", {
+				...measured,
+				content: [fauxToolCall("inspect", { payload: "p".repeat(80_000) })],
+				stopReason,
+			});
+			assert.equal(imageWeight([...prefix, omitted, answer]), 14_999, stopReason);
+		}
+		assert.equal(imageWeight([...prefix, message("omitted", truncated)]), 14_999);
+		assert.equal(
+			imageWeight([
+				...prefix,
+				message("omitted", { ...truncated, usage: reply(0, 0, 0).usage }),
+				answer,
+			]),
+			replaysLength ? imageWeight(prefix) : 14_999,
+		);
+
+		const stale = { ...truncated, contextUsage: "stale-prefix" };
+		assert.equal(
+			imageWeight([...prefix, message("omitted", stale), edit]),
+			imageWeight(prefix),
+		);
+		assert.equal(
+			imageWeight([
+				...prefix,
+				message("answer", { ...measured, contextUsage: "stale-prefix" }),
+				edit,
+			]),
+			imageWeight(prefix),
+		);
+
+		const rows = [...prefix, message("omitted", truncated)];
+		const entries = projectedBranch(rows);
+		assert.equal(
+			pendingTurnStart(entries),
+			replaysLength
+				? entries.length
+				: entries.findIndex(({ sourceEntry }) => sourceEntry.id === "media"),
+		);
+		assert.equal(
+			requireValue(recover(rows, 0)).firstKeptEntryId,
+			replaysLength ? undefined : "media",
+		);
+	}
+});
+
+await test("host weights receive the original projection wherever they are replay-aware", (t) => {
+	const compute = tokenEstimates.computeEntryTokenWeights;
+	if (compute === undefined) {
+		t.skip("Host does not provide weights");
+		return;
+	}
+	const plain = projectedBranch([videoPrompt("video")]);
+	const interrupted = projectedBranch([
+		videoPrompt("video"),
+		message("aborted", fauxAssistantMessage([], { stopReason: "aborted" })),
+	]);
+	const weights = t.mock.fn(compute);
+	t.mock.property(tokenEstimates, "computeEntryTokenWeights", weights);
+	retentionCosts(plain, undefined);
+	assert.ok(weights.mock.calls[0]?.arguments[0] === plain);
+	retentionCosts(interrupted, undefined);
+	if (tokenEstimates.isSkippedAssistantTurn === undefined) {
+		assert.equal(weights.mock.callCount(), 1);
+	} else {
+		assert.ok(weights.mock.calls[1]?.arguments[0] === interrupted);
+		const pending = t.mock.fn(requireValue(tokenEstimates.findPendingTurnStart));
+		t.mock.property(tokenEstimates, "findPendingTurnStart", pending);
+		assert.equal(pendingTurnStart(interrupted), 0);
+		assert.ok(pending.mock.calls[0]?.arguments[0] === interrupted);
+	}
 });

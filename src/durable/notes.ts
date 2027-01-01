@@ -8,6 +8,7 @@ import {
 	MAX_SEARCH_LIMIT as NOTE_SEARCH_MAX_LIMIT,
 	formatCount,
 	isRecord,
+	noteDeleteReceipt,
 	optionalString,
 	presentText,
 	validateRelativeNotePath,
@@ -403,7 +404,8 @@ async function handleWrite(
 		let nextVersion = 0;
 		let text: string;
 		if (content.length === 0) {
-			if (removeNoteEntry(index, path)) {
+			const existed = removeNoteEntry(index, path);
+			if (existed) {
 				const body = await tx.doc(docs.body, api.conversationId, path, path);
 				nextVersion = body.version + 1;
 				body.exists = false;
@@ -411,10 +413,8 @@ async function handleWrite(
 				body.bytes = 0;
 				body.updatedAt = now;
 				body.version = nextVersion;
-				text = `Deleted ${path}`;
-			} else {
-				text = `Deleted ${path} (not present)`;
 			}
+			text = noteDeleteReceipt(path, existed);
 		} else {
 			const body = await tx.doc(docs.body, api.conversationId, path, path);
 			nextVersion = body.version + 1;

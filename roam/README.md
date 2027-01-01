@@ -59,7 +59,8 @@ Open the command menu (`Cmd+K` / `Ctrl+K`) inside a session to trigger Posthorse
 Ask the agent to check the context budget. Its run steps show a **Context budget** card with:
 
 - **Used**: current context usage.
-- **Usable budget** and **Remaining budget**: the budget after the reply reserve and how much remains. These rows appear when automatic rollover is enabled and the budget is known. When rollover is disabled or unsupported, the card description shows remaining context-window tokens if known.
+- **Usable budget**, **Remaining budget**, and **Until rollover**: the budget after the reply reserve, how much usable budget remains, and how many tokens remain before crossing the rollover line. These rows appear when automatic rollover is enabled and the rollover line is known.
+- **Context window**, **Remaining in window**, and **Reply reserve**: the model context window, remaining window capacity, and reply reserve whenever reported, including when automatic rollover is disabled or unsupported.
 - **Summary at rollover**: how the model will be asked to summarize, when the host reports a summary mode.
 - **Automatic rollover**: whether rollover is enabled. Background compaction can start rollover before the remaining budget runs out.
 

@@ -1,20 +1,32 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
-import { isRecord, unknownArray } from "./core-contracts.ts";
+import { isRecord, unknownArray, type Immutable } from "./core-contracts.ts";
 import type { PolicyContext } from "./contracts.ts";
-import { tokenEstimates } from "./host.ts";
+import { isLegacyEmptyTruncatedAssistant, tokenEstimates } from "./host.ts";
 import { journalMedia } from "./message-text.ts";
 import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 type Projection = readonly ProjectedSessionEntry[];
 
-export function isCompletedAssistantStop(stopReason: string | undefined): boolean {
-	return stopReason !== "error" && stopReason !== "aborted";
+function legacySkippedAssistant(message: Immutable<Assistant>): boolean {
+	return (
+		message.stopReason === "error" ||
+		message.stopReason === "aborted" ||
+		isLegacyEmptyTruncatedAssistant(message)
+	);
 }
-export function completedAssistant(message: AgentMessage): message is Assistant {
-	return message.role === "assistant" && isCompletedAssistantStop(message.stopReason);
+
+/** Classify turns omitted by the loaded host's replay rules. */
+export function isSkippedAssistantMessage(message: Immutable<AgentMessage>): boolean {
+	return (
+		message.role === "assistant" &&
+		(tokenEstimates.isSkippedAssistantTurn ?? legacySkippedAssistant)(message)
+	);
+}
+function completedAssistant(message: AgentMessage): message is Assistant {
+	return message.role === "assistant" && !isSkippedAssistantMessage(message);
 }
 function pendingStart(entries: Projection): number {
 	let start = entries.length;
@@ -47,7 +59,11 @@ function ownsResults(assistant: Assistant, results: ReadonlySet<string>): boolea
 	);
 }
 export function pendingTurnStart(entries: Projection): number {
-	return tokenEstimates.findPendingTurnStart?.(entries) ?? pendingStart(entries);
+	return (
+		(tokenEstimates.isSkippedAssistantTurn === undefined
+			? undefined
+			: tokenEstimates.findPendingTurnStart?.(entries)) ?? pendingStart(entries)
+	);
 }
 
 function finiteTokens(value: unknown): number {
@@ -85,7 +101,9 @@ function measuredAssistant(
 	assistant: Assistant,
 	target: ReceiptIdentity | undefined,
 ): Assistant | undefined {
-	return promptTokens(assistant) > 0 && (target === undefined || comparable(assistant, target))
+	return Reflect.get(assistant, "contextUsage") !== "stale-prefix" &&
+		promptTokens(assistant) > 0 &&
+		(target === undefined || comparable(assistant, target))
 		? assistant
 		: undefined;
 }
@@ -161,6 +179,7 @@ function entryHasOpaqueSignatures(entry: ProjectedSessionEntry): boolean {
 		entry.messages.some(
 			(message) =>
 				message.role === "assistant" &&
+				!isSkippedAssistantMessage(message) &&
 				unknownArray(message.content) !== undefined &&
 				message.content.some((part) => isRecord(part) && blockHasOpaqueSignature(part)),
 		)
@@ -172,6 +191,32 @@ function checkpointId(entries: Projection): string | undefined {
 }
 function newSpan(start: number, previous?: Assistant): Span {
 	return { start, last: -1, media: -1, mediaTokens: 0, previous };
+}
+function entryMeasurement(
+	{ sourceEntry, messages }: ProjectedSessionEntry,
+	target: ReceiptIdentity | undefined,
+	beforeCheckpoint: boolean,
+): { measured: Assistant | undefined; visible: boolean; endsSpan: boolean } {
+	// The checkpoint invalidates the current prefix, not the old span's own receipt.
+	const original =
+		beforeCheckpoint && sourceEntry.type === "message" ? sourceEntry.message : undefined;
+	let visible = false;
+	let measured: Assistant | undefined;
+	for (const message of messages) {
+		if (message.role !== "assistant") {
+			visible ||= message.role !== "system";
+			continue;
+		}
+		const receipt = original?.role === "assistant" ? original : message;
+		if (!isSkippedAssistantMessage(message)) {
+			return { measured: measuredAssistant(receipt, target), visible: true, endsSpan: true };
+		}
+		// An empty length stop can measure the prompt despite contributing no reply.
+		if (message.stopReason === "length") {
+			measured ??= measuredAssistant(receipt, target);
+		}
+	}
+	return { measured, visible, endsSpan: measured !== undefined };
 }
 /** Pi places the active checkpoint first, before the retained messages. Its first journal
  * child starts a new measurement epoch, even if the retained messages include an old reply. */
@@ -197,12 +242,16 @@ function measureSpans(
 	let prefixLast = -1;
 	let prefixMedia = -1;
 	let prefixMediaTokens = 0;
-	for (const [index, { sourceEntry, messages }] of entries.entries()) {
+	let beforeCheckpoint = boundary !== undefined;
+	for (const [index, entry] of entries.entries()) {
+		const { sourceEntry } = entry;
+		const startsWindow = boundary !== undefined && sourceEntry.parentId === boundary;
+		beforeCheckpoint &&= !startsWindow;
 		if (resetsUsage(sourceEntry.type, index > firstInput) || edited.has(sourceEntry.id)) {
 			span = newSpan(index + 1);
 			continue;
 		}
-		if (boundary !== undefined && sourceEntry.parentId === boundary) {
+		if (startsWindow) {
 			span.previous = undefined;
 			span.start = 0;
 			span.last = prefixLast;
@@ -211,9 +260,8 @@ function measureSpans(
 			}
 			span.mediaTokens = prefixMediaTokens;
 		}
-		const assistant = messages.find(completedAssistant);
-		if (assistant !== undefined) {
-			const measured = measuredAssistant(assistant, target);
+		const { measured, visible, endsSpan } = entryMeasurement(entry, target, beforeCheckpoint);
+		if (endsSpan) {
 			if (measured !== undefined) {
 				prefixMediaTokens = chargeSpan(weights, span, measured, index, prefixMediaTokens);
 			}
@@ -226,7 +274,7 @@ function measureSpans(
 			prefixMedia = index;
 			prefixMediaTokens += tokens;
 		}
-		if (messages.some((message) => message.role !== "system")) {
+		if (visible) {
 			span.last = index;
 			prefixLast = index;
 		}
@@ -272,6 +320,9 @@ function staticCosts(
 	let content = 0;
 	let media = 0;
 	for (const original of entry.messages) {
+		if (isSkippedAssistantMessage(original)) {
+			continue;
+		}
 		const message = validContent(original);
 		const tokens = tokenEstimates.content(message, model);
 		content += tokens;
@@ -301,7 +352,14 @@ export function retentionCosts(
 	entries: Projection,
 	model: PolicyContext["estimationModel"],
 ): Costs {
-	let content = tokenEstimates.computeEntryTokenWeights?.(entries, model);
+	const nativeWeights = tokenEstimates.computeEntryTokenWeights;
+	// Older native weights can charge omitted turns or let them break media spans.
+	let content =
+		nativeWeights !== undefined &&
+		(tokenEstimates.isSkippedAssistantTurn !== undefined ||
+			!entries.some(({ messages }) => messages.some(isSkippedAssistantMessage)))
+			? nativeWeights(entries, model)
+			: undefined;
 	let fallback: ReturnType<typeof staticCosts>[] | undefined;
 	if (content === undefined) {
 		fallback = entries.map((entry) => staticCosts(entry, model));
@@ -326,6 +384,9 @@ export function retentionCosts(
 			Math.max(
 				cost,
 				entry.messages.reduce((sum, original) => {
+					if (isSkippedAssistantMessage(original)) {
+						return sum;
+					}
 					const message = validContent(original);
 					return (
 						sum +

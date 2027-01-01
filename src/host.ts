@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path";
+import * as nodeModule from "node:module";
+import { dirname, isAbsolute, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TranscriptMessages } from "@earendil-works/pi-ai";
 import type {
@@ -24,7 +25,9 @@ import {
 import { journalMedia } from "./message-text.ts";
 
 type Model = ExtensionContext["model"];
-type AssistantBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
+type Assistant = Extract<AgentMessage, { role: "assistant" }>;
+type AssistantBlock = Assistant["content"][number];
+type AssistantClassifier = (message: Immutable<Assistant>) => boolean;
 
 /** Retention measures visible history, not the provider's opaque replay credentials. */
 function sizingAssistantBlock(block: AssistantBlock): AssistantBlock {
@@ -53,14 +56,18 @@ type TokenHost = {
 		model?: Model,
 	) => number[];
 	readonly findPendingTurnStart?: (entries: readonly ProjectedSessionEntry[]) => number;
+	readonly isSkippedAssistantTurn?: AssistantClassifier;
 };
 function isTokenHost(host: unknown): host is TokenHost {
 	return (
 		isRecord(host) &&
 		typeof host["estimateTokens"] === "function" &&
-		["estimateContentTokens", "computeEntryTokenWeights", "findPendingTurnStart"].every(
-			(key) => host[key] === undefined || typeof host[key] === "function",
-		)
+		[
+			"estimateContentTokens",
+			"computeEntryTokenWeights",
+			"findPendingTurnStart",
+			"isSkippedAssistantTurn",
+		].every((key) => host[key] === undefined || typeof host[key] === "function")
 	);
 }
 
@@ -71,6 +78,7 @@ export function hostTokenEstimates(host: unknown = sdk): {
 	readonly content: (message: AgentMessage, model?: Model) => number;
 	readonly computeEntryTokenWeights: TokenHost["computeEntryTokenWeights"];
 	readonly findPendingTurnStart: TokenHost["findPendingTurnStart"];
+	readonly isSkippedAssistantTurn: TokenHost["isSkippedAssistantTurn"];
 } {
 	if (!isTokenHost(host)) {
 		throw new Error("Pi token estimation is unavailable.");
@@ -80,6 +88,7 @@ export function hostTokenEstimates(host: unknown = sdk): {
 		estimateContentTokens,
 		computeEntryTokenWeights,
 		findPendingTurnStart,
+		isSkippedAssistantTurn,
 	} = host;
 	function replay(message: MessageLike, model?: Model): number {
 		const tokens = estimateTokens.call(host, message, undefined, model);
@@ -103,9 +112,53 @@ export function hostTokenEstimates(host: unknown = sdk): {
 			findPendingTurnStart === undefined
 				? undefined
 				: (entries) => findPendingTurnStart.call(host, entries),
+		isSkippedAssistantTurn,
 	};
 }
 export const tokenEstimates = hostTokenEstimates();
+
+const hasLegacyWeights = tokenEstimates.computeEntryTokenWeights !== undefined;
+let legacyTruncation: AssistantClassifier | null | undefined;
+
+function loadLegacyTruncation(): AssistantClassifier | null {
+	// The bundled loader does not alias this subpath. Find it in the running SDK's
+	// pi-ai installation, even when the extension itself has no node_modules.
+	const sdkManifest = join(sdk.getPackageDir(), "package.json");
+	try {
+		// Bun can resolve the manifest directly but does not provide findPackageJSON.
+		const aiManifest =
+			typeof nodeModule.findPackageJSON === "function"
+				? nodeModule.findPackageJSON("@earendil-works/pi-ai", sdkManifest)
+				: nodeModule
+						.createRequire(sdkManifest)
+						.resolve("@earendil-works/pi-ai/package.json");
+		if (aiManifest === undefined) {
+			return null;
+		}
+		const legacy = join(dirname(aiManifest), "dist/utils/transform-messages.js");
+		const exports: unknown = nodeModule.createRequire(aiManifest)(legacy);
+		const classify = isRecord(exports) ? exports["isEmptyTruncatedTurn"] : undefined;
+		return typeof classify === "function"
+			? (message) => Reflect.apply(classify, undefined, [message]) === true
+			: null;
+	} catch (error) {
+		const code = isRecord(error) ? error["code"] : undefined;
+		if (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND") {
+			return null;
+		}
+		throw error;
+	}
+}
+
+export function isLegacyEmptyTruncatedAssistant(message: Immutable<Assistant>): boolean {
+	if (message.stopReason !== "length" || !hasLegacyWeights) {
+		return false;
+	}
+	if (legacyTruncation === undefined) {
+		legacyTruncation = loadLegacyTruncation();
+	}
+	return legacyTruncation?.(message) ?? false;
+}
 
 const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
 const INVALID_EXECUTION_CWD =
