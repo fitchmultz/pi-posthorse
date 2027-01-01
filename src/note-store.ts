@@ -523,8 +523,8 @@ export class SessionNotes {
 		}
 		return "adopted";
 	}
-	async prepareWrite(): Promise<void> {
-		await ensureManifest(this.binding, this.manifests);
+	async prepareWrite(signal?: AbortSignal): Promise<void> {
+		await ensureManifest(this.binding, this.manifests, signal);
 	}
 }
 function sessionKey(ctx: ExtensionContext): string {

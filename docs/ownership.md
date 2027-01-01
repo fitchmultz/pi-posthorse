@@ -190,9 +190,9 @@ reserves filenames `.posthorse-<lowercase UUID v4>.tmp`, and keyed note mutation
 
 - `.posthorse-append-claim-<targetHash>` is the per-note mutation claim directory and
   `.posthorse-append-key-<sha256>` is the per-key claim directory. Each holds one owner marker
-  (`<pid>-<uuid>` with process start metadata). Acquisition stages a `.staging-<pid>-<uuid>`
-  marker file, creates the claim directory, and renames the marker into it. Release renames
-  the claim directory to `.posthorse-<uuid>.tmp` and removes it.
+  (`<pid>-<uuid>` with process start metadata). Acquisition stages the marker in a sibling
+  directory and renames the whole directory into place. Release renames the claim directory
+  to `.posthorse-<uuid>.tmp` and removes it.
 - `.posthorse-append-intent-<targetHash>-<sha256>.json` records a keyed mutation's identity,
   canonical target, idempotency key, and pre/post digests before applying it.
 - `.posthorse-append-receipt-<sha256>.json` records the settled `committed` (`appliedAt`) or
@@ -200,7 +200,9 @@ reserves filenames `.posthorse-<lowercase UUID v4>.tmp`, and keyed note mutation
   conflicts.
 
 A dead marked claim owner is recovered on the next mutation under the same one-second wait
-budget as manifest claims; an unmarked legacy claim directory is preserved and reported busy.
+budget as manifest claims. Observing a different owner marker renews the wait and resets retry
+backoff. Aborting a note tool or guarded edit stops its claim wait without disturbing the current
+publisher. An unmarked legacy claim directory is preserved and reported busy.
 Intents are removed when a mutation settles or recovery proves no bytes were applied; an
 externally changed target settles as a conflict receipt. Receipts are never removed
 automatically.
@@ -221,7 +223,7 @@ Fallback manifest publication, used on filesystems without hard links, claims th
 a directory containing a unique marker, PID and process start time. A dead or recycled PID
 releases the claim; a slow live publisher keeps it, and a live PID without a verified start time
 keeps its claim too. A successful process start lookup is reused for that process. Identity probes
-and retries share a one-second wait budget before reporting a busy destination. Automatic recovery
+and retries share a one-second wait budget while ownership makes no progress. Automatic recovery
 removes only claims with a verifiably dead marked owner. An unmarked legacy claim directory is
 never removed automatically; publication fails with the path to remove after confirming no other
 Pi process is publishing that manifest. While holding the claim, the publisher checks again for a

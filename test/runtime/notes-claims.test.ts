@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+	appendFileSync,
 	existsSync,
 	mkdirSync,
 	readdirSync,
@@ -280,6 +281,64 @@ await test("without hard links a slow live publisher retains its claim through p
 		links.mock.restore();
 		renames.mock.restore();
 		syncBuiltinESMExports();
+	}
+});
+
+await test("a waiter outlasts the original deadline when the claim passes to a new publisher", async (t) => {
+	const { cwd } = temporaryNotes(t);
+	const claim = join(cwd, "append.claim");
+	const note = join(cwd, "note.md");
+	const hold = (record: string) => {
+		const entered = Promise.withResolvers<undefined>();
+		const release = Promise.withResolvers<undefined>();
+		const complete = withPublicationClaim(claim, async () => {
+			entered.resolve(undefined);
+			await release.promise;
+			appendFileSync(note, record);
+		});
+		return { entered: Promise.race([entered.promise, complete]), release, complete };
+	};
+	const first = hold("first\n");
+	let second: ReturnType<typeof hold> | undefined;
+	let advance = 0;
+	let probes = 0;
+	const { readdir } = fsPromises;
+	const listings = t.mock.method(fsPromises, "readdir", async (path: string) => {
+		if (path === claim) {
+			switch (++probes) {
+				case 2:
+					first.release.resolve(undefined);
+					await first.complete;
+					second = hold("second\n");
+					await second.entered;
+					// The original deadline expires after the claim changes hands.
+					advance = 1_000;
+					break;
+				case 3: {
+					const publisher = requireValue(second);
+					publisher.release.resolve(undefined);
+					await publisher.complete;
+					break;
+				}
+			}
+		}
+		return readdir(path);
+	});
+	observeNotesFs(t, () => listings.mock.restore());
+	try {
+		await first.entered;
+		const now = performance.now.bind(performance);
+		t.mock.method(performance, "now", () => now() + advance);
+		assert.equal(
+			await withPublicationClaim(claim, async () => appendFileSync(note, "waiter\n")),
+			true,
+		);
+		assert.equal(readFileSync(note, "utf8"), "first\nsecond\nwaiter\n");
+		assert.equal(existsSync(claim), false);
+	} finally {
+		first.release.resolve(undefined);
+		second?.release.resolve(undefined);
+		await Promise.allSettled([first.complete, second?.complete]);
 	}
 });
 

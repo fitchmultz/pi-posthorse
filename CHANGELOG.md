@@ -6,6 +6,7 @@
 - Rollover no longer lists a child run as outstanding when its completion notice arrives after the run was continued.
 - Forked sessions no longer re-read the parent session journal on every inherited note lookup as the parent continues running.
 - Forks can save and copy notes on Android/Termux even when hard links are denied (PIF-490).
+- Concurrent note writes keep waiting while other publishers make progress and still time out if a publisher stalls (PIF-491).
 
 ## 0.10.120 - 2026-12-31
 

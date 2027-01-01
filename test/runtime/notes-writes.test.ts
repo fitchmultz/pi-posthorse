@@ -18,6 +18,8 @@ import { promisify } from "node:util";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { fixtureTempRoot } from "../harness.ts";
 import { setup, toolText, notesIn, run } from "../posthorse-helpers.ts";
+import { noteMutationTarget } from "../../src/note-scopes.ts";
+import { withNoteMutationClaim } from "../../src/note-snapshots.ts";
 import {
 	temporaryNotes,
 	noteRunner,
@@ -179,6 +181,36 @@ await test("appends from concurrent Pi processes never merge records", async () 
 		records.every((line) => line === "A".repeat(300) || line === "B".repeat(300)),
 		"every record is intact",
 	);
+});
+
+await test("an aborted append leaves the other publisher's claim intact", async (t) => {
+	const { cwd, root } = temporaryNotes(t);
+	const { notes } = await noteRunner(cwd);
+	const scope = { root, scope: "" };
+	const { targetHash } = noteMutationTarget(scope, "task.md");
+	const claim = join(root, `.posthorse-append-claim-${targetHash}`);
+	const target = join(root, "task.md");
+	const controller = new AbortController();
+	const waiting = Promise.withResolvers<undefined>();
+	const { readdir } = fsPromises;
+	const listings = t.mock.method(fsPromises, "readdir", (path: string) => {
+		if (path === claim) {
+			waiting.resolve(undefined);
+		}
+		return readdir(path);
+	});
+	observeNotesFs(t, () => listings.mock.restore());
+	await withNoteMutationClaim(scope, targetHash, target, async () => {
+		const append = notes(appendRequest(), controller.signal);
+		await Promise.race([waiting.promise, append]);
+		controller.abort();
+		await assert.rejects(append, { name: "AbortError" });
+		assert.equal(readdirSync(claim).length, 1);
+		assert.equal(existsSync(target), false);
+	});
+	await notes(appendRequest());
+	assert.equal(readFileSync(target, "utf8"), "added\n");
+	assert.equal(existsSync(claim), false);
 });
 
 await test(
