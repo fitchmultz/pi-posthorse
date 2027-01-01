@@ -6,6 +6,7 @@ import { activeBoundaryIndex, contextStart } from "./boundary.ts";
 import { freshWindowTokens } from "./budget.ts";
 import {
 	completedAssistant,
+	isCompletedAssistantStop,
 	pendingTurnStart,
 	retentionCosts,
 	type Costs,
@@ -58,10 +59,14 @@ const CUT_ROLES = new Set([
 function visibleMessages(entry: ProjectionEntry) {
 	return entry.messages.filter((message) => message.role !== "system");
 }
+function isSafeStartMessage(message: ProjectionEntry["messages"][number]): boolean {
+	return message.role === "assistant"
+		? isCompletedAssistantStop(message.stopReason)
+		: CUT_ROLES.has(message.role);
+}
 function safeStart(entry: ProjectionEntry): boolean {
 	return (
-		entry.sourceEntry.type !== "compaction" &&
-		visibleMessages(entry).some((message) => CUT_ROLES.has(message.role))
+		entry.sourceEntry.type !== "compaction" && visibleMessages(entry).some(isSafeStartMessage)
 	);
 }
 /**
@@ -133,6 +138,11 @@ function pairSuffixMessage(
 		needResult.add(id);
 		matched.clear();
 	} else if (message?.role === "assistant") {
+		if (!isCompletedAssistantStop(message.stopReason)) {
+			// Pi omits aborted and errored assistant attempts from provider requests, so they
+			// neither create dangling calls nor satisfy later tool results.
+			return true;
+		}
 		for (const part of message.content) {
 			if (part.type !== "toolCall") {
 				continue;
@@ -231,8 +241,22 @@ function retainedTail(
 		paired,
 	});
 }
+function isInterruptedAssistantEntry(entry: ProjectionEntry): boolean {
+	const visible = visibleMessages(entry);
+	return (
+		visible.length > 0 &&
+		visible.every(
+			(message) =>
+				message.role === "assistant" && !isCompletedAssistantStop(message.stopReason),
+		)
+	);
+}
 function historyCut(history: Costs, keep: number, prepared: number): number {
 	if (prepared < 0) {
+		return projectedCut(history, keep);
+	}
+	const preparedEntry = history[prepared]?.entry;
+	if (preparedEntry !== undefined && isInterruptedAssistantEntry(preparedEntry)) {
 		return projectedCut(history, keep);
 	}
 	// A provider-aware media cut can be more precise than even a measured fallback.

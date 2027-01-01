@@ -79,13 +79,26 @@ await test("retention preserves exactly the first safe suffix with balanced tool
 		["aAa", 2], // A result before its call cannot be paired by that call.
 		["BAa", 2], // Drop a dangling call while preserving the next pair.
 		["AaB", 4], // A dangling call after a completed pair is still invalid.
+		["X", 0], // Aborted partial tool call is omitted on replay and keeps earlier turns.
+		["E", 0], // Errored partial tool call is omitted on replay and keeps earlier turns.
+		["Xa", 3], // Aborted partial tool call cannot satisfy an orphan tool result.
+		["Ea", 3], // Errored partial tool call cannot satisfy an orphan tool result.
+		["AXAa", 0], // Ignored interrupted assistant does not clear matched repeated IDs.
+		["L", 2], // Length-truncated tool call still requires a paired receipt.
+		["La", 0], // Paired length-truncated tool call is retained.
 	] as const) {
 		const manager = SessionManager.inMemory();
 		const ids = [
 			manager.appendMessage({ role: "user", content: "Review the files.", timestamp: 1 }),
 		];
+		const stopReasons: Readonly<Record<string, "aborted" | "error" | "length">> = {
+			X: "aborted",
+			E: "error",
+			L: "length",
+		};
 		for (const event of sequence) {
-			const id = event.toLowerCase();
+			const id = event in stopReasons ? "a" : event.toLowerCase();
+			const stopReason = stopReasons[event] ?? "toolUse";
 			ids.push(
 				manager.appendMessage(
 					event === id
@@ -98,7 +111,7 @@ await test("retention preserves exactly the first safe suffix with balanced tool
 								timestamp: 2,
 							}
 						: fauxAssistantMessage([{ ...fauxToolCall("read", { path: id }), id }], {
-								stopReason: "toolUse",
+								stopReason,
 							}),
 				),
 			);
@@ -700,4 +713,57 @@ await test("prepareRollover reuses the projection cache for an unchanged leaf", 
 	const second = handler(event, ctx);
 	assert.equal(projectionCalls, 1, "same leaf must reuse the cached projection");
 	assert.deepEqual(second, first);
+});
+
+await test("aborted and error assistant attempts are never selected as firstKeptEntryId", () => {
+	for (const stopReason of ["aborted", "error"] as const) {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: `OLD ${"o".repeat(80_000)}`, timestamp: 1 });
+		const recent = manager.appendMessage({
+			role: "user",
+			content: "RECENT_USER",
+			timestamp: 2,
+		});
+		const incomplete = manager.appendMessage(
+			fauxAssistantMessage([fauxToolCall("read", { path: "a.ts" })], {
+				stopReason,
+				errorMessage: "Interrupted",
+			}),
+		);
+		const entries = manager.getBranch();
+		assert.equal(
+			automaticRecovery(
+				entries,
+				buildSessionProjection(entries).entries,
+				retentionCapacity({ keepRecentTokens: 1, firstKeptEntryId: incomplete }),
+				false,
+			)?.firstKeptEntryId,
+			recent,
+			`${stopReason} prepared cut recovers preceding visible turn`,
+		);
+
+		const oversized = SessionManager.inMemory();
+		oversized.appendMessage({
+			role: "user",
+			content: `HUGE ${"o".repeat(400_000)}`,
+			timestamp: 1,
+		});
+		const lone = oversized.appendMessage(
+			fauxAssistantMessage([fauxToolCall("read", { path: "a.ts" })], {
+				stopReason,
+				errorMessage: "Interrupted",
+			}),
+		);
+		const oversizedEntries = oversized.getBranch();
+		assert.equal(
+			automaticRecovery(
+				oversizedEntries,
+				buildSessionProjection(oversizedEntries).entries,
+				retentionCapacity({ keepRecentTokens: 20_000, firstKeptEntryId: lone }),
+				false,
+			)?.firstKeptEntryId,
+			undefined,
+			`${stopReason} is never retained as a standalone tail`,
+		);
+	}
 });

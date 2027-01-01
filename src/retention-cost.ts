@@ -10,12 +10,11 @@ import { stripResponsesThinkingSignatures } from "./responses-thinking.ts";
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 type Projection = readonly ProjectedSessionEntry[];
 
+export function isCompletedAssistantStop(stopReason: string | undefined): boolean {
+	return stopReason !== "error" && stopReason !== "aborted";
+}
 export function completedAssistant(message: AgentMessage): message is Assistant {
-	return (
-		message.role === "assistant" &&
-		message.stopReason !== "error" &&
-		message.stopReason !== "aborted"
-	);
+	return message.role === "assistant" && isCompletedAssistantStop(message.stopReason);
 }
 function pendingStart(entries: Projection): number {
 	let start = entries.length;
