@@ -1,4 +1,5 @@
 import { formatNumber } from "@earendil-works/pi-roam/v1";
+import { MIN_USABLE_TOKENS } from "../src/core-contracts.ts";
 import { posthorse } from "./plugin.ts";
 
 const historyRoles = new Map<string, { en: string; de: string }>([
@@ -47,7 +48,7 @@ export const messages = posthorse.messages({
 		saving: "Saving task note",
 		saved: "Saved task note",
 		clearing: "Clearing task note",
-		cleared: "Cleared task note",
+		noteClear: "Task note clear",
 		appending: "Appending to task note",
 		appended: "Appended to task note",
 		usingNotes: "Working with task notes",
@@ -64,6 +65,7 @@ export const messages = posthorse.messages({
 			`${place === "first" ? "Used" : "used"} task notes${count === 1 ? "" : ` ${formatNumber(count)} times`}`,
 		saveReceipt: "Saved",
 		clearReceipt: "Cleared",
+		notPresentReceipt: "Not present",
 		appendReceipt: "Appended",
 		revision: (version: number, bytes: number) =>
 			`v${formatNumber(version)} · ${formatNumber(bytes)} ${bytes === 1 ? "byte" : "bytes"}`,
@@ -77,6 +79,7 @@ export const messages = posthorse.messages({
 			`${place === "first" ? "Requested" : "requested"} a fresh context${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
 		handoffHeading: "Handoff",
 		noHandoff: "No handoff provided",
+		newContextCommitNote: "The last handoff in this round applies even if another tool fails.",
 		showMore: "Show more",
 		showLess: "Show less",
 		usingHistory: "Checking history",
@@ -102,6 +105,12 @@ export const messages = posthorse.messages({
 		usableBudget: "Usable budget",
 		used: "Used",
 		remainingBudget: "Remaining budget",
+		remainingUntilRollover: "Until rollover",
+		contextWindow: "Context window",
+		remainingInWindow: "Remaining in window",
+		replyReserve: "Reply reserve",
+		unsupportedBudgetNote: () =>
+			`Needs at least ${formatNumber(MIN_USABLE_TOKENS)} usable tokens after the reply reserve; native compaction applies.`,
 		automatic: "Automatic rollover",
 		providerSummary: "Summary at rollover",
 		providerSummaryOff: "Off",
@@ -222,8 +231,9 @@ export const messages = posthorse.messages({
 		rolloverNoNewMessages:
 			"No new messages follow the last checkpoint. Send a message first, then roll over again.",
 		nothingToRollover:
-			"Nothing to roll over yet. Send more messages or lower the retained tail budget.",
-		rolloverUnsupported: "Rollover isn’t supported for this model’s usable context budget.",
+			"Nothing to roll over yet: current messages fit within the retained tail. Send more messages, lower Retained tail in Posthorse settings, or use /new-context for a clean reset.",
+		rolloverUnsupported: () =>
+			`Rollover requires at least ${formatNumber(MIN_USABLE_TOKENS)} usable tokens after the reply reserve. Lower Reply reserve in Posthorse settings or choose a model with a larger context window.`,
 		rolloverAborted: "Context rollover was cancelled before finishing.",
 		rolloverAbortedFollowUpNotSent:
 			"Context rollover was cancelled before finishing; your message was not sent.",
@@ -265,7 +275,7 @@ export const messages = posthorse.messages({
 		saving: "Aufgabennotiz wird gespeichert",
 		saved: "Aufgabennotiz gespeichert",
 		clearing: "Aufgabennotiz wird geleert",
-		cleared: "Aufgabennotiz geleert",
+		noteClear: "Aufgabennotiz leeren",
 		appending: "An Aufgabennotiz wird angehängt",
 		appended: "An Aufgabennotiz angehängt",
 		usingNotes: "Arbeitet mit Aufgabennotizen",
@@ -284,6 +294,7 @@ export const messages = posthorse.messages({
 				: `Aufgabennotizen ${formatNumber(count)}-mal verwendet`,
 		saveReceipt: "Gespeichert",
 		clearReceipt: "Geleert",
+		notPresentReceipt: "Nicht vorhanden",
 		appendReceipt: "Angehängt",
 		revision: (version: number, bytes: number) =>
 			`v${formatNumber(version)} · ${formatNumber(bytes)} ${bytes === 1 ? "Byte" : "Bytes"}`,
@@ -297,6 +308,8 @@ export const messages = posthorse.messages({
 			`${place === "first" ? "Neuen" : "neuen"} Kontext${n === 1 ? "" : ` ${formatNumber(n)}-mal`} angefordert`,
 		handoffHeading: "Übergabe",
 		noHandoff: "Keine Übergabe angegeben",
+		newContextCommitNote:
+			"Die letzte Übergabe in dieser Runde gilt auch dann, wenn ein anderes Werkzeug fehlschlägt.",
 		showMore: "Mehr anzeigen",
 		showLess: "Weniger anzeigen",
 		usingHistory: "Verlauf wird geprüft",
@@ -323,6 +336,12 @@ export const messages = posthorse.messages({
 		usableBudget: "Nutzbares Budget",
 		used: "Verwendet",
 		remainingBudget: "Verbleibendes Budget",
+		remainingUntilRollover: "Bis zum Wechsel",
+		contextWindow: "Kontextfenster",
+		remainingInWindow: "Verbleibend im Fenster",
+		replyReserve: "Antwort-Reserve",
+		unsupportedBudgetNote: () =>
+			`Erfordert mindestens ${formatNumber(MIN_USABLE_TOKENS)} nutzbare Tokens nach der Antwort-Reserve; native Komprimierung gilt.`,
 		automatic: "Automatischer Wechsel",
 		providerSummary: "Zusammenfassung beim Kontextwechsel",
 		providerSummaryOff: "Aus",
@@ -450,9 +469,9 @@ export const messages = posthorse.messages({
 		rolloverNoNewMessages:
 			"Seit dem letzten Kontrollpunkt gibt es keine neuen Nachrichten. Sende zuerst eine Nachricht und wechsle dann erneut.",
 		nothingToRollover:
-			"Es gibt noch nichts zum Übernehmen. Sende weitere Nachrichten oder verringere das Budget für den behaltenen Verlauf.",
-		rolloverUnsupported:
-			"Der Kontextwechsel wird für das nutzbare Budget dieses Modells nicht unterstützt.",
+			"Es gibt noch nichts zu wechseln: Die aktuellen Nachrichten passen noch in den behaltenen Verlauf. Sende weitere Nachrichten, verringere den behaltenen Verlauf in den Posthorse-Einstellungen oder nutze /new-context für einen frischen Kontext.",
+		rolloverUnsupported: () =>
+			`Für den Kontextwechsel sind mindestens ${formatNumber(MIN_USABLE_TOKENS)} nutzbare Tokens nach der Antwort-Reserve nötig. Verringere die Antwort-Reserve in den Posthorse-Einstellungen oder wähle ein Modell mit größerem Kontextfenster.`,
 		rolloverAborted: "Der Kontextwechsel wurde abgebrochen, bevor er abgeschlossen war.",
 		rolloverAbortedFollowUpNotSent:
 			"Der Kontextwechsel wurde abgebrochen, bevor er abgeschlossen war; deine Nachricht wurde nicht gesendet.",

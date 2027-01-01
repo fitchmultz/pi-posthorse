@@ -727,6 +727,13 @@ await test("Roam context commands localize cancelled rollovers and follow-ups th
 				);
 			}
 		}
+		assert.match(translate(en)("rolloverUnsupported"), /10,000 usable tokens.*Reply reserve/u);
+		assert.match(translate(en)("nothingToRollover"), /retained tail.*\/new-context/u);
+		assert.match(
+			translate(de)("rolloverUnsupported"),
+			/10\.000 nutzbare Tokens.*Antwort-Reserve/u,
+		);
+		assert.match(translate(de)("nothingToRollover"), /behaltenen Verlauf.*\/new-context/u);
 		assert.deepEqual(translationErrors, []);
 	} finally {
 		await host.close(BACKGROUND_CONTEXT);

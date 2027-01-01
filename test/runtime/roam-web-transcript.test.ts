@@ -9,6 +9,7 @@ await test("Notes cards preserve ambiguous receipts and only link safe paths", a
 	const { SessionSideProvider } = await import("@earendil-works/pi-roam/v1/web/transcript");
 	const notes = cards.get("notes")?.value.card;
 	assert.ok(notes?.detail && notes.describe && notes.running && notes.callDetail);
+	assert.ok("resultSummary" in notes && typeof notes.resultSummary === "function");
 	const { detail, callDetail } = notes;
 	const side = { area: "steps", open: () => undefined };
 	const show = (note: ToolCall) =>
@@ -29,7 +30,6 @@ await test("Notes cards preserve ambiguous receipts and only link safe paths", a
 			"Saved task note",
 			/Saved · v2 · 8 bytes.*<strong[^>]*>Plan/su,
 		],
-		["write", "", "Deleted task.md", "edit", "Cleared task note", /Cleared/u],
 		[
 			"append",
 			"Done",
@@ -44,6 +44,23 @@ await test("Notes cards preserve ambiguous receipts and only link safe paths", a
 		assert.equal(notes.describe(note).kind, kind);
 		assert.equal(render(notes.describe(note).verb), verb);
 		assert.match(show(note), match);
+	}
+	for (const [notePath, output, receipt] of [
+		["task.md", "Deleted task.md", "Cleared"],
+		["task.md", "Deleted task.md (not present)", "Not present"],
+		["task (not present)", "Deleted task (not present)", "Cleared"],
+		["task (not present)", "Deleted task (not present) (not present)", "Not present"],
+	] as const) {
+		const note = call("notes", output, { op: "write", path: notePath, content: "" });
+		const { name, args, status, session } = note;
+		assert.equal(
+			render(notes.describe({ name, args, status, session }).verb),
+			"Task note clear",
+		);
+		assert.equal(render(notes.description?.(note)), receipt);
+		const html = show(note);
+		assert.ok(html.includes(`>${receipt}<`), html);
+		assert.doesNotMatch(html, /<button\b/u);
 	}
 	const read = (body: string, offset = 0, details?: ToolCall["details"]) =>
 		show({
@@ -252,6 +269,28 @@ await test("Context and history cards show handoffs, paging, and truncated calls
 			markup(createElement(context.detail, { call: reset })),
 			/Read task\.md\.\nThen run the checks\./u,
 		);
+		assert.doesNotMatch(
+			markup(
+				createElement(context.detail, {
+					call: {
+						...reset,
+						output: "Previous advice: Retry even if another tool fails.",
+					},
+				}),
+			),
+			/even if another tool fails|anderes Werkzeug fehlschlägt/u,
+		);
+		const durableReset = call(
+			"new_context",
+			"Reset requested. The last handoff in this round takes effect even if another tool fails.",
+			{ handoff: "Read task.md." },
+		);
+		assert.match(
+			markup(createElement(context.detail, { call: durableReset })),
+			locale === german
+				? /Die letzte Übergabe in dieser Runde gilt auch dann, wenn ein anderes Werkzeug fehlschlägt\./u
+				: /The last handoff in this round applies even if another tool fails\./u,
+		);
 		assert.ok(
 			markup(
 				createElement(context.detail, { call: call("new_context", "Reset requested.") }),
@@ -332,6 +371,14 @@ await test("Budget cards distinguish capacity from usable budget and preserve in
 	const { detail } = budget;
 	const show = (output: string) =>
 		markup(createElement(detail, { call: call("get_context_remaining", output) }));
+	const expectMetrics = (html: string, metrics: Record<string, string>) => {
+		for (const [label, value] of Object.entries(metrics)) {
+			assert.ok(
+				html.includes(`>${label}</dt><dd>${value}</dd>`),
+				`Missing ${label}: ${value}`,
+			);
+		}
+	};
 	const usage =
 		"Context capacity: 200,000 tokens\nActive context usage: 56,000 tokens\nRemaining tokens: 144,000\nRollover line: 190,001 tokens\nRemaining until rollover: 134,001 tokens\nReserve: 10,000 tokens\nProvider summary: auto\nAutomatic rollover: enabled\nCumulative session tokens (not active occupancy): 45,678";
 	assert.equal(
@@ -339,11 +386,25 @@ await test("Budget cards distinguish capacity from usable budget and preserve in
 		"29% of usable budget used",
 	);
 	const enabled = show(usage);
-	assert.match(
-		enabled,
-		/Usable budget<\/dt><dd>190,000 tokens<\/dd>.*Used<\/dt><dd>56,000 tokens<\/dd>.*Remaining budget<\/dt><dd>134,000 tokens<\/dd>/su,
+	expectMetrics(enabled, {
+		"Usable budget": "190,000 tokens",
+		Used: "56,000 tokens",
+		"Remaining budget": "134,000 tokens",
+		"Until rollover": "134,001 tokens",
+		"Context window": "200,000 tokens",
+		"Remaining in window": "144,000 tokens",
+		"Reply reserve": "10,000 tokens",
+		"Summary at rollover": "Chosen by the model",
+		"Automatic rollover": "Enabled",
+	});
+	const boundary = show(
+		"Context capacity: 200,000 tokens\nActive context usage: 190,000 tokens\nRemaining tokens: 10,000\nRollover line: 190,001 tokens\nRemaining until rollover: 1 tokens\nReserve: 10,000 tokens\nAutomatic rollover: enabled",
 	);
-	assert.match(enabled, /Summary at rollover<\/dt><dd>Chosen by the model<\/dd>/u);
+	expectMetrics(boundary, {
+		"Remaining budget": "0 tokens",
+		"Until rollover": "1 token",
+		"Remaining in window": "10,000 tokens",
+	});
 	assert.doesNotMatch(enabled, /Cumulative session tokens|<style\b|\sstyle=/iu);
 	for (const [output, percent, denominator, tone] of [
 		[
@@ -387,24 +448,43 @@ await test("Budget cards distinguish capacity from usable budget and preserve in
 			html,
 		);
 	}
-	for (const [output, state] of [
+	for (const [output, metrics] of [
 		[
-			"Context capacity: 16,000 tokens\nActive context usage: 3,000 tokens\nAutomatic rollover: disabled",
-			"Disabled",
+			"Context capacity: 16,000 tokens\nActive context usage: 3,000 tokens\nRemaining tokens: 13,000\nAutomatic rollover: disabled",
+			{
+				"Automatic rollover": "Disabled",
+				"Context window": "16,000 tokens",
+				"Remaining in window": "13,000 tokens",
+			},
 		],
 		[
-			"Context capacity: 8,000 tokens\nActive context usage: 2,000 tokens\nAutomatic rollover: unsupported (usable budget 6,000 tokens is below the 10,000-token minimum; native compaction applies)",
-			"Unsupported",
+			"Context capacity: 8,000 tokens\nActive context usage: 2,000 tokens\nRemaining tokens: 6,000\nAutomatic rollover: unsupported (usable budget 6,000 tokens is below the 10,000-token minimum; native compaction applies)\nReserve: 2,000 tokens",
+			{
+				"Automatic rollover": "Unsupported",
+				"Context window": "8,000 tokens",
+				"Remaining in window": "6,000 tokens",
+				"Reply reserve": "2,000 tokens",
+			},
 		],
-		["Automatic rollover: unknown until the active model context window is known", "Unknown"],
 		[
-			"Context capacity: 200,000 tokens\nActive context usage: 20,000 tokens\nAutomatic rollover: enabled (rollover line unknown without resolved compaction settings)",
-			"Enabled",
+			"Automatic rollover: unknown until the active model context window is known",
+			{ "Automatic rollover": "Unknown" },
+		],
+		[
+			"Context capacity: 200,000 tokens\nActive context usage: 20,000 tokens\nRemaining tokens: 180,000\nAutomatic rollover: enabled (rollover line unknown without resolved compaction settings)",
+			{
+				"Automatic rollover": "Enabled",
+				"Context window": "200,000 tokens",
+				"Remaining in window": "180,000 tokens",
+			},
 		],
 	] as const) {
 		const html = show(output);
-		assert.ok(html.includes(`Automatic rollover</dt><dd>${state}</dd>`), html);
-		assert.doesNotMatch(html, /Usable budget<\/dt>|Remaining budget<\/dt>/u);
+		expectMetrics(html, metrics);
+		assert.doesNotMatch(html, /(?:Usable budget|Remaining budget|Until rollover)<\/dt>/u);
+		if (metrics["Automatic rollover"] === "Unsupported") {
+			assert.match(html, /10,000 usable tokens/u);
+		}
 	}
 	const unknown = show(
 		"Context capacity: 200,000 tokens\nActive context usage: unknown\nRollover line: 183,617 tokens",

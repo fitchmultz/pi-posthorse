@@ -7,7 +7,7 @@ import {
 	type Text,
 } from "@earendil-works/pi-tui";
 import { PREVIEW_ROWS, caret, clean, hint, leadingRows, textBlock, textOf } from "./src/ui/text.ts";
-import { REMINDER_TYPE } from "./src/core-contracts.ts";
+import { REMINDER_TYPE, RESET_DEFERRED_TYPE } from "./src/core-contracts.ts";
 
 export type { PosthorseDisplay } from "./src/ui/display.ts";
 export { toolCards } from "./src/ui/cards.ts";
@@ -30,10 +30,11 @@ function localExpansion(
 	return state;
 }
 
-/** Each saved message owns its click state; global expansion resets that local choice. */
-export function registerPosthorseMessages(pi: ExtensionAPI): void {
-	const states = new WeakMap<object, ExpansionState>();
-	const renderer: MessageRenderer = (message, options, theme) => {
+function createMessageRenderer(
+	states: WeakMap<object, ExpansionState>,
+	label: string,
+): MessageRenderer {
+	return (message, options, theme) => {
 		const nativeToggle = typeof Reflect.get(options, "compactView") === "boolean";
 		const view = nativeToggle ? undefined : localExpansion(states, message, options.expanded);
 		const raw = textOf(message.content);
@@ -52,7 +53,7 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 					);
 			const hidden = rows.length > PREVIEW_ROWS;
 			expandable = hidden;
-			const title = hidden ? `${caret(expanded)} Checkpoint reminder` : "Checkpoint reminder";
+			const title = hidden ? `${caret(expanded)} ${label}` : label;
 			const heading = truncateToWidth(
 				theme.fg("customMessageLabel", theme.bold(clean(title))),
 				inner,
@@ -105,5 +106,14 @@ export function registerPosthorseMessages(pi: ExtensionAPI): void {
 			return { handled: true };
 		});
 	};
-	pi.registerMessageRenderer(REMINDER_TYPE, renderer);
+}
+
+/** Each saved message owns its click state; global expansion resets that local choice. */
+export function registerPosthorseMessages(pi: ExtensionAPI): void {
+	const states = new WeakMap<object, ExpansionState>();
+	pi.registerMessageRenderer(REMINDER_TYPE, createMessageRenderer(states, "Checkpoint reminder"));
+	pi.registerMessageRenderer(
+		RESET_DEFERRED_TYPE,
+		createMessageRenderer(states, "Reset deferred"),
+	);
 }

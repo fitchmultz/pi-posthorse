@@ -9,7 +9,13 @@ import type {
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { ReactNode } from "react";
-import { NOTE_RECEIPT, isRecord, validateRelativeNotePath } from "../src/core-contracts.ts";
+import {
+	DURABLE_RESET_REQUEST_RECEIPT,
+	NOTE_RECEIPT,
+	isRecord,
+	noteDeleteReceipt,
+	validateRelativeNotePath,
+} from "../src/core-contracts.ts";
 import { messages } from "./messages.ts";
 import { NotePath, NoteText, isConversationKey } from "./notes-pane.tsx";
 import styles from "./posthorse.module.css";
@@ -49,8 +55,9 @@ function noteLabel(call: CardCall, running: boolean): Label {
 		case "write":
 			return label(
 				"edit",
+				// CardCall has no result; the step's description shows the actual receipt.
 				argument(call, "content") === ""
-					? messages.message(running ? "clearing" : "cleared")
+					? messages.message(running ? "clearing" : "noteClear")
 					: messages.message(running ? "saving" : "saved"),
 			);
 		case "list":
@@ -320,6 +327,13 @@ function EmptyNoteDetail({ call }: { call: ToolCall }) {
 	);
 }
 
+function noteClearOutcome(output: string, path: string) {
+	if (output === noteDeleteReceipt(path, true)) {
+		return "clearReceipt";
+	}
+	return output === noteDeleteReceipt(path, false) ? "notPresentReceipt" : undefined;
+}
+
 function SavedNoteDetail({ call, op }: { call: ToolCall; op: "read" | "write" | "append" }) {
 	const { t } = useMessages(messages);
 	const path = argument(call, "path");
@@ -329,14 +343,15 @@ function SavedNoteDetail({ call, op }: { call: ToolCall; op: "read" | "write" | 
 	const header = revision(call.output.split("\n", 1)[0] ?? "");
 	const text = argument(call, "content");
 	const cleared = op === "write" && text === "";
-	const saved: "appendReceipt" | "saveReceipt" =
-		op === "append" ? "appendReceipt" : "saveReceipt";
 	let action: string | undefined;
-	if (op !== "read") {
-		const actionKey: "appendReceipt" | "clearReceipt" | "saveReceipt" = cleared
-			? "clearReceipt"
-			: saved;
-		action = t(actionKey);
+	if (cleared) {
+		const receipt = noteClearOutcome(call.output, path);
+		if (receipt === undefined) {
+			return <PlainOutput call={call} />;
+		}
+		action = t(receipt);
+	} else if (op !== "read") {
+		action = t(op === "append" ? "appendReceipt" : "saveReceipt");
 	}
 	return (
 		<div className={styles["detail"]} data-selectable="">
@@ -377,9 +392,25 @@ function NoteToolDetail({ call }: { call: ToolCall }) {
 	return <SavedNoteDetail call={call} op={op} />;
 }
 
-export const notesCard: ToolCard = {
+const noteClearSummary: NonNullable<ToolCard["description"]> = (call) => {
+	if (
+		call.status !== "done" ||
+		argument(call, "op") !== "write" ||
+		argument(call, "content") !== ""
+	) {
+		return;
+	}
+	const path = argument(call, "path");
+	const receipt = path === undefined ? undefined : noteClearOutcome(call.output, path);
+	return receipt === undefined ? undefined : messages.message(receipt);
+};
+
+export const notesCard = {
 	describe: (call) => noteLabel(call, false),
 	running: (call) => noteLabel(call, true),
+	description: noteClearSummary,
+	// Fitch Roam uses resultSummary in collapsed titles. Official Roam uses description in Steps.
+	resultSummary: noteClearSummary,
 	summary: (n, place) => ({ message: messages.message("uses", n, place), count: n }),
 	input: () => null,
 	detail: NoteToolDetail,
@@ -389,7 +420,7 @@ export const notesCard: ToolCard = {
 			call={{ ...call, output: call.error ?? call.output ?? "", images: [], diagnostics: [] }}
 		/>
 	),
-};
+} satisfies ToolCard & { readonly resultSummary: typeof noteClearSummary };
 
 function NewContextDetail({ call }: { call: ToolCall }) {
 	const { t } = useMessages(messages);
@@ -397,7 +428,7 @@ function NewContextDetail({ call }: { call: ToolCall }) {
 		return <PlainOutput call={call} />;
 	}
 	const handoff = argument(call, "handoff")?.trim() ?? "";
-	return (
+	const card = (
 		<FileCard.Root data-selectable="">
 			<FileCard.Icon>
 				<HistoryIcon />
@@ -411,6 +442,15 @@ function NewContextDetail({ call }: { call: ToolCall }) {
 				<FileCard.Description>{t("noHandoff")}</FileCard.Description>
 			)}
 		</FileCard.Root>
+	);
+	if (call.output !== DURABLE_RESET_REQUEST_RECEIPT) {
+		return card;
+	}
+	return (
+		<div className={styles["detail"]} data-selectable="">
+			{card}
+			<p className={styles["meta"]}>{t("newContextCommitNote")}</p>
+		</div>
 	);
 }
 
@@ -636,15 +676,20 @@ export const historyCard: ToolCard = {
 	callDetail: HistoryCallDetail,
 };
 
-function budget(output: string) {
+function parseBudgetValues(output: string): Map<string, number> {
 	const values = new Map<string, number>();
 	for (const line of output.split("\n")) {
-		const [, label, value] = /^([^:]+): ([\d,]+)(?: tokens)?$/u.exec(line) ?? [];
+		const [, label, value] = /^([^:]+): ([\d,]+)(?: tokens?)?$/u.exec(line) ?? [];
 		const parsed = value === undefined ? undefined : count(value);
 		if (label !== undefined && parsed !== undefined) {
 			values.set(label, parsed);
 		}
 	}
+	return values;
+}
+
+function budget(output: string) {
+	const values = parseBudgetValues(output);
 	const used = values.get("Active context usage");
 	const capacity = values.get("Context capacity");
 	const line = values.get("Rollover line");
@@ -652,20 +697,26 @@ function budget(output: string) {
 	const automatic = status ?? "unknown";
 	const providerSummary = providerSummaryMode(output);
 	const remainingCapacity = values.get("Remaining tokens");
+	const remainingUntilRollover = values.get("Remaining until rollover");
+	const reserve = values.get("Reserve");
 	const usableBudget = line === undefined ? undefined : Math.max(0, line - 1);
 	const share = shareOf(used, capacity);
+	const enabled = automatic === "enabled";
 	let usableShare: number | undefined;
-	if (automatic === "enabled" && used !== undefined) {
+	if (enabled && used !== undefined) {
 		usableShare = usableBudget === 0 ? Number(used > 0) : shareOf(used, usableBudget);
 	}
 	const remainingBudget =
-		automatic === "enabled" && used !== undefined && usableBudget !== undefined
+		enabled && used !== undefined && usableBudget !== undefined
 			? Math.max(0, usableBudget - used)
 			: undefined;
 	return {
 		used,
+		capacity,
 		usableBudget,
 		remainingBudget,
+		remainingUntilRollover: enabled ? remainingUntilRollover : undefined,
+		reserve,
 		share,
 		usableShare,
 		progress: usableShare ?? share,
@@ -741,35 +792,53 @@ function BudgetMeter({ parsed }: { parsed: ParsedBudget }) {
 	);
 }
 
-function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
-	const { t } = useMessages(messages);
-	const { automatic, used, usableBudget, remainingBudget, providerSummary } = parsed;
+function budgetRows(
+	parsed: ParsedBudget,
+	t: ReturnType<typeof messages.in>,
+): readonly (readonly [string, string])[] {
 	const tokens = (value: number | undefined) =>
 		value === undefined ? t("unknown") : t("tokens", value);
-	const metric = (label: string, value: string) => (
-		<div>
-			<dt className={styles["meta"]}>{label}</dt>
-			<dd>{value}</dd>
-		</div>
-	);
+	const rows: [string, string][] = [];
+	if (parsed.automatic === "enabled" && parsed.usableBudget !== undefined) {
+		rows.push([t("usableBudget"), tokens(parsed.usableBudget)]);
+	}
+	rows.push([t("used"), tokens(parsed.used)]);
+	for (const [key, value] of [
+		["remainingBudget", parsed.remainingBudget],
+		["remainingUntilRollover", parsed.remainingUntilRollover],
+		["contextWindow", parsed.capacity],
+		["remainingInWindow", parsed.remainingCapacity],
+		["replyReserve", parsed.reserve],
+	] as const) {
+		if (value !== undefined) {
+			rows.push([t(key), tokens(value)]);
+		}
+	}
+	if (parsed.providerSummary !== undefined) {
+		rows.push([
+			t("providerSummary"),
+			providerSummaryLabel(
+				parsed.providerSummary,
+				t("providerSummaryAuto"),
+				t("providerSummaryPrefix"),
+				t("providerSummaryWindow"),
+			),
+		]);
+	}
+	rows.push([t("automatic"), t(parsed.automatic)]);
+	return rows;
+}
+
+function BudgetMetrics({ parsed }: { parsed: ParsedBudget }) {
+	const { t } = useMessages(messages);
 	return (
 		<dl className={styles["metrics"]}>
-			{automatic === "enabled" &&
-				usableBudget !== undefined &&
-				metric(t("usableBudget"), tokens(usableBudget))}
-			{metric(t("used"), tokens(used))}
-			{remainingBudget !== undefined && metric(t("remainingBudget"), tokens(remainingBudget))}
-			{providerSummary !== undefined &&
-				metric(
-					t("providerSummary"),
-					providerSummaryLabel(
-						providerSummary,
-						t("providerSummaryAuto"),
-						t("providerSummaryPrefix"),
-						t("providerSummaryWindow"),
-					),
-				)}
-			{metric(t("automatic"), t(automatic))}
+			{budgetRows(parsed, t).map(([label, value]) => (
+				<div key={label}>
+					<dt className={styles["meta"]}>{label}</dt>
+					<dd>{value}</dd>
+				</div>
+			))}
 		</dl>
 	);
 }
@@ -796,6 +865,9 @@ function BudgetToolDetail({ call }: { call: ToolCall }) {
 		<div className={styles["detail"]} data-selectable="">
 			<BudgetMeter parsed={parsed} />
 			<BudgetMetrics parsed={parsed} />
+			{parsed.automatic === "unsupported" && (
+				<p className={styles["meta"]}>{t("unsupportedBudgetNote")}</p>
+			)}
 		</div>
 	);
 }

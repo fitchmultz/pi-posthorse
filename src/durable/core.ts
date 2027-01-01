@@ -11,6 +11,7 @@ import type {
 	Tx,
 } from "@earendil-works/pi-durable";
 import {
+	DURABLE_RESET_REQUEST_RECEIPT,
 	EMPTY_HANDOFF,
 	MAX_HANDOFF_CHARS,
 	MIN_USABLE_TOKENS,
@@ -184,7 +185,7 @@ function createResetTool(
 				output: [
 					{
 						type: "text",
-						text: "Reset requested. The last handoff in this round takes effect even if another tool fails.",
+						text: DURABLE_RESET_REQUEST_RECEIPT,
 					},
 				],
 				control: { handoff: args.handoff ?? EMPTY_HANDOFF },

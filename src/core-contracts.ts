@@ -216,6 +216,8 @@ export const BOUNDARY_TYPE = "posthorse-boundary";
 export const RESET_DEFERRED_TYPE = "posthorse-reset-deferred";
 export const RETAINED_TAIL_TYPE = "posthorse-retained-tail";
 export const RETAINED_MARKER_PREFIX = "Context rolled over after entry ";
+export const DURABLE_RESET_REQUEST_RECEIPT =
+	"Reset requested. The last handoff in this round takes effect even if another tool fails.";
 /** The details marker every compaction Posthorse drafts carries; readers reject other values. */
 export const POSTHORSE_COMPACTION = 1;
 
@@ -239,6 +241,9 @@ export function noteWriteReceipt(path: string): string {
 }
 export function noteAppendReceipt(path: string): string {
 	return `${NOTE_RECEIPT.appended}${path}`;
+}
+export function noteDeleteReceipt(path: string, existed: boolean): string {
+	return existed ? `Deleted ${path}` : `Deleted ${path} (not present)`;
 }
 export function noteReadHeader(path: string): string {
 	return `${NOTE_RECEIPT.file}${path}\n`;

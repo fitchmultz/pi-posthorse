@@ -737,4 +737,24 @@ await test("owned reminders sanitize controls, delegate clicks on compactView, a
 	const expandedText = renderedText(expanded, 80);
 	assert.match(expandedText, /▾ Checkpoint reminder/);
 	assert.equal(expandedText.match(/Line 5/g)?.length, 1);
+
+	const deferredRenderer = requireValue(renderers.messages.get("posthorse-reset-deferred"));
+	const deferredMessage = {
+		role: "custom" as const,
+		customType: "posthorse-reset-deferred",
+		display: true,
+		timestamp: 0,
+		content:
+			"Posthorse reset deferred: too little fresh context capacity.\nLine 2\nLine 3\nLine 4\x1b[2J",
+	};
+	const deferred = new CustomMessageComponent(deferredMessage, deferredRenderer, undefined, 1);
+	const collapsedDeferred = renderedText(deferred, 80);
+	assert.match(collapsedDeferred, /▸ Reset deferred/);
+	assert.doesNotMatch(collapsedDeferred, /\[posthorse-reset-deferred\]/);
+	assert.doesNotMatch(collapsedDeferred, /Line 4/);
+	deferred.setExpanded(true);
+	const expandedDeferred = renderedText(deferred, 80);
+	assert.match(expandedDeferred, /▾ Reset deferred/);
+	assert.match(expandedDeferred, /Line 4/);
+	assert.doesNotMatch(deferred.render(80).join("\n"), /\x1b\[2J/);
 });
