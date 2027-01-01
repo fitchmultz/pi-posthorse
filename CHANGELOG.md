@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.10.121 - 2027-01-01
+
+<!-- npm-release:unreleased:start -->
+
 - Opening a fork or finding an inherited note skips unrelated journal history and still respects deletions in earlier forks.
 - Cancelling a note write now stops a pending owner check. Concurrent writers recheck the claim before reporting a timeout.
 - Cloudflare Workers can now bundle `pi-posthorse/durable` from Git with install scripts disabled.
@@ -9,6 +13,26 @@
 - Forked sessions no longer re-read the parent session journal on every inherited note lookup as the parent continues running.
 - Forks can save and copy notes on Android/Termux even when hard links are denied (PIF-490).
 - Concurrent note writes keep waiting while other publishers make progress and still time out if a publisher stalls (PIF-491).
+
+<!-- npm-release:unreleased:end -->
+
+- Let Cloudflare Workers bundle the Durable entry point from Git without install scripts (#381) ([77a9177](https://github.com/fitchmultz/pi-posthorse/commit/77a917700d3757f432b4b5c7f108f6eb7a4d091a))
+
+### What's Changed
+
+- Let Cloudflare Workers bundle Posthorse from Git without install scripts by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/381
+- Use the published build layout for npm version checks by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/382
+- Consolidate regression coverage and split isolated Posthorse test suites by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/383
+- Keep continued child reports off the outstanding list after rollover by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/384
+- Ignore aborted and errored partial tool calls during retained-tail pairing by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/385
+- Avoid rescanning active parent sessions for inherited notes by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/386
+- Keep concurrent note writes intact and support Android forks without hard links by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/387
+- Keep inherited notes fast and concurrent writes reliable by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/389
+- Keep recent context and complete tool pairs across interrupted turns by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/388
+- Retire the unused full-history note reader by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/390
+- Preserve who sent each message across rollover and history by @fitchmultz in https://github.com/fitchmultz/pi-posthorse/pull/391
+
+**Full Changelog**: https://github.com/fitchmultz/pi-posthorse/compare/v0.10.120...v0.10.121
 
 ## 0.10.120 - 2026-12-31
 

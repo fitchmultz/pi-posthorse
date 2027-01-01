@@ -1,6 +1,6 @@
 {
 	"name": "posthorse",
-	"version": "0.10.120",
+	"version": "0.10.121",
 	"title": "Posthorse",
 	"icon": "description",
 	"description": "Keep task notes, check context usage, and pick up where you left off after rollover.",
