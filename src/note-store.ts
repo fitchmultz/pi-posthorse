@@ -13,6 +13,11 @@ import {
 	type ExecutionCwdQuery,
 } from "./host.ts";
 import { NoteInventory } from "./note-inventory.ts";
+import {
+	NOTES_ARCHIVE_RESOLVE_EVENT,
+	type NotesArchiveProvider,
+	type NotesArchiveResolveRequest,
+} from "./note-archive.ts";
 import { adoptNote, ensureManifest, readManifest, saveAdoption } from "./note-snapshots.ts";
 import {
 	createReferenceResolver,
@@ -61,6 +66,21 @@ type NotesManager = ExtensionContext["sessionManager"];
 type NotesApi = Pick<ExtensionAPI, "appendEntry"> & {
 	readonly events?: EventHost | undefined;
 };
+export function resolveNotesArchiveProvider(
+	pi: Pick<NotesApi, "events">,
+): NotesArchiveProvider | null {
+	if (pi.events === undefined) {
+		return null;
+	}
+	let provider: NotesArchiveProvider | null = null;
+	const request: NotesArchiveResolveRequest = {
+		register(value) {
+			provider ??= value;
+		},
+	};
+	pi.events.emit(NOTES_ARCHIVE_RESOLVE_EVENT, request);
+	return provider;
+}
 export type NoteCall = { readonly id: string; readonly rootId: string };
 type Adoption = "owned" | "adopted";
 type AncestorScan = {

@@ -398,6 +398,7 @@ export async function searchNoteInventory(
 	query: string,
 	options: { readonly offset: number; readonly maxRows: number },
 	signal: AbortSignal | undefined,
+	matched?: (path: string) => void,
 ): Promise<NoteSearchHits> {
 	const notes = inventory.files;
 	const filter = searchFilter(query);
@@ -429,7 +430,11 @@ export async function searchNoteInventory(
 			if (bytes === undefined) {
 				continue;
 			}
+			const previousCount = state.rows.length;
 			const outcome = collectNoteHits(session, inventory.labeled, note, bytes, filter, state);
+			if (state.rows.length > previousCount) {
+				matched?.(note.path);
+			}
 			if (outcome === "none") {
 				lastMiss.set(note, filter.lower);
 			} else if (outcome === "stop") {

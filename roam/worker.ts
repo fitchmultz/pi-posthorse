@@ -44,7 +44,7 @@ import {
 	createDefaultPeerCapabilities,
 	type PosthorsePeerCapabilitiesV1,
 } from "../src/peer-contract.ts";
-import { PosthorseNotes } from "./contract.ts";
+import { PosthorseNotes, PosthorseNotesArchive } from "./contract.ts";
 import { messages } from "./messages.ts";
 import {
 	type CompactionValue,
@@ -256,6 +256,7 @@ export function manualRolloverClaim(
 export type RoamPosthorseExtensionOptions = {
 	readonly proactiveNewContext?: boolean;
 	readonly claimManualRollover?: ManualRolloverClaim;
+	readonly archiveProvider?: PosthorseDurableOptions["archiveProvider"];
 };
 
 function roamPeerCapabilities(proactiveNewContext: boolean): PosthorsePeerCapabilitiesV1 {
@@ -569,6 +570,9 @@ export function createRoamPosthorse(worker: typeof piRoamWorker): {
 				extensionName: "posthorse",
 				peer: roamPeerCapabilities(options?.proactiveNewContext === true),
 				roamInputHelpers: { inputAuthor, drawnInput, saidParts },
+				...(options?.archiveProvider === undefined
+					? {}
+					: { archiveProvider: options.archiveProvider }),
 				...(compaction === undefined ? {} : { compaction }),
 				...(options?.claimManualRollover === undefined
 					? {}
@@ -579,6 +583,7 @@ export function createRoamPosthorse(worker: typeof piRoamWorker): {
 
 export default defineFacet((host) => {
 	const { createExtension, docs } = createRoamPosthorse(piRoamWorker);
+	host.serve(PosthorseNotesArchive, { compose: ([first]) => first?.value });
 	const pendingOps = new Set<number>();
 	const pendingRolloverTokens = new Map<string, PendingManualRollover>();
 	const claimManualRollover = manualRolloverClaim(pendingRolloverTokens);
@@ -589,6 +594,7 @@ export default defineFacet((host) => {
 	// Install the tools and hooks immediately, even while the server config is connecting.
 	contribute(host, posthorse.id("worker"), (part) => {
 		const settings = part.registry(HarnessSettings);
+		const notesArchive = part.registry(PosthorseNotesArchive);
 		const readCompaction = () => settings.value.compaction;
 		const cached = new Map<boolean, PosthorseExtension>();
 		const extensionFor = (proactive: boolean): PosthorseExtension => {
@@ -599,6 +605,7 @@ export default defineFacet((host) => {
 			const created = createExtension(readCompaction, {
 				proactiveNewContext: proactive,
 				claimManualRollover,
+				archiveProvider: () => notesArchive.value,
 			});
 			cached.set(proactive, created);
 			return created;

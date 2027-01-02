@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `notes` can search and read an external notes archive when a provider is connected. Use `scope: "local"` to search without the archive.
+
 ## 0.10.121 - 2027-01-01
 
 <!-- npm-release:unreleased:start -->

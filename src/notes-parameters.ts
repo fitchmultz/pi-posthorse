@@ -54,7 +54,7 @@ export const notesParameters = Type.Object(
 		scope: Type.Optional(
 			Type.String({
 				description:
-					"Absolute scope selector from list/search; only for read/list/search. Omit for current notes and project-wide discovery.",
+					'Scope selector from list/search. Search with "local" skips the archive. Omit for current notes and default discovery.',
 			}),
 		),
 		content: Type.Optional(
