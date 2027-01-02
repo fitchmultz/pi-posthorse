@@ -71,7 +71,7 @@ jobs:
   macos:
     if: ${{ !inputs.mac_worker }}
     name: Apple Silicon macOS tests
-    uses: fitchmultz/.github/.github/workflows/macos-run.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     permissions:
       actions: write
       contents: read
@@ -85,7 +85,7 @@ jobs:
 
   macos-worker:
     if: github.event_name == 'workflow_dispatch' && inputs.mac_worker
-    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     permissions:
       contents: read
     with:
@@ -96,7 +96,7 @@ jobs:
 
   resolve:
     if: ${{ !inputs.mac_worker }}
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
