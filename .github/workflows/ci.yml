@@ -4,6 +4,22 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mac_worker:
+        type: boolean
+        default: false
+      mac_sha:
+        type: string
+        default: ""
+      mac_profile:
+        type: string
+        default: ""
+      mac_suite:
+        type: string
+        default: ""
+      mac_event:
+        type: string
+        default: ""
   workflow_call:
     inputs:
       automation-ref:
@@ -40,11 +56,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: pi-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ inputs.mac_worker && format('pi-mac-worker-{0}-{1}-{2}', inputs.mac_sha, inputs.mac_profile, inputs.mac_suite) || format('pi-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !inputs.mac_worker }}
 
 jobs:
   quality:
+    if: ${{ !inputs.mac_worker }}
     name: Strict code quality
     uses: ./.github/workflows/release-qualification.yml
     with:
@@ -52,35 +69,34 @@ jobs:
       release-source: ${{ inputs.release-source }}
 
   macos:
+    if: ${{ !inputs.mac_worker }}
     name: Apple Silicon macOS tests
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.source-ref || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-          check-latest: true
-          cache: npm
-      - name: Install native and npm dependencies
-        run: |
-          brew install fd ripgrep &
-          brew_pid=$!
-          status=0
-          npm ci --ignore-scripts --no-audit || status=$?
-          wait "$brew_pid" || status=$?
-          exit "$status"
-      - run: |
-          test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" || [ -n "${CHROMIUM_BIN:-}" ]
-          npm run check:runtime
-        env:
-          PI_ROAM_BROWSER_TESTS: "1"
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    with:
+      profile: macos-26
+      suite: macos
+      workflow: ci.yml
+      mode: hosted-first
+      timeout-minutes: 95
+
+  macos-worker:
+    if: github.event_name == 'workflow_dispatch' && inputs.mac_worker
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
+    permissions:
+      contents: read
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event }}
 
   resolve:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@a89de505d7fa7fb1af1f5ed046cdda6ddd238180
+    if: ${{ !inputs.mac_worker }}
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
@@ -88,7 +104,7 @@ jobs:
 
   qualify:
     needs: resolve
-    if: ${{ !cancelled() }}
+    if: ${{ !inputs.mac_worker && !cancelled() }}
     name: Pi ${{ matrix.host }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -263,7 +279,9 @@ jobs:
 
   receipt:
     name: Record PR qualification
-    if: github.event_name == 'pull_request'
+    if: >-
+      !inputs.mac_worker && github.event_name == 'pull_request' &&
+      needs.macos.result == 'success' && needs.macos.outputs.route != ''
     needs: [quality, macos, resolve, qualify]
     runs-on: ubuntu-latest
     steps:
