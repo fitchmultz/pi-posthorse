@@ -7,9 +7,10 @@ import {
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { POSTHORSE_SOFT_REMINDER_TEXT } from "../../src/core-contracts.ts";
+import { POSTHORSE_SOFT_REMINDER_TEXT, RETAINED_TAIL_TYPE } from "../../src/core-contracts.ts";
 import { isCallable, record, requireValue } from "../harness.ts";
 import {
+	extensionProviderText,
 	posthorseBoundaries,
 	registerDump,
 	reminderEntries,
@@ -413,6 +414,8 @@ for (const [label, signature] of [
 		const policy = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
 		let operational: number | undefined;
 		let retainedTokens: number | undefined;
+		let retainedOrigin: unknown;
+		let retainedMarkerCount: number | undefined;
 		let replayedSignature: string | undefined;
 		let explicitRoom: number | undefined;
 		const { session, faux, sessionManager, modelRuntime } = await fixture(t, {
@@ -504,14 +507,14 @@ for (const [label, signature] of [
 					);
 					const marker = messages.find(
 						(message) =>
-							message.role === "custom" &&
-							message.content === "[Retained pre-rollover tail]",
+							message.role === "custom" && message.customType === RETAINED_TAIL_TYPE,
 					);
 					if (
 						assistant?.role === "assistant" &&
 						receipt !== undefined &&
 						marker !== undefined
 					) {
+						retainedOrigin = record(marker)["origin"];
 						retainedTokens = estimateTokens(assistant) + estimateTokens(receipt);
 						const thought = assistant.content.find((part) => part.type === "thinking");
 						replayedSignature = thought?.thinkingSignature;
@@ -532,6 +535,10 @@ for (const [label, signature] of [
 			toolTurn(fauxToolCall("dump", {})),
 			({ messages }) => {
 				assert.equal(signals.length, 3);
+				const expected = extensionProviderText("[Retained pre-rollover tail]", "posthorse");
+				retainedMarkerCount = messages.filter(
+					(message) => textOf(message) === expected,
+				).length;
 				assert.ok(
 					messages.some(
 						(message) => message.role === "toolResult" && message.toolName === "dump",
@@ -554,6 +561,8 @@ for (const [label, signature] of [
 		const kept = sessionManager.getEntry(requireValue(eager.firstKeptEntryId));
 		assert.equal(kept?.type, "message");
 		assert.equal(kept.message.role, "assistant");
+		assert.deepEqual(retainedOrigin, { kind: "extension", name: "posthorse" });
+		assert.equal(retainedMarkerCount, 1);
 		assert.equal(
 			kept.message.content.find((part) => part.type === "thinking")?.thinkingSignature,
 			signature,

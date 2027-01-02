@@ -52,6 +52,7 @@ import {
 	type SystemPromptOptionsLike,
 	type ToolRegistry,
 } from "./host.ts";
+import { posthorseOrigin } from "./message-origin.ts";
 
 export const WINDOW_GUIDANCE_TYPE = "posthorse-window-guidance";
 const FORCED_START_TYPE = "posthorse-forced-start";
@@ -735,16 +736,18 @@ export function registerGuidance(
 			// until the host projects forced text before context_with_system.
 			// After a compaction a second system message (the tool update) can follow the first.
 			const conversation = event.messages.findIndex((message) => message.role !== "system");
+			const guidance = {
+				role: "custom" as const,
+				origin: posthorseOrigin(),
+				customType: "posthorse-guidance",
+				content: plan.current,
+				display: false,
+				timestamp: 0,
+			};
 			const messages = event.messages.toSpliced(
 				conversation === -1 ? event.messages.length : conversation,
 				0,
-				{
-					role: "custom",
-					customType: "posthorse-guidance",
-					content: plan.current,
-					display: false,
-					timestamp: 0,
-				},
+				guidance,
 			);
 			return { messages };
 		}

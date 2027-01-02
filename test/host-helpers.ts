@@ -35,6 +35,7 @@ import {
 	type ToolResultMessage,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { createPosthorse } from "../index.ts";
 import { isRecord, REMINDER_TYPE } from "../src/core-contracts.ts";
 import { textOf as plainTextOf } from "../src/ui/text.ts";
@@ -58,6 +59,25 @@ export const FIXTURE_PNG: ImageContent = {
 /** Transcript assertions read text blocks without treating tool calls or images as text. */
 export function textOf(message: unknown): string {
 	return plainTextOf(isRecord(message) ? message["content"] : message);
+}
+
+// Probe the loaded host: official Pi leaves origin metadata out of provider text.
+const originProbe = {
+	role: "user" as const,
+	origin: { kind: "extension" as const },
+	content: "Origin projection probe",
+	timestamp: 0,
+};
+const projectsOrigin = requireForkCapability(
+	undefined,
+	textOf(normalizeContext({ messages: [originProbe] }).messages[0]) ===
+		`[extension] ${originProbe.content} [/extension]`,
+	"MessageOrigin projection in normalizeContext",
+);
+
+export function extensionProviderText(text: string, name?: string): string {
+	const label = name === undefined ? "extension" : `extension:${name}`;
+	return projectsOrigin ? `[${label}] ${text} [/extension]` : text;
 }
 
 export function messageEntry(
@@ -458,7 +478,7 @@ export function reopenedMessages(
 }
 
 export function requireForkCapability(
-	t: TestContext,
+	t: TestContext | undefined,
 	supported: boolean,
 	feature: string,
 ): boolean {
@@ -470,7 +490,7 @@ export function requireForkCapability(
 		"fork",
 		`The maintained fork must expose ${feature}.`,
 	);
-	t.skip(`This host does not expose ${feature}; fork qualification owns this case.`);
+	t?.skip(`This host does not expose ${feature}; fork qualification owns this case.`);
 	return false;
 }
 

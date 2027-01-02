@@ -25,6 +25,7 @@ import { retentionCosts } from "../../src/retention-cost.ts";
 import { automaticRecovery } from "../../src/retention.ts";
 import { record, requireValue } from "../harness.ts";
 import {
+	extensionProviderText,
 	posthorseBoundaries,
 	requireForkCapability,
 	textOf,
@@ -34,6 +35,7 @@ import {
 import { fixture } from "./native-host-helpers.ts";
 
 const RECOVERY_RECORD = "Automatic context rollover recovery record.";
+const RETAINED_TAIL_MARKER = extensionProviderText("[Retained pre-rollover tail]", "posthorse");
 
 async function sendsAnthropicThinking(
 	model: Model<"anthropic-messages">,
@@ -362,7 +364,7 @@ for (const stopReason of ["aborted", "length"] as const) {
 			assert.doesNotMatch(boundary.summary, /RETAINED_ASSISTANT_REPLY|RETAINED_USER_REQUEST/);
 		} else {
 			assert.equal(
-				delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"),
+				delivered.some((msg) => textOf(msg) === RETAINED_TAIL_MARKER),
 				replaysLength,
 			);
 		}
@@ -492,7 +494,7 @@ await test("a stream error preserves the recent prompt through a guidance rewind
 	assert.ok(delivered !== undefined);
 	assertCleanProviderTranscript(delivered, model);
 	assert.ok(delivered.some((msg) => textOf(msg).includes("RETAINED_USER_REQUEST")));
-	assert.ok(!delivered.some((msg) => textOf(msg) === "[Retained pre-rollover tail]"));
+	assert.ok(!delivered.some((msg) => textOf(msg) === RETAINED_TAIL_MARKER));
 	assert.match(requireValue(boundaries[0]).summary, /DISCARDED_OLD_PROMPT/);
 	assert.doesNotMatch(requireValue(boundaries[0]).summary, /RETAINED_USER_REQUEST/);
 });

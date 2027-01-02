@@ -13,7 +13,13 @@ import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
 } from "@earendil-works/pi-ai";
-import { reopenedMessages, textOf, toolTurn, type TranscriptMessages } from "../host-helpers.ts";
+import {
+	extensionProviderText,
+	reopenedMessages,
+	textOf,
+	toolTurn,
+	type TranscriptMessages,
+} from "../host-helpers.ts";
 import { record, requireValue } from "../harness.ts";
 import { boundaries, fixture, toolResult } from "./official-host-helpers.ts";
 
@@ -120,6 +126,7 @@ await test("official explicit reset preserves system/tools and raw transcript; n
 });
 
 await test("explicit handoff admission counts the real prompt and active tool schemas", async (t) => {
+	let guidance = "";
 	const h = await fixture(t, {
 		contextWindow: 32_768,
 		enabled: false,
@@ -146,14 +153,14 @@ await test("explicit handoff admission counts the real prompt and active tool sc
 				return { systemPrompt: "FORCED_POLICY" };
 			});
 			pi.on("context_with_system", (event) => {
-				const guidance = textOf(
+				guidance = textOf(
 					event.messages.find(
 						(message) =>
 							message.role === "custom" &&
 							message.customType === "posthorse-guidance",
 					),
 				);
-				assert.ok(guidance.length > 0);
+				assert.match(guidance, /^## Automatic context management \(Posthorse\)/u);
 				const guidanceTokens = Math.ceil(
 					`<posthorse>\n${guidance}\n</posthorse>`.length / 4,
 				);
@@ -195,12 +202,8 @@ await test("explicit handoff admission counts the real prompt and active tool sc
 		2,
 		"only the handoff and current forced-prompt guidance remain",
 	);
-	assert.equal(
-		fresh.filter((message) =>
-			textOf(message).startsWith("## Automatic context management (Posthorse)"),
-		).length,
-		1,
-	);
+	const expectedGuidance = extensionProviderText(guidance, "posthorse");
+	assert.equal(fresh.filter((message) => textOf(message) === expectedGuidance).length, 1);
 	assert.doesNotMatch(JSON.stringify(fresh), /x{5000}/);
 });
 

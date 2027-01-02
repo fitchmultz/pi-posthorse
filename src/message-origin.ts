@@ -9,6 +9,10 @@ import { codePointBoundary } from "./text-boundaries.ts";
 
 export const UNKNOWN_ORIGIN: MessageOrigin = { kind: "unknown" };
 
+export function posthorseOrigin(): MessageOrigin {
+	return { kind: "extension", name: "posthorse" };
+}
+
 export function messageOrigin(message: unknown): MessageOrigin | undefined {
 	return readOrigin(isRecord(message) ? message["origin"] : undefined);
 }
