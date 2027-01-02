@@ -8,13 +8,18 @@ import type {
 import { codePointBoundary, pageEnd } from "./text-boundaries.ts";
 
 export const NOTES_ARCHIVE_DESCRIPTION =
-	' With an archive connected, search also finds remote notes. Use scope "local" to search only here, or pass a returned scope and path to read a remote note.';
+	' With an archive connected, search also finds remote notes. Use scope "local" for local notes only, or pass a returned scope and path to read a remote note.';
 export const ARCHIVE_READ_ONLY = "Remote archive notes are read-only.";
+const ARCHIVE_LIST_UNSUPPORTED = "Remote notes archive does not support listing.";
 const SEARCH_TIMEOUT_MS = 2_500;
 const READ_TIMEOUT_MS = 5_000;
 
 export function archiveHandlesScope(provider: NotesArchiveProvider, scope: string): boolean {
-	return provider.handlesScope?.(scope) ?? scope.startsWith(provider.scheme ?? "vault:");
+	if (typeof provider.handlesScope === "function") {
+		return provider.handlesScope(scope);
+	}
+	const { scheme } = provider;
+	return typeof scheme === "string" && scheme.length > 0 && scope.startsWith(scheme);
 }
 
 function head(text: string, limit: number): string {
@@ -26,6 +31,7 @@ function oneLine(text: string, limit: number): string {
 }
 
 type ArchiveCall<T> = { value: T; error?: never } | { error: string; value?: never };
+type ArchiveSearchParams = Omit<Parameters<NotesArchiveProvider["search"]>[0], "signal">;
 
 /** The deadline also bounds providers that do not observe their signal. */
 async function callArchive<T>(
@@ -63,7 +69,7 @@ async function callArchive<T>(
 
 export function searchNotesArchive(
 	provider: NotesArchiveProvider,
-	params: Omit<Parameters<NotesArchiveProvider["search"]>[0], "signal">,
+	params: ArchiveSearchParams,
 	signal?: AbortSignal,
 ): Promise<ArchiveCall<NotesArchiveSearchResult>> {
 	return callArchive(
@@ -71,6 +77,31 @@ export function searchNotesArchive(
 		(bounded) => provider.search({ ...params, signal: bounded }),
 		signal,
 	);
+}
+
+export async function searchLocalWithArchive<T>(
+	provider: NotesArchiveProvider,
+	params: ArchiveSearchParams,
+	local: { search: () => Promise<T>; hasMore: (page: T) => boolean },
+	signal?: AbortSignal,
+): Promise<{ page: T; archive?: ArchiveCall<NotesArchiveSearchResult> }> {
+	const controller = new AbortController();
+	const archiveSignal =
+		signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
+	const pending = searchNotesArchive(provider, params, archiveSignal);
+	// Cancellation can reject the archive before local search settles.
+	void pending.catch(() => undefined);
+	try {
+		const page = await local.search();
+		if (local.hasMore(page)) {
+			controller.abort();
+			return { page };
+		}
+		return { page, archive: await pending };
+	} catch (error) {
+		controller.abort(error);
+		throw error;
+	}
 }
 
 export function readNotesArchive(
@@ -85,10 +116,10 @@ export function listNotesArchive(
 	provider: NotesArchiveProvider,
 	params: Omit<Parameters<NonNullable<NotesArchiveProvider["list"]>>[0], "signal">,
 	signal?: AbortSignal,
-): Promise<ArchiveCall<{ text: string } | null>> | undefined {
+): Promise<ArchiveCall<{ text: string } | null>> {
 	const list = provider.list?.bind(provider);
 	return list === undefined
-		? undefined
+		? Promise.resolve({ error: ARCHIVE_LIST_UNSUPPORTED })
 		: callArchive("list", (bounded) => list({ ...params, signal: bounded }), signal);
 }
 
@@ -100,9 +131,9 @@ export function archiveSearchRows(
 	result: ArchiveCall<NotesArchiveSearchResult>,
 	limit: number,
 	duplicate?: (hit: NotesArchiveHit) => boolean,
-): { rows: string[]; notice: string } {
+): { rows: string[]; notice: string; incomplete: boolean } {
 	if (result.error !== undefined) {
-		return { rows: [], notice: result.error };
+		return { rows: [], notice: result.error, incomplete: false };
 	}
 	const rows: string[] = [];
 	const { hits, truncated, total, notice } = result.value;
@@ -129,13 +160,24 @@ export function archiveSearchRows(
 	}
 	return {
 		rows,
-		notice: [
-			...(notice === undefined || notice === ""
-				? []
-				: [`[Remote archive: ${oneLine(notice, 240)}]`]),
-			...(incomplete ? ["[More archive matches may exist; refine the query.]"] : []),
-		].join("\n"),
+		notice:
+			notice === undefined || notice === ""
+				? ""
+				: `[Remote archive: ${oneLine(notice, 240)}]`,
+		incomplete,
 	};
+}
+
+export function archiveSearchNotice(
+	{ notice, incomplete }: ReturnType<typeof archiveSearchRows>,
+	hasMore = false,
+): string {
+	return [
+		notice,
+		incomplete && !hasMore ? "[More archive matches may exist; refine the query.]" : "",
+	]
+		.filter((line) => line !== "")
+		.join("\n");
 }
 
 export function archiveReadText(

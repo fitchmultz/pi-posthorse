@@ -226,8 +226,9 @@ Duplicate comparisons use snapshot digests and native file-change identity, read
 unverified same-lineage candidates rather than hashing every note.
 
 If an external archive is connected, unscoped `notes search` also returns archive matches after
-local matches. Use `scope: "local"` to search only this project (or this conversation in Durable
-and Roam). Read an archive hit using its returned `scope` and `path`, keeping both selectors when
+local matches. Use `scope: "local"` to list, read, or search local notes only. This searches the current
+project in the coding agent or the current conversation in Durable and Roam. Read an archive hit
+using its returned `scope` and `path`, keeping both selectors when
 continuing a page. Archive notes are read-only. If the archive is unavailable, local search still
 works and reports the archive failure.
 

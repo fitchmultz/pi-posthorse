@@ -15,6 +15,7 @@ async function notes(h: HostFixture, params: Parameters<typeof fauxToolCall>[1])
 }
 
 const scope = "vault:test/device";
+const scheme = "vault:";
 const path = 'project/remote "note".md';
 const remote = `project/remote "note".md [remote/archive; device=device project=project; read ${JSON.stringify({ scope, path })}]  checkpoint remote`;
 const query = "checkpoint";
@@ -33,16 +34,25 @@ await test("native notes without an archive keep their exact local results", asy
 	assert.equal(textOf(baseline), "seed.md:1: checkpoint local");
 	assert.deepEqual(local.content, baseline.content);
 	assert.equal(local.isError, false);
+	for (const params of [{ op: "list" }, { op: "read", path: "seed.md" }] as const) {
+		const unscoped = await notes(h, params);
+		const scoped = await notes(h, { ...params, scope: "local" });
+		assert.equal(scoped.isError, false);
+		assert.deepEqual(scoped.content, unscoped.content);
+	}
 });
 
 await test("native notes discover a provider, deduplicate by canonical path, and route archive scopes", async (t) => {
 	const calls: Parameters<NotesArchiveProvider["search"]>[0][] = [];
 	let discoveries = 0;
 	let alias = "";
+	let notice = false;
 	const provider: NotesArchiveProvider = {
+		scheme,
 		async search(params) {
 			calls.push(params);
 			return {
+				...(notice ? { notice: "Archive snapshot is stale" } : {}),
 				hits: [
 					...(params.scope === undefined && params.limit > 1
 						? [{ scope, path: "duplicate.md", snippet: "duplicated", localPath: alias }]
@@ -123,6 +133,12 @@ await test("native notes discover a provider, deduplicate by canonical path, and
 		textOf(await notes(h, { op: "search", query, limit: 1, offset })).trimStart(),
 		remote,
 	);
+	notice = true;
+	const withNotice = textOf(await notes(h, { op: "search", query, limit: 1 }));
+	assert.match(
+		withNotice,
+		/^seed\.md:1: checkpoint local\n\[Remote archive: Archive snapshot is stale\]\n\[chars /u,
+	);
 	assert.equal(
 		textOf(await notes(h, { op: "read", scope, path, limit: 5 })),
 		"Remote note\ncheck\n[chars 0-5 of 10; continue with offset 5]",
@@ -150,6 +166,7 @@ await test(
 		let signal: AbortSignal | undefined;
 		let hang = false;
 		const provider: NotesArchiveProvider = {
+			scheme,
 			async search(params) {
 				if (!hang) {
 					throw new Error("offline\nadditional detail");
@@ -169,6 +186,15 @@ await test(
 			},
 		});
 		await notes(h, { op: "write", path: "seed.md", content: "checkpoint local" });
+		const unsupported = await notes(h, { op: "list", scope });
+		assert.equal(unsupported.isError, true);
+		assert.equal(textOf(unsupported), "Remote notes archive does not support listing.");
+		const scopedFailure = await notes(h, { op: "search", scope, query });
+		assert.equal(scopedFailure.isError, true);
+		assert.equal(
+			textOf(scopedFailure),
+			"[Remote archive search unavailable: offline additional detail]",
+		);
 		const failed = await notes(h, { op: "search", query });
 		assert.equal(failed.isError, false);
 		assert.equal(
@@ -185,5 +211,41 @@ await test(
 			textOf(timedOut),
 			"seed.md:1: checkpoint local\n[Remote archive search unavailable: timed out]",
 		);
+	},
+);
+
+await test(
+	"a full native local page cancels its pending archive query without waiting for the deadline",
+	{ timeout: 8_000 },
+	async (t) => {
+		let signal: AbortSignal | undefined;
+		const provider: NotesArchiveProvider = {
+			scheme,
+			async search(params) {
+				signal = params.signal;
+				return new Promise(() => {});
+			},
+			async read() {
+				return null;
+			},
+		};
+		const h = await fixture(t, {
+			extension: (pi) => {
+				pi.events.on(NOTES_ARCHIVE_RESOLVE_EVENT, (value) => {
+					register(value, provider);
+				});
+			},
+		});
+		await notes(h, {
+			op: "write",
+			path: "seed.md",
+			content: "checkpoint first\ncheckpoint second",
+		});
+		const result = await notes(h, { op: "search", query, limit: 1 });
+		assert.equal(result.isError, false);
+		assert.match(textOf(result), /seed\.md:1: checkpoint first\n\[chars /u);
+		assert.doesNotMatch(textOf(result), /Remote archive/u);
+		assert.ok(signal?.reason instanceof DOMException);
+		assert.equal(signal.reason.name, "AbortError");
 	},
 );

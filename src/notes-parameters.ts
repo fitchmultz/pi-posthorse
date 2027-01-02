@@ -12,9 +12,10 @@ export function requireNotePath({ path, op }: NotesParams): string {
 		`notes ${op} requires "path" relative to the notes directory (for example: {"op":"${op}","path":"task.md"${content}})`,
 	);
 }
-export function withoutEmptyScope(params: NotesParams): NotesParams {
+export function normalizeNoteScope(params: NotesParams): NotesParams {
 	const { scope, ...unscoped } = params;
-	return presentText(scope) === undefined ? unscoped : params;
+	const localQuery = scope === "local" && params.op !== "write" && params.op !== "append";
+	return localQuery || presentText(scope) === undefined ? unscoped : params;
 }
 export function mutationInput(
 	params: NotesParams,
@@ -54,7 +55,7 @@ export const notesParameters = Type.Object(
 		scope: Type.Optional(
 			Type.String({
 				description:
-					'Scope selector from list/search. Search with "local" skips the archive. Omit for current notes and default discovery.',
+					'Scope selector from list/search. Use "local" for local list, read, or search. Omit for current notes and default discovery.',
 			}),
 		),
 		content: Type.Optional(

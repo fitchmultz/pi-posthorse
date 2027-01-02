@@ -13,9 +13,11 @@ import {
 	archiveListText,
 	archiveReadTarget,
 	archiveReadText,
+	archiveSearchNotice,
 	archiveSearchRows,
 	listNotesArchive,
 	readNotesArchive,
+	searchLocalWithArchive,
 	searchNotesArchive,
 } from "./note-archive-access.ts";
 import type { NotesArchiveProvider } from "./note-archive.ts";
@@ -74,10 +76,9 @@ export async function searchNotes(
 ): Promise<TextResult> {
 	const { host, pages, discovery, signal } = access;
 	const page = searchPage(params, access);
-	const scope = params.scope === "local" ? undefined : params.scope;
 	const matched = provider === null ? undefined : new Set<string>();
 	const local = async () => {
-		const inventory = await discovery.list(session, { scope, signal });
+		const inventory = await discovery.list(session, { scope: params.scope, signal });
 		return searchNoteInventory(
 			session,
 			inventory,
@@ -90,24 +91,22 @@ export async function searchNotes(
 	if (provider === null || matched === undefined) {
 		return pages.notes(host(), { ...(await local()), ...page });
 	}
-	const [hits, archive] = await Promise.all([
-		local(),
-		searchNotesArchive(
-			provider,
-			{ query: page.query, limit: page.maxRows, localRoot: session.binding.root },
-			signal,
-		),
-	]);
+	const { page: hits, archive } = await searchLocalWithArchive(
+		provider,
+		{ query: page.query, limit: page.maxRows, localRoot: session.binding.root },
+		{ search: local, hasMore: (localHits) => localHits.more },
+		signal,
+	);
+	if (archive === undefined) {
+		return pages.notes(host(), { ...hits, ...page });
+	}
 	const keys = new Set([...matched].map(localKey).filter((key) => key !== undefined));
-	const { rows, notice } = archiveSearchRows(archive, page.maxRows, ({ localPath }) => {
+	const remote = archiveSearchRows(archive, page.maxRows, ({ localPath }) => {
 		const key = localPath === undefined ? undefined : localKey(localPath);
 		return key !== undefined && keys.has(key);
 	});
-	// Local search preserves its offsets; only append after the last local match.
-	if (!hits.more) {
-		hits.rows.push(...rows);
-	}
-	return pages.notes(host(), { ...hits, ...page, suffix: notice });
+	hits.rows.push(...remote.rows);
+	return pages.notes(host(), { ...hits, ...page, suffix: archiveSearchNotice(remote) });
 }
 
 export async function scopedArchiveNotes(
@@ -115,7 +114,7 @@ export async function scopedArchiveNotes(
 	scope: string,
 	params: NotesParams,
 	access: QueryAccess,
-): Promise<QueryResult | undefined> {
+): Promise<QueryResult> {
 	const { host, pages, signal } = access;
 	const error = (message: string) => ({
 		...pages.deliver(host(), {}, () => textResult(message)),
@@ -136,8 +135,14 @@ export async function scopedArchiveNotes(
 			if (archive.error !== undefined) {
 				return error(archive.error);
 			}
-			const { rows, notice } = archiveSearchRows(archive, page.maxRows);
-			return pages.notes(host(), { ...page, rows, skipped: 0, notices: [], suffix: notice });
+			const remote = archiveSearchRows(archive, page.maxRows);
+			return pages.notes(host(), {
+				...page,
+				rows: remote.rows,
+				skipped: 0,
+				notices: [],
+				suffix: archiveSearchNotice(remote),
+			});
 		}
 		case "read": {
 			const path = requireNotePath(params);
@@ -158,7 +163,7 @@ export async function scopedArchiveNotes(
 			);
 		}
 		case "list": {
-			const request = listNotesArchive(
+			const archive = await listNotesArchive(
 				provider,
 				{
 					scope,
@@ -171,10 +176,6 @@ export async function scopedArchiveNotes(
 				},
 				signal,
 			);
-			if (request === undefined) {
-				return undefined;
-			}
-			const archive = await request;
 			if (archive.value === undefined || archive.value === null) {
 				return error(
 					archive.error ??

@@ -20,9 +20,11 @@ import {
 	archiveListText,
 	archiveReadTarget,
 	archiveReadText,
+	archiveSearchNotice,
 	archiveSearchRows,
 	listNotesArchive,
 	readNotesArchive,
+	searchLocalWithArchive,
 	searchNotesArchive,
 } from "../note-archive-access.ts";
 import type { NotesArchiveProvider } from "../note-archive.ts";
@@ -370,14 +372,20 @@ function searchText(
 	{ hits, skipped, hasMore }: Awaited<ReturnType<typeof localSearch>>,
 	offset: number,
 	query: string,
+	notice = "",
 ): string {
+	const suffix = notice === "" ? "" : `\n${notice}`;
 	if (hits.length === 0) {
-		return skipped === 0
-			? `No notes match "${query}".`
-			: `No matches at offset ${formatCount(offset)} (${formatCount(skipped)} total).`;
+		const empty =
+			skipped === 0
+				? `No notes match "${query}".`
+				: `No matches at offset ${formatCount(offset)} (${formatCount(skipped)} total).`;
+		return empty + suffix;
 	}
-	const next = `[More matches available. Pass offset=${offset + hits.length} to continue.]`;
-	return (hasMore ? [...hits, next] : hits).join("\n");
+	const next = hasMore
+		? `\n[More matches available. Pass offset=${offset + hits.length} to continue.]`
+		: "";
+	return hits.join("\n") + suffix + next;
 }
 
 async function handleSearch(
@@ -386,7 +394,7 @@ async function handleSearch(
 	api: ToolExecutionApi,
 	context: PosthorseContext,
 	provider: NotesArchiveProvider | undefined,
-	scoped: boolean,
+	scope: string | undefined,
 ): Promise<ToolExecutionResult<never>> {
 	const query = presentText(args.query);
 	if (query === undefined) {
@@ -397,28 +405,68 @@ async function handleSearch(
 			searchText(await localSearch(docs, args, query, api, context), args.offset, query),
 		);
 	}
-	const [local, result] = await Promise.all([
-		scoped
-			? { hits: [], skipped: 0, hasMore: false }
-			: localSearch(docs, args, query, api, context),
-		searchNotesArchive(
-			provider,
-			{
-				query,
-				limit: args.limit,
-				...(scoped && args.scope !== undefined ? { scope: args.scope } : {}),
-			},
-			context.abortSignal,
-		),
-	]);
-	if (scoped && result.error !== undefined) {
-		return textResult(result.error, true);
+	// Durable offsets count the combined local and remote rows. Request the archive prefix
+	// through this page plus one lookahead, capped even when the local count isn't known yet.
+	const limit = Math.min(NOTE_SEARCH_MAX_LIMIT, args.offset + args.limit + 1);
+	const { page: local, archive } =
+		scope === undefined
+			? await searchLocalWithArchive(
+					provider,
+					{ query, limit },
+					{
+						search: () => localSearch(docs, args, query, api, context),
+						hasMore: (page) => page.hasMore,
+					},
+					context.abortSignal,
+				)
+			: {
+					page: { hits: [], skipped: 0, hasMore: false },
+					archive: await searchNotesArchive(
+						provider,
+						{ query, limit, scope },
+						context.abortSignal,
+					),
+				};
+	if (archive === undefined) {
+		return textResult(searchText(local, args.offset, query));
 	}
-	const { rows, notice } = archiveSearchRows(result, args.limit);
-	const available = local.hasMore ? [] : rows.slice(args.offset - local.skipped);
-	const hits = [...local.hits, ...available.slice(0, args.limit - local.hits.length)];
-	const footer = notice === "" ? "" : `\n${notice}`;
-	let chars = footer.length;
+	if (scope !== undefined && archive.error !== undefined) {
+		return textResult(archive.error, true);
+	}
+	return archiveSearchPage(local, archive, {
+		offset: args.offset,
+		limit: args.limit,
+		query,
+		archiveLimit: limit,
+	});
+}
+
+function archiveSearchPage(
+	local: Awaited<ReturnType<typeof localSearch>>,
+	archive: Awaited<ReturnType<typeof searchNotesArchive>>,
+	{
+		offset,
+		limit,
+		query,
+		archiveLimit,
+	}: { offset: number; limit: number; query: string; archiveLimit: number },
+): ToolExecutionResult<never> {
+	const remote = archiveSearchRows(archive, archiveLimit);
+	const archiveOffset = offset - local.skipped;
+	const total = archive.value?.total;
+	if (
+		local.hits.length === 0 &&
+		archiveOffset >= remote.rows.length &&
+		(total === undefined ? remote.incomplete : archiveOffset < total)
+	) {
+		return textResult(
+			`No more matches in the archive search window.\n${archiveSearchNotice(remote)}`.trimEnd(),
+		);
+	}
+	const available = remote.rows.slice(archiveOffset);
+	const hits = [...local.hits, ...available.slice(0, limit - local.hits.length)];
+	const skipped = local.skipped + Math.min(archiveOffset, total ?? remote.rows.length);
+	let chars = archiveSearchNotice(remote).length + 1;
 	let count = 0;
 	for (const row of hits) {
 		chars += row.length + 1;
@@ -427,13 +475,14 @@ async function handleSearch(
 		}
 		count++;
 	}
-	const hasMore = local.hasMore || available.length + local.hits.length > count;
+	const hasMore = available.length + local.hits.length > count;
 	const text = searchText(
-		{ hits: hits.slice(0, count), skipped: local.skipped, hasMore },
-		args.offset,
+		{ hits: hits.slice(0, count), skipped, hasMore },
+		offset,
 		query,
+		archiveSearchNotice(remote, hasMore),
 	);
-	return textResult(archiveListText(text + footer, MAX_PAGE_CHARS));
+	return textResult(archiveListText(text, MAX_PAGE_CHARS));
 }
 
 async function handleScopedArchive(
@@ -460,7 +509,7 @@ async function handleScopedArchive(
 				: textResult(archiveReadText(result.value, offset, limit, MAX_PAGE_CHARS));
 		}
 		case "list": {
-			const request = listNotesArchive(
+			const result = await listNotesArchive(
 				provider,
 				{
 					scope,
@@ -470,10 +519,6 @@ async function handleScopedArchive(
 				},
 				signal,
 			);
-			if (request === undefined) {
-				return undefined;
-			}
-			const result = await request;
 			return result.value === undefined || result.value === null
 				? textResult(
 						result.error ??
@@ -634,7 +679,8 @@ const NOTES_PARAMETERS = {
 		},
 		scope: {
 			type: "string",
-			description: 'Archive selector from search, or "local" to skip archive search.',
+			description:
+				'Archive selector from search, or "local" for local list, read, or search.',
 		},
 		content: {
 			type: "string",
@@ -744,7 +790,14 @@ export function createDurableNotesTool(
 						result = await handleRead(docs, args, api, context);
 						break;
 					case "search":
-						result = await handleSearch(docs, args, api, context, provider, scoped);
+						result = await handleSearch(
+							docs,
+							args,
+							api,
+							context,
+							provider,
+							scoped ? scope : undefined,
+						);
 						break;
 					case "write":
 						result = await handleWrite(docs, args, api, context, maxNoteBytes);

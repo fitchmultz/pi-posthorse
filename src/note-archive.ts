@@ -33,11 +33,8 @@ export type NotesArchiveReadResult = {
 	path: string;
 };
 
-export interface NotesArchiveProvider {
-	/** Scope prefix, including the colon. Defaults to "vault:". */
-	scheme?: string;
-	/** Overrides the prefix check when present. */
-	handlesScope?: (scope: string) => boolean;
+/** Supply a non-empty scope prefix (including its delimiter) or a matching predicate. */
+export type NotesArchiveProvider = {
 	search: (params: {
 		query: string;
 		limit: number;
@@ -61,7 +58,10 @@ export interface NotesArchiveProvider {
 		offset?: number;
 		signal?: AbortSignal;
 	}) => Promise<{ text: string } | null>;
-}
+} & (
+	| { scheme: string; handlesScope?: (scope: string) => boolean }
+	| { scheme?: string; handlesScope: (scope: string) => boolean }
+);
 
 export type NotesArchiveResolveRequest = {
 	register: (provider: NotesArchiveProvider) => void;

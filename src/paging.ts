@@ -179,6 +179,9 @@ function notesDetails(
 		count,
 		headerLength,
 		page: range,
+		...(page.suffix === undefined || page.suffix === ""
+			? {}
+			: { noticeLength: page.suffix.length + 1 }),
 		...(more === true ? { more: true } : {}),
 		...(page.kind === "notes-search" && page.truncated === true ? { truncated: true } : {}),
 		...(skipped === undefined ? {} : { skipped }),
@@ -291,7 +294,7 @@ function renderNotesPage(
 	const displayMore = more && (!truncated || continues);
 	const count = range.starts.filter((start) => base + start < end).length;
 	return textResult(
-		header + text.slice(local, end - base) + tail + suffix,
+		header + text.slice(local, end - base) + suffix + tail,
 		[],
 		notesDetails(page, header.length, skipped, count, { offset, end, total }, displayMore),
 	);

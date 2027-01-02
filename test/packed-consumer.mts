@@ -16,6 +16,7 @@ export const codingAgentExtensions: readonly ExtensionFactory[] = [posthorse, cr
 
 const peer = createDefaultPeerCapabilities("durable");
 const archiveProvider: NotesArchiveProvider = {
+	scheme: "archive:",
 	search: () => Promise.resolve({ hits: [] }),
 	read: () => Promise.resolve(null),
 };

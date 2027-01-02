@@ -52,6 +52,7 @@ const scope = "vault:roam-fixture";
 const path = "archive.md";
 export default defineFacet((_host, self) => {
 	self.contribute(registry, {
+		scheme: "vault:",
 		async search({ query }) {
 			if (query === "offline") throw new Error("fixture offline");
 			return { hits: [{ scope, path, snippet: "from the archive" }] };
@@ -92,6 +93,7 @@ export default defineFacet((_host, self) => {
 				fauxToolCall("notes", { op: "search", query: "checkpoint" }),
 				fauxToolCall("notes", { op: "search", query: "checkpoint", scope: "local" }),
 				fauxToolCall("notes", { op: "read", scope, path: "archive.md" }),
+				fauxToolCall("notes", { op: "list", scope }),
 				fauxToolCall("notes", { op: "search", query: "offline" }),
 			],
 			{ stopReason: "toolUse" },
@@ -100,8 +102,11 @@ export default defineFacet((_host, self) => {
 	]);
 	assert.equal((await harness.ask("Check notes federation", ctx)).status, "done");
 	const results = harness.results().filter(({ tool }) => tool === "notes");
-	assert.equal(results.length, 5);
-	assert.ok(results.every(({ isError }) => !isError));
+	assert.equal(results.length, 6);
+	assert.deepEqual(
+		results.filter(({ isError }) => isError).map(({ text }) => text),
+		["Remote notes archive does not support listing."],
+	);
 	const local = "- local.md (v1): checkpoint local while offline";
 	const merged = `${local}\narchive.md [remote/archive; read {"scope":"vault:roam-fixture","path":"archive.md"}]  from the archive`;
 	assert.ok(results.some(({ text }) => text === merged));

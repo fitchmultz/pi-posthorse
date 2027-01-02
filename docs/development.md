@@ -32,11 +32,17 @@ The [shared release workflow](https://github.com/fitchmultz/.github/blob/main/do
 ## Connecting a notes archive
 
 Import `NotesArchiveProvider` from `pi-posthorse/contract`. Implement `search` and `read`, and
-optionally `list`. A search hit must return the scope and path accepted by `read`. Respect a
+optionally `list`. A provider must supply a non-empty `scheme` prefix such as `"archive:"` or a
+`handlesScope(scope)` predicate. There is no default scheme. A predicate takes precedence if
+both are supplied. A search hit must return the scope and path accepted by `read`. Respect a
 requested search scope and hit limit. Use `localPath` only for the corresponding absolute file
 path on the running device; Posthorse uses it to avoid repeating local search hits. Read offsets
 and limits count UTF-16 code units. For partial reads, return `nextOffset`. Honor the supplied
 abort signal so cancelled or timed-out work can stop.
+
+Reject `search` on failure or cancellation rather than returning an empty hit list or a
+formatted error. Posthorse keeps local results and adds one outage notice for unscoped search.
+An explicit archive-scoped search returns a tool error (`isError: true`) instead.
 
 - **Coding agent:** Listen for `NOTES_ARCHIVE_RESOLVE_EVENT` and call
   `(request as NotesArchiveResolveRequest).register(provider)` synchronously. If several

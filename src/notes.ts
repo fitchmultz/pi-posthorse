@@ -71,9 +71,9 @@ import { scopedArchiveNotes, searchNotes } from "./notes-query.ts";
 
 import {
 	mutationInput,
+	normalizeNoteScope,
 	notesParameters,
 	requireNotePath,
-	withoutEmptyScope,
 	type NotesParams,
 } from "./notes-parameters.ts";
 
@@ -861,7 +861,7 @@ export function registerNotes(
 		promptSnippet: "save and recall durable state with private notes for forks",
 		parameters: notesParameters,
 		async execute(id, received, signal, _onUpdate, ctx) {
-			const params = withoutEmptyScope(received);
+			const params = normalizeNoteScope(received);
 			const access: NotesAccess = {
 				host: () => policy(ctx),
 				pages,
@@ -871,14 +871,11 @@ export function registerNotes(
 			};
 			const scope = params.scope;
 			const provider =
-				scope === "local" || (scope === undefined && params.op !== "search")
+				received.scope === "local" || (scope === undefined && params.op !== "search")
 					? null
 					: resolveNotesArchiveProvider(pi);
 			if (scope !== undefined && provider !== null && archiveHandlesScope(provider, scope)) {
-				const result = await scopedArchiveNotes(provider, scope, params, access);
-				if (result !== undefined) {
-					return result;
-				}
+				return scopedArchiveNotes(provider, scope, params, access);
 			}
 			switch (params.op) {
 				case "list":
