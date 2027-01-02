@@ -44,7 +44,7 @@
 		"typecheck": "npm run check",
 		"check:assets": "node scripts/verify.ts check:python check:shell check:workflows",
 		"check:python": "ruff check --no-cache . && ruff format --check --no-cache . && ty check --error-on-warning --output-format concise .",
-		"check:shell": "shellcheck scripts/check-size.sh scripts/release-quality-controls.sh ARTIFACTS/controlled-comparison/harness/*.sh",
+		"check:shell": "shellcheck scripts/check-size.sh scripts/ci-mac.sh scripts/release-quality-controls.sh ARTIFACTS/controlled-comparison/harness/*.sh",
 		"check:workflows": "sc=$(command -v shellcheck) && actionlint -shellcheck \"$sc\" .github/workflows/*.yml",
 		"quality:policy": "node scripts/quality-policy.ts",
 		"quality:probes": "node --test \"test/quality/**/*.test.ts\"",
