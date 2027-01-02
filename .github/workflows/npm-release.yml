@@ -19,14 +19,14 @@ jobs:
     permissions:
       contents: write
     if: vars.NPM_RELEASE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.repository_owner == 'fitchmultz'
-    uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@7f2b5e7fb7fc900cd66deff302b42510a218bd90
+    uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
 
   prepare:
     needs: plan
     if: needs.plan.outputs.release == 'true'
     permissions:
       contents: write
-    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@7f2b5e7fb7fc900cd66deff302b42510a218bd90
+    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
@@ -41,7 +41,7 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@7f2b5e7fb7fc900cd66deff302b42510a218bd90
+    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
@@ -131,7 +131,7 @@ jobs:
       actions: read
       contents: write
       id-token: write
-    uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@7f2b5e7fb7fc900cd66deff302b42510a218bd90
+    uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
