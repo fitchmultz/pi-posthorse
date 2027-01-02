@@ -8,6 +8,8 @@ import { MIN_PAGE_CHARS, prepareHistoryArguments } from "../../src/core-contract
 import { forkScope } from "../../src/note-scopes.ts";
 import { PageReservations } from "../../src/paging.ts";
 import { codePointBoundary, pageEnd } from "../../src/text-boundaries.ts";
+import { notePreview } from "../../src/ui/display.ts";
+import { textOf } from "../../src/ui/text.ts";
 import { requireValue, record, stringValue } from "../harness.ts";
 import {
 	type ContextInput,
@@ -486,6 +488,31 @@ await test("a tightly budgeted notes search reserves space for its final truncat
 	assert.equal(final.details.more, undefined);
 	assert.deepEqual(final.details.page, { offset: end, end: body.length, total: body.length });
 	assert.deepEqual(final.content, [{ type: "text", text: `${body.slice(end)}${notice}` }]);
+});
+
+await test("a context-limited notes search keeps the archive notice above its footer and in the card preview", async () => {
+	const { context: base } = await setup();
+	const context = usageContext(base, 100_000, 99_000, 16_384, false);
+	const pages = new PageReservations(() => 0);
+	const row = "one.md:1: ".padEnd(MIN_PAGE_CHARS * 2, "x");
+	const notice = "[Remote archive search unavailable: timed out]";
+	const result = pages.notes(context, {
+		kind: "notes-search",
+		rows: [row],
+		notices: [],
+		skipped: 0,
+		maxRows: 20,
+		empty: "No notes match.",
+		offset: 0,
+		suffix: notice,
+	});
+	assert.equal(result.details?.kind, "notes-search");
+	const { end } = requireValue(result.details.page);
+	assert.ok(end > 0 && end < row.length);
+	const body = `${row.slice(0, end)}\n${notice}`;
+	const text = textOf(result.content);
+	assert.equal(text, `${body}\n[chars 0-${end} of ${row.length}; continue with offset ${end}]`);
+	assert.deepEqual(notePreview(text, result.details), { body, trimmed: true });
 });
 
 await test("PageReservations ignores non-finite usage readings and preserves diagnostics on past-end notes pages", async () => {

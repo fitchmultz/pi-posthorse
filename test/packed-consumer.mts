@@ -5,6 +5,7 @@ import {
 	createDefaultPeerCapabilities,
 	negotiatePosthorseComposition,
 	type NegotiatedPosthorseComposition,
+	type NotesArchiveProvider,
 } from "pi-posthorse/contract";
 import {
 	createPosthorseDurableExtension,
@@ -14,6 +15,11 @@ import {
 export const codingAgentExtensions: readonly ExtensionFactory[] = [posthorse, createPosthorse()];
 
 const peer = createDefaultPeerCapabilities("durable");
+const archiveProvider: NotesArchiveProvider = {
+	scheme: "archive:",
+	search: () => Promise.resolve({ hits: [] }),
+	read: () => Promise.resolve(null),
+};
 export const durableExtension: Extension<PosthorseToolRegistration> =
-	createPosthorseDurableExtension({ peer });
+	createPosthorseDurableExtension({ peer, archiveProvider });
 export const composition: NegotiatedPosthorseComposition = negotiatePosthorseComposition(peer);

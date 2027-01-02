@@ -34,7 +34,7 @@
 			"import": "./dist/durable.js"
 		},
 		"./contract": {
-			"types": "./src/peer-contract.ts",
+			"types": "./src/contract.ts",
 			"import": "./dist/contract.js"
 		},
 		"./package.json": "./package.json"

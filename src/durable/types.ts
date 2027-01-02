@@ -35,6 +35,7 @@ import type {
 	hook,
 	section,
 } from "@earendil-works/pi-durable";
+import type { NotesArchiveProvider } from "../note-archive.ts";
 import type { PosthorsePeerCapabilitiesV1 } from "../peer-contract.ts";
 
 export type BeforeRequestMessage = Parameters<
@@ -170,6 +171,8 @@ export interface PosthorseDurableOptions {
 	readonly extensionName?: string;
 	readonly peer?: PosthorsePeerCapabilitiesV1;
 	readonly maxNoteBytes?: number;
+	/** A direct provider or a live lookup, evaluated only for archive-aware note operations. */
+	readonly archiveProvider?: NotesArchiveProvider | (() => NotesArchiveProvider | undefined);
 	readonly models?: Models | (() => Models);
 	/**
 	 * Fallback compaction settings for hosts that do not expose a resolved policy

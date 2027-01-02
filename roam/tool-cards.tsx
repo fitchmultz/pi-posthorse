@@ -143,7 +143,11 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	};
 	const rows = lines.map((line) => {
 		if (!line.startsWith("- ")) {
-			return null;
+			return search && line.includes(" [remote/archive") ? (
+				<li key={nextKey(`archive:${line}`)} className={styles["plain"]}>
+					{line}
+				</li>
+			) : null;
 		}
 		const plain = () => (
 			<li key={nextKey(`plain:${line}`)} className={styles["plain"]}>
@@ -188,9 +192,16 @@ function NoteRows({ call, search }: { call: ToolCall; search: boolean }) {
 	return (
 		<div data-selectable="">
 			<ul className={styles["rows"]}>{rows}</ul>
-			{lines.at(-1)?.startsWith("[") === true && (
-				<span className={styles["meta"]}>{t("more")}</span>
-			)}
+			{lines
+				.filter((line) => /^\[(?:Remote archive|More archive)/u.test(line))
+				.map((line) => (
+					<div key={line} className={styles["meta"]}>
+						{line}
+					</div>
+				))}
+			{lines.some((line) =>
+				line.startsWith(search ? "[More matches available." : "[Showing "),
+			) && <span className={styles["meta"]}>{t("more")}</span>}
 		</div>
 	);
 }
@@ -288,7 +299,11 @@ function ScriptNoteInputs({ call }: { call: ToolCall }) {
 					<NotePath
 						path={path}
 						conversation={noteConversation(call)}
-						link={op !== "list" && (op !== "write" || content !== "")}
+						link={
+							!archiveSelector(call) &&
+							op !== "list" &&
+							(op !== "write" || content !== "")
+						}
 					/>
 				</div>
 			)}
@@ -372,6 +387,11 @@ function SavedNoteDetail({ call, op }: { call: ToolCall; op: "read" | "write" | 
 	);
 }
 
+function archiveSelector(call: CardCall): boolean {
+	const scope = argument(call, "scope");
+	return scope !== undefined && scope !== "" && scope !== "local";
+}
+
 function NoteToolDetail({ call }: { call: ToolCall }) {
 	if (call.args.kind === "cut") {
 		return <CutNoteDetail call={call} />;
@@ -385,6 +405,9 @@ function NoteToolDetail({ call }: { call: ToolCall }) {
 	}
 	if (call.output === "") {
 		return <EmptyNoteDetail call={call} />;
+	}
+	if (archiveSelector(call)) {
+		return <PlainOutput call={call} />;
 	}
 	if (op === "search" || op === "list") {
 		return <NoteRows call={call} search={op === "search"} />;

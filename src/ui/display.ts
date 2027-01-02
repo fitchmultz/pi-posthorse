@@ -33,6 +33,7 @@ export const displaySchema = Type.Union([
 		warningCount: Type.Optional(nonNegativeInteger),
 		skipped: Type.Optional(nonNegativeInteger),
 		headerLength: Type.Optional(nonNegativeInteger),
+		noticeLength: Type.Optional(nonNegativeInteger),
 		page: Type.Optional(pageRangeSchema),
 		more: Type.Optional(Type.Boolean()),
 		truncated: Type.Optional(Type.Boolean()),
@@ -217,7 +218,7 @@ export interface NotePreview {
 
 function noteBodyEnd(
 	raw: string,
-	rawHeader: number,
+	headerAndNoticeLength: number,
 	start: number,
 	range: PageRange | undefined,
 	truncated: boolean,
@@ -226,7 +227,7 @@ function noteBodyEnd(
 		return raw.length;
 	}
 	const bodyLength = range.end - range.offset;
-	const candidate = rawHeader + bodyLength;
+	const candidate = headerAndNoticeLength + bodyLength;
 	if (
 		!Number.isInteger(bodyLength) ||
 		bodyLength < 0 ||
@@ -257,9 +258,10 @@ export function notePreview(
 	display: PosthorseDisplay | undefined,
 ): NotePreview | undefined {
 	if (
-		display?.kind !== "note-read" &&
-		display?.kind !== "notes-list" &&
-		display?.kind !== "notes-search"
+		display === undefined ||
+		(display.kind !== "note-read" &&
+			display.kind !== "notes-list" &&
+			display.kind !== "notes-search")
 	) {
 		return undefined;
 	}
@@ -273,7 +275,8 @@ export function notePreview(
 	const start = stripHeader ? rawHeader : 0;
 	const range = display.kind === "note-read" ? display : display.page;
 	const truncated = display.kind === "notes-search" && display.truncated === true;
-	const end = noteBodyEnd(raw, rawHeader, start, range, truncated);
+	const noticeLength = display.kind === "note-read" ? 0 : (display.noticeLength ?? 0);
+	const end = noteBodyEnd(raw, rawHeader + noticeLength, start, range, truncated);
 	return { body: raw.slice(start, end), trimmed: start > 0 || end < raw.length };
 }
 
@@ -506,7 +509,7 @@ export function summaryOnly(display: PosthorseDisplay | undefined): boolean {
 			return true;
 		case "notes-list":
 		case "notes-search":
-			return display.count === 0;
+			return display.count === 0 && (display.noticeLength ?? 0) === 0;
 		case "note-read":
 			return display.total === 0;
 		case "history-search":

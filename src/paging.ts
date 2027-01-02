@@ -27,6 +27,8 @@ type NotesPage = {
 	readonly maxRows: number;
 	readonly offset: number;
 	readonly empty: string;
+	/** A diagnostic below the results, outside their paging offsets. */
+	readonly suffix?: string;
 	/** Rows stop before the last match, so their joined length is only a lower bound. */
 	readonly more?: boolean;
 } & (
@@ -144,8 +146,9 @@ export class PageReservations {
 	}
 	notes(ctx: PolicyContext, page: NotesPage): TextResult {
 		const { header, diagnostics, skipped } = notesHeader(page);
-		return this.deliver(ctx, { headerChars: header.length }, (chars) =>
-			renderNotesPage(page, header, diagnostics, skipped, chars),
+		const suffix = page.suffix === undefined || page.suffix === "" ? "" : `\n${page.suffix}`;
+		return this.deliver(ctx, { headerChars: header.length + suffix.length }, (chars) =>
+			renderNotesPage(page, header, diagnostics, skipped, chars, suffix),
 		);
 	}
 }
@@ -176,19 +179,27 @@ function notesDetails(
 		count,
 		headerLength,
 		page: range,
+		...(page.suffix === undefined || page.suffix === ""
+			? {}
+			: { noticeLength: page.suffix.length + 1 }),
 		...(more === true ? { more: true } : {}),
 		...(page.kind === "notes-search" && page.truncated === true ? { truncated: true } : {}),
 		...(skipped === undefined ? {} : { skipped }),
 		...(page.notices.length > 0 ? { warningCount: page.notices.length } : {}),
 	};
 }
-function notesPastEnd(page: NotesPage, total: number, diagnostics: string): TextResult {
+function notesPastEnd(
+	page: NotesPage,
+	total: number,
+	diagnostics: string,
+	suffix: string,
+): TextResult {
 	const notice = notesTruncatedNotice(page);
 	const message =
 		notice === ""
 			? `Offset ${page.offset} is at or past the end (${total} chars); no more entries. Restart with offset 0.`
 			: notice.trimStart();
-	return textResult(diagnostics + message);
+	return textResult(diagnostics + message + suffix);
 }
 function notesTruncatedNotice(page: NotesPage): string {
 	if (page.kind !== "notes-search" || page.truncated !== true || page.offsetLimit === undefined) {
@@ -226,12 +237,13 @@ function emptyNotesPage(
 	header: string,
 	diagnostics: string,
 	skipped: number | undefined,
+	suffix: string,
 ): TextResult {
 	if (page.offset > 0) {
-		return notesPastEnd(page, 0, diagnostics);
+		return notesPastEnd(page, 0, diagnostics, suffix);
 	}
 	return textResult(
-		header + page.empty,
+		header + page.empty + suffix,
 		[],
 		notesDetails(page, header.length, skipped, 0, { offset: 0, end: 0, total: 0 }),
 	);
@@ -242,15 +254,16 @@ function renderNotesPage(
 	diagnostics: string,
 	skipped: number | undefined,
 	chars: number,
+	suffix: string,
 ): TextResult {
 	const window =
 		page.kind === "notes-list" ? page.window(chars) : { rows: page.rows, start: 0, total: 0 };
 	const empty = page.kind === "notes-list" ? window.total === 0 : window.rows.length === 0;
 	if (empty) {
-		return emptyNotesPage(page, header, diagnostics, skipped);
+		return emptyNotesPage(page, header, diagnostics, skipped, suffix);
 	}
 	if (page.kind === "notes-list" && window.rows.length === 0) {
-		return notesPastEnd(page, window.total, diagnostics);
+		return notesPastEnd(page, window.total, diagnostics, suffix);
 	}
 	const text = window.rows.join("\n");
 	const total = window.total === 0 ? text.length : window.total;
@@ -258,7 +271,7 @@ function renderNotesPage(
 	const local = codePointBoundary(text, page.offset - base);
 	const offset = base + local;
 	if (offset > 0 && offset >= total) {
-		return notesPastEnd(page, total, diagnostics);
+		return notesPastEnd(page, total, diagnostics, suffix);
 	}
 	const notice = notesTruncatedNotice(page);
 	const more = page.more === true;
@@ -281,7 +294,7 @@ function renderNotesPage(
 	const displayMore = more && (!truncated || continues);
 	const count = range.starts.filter((start) => base + start < end).length;
 	return textResult(
-		header + text.slice(local, end - base) + tail,
+		header + text.slice(local, end - base) + suffix + tail,
 		[],
 		notesDetails(page, header.length, skipped, count, { offset, end, total }, displayMore),
 	);

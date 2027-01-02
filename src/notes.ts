@@ -10,9 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { toolCards } from "./ui/cards.ts";
 import {
-	DEFAULT_SEARCH_LIMIT,
 	MAX_PAGE_CHARS,
-	MAX_SEARCH_LIMIT,
 	NOTE_LIST_DEFAULT_LIMIT,
 	errorCode,
 	noteAppendReceipt,
@@ -53,24 +51,29 @@ import {
 } from "./note-snapshots.ts";
 import { matchesStat } from "./bounded-cache.ts";
 import { samePath } from "./paths.ts";
-import type { NoteCall, NotesStore, SessionNotes } from "./note-store.ts";
+import {
+	resolveNotesArchiveProvider,
+	type NoteCall,
+	type NotesStore,
+	type SessionNotes,
+} from "./note-store.ts";
+import { NOTES_ARCHIVE_DESCRIPTION, archiveHandlesScope } from "./note-archive-access.ts";
 import {
 	NoteDiscovery,
 	noteLabel,
 	noteLabelLength,
 	noteReadTarget,
-	SEARCH_OFFSET_LIMIT,
-	searchNoteInventory,
 	type DiscoveredNote,
 } from "./note-discovery.ts";
-import { excerpt, pageEnd } from "./message-text.ts";
+import { pageEnd } from "./message-text.ts";
 import type { PageAccess } from "./paging.ts";
+import { scopedArchiveNotes, searchNotes } from "./notes-query.ts";
 
 import {
 	mutationInput,
+	normalizeNoteScope,
 	notesParameters,
 	requireNotePath,
-	withoutEmptyScope,
 	type NotesParams,
 } from "./notes-parameters.ts";
 
@@ -841,32 +844,6 @@ async function changeNote(
 		throw describeNoteMutationError(error, op, relative, path);
 	}
 }
-async function searchNotes(
-	session: SessionNotes,
-	params: NotesParams,
-	access: NotesAccess,
-): Promise<TextResult> {
-	const { host, pages, discovery, signal } = access;
-	const query = requireValue(params.query, "query", params.op);
-	const offset = params.offset ?? 0;
-	if (offset >= SEARCH_OFFSET_LIMIT) {
-		pages.error(
-			host(),
-			`Notes search pages end before offset ${SEARCH_OFFSET_LIMIT}; search for something more specific.`,
-		);
-	}
-	const maxRows = Math.min(params.limit ?? DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT);
-	const inventory = await discovery.list(session, { scope: params.scope, signal });
-	const hits = await searchNoteInventory(session, inventory, query, { offset, maxRows }, signal);
-	return pages.notes(host(), {
-		...hits,
-		maxRows,
-		offset,
-		kind: "notes-search",
-		offsetLimit: SEARCH_OFFSET_LIMIT,
-		empty: `No notes match "${excerpt(query, 200)}".`,
-	});
-}
 export function registerNotes(
 	pi: ExtensionAPI,
 	policy: (ctx: ExtensionContext) => PolicyContext,
@@ -879,11 +856,12 @@ export function registerNotes(
 		label: "Notes",
 		...toolCards("notes"),
 		description:
-			"Durable task notes shared across Git worktrees and context resets; forks get private copies. Ops: list (newest first), read, search (case-insensitive), write (replace; empty clears), append (one record). list/search also cover other sessions' note scopes and show their selectors; pass scope to read, list, or search one of them. list/read/search are paged; continue with the returned offset. A read of a current note returns its file path.",
+			"Task notes shared across Git worktrees and context resets; forks get private copies. List newest first, read, search case-insensitively, write (empty clears), or append. List and search include other sessions' note scopes. Continue paged results with the returned offset." +
+			NOTES_ARCHIVE_DESCRIPTION,
 		promptSnippet: "save and recall durable state with private notes for forks",
 		parameters: notesParameters,
 		async execute(id, received, signal, _onUpdate, ctx) {
-			const params = withoutEmptyScope(received);
+			const params = normalizeNoteScope(received);
 			const access: NotesAccess = {
 				host: () => policy(ctx),
 				pages,
@@ -891,6 +869,14 @@ export function registerNotes(
 				call: store.call(id),
 				discovery,
 			};
+			const scope = params.scope;
+			const provider =
+				received.scope === "local" || (scope === undefined && params.op !== "search")
+					? null
+					: resolveNotesArchiveProvider(pi);
+			if (scope !== undefined && provider !== null && archiveHandlesScope(provider, scope)) {
+				return scopedArchiveNotes(provider, scope, params, access);
+			}
 			switch (params.op) {
 				case "list":
 					return listNotes(await store.get(ctx), params, access);
@@ -913,7 +899,12 @@ export function registerNotes(
 				}
 				case "search":
 					requireValue(params.query, "query", params.op);
-					return searchNotes(await store.get(ctx), params, access);
+					return searchNotes(
+						await store.get(ctx),
+						params,
+						access,
+						scope === undefined ? provider : null,
+					);
 			}
 		},
 	});

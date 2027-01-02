@@ -225,6 +225,13 @@ copies remain separate. An explicit scope shows all files in that scope without 
 Duplicate comparisons use snapshot digests and native file-change identity, reading changed or
 unverified same-lineage candidates rather than hashing every note.
 
+If an external archive is connected, unscoped `notes search` also returns archive matches after
+local matches. Use `scope: "local"` to list, read, or search local notes only. This searches the current
+project in the coding agent or the current conversation in Durable and Roam. Read an archive hit
+using its returned `scope` and `path`, keeping both selectors when
+continuing a page. Archive notes are read-only. If the archive is unavailable, local search still
+works and reports the archive failure.
+
 A fork created in another project stores its copies in that destination's notes root. The source
 project does not discover those copies through a global index. Recorded source roots still allow
 reads and adoption when an old worktree disappears but its shared notes store remains available.

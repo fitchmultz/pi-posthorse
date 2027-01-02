@@ -11,7 +11,14 @@ import {
 	union,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+import { NOTES_ARCHIVE_REGISTRY_KEY, type NotesArchiveProvider } from "../src/note-archive.ts";
 import { posthorse } from "./plugin.ts";
+
+/** Worker-local contributions; no archive functions or state cross the Chord transport. */
+export const PosthorseNotesArchive = posthorse.registry<
+	NotesArchiveProvider,
+	NotesArchiveProvider | undefined
+>(NOTES_ARCHIVE_REGISTRY_KEY, { version: 1 });
 
 const revision = { bytes: int(), updatedAt: int(), version: int() };
 const index = obj({ entries: arr(obj({ path: str(), ...revision })) });

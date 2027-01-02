@@ -28,3 +28,28 @@ The fork lane also checks the published types. To reproduce it, run `npm run che
 The Durable and Roam compatibility suites require Pi 1.12.0 or later. Roam also requires Node.js 26.15.1 or later. CI tracks current Node.js 26.x releases rather than pinning the 26.13.1 coding-agent floor. The package allows Node.js 24 installs without qualifying that runtime or guaranteeing support.
 
 The [shared release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) checks the version bump against the successful PR's tested tree, selected hosts, automation revision, and lanes. Update all shared workflow calls together to one reviewed commit. The resolution and planning jobs supply that revision to the remaining stages. A mismatch or unavailable receipt reruns CI with the prepared fork and package. Every release checks the actual tarball through both Pi CLIs and binds their results to publication. CI/test/tooling-only merges ship with the next package change. Set `NPM_RELEASE_ENABLED` away from `true` to pause new release plans.
+
+## Connecting a notes archive
+
+Import `NotesArchiveProvider` from `pi-posthorse/contract`. Implement `search` and `read`, and
+optionally `list`. A provider must supply a non-empty `scheme` prefix such as `"archive:"` or a
+`handlesScope(scope)` predicate. There is no default scheme. A predicate takes precedence if
+both are supplied. A search hit must return the scope and path accepted by `read`. Respect a
+requested search scope and hit limit. Use `localPath` only for the corresponding absolute file
+path on the running device; Posthorse uses it to avoid repeating local search hits. Read offsets
+and limits count UTF-16 code units. For partial reads, return `nextOffset`. Honor the supplied
+abort signal so cancelled or timed-out work can stop.
+
+Reject `search` on failure or cancellation rather than returning an empty hit list or a
+formatted error. Posthorse keeps local results and adds one outage notice for unscoped search.
+An explicit archive-scoped search returns a tool error (`isError: true`) instead.
+
+- **Coding agent:** Listen for `NOTES_ARCHIVE_RESOLVE_EVENT` and call
+  `(request as NotesArchiveResolveRequest).register(provider)` synchronously. If several
+  listeners register, the first provider wins.
+- **Durable:** Pass `{ archiveProvider: provider }` to `createPosthorseDurableExtension`.
+- **Roam:** In a worker facet, contribute the provider to `PosthorseNotesArchive` from
+  `roam/contract.ts`. An independent plugin can declare the same token with
+  `plugin("posthorse").registry<NotesArchiveProvider, NotesArchiveProvider | undefined>(NOTES_ARCHIVE_REGISTRY_KEY, { version: 1 })`.
+  The key is exported by `pi-posthorse/contract`. Posthorse serves the registry, using the first
+  contribution in Chord's plugin order and never waiting for a provider.
