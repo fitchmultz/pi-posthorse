@@ -191,6 +191,28 @@ await test("notes discovery warnings never replace empty results or count as row
 	assert.equal(crowded.total, search.total);
 });
 
+await test("collapsed zero-hit notes searches keep archive notices visible", async () => {
+	const fixture = await setupRenderers();
+	for (const notice of [
+		"[Remote archive search unavailable: timed out]",
+		"[More archive matches may exist; refine the query.]",
+	]) {
+		const card = createCard(fixture, "notes", { op: "search", query: "needle" });
+		card.updateResult(
+			textResult(`No notes match "needle".\n${notice}`, {
+				kind: "notes-search",
+				count: 0,
+				headerLength: 0,
+				noticeLength: notice.length + 1,
+				page: { offset: 0, end: 0, total: 0 },
+			}),
+		);
+		const collapsed = renderedText(card);
+		assert.match(collapsed, /No matches/);
+		assert.ok(collapsed.includes(notice), collapsed);
+	}
+});
+
 await test("paginated notes searches surface next offset, early-stop totals, and narrow priority overflow", async (t) => {
 	const fixture = await setupRenderers();
 	const cwd = tempDir(t, "posthorse-list-render-");

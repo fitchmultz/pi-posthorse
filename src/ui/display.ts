@@ -509,7 +509,7 @@ export function summaryOnly(display: PosthorseDisplay | undefined): boolean {
 			return true;
 		case "notes-list":
 		case "notes-search":
-			return display.count === 0;
+			return display.count === 0 && (display.noticeLength ?? 0) === 0;
 		case "note-read":
 			return display.total === 0;
 		case "history-search":
