@@ -17,7 +17,7 @@ import {
 	unknownArray,
 	type MessageOrigin,
 } from "../core-contracts.ts";
-import { messageOrigin, sameOrigin } from "../message-origin.ts";
+import { messageOrigin, posthorseOrigin, sameOrigin } from "../message-origin.ts";
 import type { NegotiatedPosthorseComposition } from "../peer-contract.ts";
 import { projectedEditOrigin, replacementSource } from "./edit-origin.ts";
 import {
@@ -650,7 +650,7 @@ function spliceCompanionRecovery(
 	const insertAt = recoveryInsertionIndex(messages, recovery.retainedAnchor);
 	const companion = {
 		role: "user" as const,
-		origin: { kind: "extension" as const, name: "posthorse" },
+		origin: posthorseOrigin(),
 		content: [{ type: "text" as const, text: recovery.summary }],
 		timestamp: recovery.timestamp,
 	};

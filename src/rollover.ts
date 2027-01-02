@@ -39,6 +39,7 @@ import {
 	sessionBranchMetadata,
 	tokenEstimates,
 } from "./host.ts";
+import { posthorseOrigin } from "./message-origin.ts";
 import {
 	capacityError,
 	registerContextCommands,
@@ -194,13 +195,15 @@ function reorderRetainedTail(
 		retained.find((message) => message.role !== "system" && !isSkippedAssistantMessage(message))
 			?.role === "assistant";
 	if (startsWithAssistant) {
-		prefix.push({
-			role: "custom",
+		const marker = {
+			role: "custom" as const,
+			origin: posthorseOrigin(),
 			customType: RETAINED_TAIL_TYPE,
 			content: "[Retained pre-rollover tail]",
 			display: false,
 			timestamp: summary.timestamp,
-		});
+		};
+		prefix.push(marker);
 	}
 	return [...prefix, ...retained, summary, ...after];
 }

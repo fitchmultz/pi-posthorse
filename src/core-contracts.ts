@@ -103,7 +103,7 @@ export const MESSAGE_ORIGIN_KINDS = [
 /** Structural so public Pi and journals without the optional field still work. */
 export type MessageOrigin = {
 	readonly kind: (typeof MESSAGE_ORIGIN_KINDS)[number];
-	readonly name?: string | undefined;
+	readonly name?: string;
 };
 
 export type MessageLike = {

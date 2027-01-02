@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionManager, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
-import { registerDump, textOf, toolTurn, type TranscriptMessages } from "../host-helpers.ts";
+import {
+	extensionProviderText,
+	registerDump,
+	textOf,
+	toolTurn,
+	type TranscriptMessages,
+} from "../host-helpers.ts";
 import { requireValue } from "../harness.ts";
 import { boundaries, fixture, overflow, toolResult } from "./official-host-helpers.ts";
 
@@ -181,7 +187,8 @@ for (const trigger of ["user", "custom"]) {
 		assert.ok(!boundary.summary.includes(input));
 		const contents = requireValue(request).map(textOf);
 		assert.ok(!contents.includes(persisted));
-		assert.equal(contents.filter((text) => text === input).length, 1);
+		const expected = trigger === "custom" ? extensionProviderText(input) : input;
+		assert.equal(contents.filter((text) => text === expected).length, 1);
 		if (trigger === "custom") {
 			assert.equal(
 				h.sessionManager

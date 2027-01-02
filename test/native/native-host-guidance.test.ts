@@ -20,6 +20,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { record, requireValue } from "../harness.ts";
 import {
+	extensionProviderText,
 	posthorseBoundaries,
 	reminderEntries,
 	reopenedMessages,
@@ -355,6 +356,12 @@ for (const mode of ["unforced", "forced", "forced-user-to-custom"] as const) {
 			const guidanceMessage = requireValue(local[0]);
 			assert.ok("display" in guidanceMessage);
 			assert.equal(guidanceMessage.display, false);
+			assert.deepEqual(record(guidanceMessage)["origin"], {
+				kind: "extension",
+				name: "posthorse",
+			});
+			const expected = extensionProviderText(guidance, "posthorse");
+			assert.equal(request.filter((message) => textOf(message) === expected).length, 1);
 		} else {
 			assert.match(prompt, /CUSTOM_RUN_POLICY/);
 			assert.doesNotMatch(prompt, /OPAQUE_FORCED_POLICY/);
@@ -379,7 +386,10 @@ for (const mode of ["unforced", "forced", "forced-user-to-custom"] as const) {
 				"the reserve change arrives as a mid-conversation system update",
 			);
 		}
-		assert.equal(request.filter((message) => textOf(message) === content).length, 1);
+		assert.equal(
+			request.filter((message) => textOf(message) === extensionProviderText(content)).length,
+			1,
+		);
 		const saved = h.sessionManager.getBranch();
 		assert.equal(
 			saved.filter(
